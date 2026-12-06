@@ -1,0 +1,36 @@
+# Executable manifest for kofun.backend-differential/v1.
+#
+# The registered `decimal-fixed` product corpus: the shipped C11 Stage 2
+# `Fixed[S]` surface observed end to end, and the refusals that bound it.
+# The child fixture directories under this corpus own the exhaustive semantic
+# and sanitizer matrices; these root cases are the product observation.
+
+fn corpus_name() -> Text {
+    return "decimal-fixed"
+}
+
+fn expected_cases() -> Int {
+    return 13
+}
+
+fn case_names() -> List[Text] {
+    return [
+        "arithmetic.kofun",
+        "construction.kofun",
+        "reject_cross_scale_add.kofun",
+        "reject_digit_limit.kofun",
+        "reject_division.kofun",
+        "reject_e407_unconstrained.kofun",
+        "reject_e408_scale.kofun",
+        "reject_e409_implicit_decimal.kofun",
+        "reject_mixed_decimal.kofun",
+        "reject_mixed_float.kofun",
+        "reject_mixed_int.kofun",
+        "reject_product_scale_overflow.kofun",
+        "rounding.kofun"
+    ]
+}
+
+fn observations_sha256() -> Text {
+    return "4addc3403ab39d8b22ce2fd94f84a2e3e402a13b0bd799da45f289bdb82846b3"
+}

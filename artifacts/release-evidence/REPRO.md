@@ -17,7 +17,7 @@ report a pass it did not observe.
 | Prerequisite | Claims that need it |
 |---|---|
 | `cargo` | `rust-crate-shim` |
-| `cc` | `affine-resource-handle`, `benchmark-report-v1`, `bindgen-c-stage1`, `bounded-bytes`, `bounded-tzdb-producer`, `c-abi-profile`, `c11-function-calls`, `c11-list-int-values`, `compiled-visibility-interfaces`, `compiler-seed`, `decimal-arithmetic-v1`, `deterministic-fuzzing`, `diverse-double-compilation`, `documentation-index`, `enum-matching`, `http-framework`, `macho64-ad-hoc-signing`, `macho64-image-writer`, `nominal-records`, `pe32plus-image-writer`, `positional-move-crossings`, `reproducible-bootstrap`, `self-recompile`, `stage2-core-lowering` |
+| `cc` | `affine-resource-handle`, `benchmark-report-v1`, `bindgen-c-stage1`, `bounded-bytes`, `bounded-tzdb-producer`, `c-abi-profile`, `c11-function-calls`, `c11-list-int-values`, `compiled-visibility-interfaces`, `compiler-seed`, `decimal-arithmetic-v1`, `deterministic-fuzzing`, `diverse-double-compilation`, `documentation-index`, `enum-matching`, `fixed-decimal-v1`, `http-framework`, `macho64-ad-hoc-signing`, `macho64-image-writer`, `nominal-records`, `pe32plus-image-writer`, `positional-move-crossings`, `reproducible-bootstrap`, `self-recompile`, `stage2-core-lowering` |
 | `clang` | `benchmark-report-v1`, `bindgen-c-stage1`, `diverse-double-compilation` |
 | `gcc` | `diverse-double-compilation` |
 | `node` | `benchmark-report-v1`, `bindgen-c-stage1`, `compiled-visibility-interfaces`, `documentation-index`, `macho64-ad-hoc-signing`, `macho64-image-writer`, `nominal-records`, `pe32plus-image-writer`, `positional-move-crossings`, `stage2-typed-sidecar`, `stdio-language-server`, `wasm32-arithmetic-core`, `wasm32-hostabi1-object-arena` |
@@ -49,6 +49,7 @@ report a pass it did not observe.
 | `documentation-index` | `task documentation-index` |
 | `elf64-image-writer` | `task native` |
 | `enum-matching` | `task syntax` |
+| `fixed-decimal-v1` | `task decimal-fixed` |
 | `formatter-and-repl` | `task repository-check` |
 | `general-native-lowering` | `task native` |
 | `general-ownership-checking` | `task stage2` |

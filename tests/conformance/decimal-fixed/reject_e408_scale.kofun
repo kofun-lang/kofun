@@ -1,0 +1,9 @@
+# E408: a literal scale outside `0..6144` is refused, not wrapped, and no
+# artifact is written.
+#
+# expect-reject: E408 refuses a Fixed scale outside 0..6144
+
+fn main() -> Int {
+    let amount: Fixed[6145] = Fixed.from_decimal(1.5, HalfUp)?
+    return 0
+}

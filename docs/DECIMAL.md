@@ -355,8 +355,9 @@ Decimal identity.
 
 ## Fixed point
 
-This design sketch describes the target Fixed surface. For executable C11 syntax,
-see the carrier checkpoint below.
+This design sketch describes the target Fixed surface. The shipped profile is
+`kofun.fixed-decimal/v1`; for the executable C11 syntax see the carrier
+checkpoint below.
 
 `Fixed[scale]` is the target scale-carrying type. Its scale is a compile-time
 integer parameter, and assignment or construction requires an explicit
@@ -418,6 +419,27 @@ division, `%` and `//` remain refused. `task decimal-fixed-arithmetic`
 exercises positive, negative, zero, carry, cancellation, large-significand,
 and product-scale cases plus the refusal corpus.
 Fixed division remains deferred to the explicit Decimal division API.
+
+### Published capability: `kofun.fixed-decimal/v1`
+
+The registered `decimal-fixed` product corpus (`tests/conformance/decimal-fixed/`)
+executes this surface end to end through the shared backend-differential
+runner: destination-driven construction of distinct `Fixed[2]` and `Fixed[3]`
+values with their owned cleanup, the five explicit rounding modes on both
+signs, the exact back-conversion to canonical Decimal, the exact formatting at
+the static scale, exact same-scale `+`/`-`, the scale-additive product, the
+typed `D001` resource refusal, and the `E407`, `E408`, `E409`, mixed-operand,
+division, and product-scale refusals. `task decimal-fixed` runs that corpus,
+the three child gates, and the false-support mutations that keep the matrix
+honest.
+
+`tests/conformance/capabilities.tsv` is the negative boundary. `c11-stage2` is
+`supported` for `decimal-fixed` with the shared runner as its evidence, and
+`c11-stage1`, `native-aarch64`, `native-x86_64`, and `wasm32-node` each carry
+an explicit `unsupported` row with their own reason. The published support is
+C11 Stage 2 only: the other four registered backends do not execute this
+profile, and a row flipped to `supported` fails the focused gate instead of
+publishing support.
 
 ### Interim profile: `runtime-scale/v1`
 

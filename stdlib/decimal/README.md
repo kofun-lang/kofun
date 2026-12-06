@@ -34,8 +34,21 @@ a function returning `Result[Fixed[2], DecimalError]`, write
 `let amount: Fixed[2] = Fixed.from_decimal(1.999, HalfUp)?`. The compiler
 takes the scale from the annotation and propagates an allocation failure
 through the enclosing result. Run `task decimal-fixed-carrier` for the
-constructor, consuming match and owner-lifetime cases. Fixed formatting,
-conversion to Decimal and arithmetic belong to later checkpoints.
+constructor, consuming match and owner-lifetime cases.
+
+Fixed formatting, conversion to Decimal, and arithmetic ship with it, under
+the distinct profile name `kofun.fixed-decimal/v1`: `Decimal.format(value, S)`
+observes a `Fixed[S]` value at its static scale without rounding,
+`Decimal.from_fixed(value)` converts back to the canonical Decimal identity,
+and `Fixed[S] + Fixed[S]`, `Fixed[S] - Fixed[S]`, and `Fixed[A] * Fixed[B] ->
+Fixed[A+B]` are exact. Fixed division stays deferred to the explicit Decimal
+division API, and an implicit conversion in either direction stays refused.
+
+The registered product corpus is `tests/conformance/decimal-fixed/`, and
+`task decimal-fixed` executes it together with the three child gates. Only
+C11 Stage 2 is published as supporting it: `tests/conformance/capabilities.tsv`
+records `c11-stage1`, `native-aarch64`, `native-x86_64`, and `wasm32-node` as
+`unsupported` for `decimal-fixed`, each with its own reason.
 
 ## Executable evidence
 

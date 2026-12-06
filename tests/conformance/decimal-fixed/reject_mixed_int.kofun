@@ -1,0 +1,14 @@
+# E409: a Fixed operand and an Int operand are not mixed implicitly, so the
+# mixed sum is refused before any artifact is written.
+#
+# expect-reject: E409 refuses a mixed Fixed and Int sum
+
+fn mixed() -> Result[Fixed[2], DecimalError] {
+    let a: Fixed[2] = Fixed.from_decimal(1.5, HalfUp)?
+    let c: Fixed[2] = a + 1
+    return Ok(c)
+}
+
+fn main() -> Int {
+    return 0
+}

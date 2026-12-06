@@ -1,0 +1,16 @@
+# E409: same-scale arithmetic is the only Fixed arithmetic; a `Fixed[2]` and
+# a `Fixed[3]` operand are not commensurable, so the cross-scale sum is
+# refused before any artifact is written.
+#
+# expect-reject: E409 refuses a cross-scale Fixed sum
+
+fn mixed() -> Result[Fixed[2], DecimalError] {
+    let a: Fixed[2] = Fixed.from_decimal(1.5, HalfUp)?
+    let b: Fixed[3] = Fixed.from_decimal(2.5, HalfUp)?
+    let c: Fixed[2] = a + b
+    return Ok(c)
+}
+
+fn main() -> Int {
+    return 0
+}

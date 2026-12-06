@@ -320,6 +320,15 @@ parameters on a nominal record, construction of a const generic value, and
 per-literal specialization on any backend all remain unimplemented; see
 `tests/conformance/const-generics/README.md`.
 
+The neutral `Scaled` scaffold above is that generic capability, not a product
+decimal type. The shipped Fixed surface is the compiler-known `Fixed[S]`
+carrier of the `kofun.fixed-decimal/v1` profile: its scale is part of the
+type identity, its payload is the canonical arbitrary-precision Decimal, and
+no source-level record redeclares `Fixed` or stores a `significand: Int`.
+`tests/conformance/decimal-fixed/` is its registered product corpus, executed by
+`task decimal-fixed`, and `tests/conformance/capabilities.tsv` records C11
+Stage 2 as the only registered backend that executes it.
+
 ## Algebraic data types
 
 ```kofun

@@ -1,0 +1,173 @@
+# The five explicit construction-rounding modes of the shipped Fixed[S]
+# profile, on positive and negative ties and non-ties.
+#
+# `1.999` at `Fixed[2]` carries to `2.00` under HalfUp; HalfEven breaks a tie
+# to even; TowardZero truncates; Floor moves down and Ceiling moves up. Every
+# value is printed at its own static scale, so the observation shows the
+# rounded digits rather than a canonical Decimal identity.
+#
+# expect-stdout: 2.00
+# expect-stdout: -2.00
+# expect-stdout: 3
+# expect-stdout: -3
+# expect-stdout: 2
+# expect-stdout: 4
+# expect-stdout: -2
+# expect-stdout: -4
+# expect-stdout: 1.99
+# expect-stdout: -1.99
+# expect-stdout: 1.00
+# expect-stdout: -1.01
+# expect-stdout: 1.01
+# expect-stdout: -1.00
+
+fn half_up_non_tie() -> Result[Fixed[2], DecimalError] {
+    let amount: Fixed[2] = Fixed.from_decimal(1.999, HalfUp)?
+    return Ok(amount)
+}
+
+fn half_up_negative_non_tie() -> Result[Fixed[2], DecimalError] {
+    let source: Decimal = -1.999
+    let amount: Fixed[2] = Fixed.from_decimal(source, HalfUp)?
+    return Ok(amount)
+}
+
+fn half_up_tie() -> Result[Fixed[0], DecimalError] {
+    let amount: Fixed[0] = Fixed.from_decimal(2.5, HalfUp)?
+    return Ok(amount)
+}
+
+fn half_up_negative_tie() -> Result[Fixed[0], DecimalError] {
+    let source: Decimal = -2.5
+    let amount: Fixed[0] = Fixed.from_decimal(source, HalfUp)?
+    return Ok(amount)
+}
+
+fn half_even_down() -> Result[Fixed[0], DecimalError] {
+    let amount: Fixed[0] = Fixed.from_decimal(2.5, HalfEven)?
+    return Ok(amount)
+}
+
+fn half_even_up() -> Result[Fixed[0], DecimalError] {
+    let amount: Fixed[0] = Fixed.from_decimal(3.5, HalfEven)?
+    return Ok(amount)
+}
+
+fn half_even_negative_down() -> Result[Fixed[0], DecimalError] {
+    let source: Decimal = -2.5
+    let amount: Fixed[0] = Fixed.from_decimal(source, HalfEven)?
+    return Ok(amount)
+}
+
+fn half_even_negative_up() -> Result[Fixed[0], DecimalError] {
+    let source: Decimal = -3.5
+    let amount: Fixed[0] = Fixed.from_decimal(source, HalfEven)?
+    return Ok(amount)
+}
+
+fn toward_zero() -> Result[Fixed[2], DecimalError] {
+    let amount: Fixed[2] = Fixed.from_decimal(1.999, TowardZero)?
+    return Ok(amount)
+}
+
+fn toward_zero_negative() -> Result[Fixed[2], DecimalError] {
+    let source: Decimal = -1.999
+    let amount: Fixed[2] = Fixed.from_decimal(source, TowardZero)?
+    return Ok(amount)
+}
+
+fn floor() -> Result[Fixed[2], DecimalError] {
+    let amount: Fixed[2] = Fixed.from_decimal(1.001, Floor)?
+    return Ok(amount)
+}
+
+fn floor_negative() -> Result[Fixed[2], DecimalError] {
+    let source: Decimal = -1.001
+    let amount: Fixed[2] = Fixed.from_decimal(source, Floor)?
+    return Ok(amount)
+}
+
+fn ceiling() -> Result[Fixed[2], DecimalError] {
+    let amount: Fixed[2] = Fixed.from_decimal(1.001, Ceiling)?
+    return Ok(amount)
+}
+
+fn ceiling_negative() -> Result[Fixed[2], DecimalError] {
+    let source: Decimal = -1.001
+    let amount: Fixed[2] = Fixed.from_decimal(source, Ceiling)?
+    return Ok(amount)
+}
+
+fn main() -> Int {
+    let a: Result[Fixed[2], DecimalError] = half_up_non_tie()
+    match take a {
+        Ok(value) => { print(Decimal.format(value, 2)) },
+        Err(error) => { print(1) },
+    }
+    let b: Result[Fixed[2], DecimalError] = half_up_negative_non_tie()
+    match take b {
+        Ok(value) => { print(Decimal.format(value, 2)) },
+        Err(error) => { print(1) },
+    }
+    let c: Result[Fixed[0], DecimalError] = half_up_tie()
+    match take c {
+        Ok(value) => { print(Decimal.format(value, 0)) },
+        Err(error) => { print(1) },
+    }
+    let d: Result[Fixed[0], DecimalError] = half_up_negative_tie()
+    match take d {
+        Ok(value) => { print(Decimal.format(value, 0)) },
+        Err(error) => { print(1) },
+    }
+    let e: Result[Fixed[0], DecimalError] = half_even_down()
+    match take e {
+        Ok(value) => { print(Decimal.format(value, 0)) },
+        Err(error) => { print(1) },
+    }
+    let f: Result[Fixed[0], DecimalError] = half_even_up()
+    match take f {
+        Ok(value) => { print(Decimal.format(value, 0)) },
+        Err(error) => { print(1) },
+    }
+    let g: Result[Fixed[0], DecimalError] = half_even_negative_down()
+    match take g {
+        Ok(value) => { print(Decimal.format(value, 0)) },
+        Err(error) => { print(1) },
+    }
+    let h: Result[Fixed[0], DecimalError] = half_even_negative_up()
+    match take h {
+        Ok(value) => { print(Decimal.format(value, 0)) },
+        Err(error) => { print(1) },
+    }
+    let i: Result[Fixed[2], DecimalError] = toward_zero()
+    match take i {
+        Ok(value) => { print(Decimal.format(value, 2)) },
+        Err(error) => { print(1) },
+    }
+    let j: Result[Fixed[2], DecimalError] = toward_zero_negative()
+    match take j {
+        Ok(value) => { print(Decimal.format(value, 2)) },
+        Err(error) => { print(1) },
+    }
+    let k: Result[Fixed[2], DecimalError] = floor()
+    match take k {
+        Ok(value) => { print(Decimal.format(value, 2)) },
+        Err(error) => { print(1) },
+    }
+    let l: Result[Fixed[2], DecimalError] = floor_negative()
+    match take l {
+        Ok(value) => { print(Decimal.format(value, 2)) },
+        Err(error) => { print(1) },
+    }
+    let m: Result[Fixed[2], DecimalError] = ceiling()
+    match take m {
+        Ok(value) => { print(Decimal.format(value, 2)) },
+        Err(error) => { print(1) },
+    }
+    let n: Result[Fixed[2], DecimalError] = ceiling_negative()
+    match take n {
+        Ok(value) => { print(Decimal.format(value, 2)) },
+        Err(error) => { print(1) },
+    }
+    return 0
+}

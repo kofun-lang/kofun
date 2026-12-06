@@ -844,6 +844,46 @@
       }
     },
     {
+      "id": "fixed-decimal-v1",
+      "public_wording": "Decimal-backed Fixed[S] values with static scale",
+      "public_status": "C11 Stage 2 implements the owned Decimal-backed Fixed[S] profile for literal `S` in `0..6144`: destination-driven construction with explicit five-mode rounding, exact back-conversion to canonical Decimal, exact formatting at the static scale, exact same-scale `+`/`-`, and scale-additive `*`; C11 Stage 1 (`c11-stage1`), `native-aarch64`, `native-x86_64`, and `wasm32-node` remain unsupported",
+      "state": "checkpoint",
+      "area": "c-backend",
+      "bounded_capability": "The `kofun.fixed-decimal/v1` profile on C11 Stage 2: an owned `Fixed[S]` value over the arbitrary-precision Decimal payload whose literal scale in `0..6144` is part of its type identity, destination-driven construction with one of the five explicit rounding modes, exact `Decimal.from_fixed` back-conversion, exact `Decimal.format(value, S)` rendering at the static scale, exact same-scale `+`/`-`, and scale-additive `*` yielding `Fixed[A+B]`. Cross-scale and mixed Fixed/Decimal/Float/Int arithmetic, implicit conversion in either direction, Fixed division, a product scale outside `0..6144`, an unconstrained construction, and a significand past the digit limit are refused before an artifact exists. The other four registered backends do not execute this profile.",
+      "targets": [
+        "c11",
+        "stage2"
+      ],
+      "specification": [
+        "rfcs/0015-decimal-fixed-backend-profiles.md",
+        "docs/DECIMAL.md",
+        "docs/TYPE_SYSTEM.md",
+        "stdlib/decimal/README.md"
+      ],
+      "compatibility": "A consumer may rely on the shipped C11 Stage 2 profile only: the static scale is part of the type, the conversions are explicit in both directions, the arithmetic is exact within the versioned resource profile, and every refusal stays a refusal. A backend gains this capability only by changing its row in `tests/conformance/capabilities.tsv` and passing the registered corpus; the focused gate proves each such row flip fails.",
+      "positive_gate": {
+        "command": "task decimal-fixed",
+        "observation": "The registered `decimal-fixed` product corpus executes on C11 Stage 2 through the shared backend-differential runner: distinct `Fixed[2]` and `Fixed[3]` construction with owned cleanup, the five rounding modes on both signs, the exact back-conversion and formatting, exact same-scale addition and subtraction, the scale-additive product, the typed D001 resource refusal, and the E407/E408/E409, mixed-operand, division, and product-scale refusals."
+      },
+      "negative_boundary": {
+        "kind": "limit",
+        "evidence": "tests/conformance/capabilities.tsv",
+        "observation": "C11 Stage 1, native-aarch64, native-x86_64, and wasm32-node each carry an explicit unsupported `decimal-fixed` row, and the focused gate flips each one to `supported` in scratch data and observes the adapter fail to execute the corpus."
+      },
+      "safety": {
+        "classification": "none"
+      },
+      "performance": {
+        "classification": "none"
+      },
+      "reproduction": {
+        "command": "task decimal-fixed",
+        "prerequisites": [
+          "cc"
+        ]
+      }
+    },
+    {
       "id": "formatter-and-repl",
       "public_wording": "formatter and REPL",
       "public_status": "open",

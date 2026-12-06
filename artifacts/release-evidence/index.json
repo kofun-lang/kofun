@@ -4,12 +4,12 @@
   "version": "0.14.1-seed",
   "inputs": {
     "VERSION": "52805dd2a8754a2d0acfe93aedfbbb70a8d360223d80a9c8d7c8876d5b3502d6",
-    "release/claims.json": "579afcb7cb298f632d64bb07b6af295589fcf9c0e993ea2ea7a4abf21a5760d3",
+    "release/claims.json": "48ba275ef029fda983a38ae3d7dbbe100f837cb792dd5740a1ff51582a8efb56",
     "spec/release-claim.schema.json": "06af4520ca7f4e5d364d5d795a8eeab6ea4dba6185f005c2bd29f778fd5d5366",
     "bootstrap/manifest.json": "66a680c28b3c8d03a1dea743f667725ed6e320ce0621ca072fd17ab5ad234025"
   },
   "states": {
-    "checkpoint": 42,
+    "checkpoint": 43,
     "implemented": 10,
     "design": 1,
     "open": 3
@@ -322,6 +322,21 @@
       "positive_gate": "sh tests/conformance/syntax/issues_35_47/run.sh",
       "negative_boundary": "tests/conformance/syntax/issues_35_47/enum_payload_unsupported_field.kofun",
       "reproduction": "task syntax",
+      "prerequisites": [
+        "cc"
+      ]
+    },
+    {
+      "id": "fixed-decimal-v1",
+      "state": "checkpoint",
+      "area": "c-backend",
+      "targets": [
+        "c11",
+        "stage2"
+      ],
+      "positive_gate": "task decimal-fixed",
+      "negative_boundary": "tests/conformance/capabilities.tsv",
+      "reproduction": "task decimal-fixed",
       "prerequisites": [
         "cc"
       ]
@@ -818,7 +833,7 @@
   ],
   "evidence_digests": {
     ".github/workflows/native-hosts.yml": "76d3edbe30c1a65f7c9525d78464c14859f094ecc04aec9638ea586284fad9cb",
-    "Taskfile.yml": "2336adfb385c841f813ab6f0b947ee63b7edf1e54f8d0598be9468c4d6ffa655",
+    "Taskfile.yml": "3effdc8419c7bde8ec7dd8bf955dc3680d50099ef84976c8c655b124cbb31c8c",
     "bootstrap/native/README.md": "6c470b203c3dbc327c6b601ab958c754e6f82be78c255d442307ad0c7691bc21",
     "bootstrap/native/check-macho64-signed.sh": "6fc51ddfec599ea85b8b06a5c16d68b6fdc994621cdb8ca4267e20be38141393",
     "bootstrap/native/check-macho64.sh": "d6bd52e3f6756aa607a2dc44a0117defeaaa55e64fa3f4221986da6406251e15",
@@ -837,24 +852,25 @@
     "bootstrap/wasm/object_arena_check.sh": "40af44fc0928dfb5ab18dc9f06a295e7c9ec653422fe07999fbd9a66914fde3d",
     "docs/BUILD_SYSTEM.md": "d4a372fc97c53874cc2438f3de132289beb033ce2bf1e67518b702de796b05a8",
     "docs/COMPILER_ARCHITECTURE.md": "1e3ce4c825607ccd577b4c8554d6091c244f5273ecc5bc54c992105f63cb383e",
-    "docs/DECIMAL.md": "57044c897b9e7936edb4af3b18742329a1411420edd5feff8097093317db7488",
+    "docs/DECIMAL.md": "0291e5c0ca398cfdf28ea08fb7836e237d5071079ae38c0c461024d8f6567825",
     "docs/DOCUMENTATION_INDEX.md": "f0e22ded32b0dfebd4e628e0c57036574c197b12889d07771539f6e29640b4d9",
     "docs/GETTING_STARTED.md": "cbbe5d0df1a008c9ca2194792e5619527d8701bedf7fd6b6b777e27169008f0c",
     "docs/LAW_SYSTEM.md": "e592bb4cd498c8972a7aecd795d1a0cf2069ab94b2938468552a1de01c4f8051",
     "docs/LINGUIST_RECOGNITION.md": "279f9afa7157c90e41d656974c2f5020f8b6d25acbbd389ee760efbb2d6d6166",
     "docs/MEMORY_MODEL.md": "ddc67d55f669f0ff689f2a2b8daacd2213032bececbe2b8f84b1b3531d4d1b0f",
-    "docs/MVP_IMPLEMENTED.md": "8e0787ac120d7f6b2ad28cc1e1cf8b998d81a8c9e2db2ea28490d65e529c526d",
+    "docs/MVP_IMPLEMENTED.md": "9b815e92a4a0ae5ec38acf212f5444865a92f07eb1b26780050f12ca65c2118e",
     "docs/NATIVE_BACKEND.md": "cc5b3680a3e250a4bcaa31170d40f5c7cf3fa3ecc74a489613a9a61bfeafd51f",
-    "docs/ROADMAP.md": "a190e6d552d45ee14789c7d56b2469960a8d8c233b315fa10d15d03244b53ed6",
+    "docs/ROADMAP.md": "d51e6a4390d0320e743dc96836b0adbece602822e25a5f5a6633ad019aa9c107",
     "docs/RUST_CRATE_SHIMS.md": "4365b064cbc9a05733710d3a609c1db2623b28cb9ed4ba0e48536e35f9d58c47",
     "docs/SECURITY.md": "630dd512b406ba9db360d75e051c2421eb6f611550bad839d197eec25ea750aa",
     "docs/SELF_HOSTING.md": "46195e8254f2ad63c478bd64d3e0095c7485d94ee9968178006d5cb5f56d083d",
     "docs/SEMANTICS.md": "f178ed622ba40cbba7cfaf31effb25bb07027502e260101a6461499cc6aaf20a",
     "docs/STAGE2_EMISSION.md": "97344a2e653aca73410fb9c41f5c58a0ef1e89e44a64a4842d098e919983e9d1",
-    "docs/TYPE_SYSTEM.md": "bd8ef9e999c5366dd8b3c202a93aef60ba7c601e8dd850e24cf521767f9d0dc0",
+    "docs/TYPE_SYSTEM.md": "2c10871793f242b0c7d58e72f623271eb268a46f698c53d6a6e77f9b791e404d",
     "examples/rust-shim/check.sh": "487dfa45e0a090f56550678fc6224c84780fbb750563b8fafcd3dd2fc34b4c01",
     "examples/wasm_arithmetic.kofun": "ea73b3ee6b5172a4c8080ed5b4540fb23288d31000dd6ccd59a473e97836c246",
     "rfcs/0010-affine-resource-handle-v1.md": "0deef14c3d575a97acbd92907757707fd49680c1f18c4171e1d2bf6a54d2656e",
+    "rfcs/0015-decimal-fixed-backend-profiles.md": "7a69351bdd776a47bf8260188770f5dd86f81aa444533021fdbddcad87ca4002",
     "spec/benchmark-report-v1.md": "5556b5a0a9e9391ba8ae3bbf5607788573ee2a71fd749b652464fa4f8c1aa389",
     "spec/bytes-bounded-v1.md": "59ddc2e05836cd8b95af2116365600a4f931b744d80aab41f0f81a7df1a79d86",
     "spec/enum-match-exhaustiveness.md": "ac383d5cdc76a3d0817bc7cacb12a473c4b18d099551d2e9a098928cc4980f43",
@@ -867,13 +883,13 @@
     "spec/typed-sidecar/kofun.typed-sidecar.v1.schema.json": "2574494144647b9e89ff45a126dc768ab947ed21a02044965ee22a0076f77460",
     "spec/wasm-host-abi-v1.md": "b49538b8b8bbdd29c36faa7b8bcd07e34c1dc14fb86cb654f1dbe6c93f25beaf",
     "spec/wasm-host-profile-v1.md": "162c197b85ca283e72dfa8009b0615be6454366da0e93c34f26dae95f4a533b6",
-    "stdlib/decimal/README.md": "5784f61debadfcf201629d56b0cb4ece8da9c477d7181a907a65ec56863221c9",
+    "stdlib/decimal/README.md": "2461da59b3057dd16904ec8c66c73c6895c465fb848696f74642f968fa2f72f8",
     "stdlib/tests/verify.sh": "7904bde49ce46f8447deb98072cfb4aa422ebba189e509256882a86bcdc3d45d",
     "tests/cli.sh": "6ca726adc3cb5fa4437d34665603b6556a63d01d26db1141a93af3388c5240f9",
     "tests/cli_stage2_outcomes.sh": "39997e23a0b7f6806721c3953e4fd4526744ae26935b2d99fc61dc35d656dbc8",
     "tests/conformance/aggregate-bridge/README.md": "aec3624a10648a59d18723bf7429422ff017cec17995402653e403f065ec0f0a",
     "tests/conformance/bytes-mutation/same_carrier.kofun": "114d7b5fc79b76c38d23bac12dc5d3dcec523edb57ca7f605c34ba920b92eceb",
-    "tests/conformance/capabilities.tsv": "7dca885522b8fd775dea20b0622d62fb774d8c8df0b8c71672f379894cdc2eab",
+    "tests/conformance/capabilities.tsv": "f4bd34a594132ec95cc6379c9b4f23e25341db1a95b669bf5846b7095d62c459",
     "tests/conformance/functions/division_floor_signs.kofun": "6bfd48679ebcf604305c78271b80e803866a64d8e9c8f732f5b1884d4d0d67b0",
     "tests/conformance/modules/re-exports/run.sh": "c7fcf06c0d2bad456a1a2620efd2ca98fde9664c598efcb117203c330999200f",
     "tests/conformance/move-call-crossings/bytes_double.kofun": "ffd5986c03db01bf41531c28e786a4149d25202732bd5eae7596df76e6ddfe5f",

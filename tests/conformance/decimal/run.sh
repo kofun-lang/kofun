@@ -165,6 +165,7 @@ printf '%s\n' "PASS: Decimal // and % remain undecided and unimplemented"
 # from Scaled[3]. Plain Decimal operations take runtime scales; the compiler's
 # owned Fixed[S] carrier has a separately exercised Stage 2 C11 checkpoint.
 PROFILE='runtime-scale/v1'
+FIXED_PROFILE='kofun.fixed-decimal/v1'
 SCALE_MISMATCH="$ROOT/tests/conformance/const-generics/product/scale_mismatch"
 
 set +e
@@ -184,8 +185,10 @@ for doc in docs/DECIMAL.md stdlib/decimal/README.md; do
         fail "$doc does not name the interim scale profile $PROFILE"
     grep -qF 'Plain `Decimal` uses runtime scale arguments.' "$ROOT/$doc" ||
         fail "$doc omitted the scale contract for plain Decimal"
-    grep -qF 'task decimal-fixed-carrier' "$ROOT/$doc" ||
-        fail "$doc omitted the Stage 2 C11 Fixed carrier checkpoint"
+    grep -qF "$FIXED_PROFILE" "$ROOT/$doc" ||
+        fail "$doc does not name the shipped Fixed profile $FIXED_PROFILE"
+    grep -qF 'task decimal-fixed' "$ROOT/$doc" ||
+        fail "$doc omitted the registered decimal-fixed product gate"
 done
 
 for stale in \
@@ -215,8 +218,29 @@ fi
 grep -qF 'destination_scale' "$ROOT/stdlib/decimal/decimal.kofun" ||
     fail "stdlib Decimal source does not expose explicit runtime scale"
 printf '%s\n' "PASS: scale guarantees are stated as $PROFILE and still true"
+
+# The Fixed profile is published as its own capability, and only for the one
+# registered backend that executes it. A row that claims more than the corpus
+# proves would make this file's plain-Decimal truth and the Fixed truth
+# disagree, so the matrix is read here rather than trusted.
+FIXED_CAPABILITIES="$ROOT/tests/conformance/capabilities.tsv"
+test -f "$FIXED_CAPABILITIES" ||
+    fail "the conformance capability manifest is missing"
+
+fixed_supported=$(awk -F '	' \
+    '$2 == "decimal-fixed" && $3 == "supported" { print $1 }' \
+    "$FIXED_CAPABILITIES")
+test "$fixed_supported" = "c11-stage2" ||
+    fail "decimal-fixed is published for [$fixed_supported] instead of c11-stage2"
+
+fixed_unsupported=$(awk -F '	' \
+    '$2 == "decimal-fixed" && $3 == "unsupported" { print $1 }' \
+    "$FIXED_CAPABILITIES" | LC_ALL=C sort | tr '\n' ' ')
+test "$fixed_unsupported" = "c11-stage1 native-aarch64 native-x86_64 wasm32-node " ||
+    fail "the unsupported decimal-fixed backends are [$fixed_unsupported]"
+
 printf '%s\n' \
-    "PASS: plain Decimal uses runtime scales; task decimal-fixed-carrier covers the Stage 2 C11 Fixed carrier"
+    "PASS: plain Decimal keeps the $PROFILE profile; the distinct $FIXED_PROFILE profile is published for C11 Stage 2 only"
 
 # --- exact arithmetic (slice 4 of #710, issue #723) ------------------------
 

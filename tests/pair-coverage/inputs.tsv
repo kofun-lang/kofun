@@ -603,6 +603,7 @@ tests/conformance/decimal-arithmetic/reject_divide_missing_scale_mode.kofun
 tests/conformance/decimal-arithmetic/reject_invalid_rounding_mode.kofun
 tests/conformance/decimal-arithmetic/reject_round_missing_mode.kofun
 tests/conformance/decimal-arithmetic/rounded_division.kofun
+tests/conformance/decimal-fixed/arithmetic.kofun
 tests/conformance/decimal-fixed/carrier/alias.kofun
 tests/conformance/decimal-fixed/carrier/alias_result.kofun
 tests/conformance/decimal-fixed/carrier/alias_result_unannotated.kofun
@@ -668,6 +669,8 @@ tests/conformance/decimal-fixed/carrier/unannotated.kofun
 tests/conformance/decimal-fixed/carrier/use_after_ok.kofun
 tests/conformance/decimal-fixed/carrier/use_after_take.kofun
 tests/conformance/decimal-fixed/carrier/while_owner_fallthrough.kofun
+tests/conformance/decimal-fixed/construction.kofun
+tests/conformance/decimal-fixed/expectations.kofun
 tests/conformance/decimal-fixed/identity/budget.kofun
 tests/conformance/decimal-fixed/identity/normalize.kofun
 tests/conformance/decimal-fixed/identity/scale_6144.kofun
@@ -681,6 +684,17 @@ tests/conformance/decimal-fixed/identity/scale_type.kofun
 tests/conformance/decimal-fixed/identity/scale_unterminated.kofun
 tests/conformance/decimal-fixed/identity/shadow_decimal_error_record.kofun
 tests/conformance/decimal-fixed/identity/shadow_fixed_enum.kofun
+tests/conformance/decimal-fixed/reject_cross_scale_add.kofun
+tests/conformance/decimal-fixed/reject_digit_limit.kofun
+tests/conformance/decimal-fixed/reject_division.kofun
+tests/conformance/decimal-fixed/reject_e407_unconstrained.kofun
+tests/conformance/decimal-fixed/reject_e408_scale.kofun
+tests/conformance/decimal-fixed/reject_e409_implicit_decimal.kofun
+tests/conformance/decimal-fixed/reject_mixed_decimal.kofun
+tests/conformance/decimal-fixed/reject_mixed_float.kofun
+tests/conformance/decimal-fixed/reject_mixed_int.kofun
+tests/conformance/decimal-fixed/reject_product_scale_overflow.kofun
+tests/conformance/decimal-fixed/rounding.kofun
 tests/conformance/discovery/bounded_type_other_module.kofun
 tests/conformance/discovery/bounded_type_shadowed.kofun
 tests/conformance/discovery/live_list_text.kofun
