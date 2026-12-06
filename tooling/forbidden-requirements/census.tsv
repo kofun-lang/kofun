@@ -335,6 +335,7 @@ node	invoke	2	required-today	required	tests/conformance/decimal-fixed/arithmetic
 node	invoke	2	required-today	required	tests/conformance/decimal-fixed/carrier/run.sh
 node	invoke	2	required-today	required	tests/conformance/decimal-fixed/conversion/run.sh
 node	invoke	2	required-today	required	tests/conformance/decimal-fixed/identity/run.sh
+node	invoke	1	required-today	required	tests/conformance/decimal-fixed/product-check.sh
 node	invoke	7	required-today	required	tests/conformance/effects/pure-boundary/run.sh
 node	invoke	5	required-today	required	tests/conformance/effects/pure-io/run.sh
 node	invoke	1	required-today	required	tests/conformance/generic-records-stage2/check.sh
@@ -731,6 +732,7 @@ shell-build-driver	source	1	required-today	required	tests/conformance/decimal-fi
 shell-build-driver	source	1	required-today	required	tests/conformance/decimal-fixed/carrier/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/decimal-fixed/conversion/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/decimal-fixed/identity/run.sh
+shell-build-driver	source	1	required-today	required	tests/conformance/decimal-fixed/product-check.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/decimal-fixed/runtime/check.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/decimal/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/discovery/run.sh
