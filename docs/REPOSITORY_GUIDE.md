@@ -80,19 +80,21 @@ start at [`bin/kofun`](../bin/kofun), find the public subcommand, and follow the
 | `.github/workflows/` | CI | workflow YAML | GitHub Actions |
 
 `scripts/verify_repository.kofun` deserves a warning rather than a row. It is
-written in Kofun against `read_text`, which the current Core does not implement
-(`error[E2S10]: unsupported Core builtin call 'read_text'`, reproducible with a
-one-line `main`). No task invokes it, so nothing reported the breakage, and its
-assertions went stale unnoticed twice: first a deleted `Makefile` and a README
-string the README no longer carries, then three `editor/vscode/` paths that
-outlived the move to `kofun-lang/kofun-vscode`.
+written in Kofun against `read_text`, which the current Core lowers
+(`#1801`) but bounds to the 255-byte Text carrier: the script reads whole
+files, and a file over that bound is refused by name
+(`error[R043]: read_text file exceeds the 255-byte Text limit`). No task
+invokes it, so nothing reported the breakage, and its assertions went stale
+unnoticed twice: first a deleted `Makefile` and a README string the README no
+longer carries, then three `editor/vscode/` paths that outlived the move to
+`kofun-lang/kofun-vscode`.
 
 `repository-check` now holds the file list to the tree: every path the script
 names must exist here and be non-empty. That is the half of it a gate can check
-without `read_text` — the string assertions and the JSON validation still
-cannot run, and still rot silently. Treat the script as an aspiration rather
-than a gate until the Core supports reading files, at which point it should
-move into `verify` whole.
+without reading whole files — the string assertions and the JSON validation
+still cannot run, and still rot silently. Treat the script as an aspiration
+rather than a gate until the Core has a file-reading surface that is not
+bounded by the Text carrier, at which point it should move into `verify` whole.
 
 `repository-check` holds two more things of the same shape — something that was
 true once, with nothing keeping it true. Every task that runs a check script

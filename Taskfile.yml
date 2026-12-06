@@ -1291,6 +1291,14 @@ tasks:
     cmds:
       - "sh tests/conformance/command-operands/run.sh"
 
+  # #1801. The Core path's `read_text`: a program the C11 Stage 2 backend
+  # compiles reads a file into the bounded Text carrier, and both halves of
+  # the pair lower it identically.
+  core-text-io:
+    desc: "Verify a compiled program reads a file with read_text, and both halves lower it identically"
+    cmds:
+      - "sh tests/conformance/core-text-io/run.sh"
+
   # #1694. A `Bytes` field in a nominal record: the AggregateLayout kind and
   # drop class #1258's Q4 fixed, with the borrowed `read` view the owner chose.
   record-bytes-fields:
@@ -1744,6 +1752,7 @@ tasks:
             bounded-bytes \
             http-client-carriers \
             command-operands \
+            core-text-io \
             record-bytes-fields \
             record-list \
             while-list-int \

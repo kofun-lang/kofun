@@ -8030,6 +8030,18 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             if starts_with(value, "error[") { return value }
             return "kofun_chars(" + value + ")"
         }
+        # `read_text(path)` reads a file into the bounded Text carrier. The
+        # Core path's Text is 255 bytes, so the helper refuses a longer file
+        # by name instead of truncating it.
+        if open < end && token_text(source, open) == "(" &&
+           name == "read_text" &&
+           call_resolves_to_builtin(source, hir, cursor, name) {
+            let argument = skip_trivia(source, token_end(source, open))
+            let value = emit_expression(
+                source, hir, argument, argument_end(source, argument))
+            if starts_with(value, "error[") { return value }
+            return "kofun_read_text(" + value + ")"
+        }
         if open < end && token_text(source, open) == "(" && name == "len" {
             let value = skip_trivia(source, token_end(source, open))
             let value_end = argument_end(source, value)
@@ -10383,7 +10395,7 @@ fn validate_core_calls(source: Text, hir: Text) -> Text {
                        name == "contains" || name == "find" ||
                        name == "is_digit" || name == "is_space" ||
                        name == "is_xid_continue" || name == "len" ||
-                       name == "starts_with" ||
+                       name == "read_text" || name == "starts_with" ||
                        name == "stage2_unicode_scalar_at" ||
                        name == "stage2_same_file" ||
                        name == "text_slice" || name == "to_text" ||
@@ -24620,6 +24632,33 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
         "    return slot;\n" +
         "}\n"
     }
+    let mut read_text_prelude = ""
+    if source_calls_builtin(source, hir, "read_text") {
+        read_text_prelude =
+        "static inline const char *kofun_read_text(const char *path) {\n" +
+        "    FILE *file = fopen(path, \"rb\");\n" +
+        "    if (file == NULL) {\n" +
+        "        kofun_error(\"error[R042]: read_text cannot read the file\");\n" +
+        "        return \"\";\n" +
+        "    }\n" +
+        "    char *slot = kofun_text_temporary();\n" +
+        "    if (slot == NULL) { fclose(file); return \"\"; }\n" +
+        "    size_t read = fread(slot, 1, 255, file);\n" +
+        "    int over = fgetc(file) != EOF;\n" +
+        "    int failed = ferror(file) != 0;\n" +
+        "    fclose(file);\n" +
+        "    if (failed) {\n" +
+        "        kofun_error(\"error[R042]: read_text cannot read the file\");\n" +
+        "        return \"\";\n" +
+        "    }\n" +
+        "    if (over) {\n" +
+        "        kofun_error(\"error[R043]: read_text file exceeds the 255-byte Text limit\");\n" +
+        "        return \"\";\n" +
+        "    }\n" +
+        "    slot[read] = '\\0';\n" +
+        "    return slot;\n" +
+        "}\n"
+    }
     let mut optional_declarations = ""
     if source_uses_optional_int(source) {
         optional_declarations = emit_optional_int_c_declarations()
@@ -24796,6 +24835,7 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
     "    slot[left_width + right_width] = '\\0'; return slot;\n" +
     "}\n" +
     validation_prelude + replace_prelude + chars_prelude +
+    read_text_prelude +
     identity_prelude +
     command_prelude +
     stream_prelude +

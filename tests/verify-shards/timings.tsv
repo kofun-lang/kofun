@@ -42,6 +42,7 @@ concurrency-ownership	53059697978
 concurrency-places	63542086200
 concurrency-runtime	2350672171
 const-generics	30518574833
+core-text-io	13505199887
 date-time	25239143095
 decimal	24384825879
 decimal-arithmetic	10265516891

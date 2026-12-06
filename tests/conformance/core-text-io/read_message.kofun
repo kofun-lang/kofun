@@ -1,0 +1,10 @@
+# #1801. `read_text` reads a file into the bounded Text carrier: the program
+# reads the file the gate put beside it and prints its length and its text.
+# The emitted C names `kofun_read_text`, so the proof is the emitted code and
+# not only the output.
+fn main() -> Int {
+    let text = read_text("message.txt")
+    print(len(text))
+    print(text)
+    return 0
+}
