@@ -68,7 +68,7 @@ export const GROUPS = Object.freeze([
             'list-int-signatures',
             'adt-exhaustiveness', 'adt-usefulness-v2',
             'enum-match-value', 'module-constants',
-            'decimal', 'decimal-arithmetic', 'decimal-fixed-carrier', 'decimal-fixed-conversion', 'callable-purity', 'decimal-fixed-identity', 'decimal-fixed-runtime',
+            'decimal', 'decimal-arithmetic', 'decimal-fixed-carrier', 'decimal-fixed-conversion', 'decimal-fixed-arithmetic', 'callable-purity', 'decimal-fixed-identity', 'decimal-fixed-runtime',
             'date-time', 'syntax'
         ]
     },

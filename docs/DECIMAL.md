@@ -407,8 +407,16 @@ implicitly. `task decimal-fixed-conversion` exercises every rounding mode,
 both signs, the canonical back conversion, and the implicit-conversion
 refusals.
 
-RFC-0015's exact same-scale addition and subtraction, and multiplication with
-an explicit scale-sum result, belong to later checkpoints.
+`Fixed[S] + Fixed[S]`, `Fixed[S] - Fixed[S]` and `Fixed[A] * Fixed[B] ->
+Fixed[A+B]` are exact and never round. Addition and subtraction require one
+scale; a product's static result scale is the sum and is refused as E408 when
+it leaves `0..6144`. `+`, `-` and `*` read their operands and allocate a fresh
+result, and a resource failure returns the Decimal status through the
+enclosing `Result[Fixed[S], DecimalError]` rather than a fatal shortcut.
+Cross-scale `+`/`-`, mixed Fixed/Decimal/Float/Int operands, and Fixed
+division, `%` and `//` remain refused. `task decimal-fixed-arithmetic`
+exercises positive, negative, zero, carry, cancellation, large-significand,
+and product-scale cases plus the refusal corpus.
 Fixed division remains deferred to the explicit Decimal division API.
 
 ### Interim profile: `runtime-scale/v1`

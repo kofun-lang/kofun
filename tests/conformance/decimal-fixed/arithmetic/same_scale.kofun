@@ -1,0 +1,106 @@
+fn show_sum() -> Result[Fixed[2], DecimalError] {
+    let a: Fixed[2] = Fixed.from_decimal(1.5, HalfUp)?
+    let b: Fixed[2] = Fixed.from_decimal(2.5, HalfUp)?
+    let c: Fixed[2] = a + b
+    print(Decimal.format(c, 2))
+    return Ok(c)
+}
+
+fn show_difference() -> Result[Fixed[2], DecimalError] {
+    let a: Fixed[2] = Fixed.from_decimal(1.5, HalfUp)?
+    let b: Fixed[2] = Fixed.from_decimal(2.5, HalfUp)?
+    let c: Fixed[2] = a - b
+    print(Decimal.format(c, 2))
+    return Ok(c)
+}
+
+fn show_cancellation() -> Result[Fixed[2], DecimalError] {
+    let a: Fixed[2] = Fixed.from_decimal(1.5, HalfUp)?
+    let b: Fixed[2] = Fixed.from_decimal(1.5, HalfUp)?
+    let c: Fixed[2] = a - b
+    print(Decimal.format(c, 2))
+    return Ok(c)
+}
+
+fn show_carry() -> Result[Fixed[2], DecimalError] {
+    let a: Fixed[2] = Fixed.from_decimal(1.99, HalfUp)?
+    let b: Fixed[2] = Fixed.from_decimal(0.01, HalfUp)?
+    let c: Fixed[2] = a + b
+    print(Decimal.format(c, 2))
+    return Ok(c)
+}
+
+fn show_zero() -> Result[Fixed[2], DecimalError] {
+    let a: Fixed[2] = Fixed.from_decimal(0.0, HalfUp)?
+    let b: Fixed[2] = Fixed.from_decimal(0.0, HalfUp)?
+    let c: Fixed[2] = a + b
+    print(Decimal.format(c, 2))
+    return Ok(c)
+}
+
+fn show_negative() -> Result[Fixed[2], DecimalError] {
+    let negative: Decimal = -1.5
+    let a: Fixed[2] = Fixed.from_decimal(negative, HalfUp)?
+    let b: Fixed[2] = Fixed.from_decimal(2.5, HalfUp)?
+    let c: Fixed[2] = a + b
+    print(Decimal.format(c, 2))
+    return Ok(c)
+}
+
+fn main() -> Int {
+    let a: Result[Fixed[2], DecimalError] = show_sum()
+    match take a {
+        Ok(value) => {
+            print(0)
+        },
+        Err(error) => {
+            print(1)
+        },
+    }
+    let b: Result[Fixed[2], DecimalError] = show_difference()
+    match take b {
+        Ok(value) => {
+            print(0)
+        },
+        Err(error) => {
+            print(1)
+        },
+    }
+    let c: Result[Fixed[2], DecimalError] = show_cancellation()
+    match take c {
+        Ok(value) => {
+            print(0)
+        },
+        Err(error) => {
+            print(1)
+        },
+    }
+    let d: Result[Fixed[2], DecimalError] = show_carry()
+    match take d {
+        Ok(value) => {
+            print(0)
+        },
+        Err(error) => {
+            print(1)
+        },
+    }
+    let e: Result[Fixed[2], DecimalError] = show_zero()
+    match take e {
+        Ok(value) => {
+            print(0)
+        },
+        Err(error) => {
+            print(1)
+        },
+    }
+    let f: Result[Fixed[2], DecimalError] = show_negative()
+    match take f {
+        Ok(value) => {
+            print(0)
+        },
+        Err(error) => {
+            print(1)
+        },
+    }
+    return 0
+}

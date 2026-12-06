@@ -765,6 +765,21 @@ static char *token_copy(const char *source, int64_t start) {
     return result;
 }
 
+/* Copy `[start, end)` out of an owned text value, for the Fixed arithmetic
+ * pack fields the two halves exchange. */
+static char *copy_span(const char *text, int64_t start, int64_t end) {
+    if (start < 0 || end < start) {
+        char *empty = allocate(1);
+        empty[0] = '\0';
+        return empty;
+    }
+    size_t length = (size_t)(end - start);
+    char *result = allocate(length + 1);
+    memcpy(result, text + start, length);
+    result[length] = '\0';
+    return result;
+}
+
 static bool keyword_token(const char *source, int64_t start) {
     static const char *keywords[] = {
         "fn", "let", "mut", "return", "if", "else", "while", "for",
@@ -26674,6 +26689,145 @@ static char *fixed_from_decimal_call(
     return call.data;
 }
 
+/* One operand of the bounded Fixed arithmetic slice. `U@@` means the span is
+ * not a bare binding, `X@@` carries a binding of another type, and `F@@`
+ * carries the binding id and its Fixed identity. */
+static char *fixed_arith_operand(
+    const char *source,
+    const char *hir,
+    int64_t start,
+    int64_t end
+) {
+    int64_t cursor = skip_trivia(source, start);
+    if (strcmp(token_kind(source, cursor), "identifier") != 0 ||
+        token_end(source, cursor) != end) {
+        return owned_text("U@@");
+    }
+    char *binding_id = hir_use_binding_id(hir, cursor);
+    if (binding_id[0] == '\0') {
+        free(binding_id);
+        return owned_text("U@@");
+    }
+    char *binding_type = hir_binding_field(hir, binding_id, 5);
+    Buffer pack;
+    buffer_init(&pack);
+    if (strncmp(binding_type, "Fixed[", 6) != 0) {
+        buffer_format(&pack, "X@@%s", binding_type);
+    } else {
+        char *identity = fixed_identity_of(binding_type);
+        buffer_format(&pack, "F@@%s@@%s", binding_id, identity);
+        free(identity);
+    }
+    free(binding_type);
+    free(binding_id);
+    return pack.data;
+}
+
+/* The one binary Fixed arithmetic form. `U@@` is not that shape, `E@@` is an
+ * error, and `B@@` carries operator, operator byte, and both operands. */
+static char *fixed_arith_binary_pack(
+    const char *source,
+    const char *hir,
+    int64_t start,
+    int64_t end
+) {
+    int64_t product_bound = product_end(source, start);
+    if (product_bound < 0 || product_bound > end) return owned_text("U@@");
+    int64_t left_end = product_bound;
+    int64_t operator = skip_trivia(source, left_end);
+    if (operator < end) {
+        char *token = token_copy(source, operator);
+        bool additive = strcmp(token, "+") == 0 || strcmp(token, "-") == 0;
+        free(token);
+        if (!additive) return owned_text("U@@");
+    } else {
+        /* The product reader consumed the whole span, so any top-level
+         * operator is the first `*` inside that product. */
+        left_end = unary_end(source, start);
+        if (left_end < 0 || left_end >= end) return owned_text("U@@");
+        operator = skip_trivia(source, left_end);
+        if (operator >= end || !token_equal(source, operator, "*")) {
+            return owned_text("U@@");
+        }
+    }
+    char *operator_token = token_copy(source, operator);
+    bool multiplicative = strcmp(operator_token, "*") == 0;
+    int64_t right_start = skip_trivia(source, token_end(source, operator));
+    int64_t right_end = multiplicative
+        ? unary_end(source, right_start)
+        : product_end(source, right_start);
+    if (right_end != end) {
+        free(operator_token);
+        return owned_text("U@@");
+    }
+    char *left = fixed_arith_operand(source, hir, start, left_end);
+    if (strncmp(left, "U@@", 3) == 0) {
+        free(operator_token);
+        free(left);
+        return owned_text("U@@");
+    }
+    if (strncmp(left, "X@@", 3) == 0) {
+        Buffer error;
+        buffer_init(&error);
+        buffer_format(
+            &error,
+            "error[E409]: a Fixed arithmetic operand must be a Fixed value; "
+            "convert explicitly at byte %" PRId64,
+            start
+        );
+        free(operator_token);
+        free(left);
+        return error.data;
+    }
+    char *right = fixed_arith_operand(source, hir, right_start, right_end);
+    if (strncmp(right, "U@@", 3) == 0) {
+        free(operator_token);
+        free(left);
+        free(right);
+        return owned_text("U@@");
+    }
+    if (strncmp(right, "X@@", 3) == 0) {
+        Buffer error;
+        buffer_init(&error);
+        buffer_format(
+            &error,
+            "error[E409]: a Fixed arithmetic operand must be a Fixed value; "
+            "convert explicitly at byte %" PRId64,
+            right_start
+        );
+        free(operator_token);
+        free(left);
+        free(right);
+        return error.data;
+    }
+    int64_t left_split = text_find_from(left, "@@", 3);
+    int64_t right_split = text_find_from(right, "@@", 3);
+    char *left_id = copy_span(left, 3, left_split);
+    char *left_identity = copy_span(left, left_split + 2, (int64_t)strlen(left));
+    char *right_id = copy_span(right, 3, right_split);
+    char *right_identity = copy_span(right, right_split + 2, (int64_t)strlen(right));
+    Buffer pack;
+    buffer_init(&pack);
+    buffer_format(
+        &pack,
+        "B@@%s@@%" PRId64 "@@%s@@%s@@%s@@%s",
+        operator_token,
+        operator,
+        left_id,
+        left_identity,
+        right_id,
+        right_identity
+    );
+    free(right_identity);
+    free(right_id);
+    free(left_identity);
+    free(left_id);
+    free(right);
+    free(left);
+    free(operator_token);
+    return pack.data;
+}
+
 /* The annotated `let` forms of the Fixed carrier:
  *
  *   let x: Fixed[S] = Fixed.from_decimal(v, M)?       (context a)
@@ -26762,6 +26916,220 @@ static char *lower_fixed_let_statement(
         operand_end = balanced_end(source, operand_open, "(", ")");
     bool has_question = group_end >= 0 || match_end >= 0 || (operand_end > value_start &&
         token_equal(source, skip_trivia(source, operand_end), "?"));
+    if (fixed_annotation) {
+        int64_t arith_end = expression_end(source, value_start);
+        char *arith_pack = fixed_arith_binary_pack(
+            source,
+            hir,
+            value_start,
+            arith_end
+        );
+        if (strncmp(arith_pack, "error[", 6) == 0) {
+            free(emitted.data);
+            return arith_pack;
+        }
+        if (strncmp(arith_pack, "U@@", 3) != 0 && arith_end > 0) {
+            int64_t operator_split = text_find_from(arith_pack, "@@", 3);
+            char *operator_token = copy_span(
+                arith_pack,
+                3,
+                operator_split
+            );
+            int64_t at_split = text_find_from(
+                arith_pack,
+                "@@",
+                operator_split + 2
+            );
+            char *operator_text = copy_span(
+                arith_pack,
+                operator_split + 2,
+                at_split
+            );
+            int64_t operator = decimal_value(operator_text);
+            free(operator_text);
+            int64_t left_split = text_find_from(
+                arith_pack,
+                "@@",
+                at_split + 2
+            );
+            char *left_id = copy_span(arith_pack, at_split + 2, left_split);
+            int64_t left_type_split = text_find_from(
+                arith_pack,
+                "@@",
+                left_split + 2
+            );
+            char *left_identity = copy_span(
+                arith_pack,
+                left_split + 2,
+                left_type_split
+            );
+            int64_t right_split = text_find_from(
+                arith_pack,
+                "@@",
+                left_type_split + 2
+            );
+            char *right_id = copy_span(
+                arith_pack,
+                left_type_split + 2,
+                right_split
+            );
+            char *right_identity = copy_span(
+                arith_pack,
+                right_split + 2,
+                (int64_t)strlen(arith_pack)
+            );
+            char *result_identity = owned_text(left_identity);
+            char *operation = owned_text("kofun_decimal_add");
+            if (strcmp(operator_token, "-") == 0) {
+                free(operation);
+                operation = owned_text("kofun_decimal_subtract");
+            }
+            if (strcmp(operator_token, "*") == 0) {
+                free(operation);
+                operation = owned_text("kofun_decimal_multiply");
+                char *left_scale = const_argument_of(left_identity);
+                char *right_scale = const_argument_of(right_identity);
+                int64_t total = decimal_value(left_scale) +
+                    decimal_value(right_scale);
+                free(left_scale);
+                free(right_scale);
+                if (total > 6144) {
+                    Buffer error;
+                    buffer_init(&error);
+                    buffer_format(
+                        &error,
+                        "error[E408]: `Fixed` scale `%" PRId64 "` is outside "
+                        "`0`..`6144`; it is refused, not wrapped at byte "
+                        "%" PRId64,
+                        total,
+                        operator
+                    );
+                    free(right_identity);
+                    free(right_id);
+                    free(left_identity);
+                    free(left_id);
+                    free(operator_token);
+                    free(result_identity);
+                    free(operation);
+                    free(arith_pack);
+                    free(emitted.data);
+                    return error.data;
+                }
+                Buffer scale_text;
+                buffer_init(&scale_text);
+                buffer_format(&scale_text, "Fixed[%" PRId64 "]", total);
+                free(result_identity);
+                result_identity = scale_text.data;
+            }
+            char *annotation_identity = fixed_identity_of(annotation);
+            if (strcmp(annotation_identity, result_identity) != 0) {
+                Buffer error;
+                buffer_init(&error);
+                buffer_format(
+                    &error,
+                    "error[E409]: Fixed arithmetic yields `%s`, but the "
+                    "destination is `%s` at byte %" PRId64,
+                    result_identity,
+                    annotation_identity,
+                    operator
+                );
+                free(annotation_identity);
+                free(right_identity);
+                free(right_id);
+                free(left_identity);
+                free(left_id);
+                free(operator_token);
+                free(result_identity);
+                free(operation);
+                free(arith_pack);
+                free(emitted.data);
+                return error.data;
+            }
+            free(annotation_identity);
+            char *enclosing = function_return_type_containing(
+                source,
+                function_open
+            );
+            if (strncmp(enclosing, "Result[Fixed[", 13) != 0) {
+                Buffer error;
+                buffer_init(&error);
+                buffer_format(
+                    &error,
+                    "error[E2S221]: Fixed arithmetic failure needs a "
+                    "`Result[Fixed[S], DecimalError]` return type; use "
+                    "`match` or change the return type at byte %" PRId64,
+                    operator
+                );
+                free(enclosing);
+                free(right_identity);
+                free(right_id);
+                free(left_identity);
+                free(left_id);
+                free(operator_token);
+                free(result_identity);
+                free(operation);
+                free(arith_pack);
+                free(emitted.data);
+                return error.data;
+            }
+            char *enclosing_identity = fixed_identity_of(enclosing);
+            char *error_scale = const_argument_of(enclosing_identity);
+            free(enclosing_identity);
+            free(enclosing);
+            char *fixed_type = fixed_c_type_name(annotation);
+            Buffer temporary;
+            buffer_init(&temporary);
+            buffer_format(&temporary, "kofun_fixed_arith_%s", binding_id);
+            buffer_format(
+                &emitted,
+                "    KofunDecimal %s;\n"
+                "    KofunDecimalStatus %s_status = %s(&k_b%s.value, "
+                "&k_b%s.value, &%s);\n"
+                "    if (%s_status != KOFUN_DECIMAL_OK) { "
+                "kofun_decimal_free(&%s); %sreturn kofun_fixed_err__%s("
+                "(int32_t)%s_status); }\n"
+                "    %s k_b%s = { %s };\n",
+                temporary.data,
+                temporary.data,
+                operation,
+                left_id,
+                right_id,
+                temporary.data,
+                temporary.data,
+                temporary.data,
+                workspace->release_cleanup.data,
+                error_scale,
+                temporary.data,
+                fixed_type,
+                binding_id,
+                temporary.data
+            );
+            buffer_format(
+                &workspace->release_cleanup,
+                "kofun_fixed_drop(&k_b%s.value); ",
+                binding_id
+            );
+            buffer_format(
+                &workspace->release_comma,
+                "kofun_fixed_drop(&k_b%s.value), ",
+                binding_id
+            );
+            *next_cursor = arith_end;
+            free(fixed_type);
+            free(error_scale);
+            free(temporary.data);
+            free(right_identity);
+            free(right_id);
+            free(left_identity);
+            free(left_id);
+            free(operator_token);
+            free(result_identity);
+            free(operation);
+            free(arith_pack);
+            return emitted.data;
+        }
+        free(arith_pack);
+    }
     if (fixed_annotation && !token_equal(source, value_start, "Fixed") && !has_question) {
         if (token_kind(source, value_start) != NULL &&
             strcmp(token_kind(source, value_start), "decimal") == 0) {
@@ -33934,21 +34302,115 @@ static char *validate_fixed_value_positions(const char *source, const char *hir)
             char *type = hir_binding_field(hir, binding, 5);
             bool fixed = strncmp(type, "Fixed[", 6) == 0 || strncmp(type, "Result[Fixed[", 13) == 0 ||
                 strcmp(type, "DecimalError") == 0;
-            free(type);
             if (fixed) {
                 char *after = token_copy(source, value_end);
                 char *prior = previous >= 0 ? token_copy(source, previous) : owned_text("");
                 bool after_operator = cp_shape_operator(after);
-                bool prior_operator = cp_shape_operator(prior) || strcmp(prior, "!") == 0;
+                bool prior_operator = cp_shape_operator(prior);
+                bool bang = strcmp(prior, "!") == 0;
                 bool printed = strcmp(prior, "(") == 0 && before >= 0 && token_equal(source, before, "print");
-                free(prior);
-                free(after);
-                if (after_operator || prior_operator || printed) {
-                    free(binding);
-                    if (after_operator || prior_operator)
-                        return lower_error("E2S144", "this operator is outside the Stage 2 Fixed carrier profile",
-                                           after_operator ? value_end : previous);
+                if (printed) {
+                    free(prior); free(after); free(type); free(binding);
                     return lower_error("E2S15", "this value has no direct print form in the Stage 2 Fixed carrier profile", value);
+                }
+                if (bang) {
+                    free(prior); free(after); free(type); free(binding);
+                    return lower_error("E2S144", "this operator is outside the Stage 2 Fixed carrier profile", previous);
+                }
+                if (prior_operator &&
+                    (strcmp(prior, "+") == 0 || strcmp(prior, "-") == 0)) {
+                    const char *before_kind = before >= 0
+                        ? token_kind(source, before)
+                        : "";
+                    bool operand_before = strcmp(before_kind, "identifier") == 0 ||
+                        strcmp(before_kind, "integer") == 0 ||
+                        strcmp(before_kind, "decimal") == 0 ||
+                        strcmp(before_kind, "float") == 0 ||
+                        (before >= 0 && (token_equal(source, before, ")") ||
+                         token_equal(source, before, "]")));
+                    if (!operand_before) {
+                        free(prior); free(after); free(type); free(binding);
+                        return lower_error("E2S144", "this operator is outside the Stage 2 Fixed carrier profile", previous);
+                    }
+                }
+                if (after_operator || prior_operator) {
+                    int64_t operator_at = after_operator ? value_end : previous;
+                    char *operator_token = after_operator ? after : prior;
+                    bool allowed = strcmp(operator_token, "+") == 0 ||
+                        strcmp(operator_token, "-") == 0 ||
+                        strcmp(operator_token, "*") == 0;
+                    bool is_fixed_value = strncmp(type, "Fixed[", 6) == 0;
+                    int64_t other_at = after_operator
+                        ? skip_trivia(source, token_end(source, value_end))
+                        : before;
+                    char *other_binding = other_at >= 0
+                        ? hir_use_binding_id(hir, other_at)
+                        : owned_text("");
+                    char *other_type = other_binding[0] != '\0'
+                        ? hir_binding_field(hir, other_binding, 5)
+                        : owned_text("");
+                    bool other_fixed = strncmp(other_type, "Fixed[", 6) == 0;
+                    char *error = NULL;
+                    if (!allowed) {
+                        error = lower_error("E2S144", "this operator is outside the Stage 2 Fixed carrier profile", operator_at);
+                    } else if (!is_fixed_value) {
+                        error = lower_error("E409", "only a Fixed value supports arithmetic", operator_at);
+                    } else if (!other_fixed) {
+                        error = lower_error("E409", "a Fixed arithmetic operand must be a Fixed value; convert explicitly", operator_at);
+                    } else if (strcmp(operator_token, "+") == 0 ||
+                               strcmp(operator_token, "-") == 0) {
+                        char *left_identity = fixed_identity_of(type);
+                        char *right_identity = fixed_identity_of(other_type);
+                        bool same = strcmp(left_identity, right_identity) == 0;
+                        free(left_identity);
+                        free(right_identity);
+                        if (!same) {
+                            Buffer message;
+                            buffer_init(&message);
+                            buffer_format(
+                                &message,
+                                "error[E409]: Fixed `%s` requires the same scale on both operands at byte %" PRId64,
+                                operator_token,
+                                operator_at
+                            );
+                            error = message.data;
+                        }
+                    } else {
+                        char *left_identity = fixed_identity_of(type);
+                        char *right_identity = fixed_identity_of(other_type);
+                        char *left_scale = const_argument_of(left_identity);
+                        char *right_scale = const_argument_of(right_identity);
+                        int64_t total = decimal_value(left_scale) +
+                            decimal_value(right_scale);
+                        free(left_scale);
+                        free(right_scale);
+                        free(left_identity);
+                        free(right_identity);
+                        if (total > 6144) {
+                            Buffer message;
+                            buffer_init(&message);
+                            buffer_format(
+                                &message,
+                                "error[E408]: `Fixed` scale `%" PRId64 "` is outside `0`..`6144`; it is refused, not wrapped at byte %" PRId64,
+                                total,
+                                operator_at
+                            );
+                            error = message.data;
+                        }
+                    }
+                    free(other_type);
+                    free(other_binding);
+                    free(prior);
+                    free(after);
+                    free(type);
+                    if (error != NULL) {
+                        free(binding);
+                        return error;
+                    }
+                } else {
+                    free(prior);
+                    free(after);
+                    free(type);
                 }
                 if (value != cursor && previous >= 0 && token_equal(source, previous, "=") &&
                     !token_equal(source, value_end, "?")) {
@@ -33965,6 +34427,8 @@ static char *validate_fixed_value_positions(const char *source, const char *hir)
                         return lower_error("E2S15", "a Fixed carrier cannot cross an ordinary call parameter", value);
                     }
                 }
+            } else {
+                free(type);
             }
         }
         free(binding);

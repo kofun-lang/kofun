@@ -18487,6 +18487,100 @@ fn fixed_from_decimal_call(
     to_text(argument)
 }
 
+# One operand of the bounded Fixed arithmetic slice. Returns `"U@@"` when the
+# span is not a bare Fixed binding, `"X@@"` + the type when it is a binding of
+# another type, or `"F@@"` + binding id + `"@@"` + identity.
+fn fixed_arith_operand(
+    source: Text,
+    hir: Text,
+    start: Int,
+    end: Int
+) -> Text {
+    let cursor = skip_trivia(source, start)
+    if token_kind(source, cursor) != "identifier" ||
+       token_end(source, cursor) != end {
+        return "U@@"
+    }
+    let binding_id = hir_use_binding_id(hir, cursor)
+    if len(binding_id) == 0 {
+        return "U@@"
+    }
+    let binding_type = hir_binding_field(hir, binding_id, 5)
+    if !starts_with(binding_type, "Fixed[") {
+        return "X@@" + binding_type
+    }
+    return "F@@" + binding_id + "@@" + fixed_identity_of(binding_type)
+}
+
+# The one binary Fixed arithmetic form: `left op right` with `+`, `-` or `*`.
+# Returns `"U@@"` when the span is not that shape, `"E@@"` + an error, or
+# `"B@@"` + operator + `"@@"` + operator byte + `"@@"` + left id + `"@@"` +
+# left identity + `"@@"` + right id + `"@@"` + right identity.
+fn fixed_arith_binary_pack(
+    source: Text,
+    hir: Text,
+    start: Int,
+    end: Int
+) -> Text {
+    let product_bound = product_end(source, start)
+    if product_bound < 0 || product_bound > end {
+        return "U@@"
+    }
+    let mut left_end = product_bound
+    let mut operator = skip_trivia(source, left_end)
+    if operator < end {
+        let token = token_text(source, operator)
+        if token != "+" && token != "-" {
+            return "U@@"
+        }
+    } else {
+        # The product reader consumed the whole span, so any top-level
+        # operator is the first `*` inside that product.
+        left_end = unary_end(source, start)
+        if left_end < 0 || left_end >= end {
+            return "U@@"
+        }
+        operator = skip_trivia(source, left_end)
+        if operator >= end || token_text(source, operator) != "*" {
+            return "U@@"
+        }
+    }
+    let operator_token = token_text(source, operator)
+    let right_start = skip_trivia(source, token_end(source, operator))
+    let mut right_end = -1
+    if operator_token == "*" {
+        right_end = unary_end(source, right_start)
+    } else {
+        right_end = product_end(source, right_start)
+    }
+    if right_end != end {
+        return "U@@"
+    }
+    let left = fixed_arith_operand(source, hir, start, left_end)
+    if starts_with(left, "U@@") {
+        return "U@@"
+    }
+    if starts_with(left, "X@@") {
+        return "E@@error[E409]: a Fixed arithmetic operand must be a Fixed value; convert explicitly at byte " +
+        to_text(start)
+    }
+    let right = fixed_arith_operand(source, hir, right_start, right_end)
+    if starts_with(right, "U@@") {
+        return "U@@"
+    }
+    if starts_with(right, "X@@") {
+        return "E@@error[E409]: a Fixed arithmetic operand must be a Fixed value; convert explicitly at byte " +
+        to_text(right_start)
+    }
+    let left_split = text_find_from(left, "@@", 3)
+    let right_split = text_find_from(right, "@@", 3)
+    return "B@@" + operator_token + "@@" + to_text(operator) + "@@" +
+    text_slice(left, 3, left_split) + "@@" +
+    text_slice(left, left_split + 2, len(left)) + "@@" +
+    text_slice(right, 3, right_split) + "@@" +
+    text_slice(right, right_split + 2, len(right))
+}
+
 # The annotated `let` forms of the Fixed carrier. Returns `"E@@"` + an error, or
 # `"L@@"` + next cursor + `"@@"` + cleanup addition + `"@@"` + comma addition +
 # `"@@"` + the emitted C.
@@ -18548,6 +18642,98 @@ fn lower_fixed_let_statement(
     let operand_open = skip_trivia(source, operand_end)
     if token_text(source, operand_open) == "(" {
         operand_end = balanced_end(source, operand_open, "(", ")")
+    }
+    if starts_with(annotation, "Fixed[") {
+        let arith_end = expression_end(source, value_start)
+        let arith_pack = fixed_arith_binary_pack(
+            source,
+            hir,
+            value_start,
+            arith_end
+        )
+        if starts_with(arith_pack, "E@@") {
+            return arith_pack
+        }
+        if !starts_with(arith_pack, "U@@") && arith_end > 0 {
+            let op_split = text_find_from(arith_pack, "@@", 3)
+            let operator_token = text_slice(arith_pack, 3, op_split)
+            let at_split = text_find_from(arith_pack, "@@", op_split + 2)
+            let operator = decimal_value(
+                text_slice(arith_pack, op_split + 2, at_split)
+            )
+            let left_split = text_find_from(arith_pack, "@@", at_split + 2)
+            let left_id = text_slice(arith_pack, at_split + 2, left_split)
+            let left_type_split = text_find_from(
+                arith_pack,
+                "@@",
+                left_split + 2
+            )
+            let left_identity = text_slice(
+                arith_pack,
+                left_split + 2,
+                left_type_split
+            )
+            let right_split = text_find_from(
+                arith_pack,
+                "@@",
+                left_type_split + 2
+            )
+            let right_id = text_slice(
+                arith_pack,
+                left_type_split + 2,
+                right_split
+            )
+            let right_identity = text_slice(
+                arith_pack,
+                right_split + 2,
+                len(arith_pack)
+            )
+            let mut result_identity = left_identity
+            let mut operation = "kofun_decimal_add"
+            if operator_token == "-" {
+                operation = "kofun_decimal_subtract"
+            }
+            if operator_token == "*" {
+                operation = "kofun_decimal_multiply"
+                let total = decimal_value(
+                    const_argument_of(left_identity)
+                ) + decimal_value(const_argument_of(right_identity))
+                if total > 6144 {
+                    return "E@@error[E408]: `Fixed` scale `" + to_text(total) +
+                    "` is outside `0`..`6144`; it is refused, not wrapped at byte " +
+                    to_text(operator)
+                }
+                result_identity = "Fixed[" + to_text(total) + "]"
+            }
+            if fixed_identity_of(annotation) != result_identity {
+                return "E@@error[E409]: Fixed arithmetic yields `" +
+                result_identity + "`, but the destination is `" +
+                fixed_identity_of(annotation) + "` at byte " +
+                to_text(operator)
+            }
+            let enclosing = function_return_type_containing(
+                source,
+                function_open
+            )
+            if !starts_with(enclosing, "Result[Fixed[") {
+                return "E@@error[E2S221]: Fixed arithmetic failure needs a `Result[Fixed[S], DecimalError]` return type; use `match` or change the return type at byte " +
+                to_text(operator)
+            }
+            let error_scale = const_argument_of(fixed_identity_of(enclosing))
+            let temporary = "kofun_fixed_arith_" + binding_id
+            let emitted = "    KofunDecimal " + temporary + ";\n" +
+            "    KofunDecimalStatus " + temporary + "_status = " +
+            operation + "(&k_b" + left_id + ".value, &k_b" + right_id +
+            ".value, &" + temporary + ");\n" +
+            "    if (" + temporary + "_status != KOFUN_DECIMAL_OK) { kofun_decimal_free(&" +
+            temporary + "); " + cleanup + "return kofun_fixed_err__" +
+            error_scale + "((int32_t)" + temporary + "_status); }\n" +
+            "    " + fixed_c_type_name(annotation) + " k_b" + binding_id +
+            " = { " + temporary + " };\n"
+            return "L@@" + to_text(arith_end) + "@@" +
+            "kofun_fixed_drop(&k_b" + binding_id + ".value); @@" +
+            "kofun_fixed_drop(&k_b" + binding_id + ".value), @@" + emitted
+        }
     }
     let has_question = group_end >= 0 || match_end >= 0 || (operand_end > value_start &&
         token_text(source, skip_trivia(source, operand_end)) == "?")
@@ -23440,6 +23626,7 @@ fn validate_fixed_value_positions(source: Text, hir: Text) -> Text {
         return ""
     }
     let mut previous_at = 0
+    let mut before_at = 0
     let mut previous = ""
     let mut before = ""
     let mut cursor = skip_trivia(source, 0)
@@ -23478,13 +23665,63 @@ fn validate_fixed_value_positions(source: Text, hir: Text) -> Text {
             let fixed = starts_with(ty, "Fixed[") || starts_with(ty, "Result[Fixed[")
             if fixed || ty == "DecimalError" {
                 let following = token_text(source, value_end)
-                if checked_place_shape_operator(following) || checked_place_shape_operator(previous) ||
-                   previous == "!" {
-                    let mut at = value_end
-                    if !checked_place_shape_operator(following) {
-                        at = previous_at
+                let mut operator_token = ""
+                let mut operator_at = -1
+                let mut other_at = -1
+                if checked_place_shape_operator(following) {
+                    operator_token = following
+                    operator_at = value_end
+                    other_at = skip_trivia(
+                        source,
+                        token_end(source, value_end)
+                    )
+                } else if checked_place_shape_operator(previous) {
+                    operator_token = previous
+                    operator_at = previous_at
+                    other_at = before_at
+                }
+                if previous == "!" {
+                    return lower_error("E2S144", "this operator is outside the Stage 2 Fixed carrier profile", previous_at)
+                }
+                if (previous == "+" || previous == "-") &&
+                   checked_place_shape_operator(previous) {
+                    let before_kind = token_kind(source, before_at)
+                    if before_kind != "identifier" &&
+                       before_kind != "integer" &&
+                       before_kind != "decimal" &&
+                       before_kind != "float" &&
+                       before != ")" && before != "]" {
+                        return lower_error("E2S144", "this operator is outside the Stage 2 Fixed carrier profile", previous_at)
                     }
-                    return lower_error("E2S144", "this operator is outside the Stage 2 Fixed carrier profile", at)
+                }
+                if len(operator_token) > 0 {
+                    if operator_token != "+" && operator_token != "-" &&
+                       operator_token != "*" {
+                        return lower_error("E2S144", "this operator is outside the Stage 2 Fixed carrier profile", operator_at)
+                    }
+                    if !starts_with(ty, "Fixed[") {
+                        return lower_error("E409", "only a Fixed value supports arithmetic", operator_at)
+                    }
+                    let other_binding = hir_use_binding_id(hir, other_at)
+                    let other_type = hir_binding_field(hir, other_binding, 5)
+                    if !starts_with(other_type, "Fixed[") {
+                        return lower_error("E409", "a Fixed arithmetic operand must be a Fixed value; convert explicitly", operator_at)
+                    }
+                    if operator_token == "+" || operator_token == "-" {
+                        if fixed_identity_of(ty) != fixed_identity_of(other_type) {
+                            return lower_error("E409", "Fixed `" + operator_token + "` requires the same scale on both operands", operator_at)
+                        }
+                    } else {
+                        let total = decimal_value(
+                            const_argument_of(fixed_identity_of(ty))
+                        ) + decimal_value(
+                            const_argument_of(fixed_identity_of(other_type))
+                        )
+                        if total > 6144 {
+                            return lower_error("E408", "`Fixed` scale `" +
+                            to_text(total) + "` is outside `0`..`6144`; it is refused, not wrapped", operator_at)
+                        }
+                    }
                 }
                 if previous == "(" && before == "print" {
                     return lower_error("E2S15", "this value has no direct print form in the Stage 2 Fixed carrier profile", value)
@@ -23500,6 +23737,7 @@ fn validate_fixed_value_positions(source: Text, hir: Text) -> Text {
             }
         }
         before = previous
+        before_at = previous_at
         previous_at = cursor
         previous = current
         cursor = next

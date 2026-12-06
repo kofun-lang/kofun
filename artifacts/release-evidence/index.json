@@ -6,7 +6,7 @@
     "VERSION": "52805dd2a8754a2d0acfe93aedfbbb70a8d360223d80a9c8d7c8876d5b3502d6",
     "release/claims.json": "579afcb7cb298f632d64bb07b6af295589fcf9c0e993ea2ea7a4abf21a5760d3",
     "spec/release-claim.schema.json": "06af4520ca7f4e5d364d5d795a8eeab6ea4dba6185f005c2bd29f778fd5d5366",
-    "bootstrap/manifest.json": "eef6088e734a1aa4d42148b81e6696ace48f2b7613387420f4c6d7bd4595cb89"
+    "bootstrap/manifest.json": "66a680c28b3c8d03a1dea743f667725ed6e320ce0621ca072fd17ab5ad234025"
   },
   "states": {
     "checkpoint": 42,
@@ -818,7 +818,7 @@
   ],
   "evidence_digests": {
     ".github/workflows/native-hosts.yml": "76d3edbe30c1a65f7c9525d78464c14859f094ecc04aec9638ea586284fad9cb",
-    "Taskfile.yml": "5ae0228684bcb0711020b67db8383131fd890bde857f62fe8288b6685ab323fe",
+    "Taskfile.yml": "2336adfb385c841f813ab6f0b947ee63b7edf1e54f8d0598be9468c4d6ffa655",
     "bootstrap/native/README.md": "6c470b203c3dbc327c6b601ab958c754e6f82be78c255d442307ad0c7691bc21",
     "bootstrap/native/check-macho64-signed.sh": "6fc51ddfec599ea85b8b06a5c16d68b6fdc994621cdb8ca4267e20be38141393",
     "bootstrap/native/check-macho64.sh": "d6bd52e3f6756aa607a2dc44a0117defeaaa55e64fa3f4221986da6406251e15",
@@ -837,7 +837,7 @@
     "bootstrap/wasm/object_arena_check.sh": "40af44fc0928dfb5ab18dc9f06a295e7c9ec653422fe07999fbd9a66914fde3d",
     "docs/BUILD_SYSTEM.md": "d4a372fc97c53874cc2438f3de132289beb033ce2bf1e67518b702de796b05a8",
     "docs/COMPILER_ARCHITECTURE.md": "1e3ce4c825607ccd577b4c8554d6091c244f5273ecc5bc54c992105f63cb383e",
-    "docs/DECIMAL.md": "63a4cae10cac5b26082f918b50ef6df2b493c2658b4cba6865b633cea25a3107",
+    "docs/DECIMAL.md": "57044c897b9e7936edb4af3b18742329a1411420edd5feff8097093317db7488",
     "docs/DOCUMENTATION_INDEX.md": "f0e22ded32b0dfebd4e628e0c57036574c197b12889d07771539f6e29640b4d9",
     "docs/GETTING_STARTED.md": "cbbe5d0df1a008c9ca2194792e5619527d8701bedf7fd6b6b777e27169008f0c",
     "docs/LAW_SYSTEM.md": "e592bb4cd498c8972a7aecd795d1a0cf2069ab94b2938468552a1de01c4f8051",

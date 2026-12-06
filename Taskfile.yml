@@ -587,6 +587,11 @@ tasks:
     cmds:
       - "sh tests/conformance/decimal-fixed/conversion/run.sh"
 
+  decimal-fixed-arithmetic:
+    desc: "Verify exact same-scale Fixed arithmetic, scale-additive multiplication, and refusals"
+    cmds:
+      - "sh tests/conformance/decimal-fixed/arithmetic/run.sh"
+
   callable-purity:
     desc: "Verify pure callable type parsing, identity, subsumption, and the not-yet argument refusal"
     cmds:
@@ -1754,6 +1759,7 @@ tasks:
             decimal-arithmetic \
             decimal-fixed-carrier \
             decimal-fixed-conversion \
+            decimal-fixed-arithmetic \
             callable-purity \
             decimal-fixed-identity \
             decimal-fixed-runtime \

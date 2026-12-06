@@ -1,0 +1,54 @@
+fn show_product() -> Result[Fixed[5], DecimalError] {
+    let a: Fixed[2] = Fixed.from_decimal(1.25, HalfUp)?
+    let b: Fixed[3] = Fixed.from_decimal(2.5, HalfUp)?
+    let c: Fixed[5] = a * b
+    print(Decimal.format(c, 5))
+    return Ok(c)
+}
+
+fn show_square() -> Result[Fixed[4], DecimalError] {
+    let a: Fixed[2] = Fixed.from_decimal(0.5, HalfUp)?
+    let b: Fixed[2] = Fixed.from_decimal(0.5, HalfUp)?
+    let c: Fixed[4] = a * b
+    print(Decimal.format(c, 4))
+    return Ok(c)
+}
+
+fn show_large_significand() -> Result[Fixed[2], DecimalError] {
+    let a: Fixed[2] = Fixed.from_decimal(1234567890123.45, HalfUp)?
+    let b: Fixed[2] = Fixed.from_decimal(0.55, HalfUp)?
+    let c: Fixed[2] = a + b
+    print(Decimal.format(c, 2))
+    return Ok(c)
+}
+
+fn main() -> Int {
+    let a: Result[Fixed[5], DecimalError] = show_product()
+    match take a {
+        Ok(value) => {
+            print(0)
+        },
+        Err(error) => {
+            print(1)
+        },
+    }
+    let b: Result[Fixed[4], DecimalError] = show_square()
+    match take b {
+        Ok(value) => {
+            print(0)
+        },
+        Err(error) => {
+            print(1)
+        },
+    }
+    let c: Result[Fixed[2], DecimalError] = show_large_significand()
+    match take c {
+        Ok(value) => {
+            print(0)
+        },
+        Err(error) => {
+            print(1)
+        },
+    }
+    return 0
+}
