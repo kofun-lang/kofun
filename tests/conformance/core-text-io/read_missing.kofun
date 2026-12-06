@@ -1,0 +1,9 @@
+# #1801. A path that cannot be opened is a named runtime refusal, not an empty
+# Text: the length below is never printed, so a program cannot go on to treat
+# a missing file as an empty one. The gate runs this where no `missing.txt`
+# exists.
+fn main() -> Int {
+    let text = read_text("missing.txt")
+    print(len(text))
+    return 0
+}

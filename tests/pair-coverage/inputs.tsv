@@ -589,6 +589,9 @@ tests/conformance/const-generics/product/shadow_decimal_error.kofun
 tests/conformance/const-generics/product/shadow_fixed.kofun
 tests/conformance/const-generics/product/struct_identity_collision.kofun
 tests/conformance/const-generics/product/type_parameter_record.kofun
+tests/conformance/core-text-io/read_message.kofun
+tests/conformance/core-text-io/read_missing.kofun
+tests/conformance/core-text-io/read_over_bound.kofun
 tests/conformance/decimal-arithmetic/checked_division.kofun
 tests/conformance/decimal-arithmetic/decimal_exactness.kofun
 tests/conformance/decimal-arithmetic/expectations.kofun
@@ -604,6 +607,15 @@ tests/conformance/decimal-arithmetic/reject_invalid_rounding_mode.kofun
 tests/conformance/decimal-arithmetic/reject_round_missing_mode.kofun
 tests/conformance/decimal-arithmetic/rounded_division.kofun
 tests/conformance/decimal-fixed/arithmetic.kofun
+tests/conformance/decimal-fixed/arithmetic/cross_scale_add.kofun
+tests/conformance/decimal-fixed/arithmetic/cross_scale_subtract.kofun
+tests/conformance/decimal-fixed/arithmetic/division_refused.kofun
+tests/conformance/decimal-fixed/arithmetic/mixed_decimal.kofun
+tests/conformance/decimal-fixed/arithmetic/mixed_int.kofun
+tests/conformance/decimal-fixed/arithmetic/product_overflow.kofun
+tests/conformance/decimal-fixed/arithmetic/product_scale.kofun
+tests/conformance/decimal-fixed/arithmetic/result_scale_mismatch.kofun
+tests/conformance/decimal-fixed/arithmetic/same_scale.kofun
 tests/conformance/decimal-fixed/carrier/alias.kofun
 tests/conformance/decimal-fixed/carrier/alias_result.kofun
 tests/conformance/decimal-fixed/carrier/alias_result_unannotated.kofun
@@ -619,7 +631,6 @@ tests/conformance/decimal-fixed/carrier/cross_scale_ok_return.kofun
 tests/conformance/decimal-fixed/carrier/cross_scale_raw_return.kofun
 tests/conformance/decimal-fixed/carrier/decimal_conversion.kofun
 tests/conformance/decimal-fixed/carrier/decimal_field.kofun
-tests/conformance/decimal-fixed/carrier/decimal_from_fixed.kofun
 tests/conformance/decimal-fixed/carrier/decimal_literal.kofun
 tests/conformance/decimal-fixed/carrier/decimal_local.kofun
 tests/conformance/decimal-fixed/carrier/discarded.kofun
@@ -637,7 +648,6 @@ tests/conformance/decimal-fixed/carrier/fixed_comparison.kofun
 tests/conformance/decimal-fixed/carrier/fixed_into_result.kofun
 tests/conformance/decimal-fixed/carrier/fixed_qualified.kofun
 tests/conformance/decimal-fixed/carrier/fixed_unary_minus.kofun
-tests/conformance/decimal-fixed/carrier/format_fixed.kofun
 tests/conformance/decimal-fixed/carrier/grouped_propagation.kofun
 tests/conformance/decimal-fixed/carrier/guarded_match.kofun
 tests/conformance/decimal-fixed/carrier/if_owner_fallthrough.kofun
@@ -670,6 +680,14 @@ tests/conformance/decimal-fixed/carrier/use_after_ok.kofun
 tests/conformance/decimal-fixed/carrier/use_after_take.kofun
 tests/conformance/decimal-fixed/carrier/while_owner_fallthrough.kofun
 tests/conformance/decimal-fixed/construction.kofun
+tests/conformance/decimal-fixed/conversion/cross_scale_alias.kofun
+tests/conformance/decimal-fixed/conversion/from_fixed_arity.kofun
+tests/conformance/decimal-fixed/conversion/from_fixed_exact.kofun
+tests/conformance/decimal-fixed/conversion/from_fixed_requires_fixed.kofun
+tests/conformance/decimal-fixed/conversion/from_fixed_trailing_zeroes.kofun
+tests/conformance/decimal-fixed/conversion/implicit_decimal.kofun
+tests/conformance/decimal-fixed/conversion/implicit_fixed.kofun
+tests/conformance/decimal-fixed/conversion/rounding_modes.kofun
 tests/conformance/decimal-fixed/expectations.kofun
 tests/conformance/decimal-fixed/identity/budget.kofun
 tests/conformance/decimal-fixed/identity/normalize.kofun

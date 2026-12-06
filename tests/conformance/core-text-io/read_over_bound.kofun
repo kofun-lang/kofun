@@ -1,0 +1,8 @@
+# #1801. The Core path's Text is 255 bytes, so a file over that bound is
+# refused by name rather than truncated: the length below is never printed.
+# The gate supplies a 256-byte file.
+fn main() -> Int {
+    let text = read_text("over_bound.txt")
+    print(len(text))
+    return 0
+}

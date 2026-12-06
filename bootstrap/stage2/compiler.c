@@ -11811,6 +11811,22 @@ static char *emit_primary(
             free(value);
             return list.data;
         }
+        /* `read_text(path)` reads a file into the bounded Text carrier. The
+         * Core path's Text is 255 bytes, so the helper refuses a longer file
+         * by name instead of truncating it. */
+        if (open < end && token_equal(source, open, "(") &&
+            strcmp(name, "read_text") == 0 &&
+            call_resolves_to_builtin(source, hir, cursor, name)) {
+            int64_t arg = skip_trivia(source, token_end(source, open));
+            char *value = emit_expression(source, hir, arg, argument_end(source, arg));
+            free(name);
+            if (strncmp(value, "error[", 6) == 0) return value;
+            Buffer read;
+            buffer_init(&read);
+            buffer_format(&read, "kofun_read_text(%s)", value);
+            free(value);
+            return read.data;
+        }
         if (
             open < end && token_equal(source, open, "(") &&
             strcmp(name, "len") == 0
@@ -15205,6 +15221,7 @@ static char *validate_core_calls(const char *source, const char *hir) {
                         strcmp(name, "is_digit") == 0 ||
                         strcmp(name, "is_space") == 0 ||
                         strcmp(name, "is_xid_continue") == 0 ||
+                        strcmp(name, "read_text") == 0 ||
                         strcmp(name, "starts_with") == 0 ||
                         strcmp(name, "stage2_unicode_scalar_at") == 0 ||
                         strcmp(name, "stage2_same_file") == 0 ||
@@ -36576,6 +36593,33 @@ static char *lower_c_body(
             "    if (slot == NULL) return \"\";\n"
             "    slot[0] = list.text[index];\n"
             "    slot[1] = '\\0';\n"
+            "    return slot;\n"
+            "}\n"
+        );
+    }
+    if (source_calls_builtin(source, hir, "read_text")) {
+        buffer_append(&output,
+            "static inline const char *kofun_read_text(const char *path) {\n"
+            "    FILE *file = fopen(path, \"rb\");\n"
+            "    if (file == NULL) {\n"
+            "        kofun_error(\"error[R042]: read_text cannot read the file\");\n"
+            "        return \"\";\n"
+            "    }\n"
+            "    char *slot = kofun_text_temporary();\n"
+            "    if (slot == NULL) { fclose(file); return \"\"; }\n"
+            "    size_t read = fread(slot, 1, 255, file);\n"
+            "    int over = fgetc(file) != EOF;\n"
+            "    int failed = ferror(file) != 0;\n"
+            "    fclose(file);\n"
+            "    if (failed) {\n"
+            "        kofun_error(\"error[R042]: read_text cannot read the file\");\n"
+            "        return \"\";\n"
+            "    }\n"
+            "    if (over) {\n"
+            "        kofun_error(\"error[R043]: read_text file exceeds the 255-byte Text limit\");\n"
+            "        return \"\";\n"
+            "    }\n"
+            "    slot[read] = '\\0';\n"
             "    return slot;\n"
             "}\n"
         );

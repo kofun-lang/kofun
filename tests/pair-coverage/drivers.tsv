@@ -7,7 +7,6 @@
 # `measure.sh` fails in both directions against Taskfile.yml — a verify task
 # missing here is an undriven gate, and an entry verify no longer runs is a
 # stale pin. Regenerate by copying the verify list plus `roadmap`.
-
 adt
 adt-exhaustiveness
 adt-match-v2-contract
@@ -32,13 +31,12 @@ bindgen-c
 bindgen-c-import-boundary
 bootstrap
 bounded-bytes
-http-client-carriers
 build-system
 c-abi
+callable-purity
 call-arguments
 call-arguments-spec
 call-arguments-surface
-callable-purity
 capabilities
 check
 cli-framework
@@ -53,6 +51,7 @@ concurrency-ownership
 concurrency-places
 concurrency-runtime
 const-generics
+core-text-io
 date-time
 decimal
 decimal-arithmetic
@@ -80,12 +79,13 @@ generic-records-stage2
 generics
 hm-levels
 http
+http-client-carriers
 http-client-model
 import-aliases
 imports-qualified
 imports-selective
-incremental
 include-form
+incremental
 int-bits
 int-bits-lowering
 kif-generics-codec

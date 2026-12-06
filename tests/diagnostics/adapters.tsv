@@ -7,6 +7,7 @@ bytes-text	tests/conformance/bytes-text/run.sh	verify	tests/diagnostics/reports/
 c-abi	tests/diagnostics/c-abi/run.sh	verify	tests/diagnostics/reports/c-abi.tsv
 command-operands	tests/conformance/command-operands/run.sh	verify	tests/diagnostics/reports/command-operands.tsv
 const-generics	tests/conformance/const-generics/run.sh	verify	tests/diagnostics/reports/const-generics.tsv
+core-text-io	tests/conformance/core-text-io/run.sh	verify	tests/diagnostics/reports/core-text-io.tsv
 driver	tests/diagnostics/driver/run.sh	verify	tests/diagnostics/reports/driver.tsv
 generic-adt-hir	spec/generic-adt-hir-v1/check.sh	verify	tests/diagnostics/reports/generic-adt-hir.tsv
 generic-record-hir	spec/generic-record-hir-v1/check.sh	verify	tests/diagnostics/reports/generic-record-hir.tsv
