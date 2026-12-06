@@ -592,6 +592,20 @@ tasks:
     cmds:
       - "sh tests/conformance/decimal-fixed/arithmetic/run.sh"
 
+  # The closure gate of the registered `decimal-fixed` product corpus (#1253).
+  # The three child gates own the exhaustive semantic and sanitizer matrices;
+  # this one owns the product observation: the registered corpus through the
+  # shared backend-differential runner, the false-support mutations that keep
+  # the capability matrix honest, the documentation truth, and the release
+  # claim join. The children are dependencies rather than a second copy in
+  # `verify`, so one verify run pays for each gate once.
+  decimal-fixed:
+    desc: "Verify the registered decimal-fixed product corpus, capability truth, and release join"
+    deps: [decimal-fixed-carrier, decimal-fixed-conversion, decimal-fixed-arithmetic]
+    cmds:
+      - "sh tests/conformance/run.sh tests/conformance/decimal-fixed"
+      - "sh tests/conformance/decimal-fixed/product-check.sh"
+
   callable-purity:
     desc: "Verify pure callable type parsing, identity, subsumption, and the not-yet argument refusal"
     cmds:
@@ -1757,9 +1771,7 @@ tasks:
             incremental \
             decimal \
             decimal-arithmetic \
-            decimal-fixed-carrier \
-            decimal-fixed-conversion \
-            decimal-fixed-arithmetic \
+            decimal-fixed \
             callable-purity \
             decimal-fixed-identity \
             decimal-fixed-runtime \

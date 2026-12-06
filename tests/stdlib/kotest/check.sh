@@ -280,6 +280,13 @@ exercise_watch() {
     watch_mode=$1
     watch_out="$WORK/watch-$watch_mode.out"
     watch_err="$WORK/watch-$watch_mode.err"
+    # The background runner creates these files through its own redirections,
+    # so they do not exist yet when the first poll reads them.  Creating them
+    # here closes that window: a poll that runs before the runner starts reads
+    # an empty file and counts zero runs instead of failing on a missing
+    # path.
+    : >"$watch_out"
+    : >"$watch_err"
     if [ "$watch_mode" = no-color ]; then
         TMPDIR="$WORK/watch-tmp" sh "$RUNNER" "$WORK/watch" \
             --watch --no-color >"$watch_out" 2>"$watch_err" &

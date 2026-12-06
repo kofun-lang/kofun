@@ -6,6 +6,15 @@ type-level scale for #725 Part B to build on. It does not implement `Fixed`
 decimal semantics, and it does not change what `docs/DECIMAL.md` says about
 the `runtime-scale/v1` interim profile.
 
+The product Fixed surface is elsewhere and is not this scaffold: the shipped
+`kofun.fixed-decimal/v1` profile is the compiler-known `Fixed[S]` carrier over
+the canonical Decimal payload, registered as its own product corpus in
+`tests/conformance/decimal-fixed/`. This corpus keeps the neutral `Scaled`
+name, and the sole `type Fixed` declaration here stays the negative
+reserved-name refusal with its exact diagnostic: a user record may not take
+the compiler-known carrier's name, and no accepted fixture declares a
+`Fixed { significand: Int }` look-alike.
+
 A nominal record declares at most one parameter. On the ordinary compile path
 it must be a `const` parameter of type `Int`; the bounded frontend also models
 an ordinary type parameter, which is what gives the kind-mismatch diagnostics

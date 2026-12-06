@@ -1,0 +1,10 @@
+# E407: construction is destination-driven, so a `Fixed.from_decimal` call
+# with no expected `Fixed[S]` destination has no static scale and is refused
+# before any artifact is written.
+#
+# expect-reject: E407 unconstrained construction has no expected Fixed[S] result type
+
+fn main() -> Int {
+    let amount = Fixed.from_decimal(1.5, HalfUp)?
+    return 0
+}

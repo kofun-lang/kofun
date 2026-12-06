@@ -1,0 +1,49 @@
+# The exact arithmetic surface of the shipped Fixed[S] profile.
+#
+# Same-scale `+` and `-` stay at their scale; `Fixed[2] * Fixed[3]` is
+# scale-additive and yields `Fixed[5]`. Cross-scale, mixed, and division
+# forms are refused in the sibling rejection cases of this corpus.
+#
+# expect-stdout: 4.00
+# expect-stdout: -1.00
+# expect-stdout: 3.12500
+
+fn sum() -> Result[Fixed[2], DecimalError] {
+    let a: Fixed[2] = Fixed.from_decimal(1.5, HalfUp)?
+    let b: Fixed[2] = Fixed.from_decimal(2.5, HalfUp)?
+    let c: Fixed[2] = a + b
+    return Ok(c)
+}
+
+fn difference() -> Result[Fixed[2], DecimalError] {
+    let a: Fixed[2] = Fixed.from_decimal(1.5, HalfUp)?
+    let b: Fixed[2] = Fixed.from_decimal(2.5, HalfUp)?
+    let c: Fixed[2] = a - b
+    return Ok(c)
+}
+
+fn product() -> Result[Fixed[5], DecimalError] {
+    let a: Fixed[2] = Fixed.from_decimal(1.25, HalfUp)?
+    let b: Fixed[3] = Fixed.from_decimal(2.5, HalfUp)?
+    let c: Fixed[5] = a * b
+    return Ok(c)
+}
+
+fn main() -> Int {
+    let sum_result: Result[Fixed[2], DecimalError] = sum()
+    match take sum_result {
+        Ok(value) => { print(Decimal.format(value, 2)) },
+        Err(error) => { print(1) },
+    }
+    let difference_result: Result[Fixed[2], DecimalError] = difference()
+    match take difference_result {
+        Ok(value) => { print(Decimal.format(value, 2)) },
+        Err(error) => { print(1) },
+    }
+    let product_result: Result[Fixed[5], DecimalError] = product()
+    match take product_result {
+        Ok(value) => { print(Decimal.format(value, 5)) },
+        Err(error) => { print(1) },
+    }
+    return 0
+}

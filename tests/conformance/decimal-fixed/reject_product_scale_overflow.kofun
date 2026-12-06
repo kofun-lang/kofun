@@ -1,0 +1,16 @@
+# E408: a product's scale is additive, and `4000 + 3000` is outside
+# `0..6144`; the product scale is refused, not wrapped, before any artifact
+# is written.
+#
+# expect-reject: E408 refuses a product scale outside 0..6144
+
+fn product() -> Result[Fixed[4000], DecimalError] {
+    let a: Fixed[4000] = Fixed.from_decimal(1.0, HalfUp)?
+    let b: Fixed[3000] = Fixed.from_decimal(1.0, HalfUp)?
+    let c: Fixed[4000] = a * b
+    return Ok(c)
+}
+
+fn main() -> Int {
+    return 0
+}

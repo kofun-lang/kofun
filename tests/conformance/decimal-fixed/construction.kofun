@@ -1,0 +1,55 @@
+# The product construction surface of the shipped Fixed[S] carrier.
+#
+# Construction is destination-driven: a `Fixed[S]` binding or a
+# `Result[Fixed[S], DecimalError]` return is what gives `Fixed.from_decimal`
+# its static scale. The value is owned, crosses a call boundary inside a
+# `Result`, is stored again, and is dropped exactly once when its scope ends.
+# Formatting is explicit at the static scale, and the back-conversion to
+# canonical Decimal is explicit too.
+#
+# expect-stdout: 2.00
+# expect-stdout: 2e0
+# expect-stdout: 2.125
+
+fn cents() -> Result[Fixed[2], DecimalError] {
+    let amount: Fixed[2] = Fixed.from_decimal(1.999, HalfUp)?
+    let stored: Result[Fixed[2], DecimalError] = Ok(amount)
+    match take stored {
+        Ok(kept) => {
+            return Ok(kept)
+        },
+        Err(error) => {
+            return Err(error)
+        },
+    }
+    return Fixed.from_decimal(2.5, HalfUp)
+}
+
+fn milli() -> Result[Fixed[3], DecimalError] {
+    let amount: Fixed[3] = Fixed.from_decimal(2.125, HalfEven)?
+    return Ok(amount)
+}
+
+fn main() -> Int {
+    let cents_result: Result[Fixed[2], DecimalError] = cents()
+    match take cents_result {
+        Ok(cents_value) => {
+            print(Decimal.format(cents_value, 2))
+            let exact: Decimal = Decimal.from_fixed(cents_value)
+            print(exact)
+        },
+        Err(error) => {
+            print(1)
+        },
+    }
+    let milli_result: Result[Fixed[3], DecimalError] = milli()
+    match take milli_result {
+        Ok(milli_value) => {
+            print(Decimal.format(milli_value, 3))
+        },
+        Err(error) => {
+            print(1)
+        },
+    }
+    return 0
+}
