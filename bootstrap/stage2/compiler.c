@@ -11827,6 +11827,29 @@ static char *emit_primary(
             free(value);
             return read.data;
         }
+        /* `write_text(path, value)` writes the bounded Text to the path. The
+         * helper refuses a path it cannot open for writing, by name, and the
+         * refusal ends the program rather than returning a status. */
+        if (open < end && token_equal(source, open, "(") &&
+            strcmp(name, "write_text") == 0 &&
+            call_resolves_to_builtin(source, hir, cursor, name)) {
+            int64_t path = skip_trivia(source, token_end(source, open));
+            int64_t path_end = argument_end(source, path);
+            int64_t separator = skip_trivia(source, path_end);
+            int64_t value = skip_trivia(source, token_end(source, separator));
+            char *path_text = emit_expression(source, hir, path, path_end);
+            if (strncmp(path_text, "error[", 6) == 0) return path_text;
+            char *value_text = emit_expression(
+                source, hir, value, argument_end(source, value));
+            if (strncmp(value_text, "error[", 6) == 0) return value_text;
+            free(name);
+            Buffer written;
+            buffer_init(&written);
+            buffer_format(&written, "kofun_write_text(%s, %s)", path_text, value_text);
+            free(path_text);
+            free(value_text);
+            return written.data;
+        }
         if (
             open < end && token_equal(source, open, "(") &&
             strcmp(name, "len") == 0
@@ -15223,6 +15246,7 @@ static char *validate_core_calls(const char *source, const char *hir) {
                         strcmp(name, "is_xid_continue") == 0 ||
                         strcmp(name, "read_text") == 0 ||
                         strcmp(name, "starts_with") == 0 ||
+                        strcmp(name, "write_text") == 0 ||
                         strcmp(name, "stage2_unicode_scalar_at") == 0 ||
                         strcmp(name, "stage2_same_file") == 0 ||
                         strcmp(name, "len") == 0 ||
@@ -36621,6 +36645,24 @@ static char *lower_c_body(
             "    }\n"
             "    slot[read] = '\\0';\n"
             "    return slot;\n"
+            "}\n"
+        );
+    }
+    if (source_calls_builtin(source, hir, "write_text")) {
+        buffer_append(&output,
+            "static inline void kofun_write_text(const char *path, const char *value) {\n"
+            "    FILE *file = fopen(path, \"wb\");\n"
+            "    if (file == NULL) {\n"
+            "        kofun_error(\"error[R044]: write_text cannot write the file\");\n"
+            "        return;\n"
+            "    }\n"
+            "    size_t length = strlen(value);\n"
+            "    size_t written = fwrite(value, 1, length, file);\n"
+            "    int failed = ferror(file) != 0;\n"
+            "    if (fclose(file) != 0) { failed = 1; }\n"
+            "    if (failed || written != length) {\n"
+            "        kofun_error(\"error[R044]: write_text cannot write the file\");\n"
+            "    }\n"
             "}\n"
         );
     }

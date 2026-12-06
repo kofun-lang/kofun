@@ -1,0 +1,4 @@
+fn main() -> Int {
+    write_text("no-such-directory/written.txt", "written by the gate")
+    return 0
+}

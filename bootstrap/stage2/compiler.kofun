@@ -8042,6 +8042,23 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             if starts_with(value, "error[") { return value }
             return "kofun_read_text(" + value + ")"
         }
+        # `write_text(path, value)` writes the bounded Text to the path. The
+        # helper refuses a path it cannot open for writing, by name, and the
+        # refusal ends the program rather than returning a status.
+        if open < end && token_text(source, open) == "(" &&
+           name == "write_text" &&
+           call_resolves_to_builtin(source, hir, cursor, name) {
+            let path = skip_trivia(source, token_end(source, open))
+            let path_end = argument_end(source, path)
+            let separator = skip_trivia(source, path_end)
+            let value = skip_trivia(source, token_end(source, separator))
+            let path_text = emit_expression(source, hir, path, path_end)
+            if starts_with(path_text, "error[") { return path_text }
+            let value_text = emit_expression(
+                source, hir, value, argument_end(source, value))
+            if starts_with(value_text, "error[") { return value_text }
+            return "kofun_write_text(" + path_text + ", " + value_text + ")"
+        }
         if open < end && token_text(source, open) == "(" && name == "len" {
             let value = skip_trivia(source, token_end(source, open))
             let value_end = argument_end(source, value)
@@ -10396,6 +10413,7 @@ fn validate_core_calls(source: Text, hir: Text) -> Text {
                        name == "is_digit" || name == "is_space" ||
                        name == "is_xid_continue" || name == "len" ||
                        name == "read_text" || name == "starts_with" ||
+                       name == "write_text" ||
                        name == "stage2_unicode_scalar_at" ||
                        name == "stage2_same_file" ||
                        name == "text_slice" || name == "to_text" ||
@@ -24659,6 +24677,24 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
         "    return slot;\n" +
         "}\n"
     }
+    let mut write_text_prelude = ""
+    if source_calls_builtin(source, hir, "write_text") {
+        write_text_prelude =
+        "static inline void kofun_write_text(const char *path, const char *value) {\n" +
+        "    FILE *file = fopen(path, \"wb\");\n" +
+        "    if (file == NULL) {\n" +
+        "        kofun_error(\"error[R044]: write_text cannot write the file\");\n" +
+        "        return;\n" +
+        "    }\n" +
+        "    size_t length = strlen(value);\n" +
+        "    size_t written = fwrite(value, 1, length, file);\n" +
+        "    int failed = ferror(file) != 0;\n" +
+        "    if (fclose(file) != 0) { failed = 1; }\n" +
+        "    if (failed || written != length) {\n" +
+        "        kofun_error(\"error[R044]: write_text cannot write the file\");\n" +
+        "    }\n" +
+        "}\n"
+    }
     let mut optional_declarations = ""
     if source_uses_optional_int(source) {
         optional_declarations = emit_optional_int_c_declarations()
@@ -24835,7 +24871,7 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
     "    slot[left_width + right_width] = '\\0'; return slot;\n" +
     "}\n" +
     validation_prelude + replace_prelude + chars_prelude +
-    read_text_prelude +
+    read_text_prelude + write_text_prelude +
     identity_prelude +
     command_prelude +
     stream_prelude +
