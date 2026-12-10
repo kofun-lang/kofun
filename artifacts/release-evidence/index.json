@@ -6,7 +6,7 @@
     "VERSION": "52805dd2a8754a2d0acfe93aedfbbb70a8d360223d80a9c8d7c8876d5b3502d6",
     "release/claims.json": "48ba275ef029fda983a38ae3d7dbbe100f837cb792dd5740a1ff51582a8efb56",
     "spec/release-claim.schema.json": "06af4520ca7f4e5d364d5d795a8eeab6ea4dba6185f005c2bd29f778fd5d5366",
-    "bootstrap/manifest.json": "2cec4d2f4d7a57f1ff236a9123e54acf6792e00f82d4bab7e66281d0d75975bd"
+    "bootstrap/manifest.json": "1a0a213867f1b010a5dbd4599a0bc77bed834b2ba1897af4b5d6038354b841ce"
   },
   "states": {
     "checkpoint": 43,
@@ -860,7 +860,7 @@
     "docs/MEMORY_MODEL.md": "ddc67d55f669f0ff689f2a2b8daacd2213032bececbe2b8f84b1b3531d4d1b0f",
     "docs/MVP_IMPLEMENTED.md": "9b815e92a4a0ae5ec38acf212f5444865a92f07eb1b26780050f12ca65c2118e",
     "docs/NATIVE_BACKEND.md": "cc5b3680a3e250a4bcaa31170d40f5c7cf3fa3ecc74a489613a9a61bfeafd51f",
-    "docs/ROADMAP.md": "8f99cb08526557e884b74cb3433b9a69c5df0950204fce18a1b1624c1c6d9d27",
+    "docs/ROADMAP.md": "967205c3081544ed5f7c5145778af8de75cec78862559d6d7551e90bee45397e",
     "docs/RUST_CRATE_SHIMS.md": "4365b064cbc9a05733710d3a609c1db2623b28cb9ed4ba0e48536e35f9d58c47",
     "docs/SECURITY.md": "630dd512b406ba9db360d75e051c2421eb6f611550bad839d197eec25ea750aa",
     "docs/SELF_HOSTING.md": "46195e8254f2ad63c478bd64d3e0095c7485d94ee9968178006d5cb5f56d083d",
@@ -899,7 +899,7 @@
     "tests/conformance/records/stage2_unsupported_field.kofun": "3a2a267549694c0ccf71e682b37992d94ff5b0a59b1b6438726b5384d3c46e82",
     "tests/conformance/syntax/issues_35_47/enum_payload_unsupported_field.kofun": "e1b4ce6cda998dac0a955ed016c8eb2f81a9effaed91b823011572cf68f6c59e",
     "tests/diagnostics/README.md": "0c915028a977e49a363c31304fec0e0e4635f0c814cb0cce5cfd4cabca6ff70e",
-    "tests/diagnostics/registry.tsv": "0d26a0fe9c40f54c02b9d65f6fee9d729bffc2770998c6c24e4378b62226efc6",
+    "tests/diagnostics/registry.tsv": "63781e3da3f5795c0d9fd1fdf27299d2be27137de22b54f57ef13b5b9ff900f2",
     "tests/diagnostics/stage2/e2s10_unsupported_statement.kofun": "664c4d3b0d4bcd9265fee34b3ae60d8bf0eb58c9ce5c2b504579c1249aa16f2d",
     "tests/diagnostics/visibility-api-leaks.sh": "5c65b941bec961bc7b814e3979170af630df34fa8812d0fa650639e159ea755a",
     "tests/docs/documentation_index_test.mjs": "1195ff0fb6486bd046e1b70a8d364838a51ae06b47749206f851de54ac8d4c44",

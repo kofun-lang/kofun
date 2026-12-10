@@ -1,3 +1,4 @@
 # code	adapter	channel	exit	primary-span	secondary-span	artifact
 R042	core-text-io	stderr	1	not-applicable	not-applicable	required
 R043	core-text-io	stderr	1	not-applicable	not-applicable	required
+R044	core-text-io	stderr	1	not-applicable	not-applicable	required

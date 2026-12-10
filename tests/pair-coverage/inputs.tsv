@@ -592,6 +592,8 @@ tests/conformance/const-generics/product/type_parameter_record.kofun
 tests/conformance/core-text-io/read_message.kofun
 tests/conformance/core-text-io/read_missing.kofun
 tests/conformance/core-text-io/read_over_bound.kofun
+tests/conformance/core-text-io/write_message.kofun
+tests/conformance/core-text-io/write_missing.kofun
 tests/conformance/decimal-arithmetic/checked_division.kofun
 tests/conformance/decimal-arithmetic/decimal_exactness.kofun
 tests/conformance/decimal-arithmetic/expectations.kofun
