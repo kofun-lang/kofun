@@ -1,0 +1,8 @@
+# #1803. A subscript outside the list is a named runtime refusal, not an empty
+# Text: the print below is never reached, so a program cannot go on to treat a
+# missing element as an empty one.
+fn main() -> Int {
+    let words = ["alpha", "bravo", "charlie"]
+    print(words[3])
+    return 0
+}

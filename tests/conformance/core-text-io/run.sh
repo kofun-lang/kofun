@@ -25,6 +25,13 @@
 # The path a program reads or writes is a `Text` literal in its source, so
 # every program here runs from the directory that holds its inputs and names
 # them relatively.
+#
+# #1803 adds the ordinary emitter's own `List[Text]`: a value that holds whole
+# strings, with `len` and a checked subscript lowered onto its carrier. Its
+# positive program proves the emitted C names `KofunTextList`,
+# `kofun_text_list_len`, and `kofun_text_list_index`, and that an index outside
+# the list ends the program with exit 1, prints nothing, and reports the
+# registered runtime diagnostic (R010) on a second run as well.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
@@ -94,6 +101,14 @@ build "$WORK/write_message" "$CASES/write_message.kofun"
 grep -q 'kofun_write_text' "$WORK/write_message.c" ||
     fail 'the emitted C does not name the write helper'
 
+build "$WORK/text_list" "$CASES/text_list.kofun"
+grep -q 'KofunTextList' "$WORK/text_list.c" ||
+    fail 'the emitted C does not name the text-list carrier'
+grep -q 'kofun_text_list_len' "$WORK/text_list.c" ||
+    fail 'the emitted C does not name the text-list length operation'
+grep -q 'kofun_text_list_index' "$WORK/text_list.c" ||
+    fail 'the emitted C does not name the text-list subscript operation'
+
 # -------------------------------------------------------------- the read
 #
 # The program runs where its input is, so the path in the source is the name
@@ -127,6 +142,19 @@ actual=$("$ROOT/bin/kofun" digest "$WORK/written.txt" | cut -d' ' -f1)
 test "$actual" = "$expected" ||
     fail "the written file digests to $actual; the program's bytes digest to $expected"
 
+# ---------------------------------------------------------- the text list
+#
+# The list holds whole strings, so the length is the number of elements and a
+# subscript is one element rather than one character.
+"$WORK/text_list" >"$WORK/text_list.stdout" 2>"$WORK/text_list.stderr" ||
+    fail "the text-list program exited $? instead of 0"
+test ! -s "$WORK/text_list.stderr" ||
+    fail 'the text-list program wrote to stderr'
+test "$(cat "$WORK/text_list.stdout")" = "3
+alpha
+charlie" ||
+    fail "the text-list program printed $(cat "$WORK/text_list.stdout")"
+
 # ------------------------------------------------------------- the refusals
 #
 # Each fixture is a whole program that reads or writes, then prints. The
@@ -157,6 +185,7 @@ runtime_refusal() {
 runtime_refusal read_missing R042
 runtime_refusal read_over_bound R043
 runtime_refusal write_missing R044
+runtime_refusal text_list_index_out_of_range R010
 
 # ----------------------------------------------------------------- the pair
 #
@@ -166,5 +195,7 @@ node "$CASES/pair.mjs" "$COMPILER" "$WORK/pair" "$CASES"/*.kofun
 printf '%s\n' \
     "PASS: a compiled program reads a file with read_text, the emitted C names the helper and compiles under -std=c11 -O2 -Wall -Wextra -Werror -pedantic, and the program prints the file's length and its text" \
     "PASS: a compiled program writes a file with write_text, the emitted C names the helper, and the bytes on disk are the bytes the program wrote, checked with kofun digest" \
+    'PASS: a compiled program holds a List[Text] with len and a checked subscript, the emitted C names KofunTextList and both operations, and the program prints the list length and its first and last element' \
+    'PASS: an index outside the List[Text] ends the program with exit 1, prints nothing, and reports exactly its registered runtime diagnostic (R010), on a second run as well' \
     'PASS: a path that cannot be opened, a file over the 255-byte Text bound, and a path that cannot be written each end the program with exit 1, print nothing, and report exactly their registered runtime diagnostic (R042, R043, R044), on a second run as well' \
     'PASS: the surface is lowered identically in both halves of the pair: same outcome, same emitted C, same scope HIR'
