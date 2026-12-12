@@ -7476,6 +7476,86 @@ fn emit_list_int_literal(
     return emitted + "}})"
 }
 
+# #1803. A list of Text is a fixed-capacity value, not the `chars` view: each
+# element is a whole string, so `len` counts strings and a subscript reads one
+# instead of one character. The carrier is emitted by value so a local binding
+# owns its elements the way `KofunIntListValue` does.
+fn emit_text_list_literal(
+    source: Text,
+    hir: Text,
+    open: Int
+) -> Text {
+    let count = list_int_literal_count(source, open)
+    if count < 0 {
+        return "error[E2S157]: malformed List[Text] literal at byte " +
+        to_text(open)
+    }
+    if count > 64 {
+        return "error[E2S157]: List[Text] literal capacity is 64 elements at byte " +
+        to_text(open)
+    }
+    if count == 0 {
+        return "((KofunTextList){UINT64_C(0), {NULL}})"
+    }
+    let mut emitted = "((KofunTextList){UINT64_C(" + to_text(count) + "), {"
+    let mut element = skip_trivia(source, token_end(source, open))
+    let mut index = 0
+    while index < count {
+        let bound = expression_end(source, element)
+        if bound < 0 {
+            return "error[E2S157]: malformed List[Text] literal at byte " +
+            to_text(open)
+        }
+        let actual = initializer_type(
+            source,
+            hir,
+            enclosing_function_open(source, element),
+            element
+        )
+        if actual != "Text" {
+            return "error[E2S157]: List[Text] element must have type Text, got " +
+            actual + " at byte " + to_text(element)
+        }
+        let value = emit_expression(source, hir, element, bound)
+        if starts_with(value, "error[") {
+            return value
+        }
+        if index > 0 {
+            emitted = emitted + ", "
+        }
+        emitted = emitted + value
+        index = index + 1
+        let separator = skip_trivia(source, bound)
+        element = skip_trivia(source, token_end(source, separator))
+    }
+    return emitted + "}})"
+}
+
+# #1803. Whether a source can reach the text-list carrier. The prelude is
+# emitted only for a source that does, so a program with no text list keeps
+# byte-for-byte what it emitted before.
+fn source_uses_text_list(source: Text, hir: Text) -> Bool {
+    let mut line = hir_record_start(hir, "binding", 0)
+    while line >= 0 {
+        if hir_field(hir, line, 5) == "List[Text]" {
+            return true
+        }
+        line = hir_record_start(hir, "binding", line + 1)
+    }
+    let mut cursor = skip_trivia(source, 0)
+    while cursor < len(source) {
+        if token_text(source, cursor) == "[" {
+            let first = skip_trivia(source, token_end(source, cursor))
+            if first < len(source) &&
+               token_kind(source, first) == "string" {
+                return true
+            }
+        }
+        cursor = skip_trivia(source, token_end(source, cursor))
+    }
+    return false
+}
+
 # A whole List[Int] value crosses function boundaries in one fixed-capacity
 # by-value carrier. Literals remain the compact AggregateLayout view emitted
 # above and are copied into the carrier at a local binding; direct literal
@@ -7913,6 +7993,11 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
                 enclosing_function_open(source, first),
                 first
             )
+            # #1803. A bracketed literal whose first element is Text is the
+            # real text list, lowered to its own carrier.
+            if element_type == "Text" {
+                return emit_text_list_literal(source, hir, cursor)
+            }
             if record_declaration_start(source, element_type) >= 0 {
                 return emit_list_record_literal(source, hir, cursor)
             }
@@ -8085,6 +8170,15 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
                 }
                 return "((int64_t)kofun_list_int_value_length(" +
                 list_value + "))"
+            }
+            # #1803. The text list's own length operation, named in the
+            # emitted C so the carrier's use is visible in the proof.
+            if len_type == "List[Text]" {
+                let measured = emit_expression(source, hir, value, value_end)
+                if starts_with(measured, "error[") {
+                    return measured
+                }
+                return "((int64_t)kofun_text_list_len(" + measured + "))"
             }
             if len_type == "List" || starts_with(len_type, "List[") && len_type != "List[Int]" {
                 # #1695. A bounded list of records is stored by value, so its
@@ -8348,6 +8442,14 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
                 let index = emit_list_int_subscript(source, hir, open, -1, "List[Text]")
                 if starts_with(index, "error[") { return index }
                 return "kofun_char_list_index(k_b" + binding_id + ", " + index + ")"
+            }
+            # #1803. Indexing the real text list yields a whole Text element
+            # through the carrier's own checked operation.
+            if subscript_type == "List[Text]" &&
+               open < end && token_text(source, open) == "[" {
+                let index = emit_list_int_subscript(source, hir, open, -1, "List[Text]")
+                if starts_with(index, "error[") { return index }
+                return "kofun_text_list_index(k_b" + binding_id + ", " + index + ")"
             }
             let record_subscript = starts_with(subscript_type, "List[") &&
                 subscript_type != "List[Int]"
@@ -15588,6 +15690,11 @@ fn initializer_type_bounded(
                 function_open,
                 first
             )
+            # #1803. A literal whose first element is Text is the real
+            # `List[Text]`, distinct from the `List` view `chars` produces.
+            if element_type == "Text" {
+                return "List[Text]"
+            }
             if record_declaration_start(source, element_type) >= 0 {
                 return "List[" + element_type + "]"
             }
@@ -19179,6 +19286,10 @@ fn inferred_local_c_type(source: Text, inferred_type: Text) -> Text {
         c_type = "KofunCharList"
     } else if inferred_type == "List[Int]" {
         c_type = "KofunIntListValue"
+    } else if inferred_type == "List[Text]" {
+        # #1803. The string list owns its element pointers, unlike the
+        # `chars` view, so it gets its own by-value carrier.
+        c_type = "KofunTextList"
     } else if starts_with(inferred_type, "List[") {
         c_type = record_list_c_type(
             text_slice(inferred_type, 5, len(inferred_type) - 1)
@@ -24650,6 +24761,21 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
         "    return slot;\n" +
         "}\n"
     }
+    let mut text_list_prelude = ""
+    if source_uses_text_list(source, hir) {
+        text_list_prelude =
+        "typedef struct { uint64_t length; const char *elements[64]; } KofunTextList;\n" +
+        "static inline int64_t kofun_text_list_len(KofunTextList list) {\n" +
+        "    return (int64_t)list.length;\n" +
+        "}\n" +
+        "static inline const char *kofun_text_list_index(KofunTextList list, int64_t index) {\n" +
+        "    if (index < 0 || (uint64_t)index >= list.length) {\n" +
+        "        kofun_error(\"error[R010]: List[Text] index out of bounds\");\n" +
+        "        return \"\";\n" +
+        "    }\n" +
+        "    return list.elements[index];\n" +
+        "}\n"
+    }
     let mut read_text_prelude = ""
     if source_calls_builtin(source, hir, "read_text") {
         read_text_prelude =
@@ -24871,6 +24997,7 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
     "    slot[left_width + right_width] = '\\0'; return slot;\n" +
     "}\n" +
     validation_prelude + replace_prelude + chars_prelude +
+    text_list_prelude +
     read_text_prelude + write_text_prelude +
     identity_prelude +
     command_prelude +
