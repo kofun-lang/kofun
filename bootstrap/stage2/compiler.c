@@ -10936,6 +10936,79 @@ static char *emit_list_int_literal(
     return output.data;
 }
 
+/* #1803. A list of Text is a fixed-capacity value, not the `chars` view: each
+ * element is a whole string, so `len` counts strings and a subscript reads one
+ * instead of one character. */
+static char *emit_text_list_literal(
+    const char *source,
+    const char *hir,
+    int64_t open
+) {
+    int64_t count = list_int_literal_count(source, open, NULL);
+    if (count < 0) {
+        return lower_error("E2S157", "malformed List[Text] literal", open);
+    }
+    if (count > LIST_INT_CAPACITY) {
+        return lower_error(
+            "E2S157",
+            "List[Text] literal capacity is 64 elements",
+            open
+        );
+    }
+    Buffer output;
+    buffer_init(&output);
+    if (count == 0) {
+        buffer_append(&output, "((KofunTextList){UINT64_C(0), {NULL}})");
+        return output.data;
+    }
+    buffer_format(
+        &output,
+        "((KofunTextList){UINT64_C(%" PRId64 "), {",
+        count
+    );
+    int64_t element = skip_trivia(source, token_end(source, open));
+    for (int64_t index = 0; index < count; ++index) {
+        int64_t bound = expression_end(source, element);
+        if (bound < 0) {
+            free(output.data);
+            return lower_error("E2S157", "malformed List[Text] literal", open);
+        }
+        char *actual = initializer_type(
+            source,
+            hir,
+            enclosing_function_open(source, element),
+            element
+        );
+        if (strcmp(actual, "Text") != 0) {
+            Buffer message;
+            buffer_init(&message);
+            buffer_format(
+                &message,
+                "List[Text] element must have type Text, got %s",
+                actual
+            );
+            free(actual);
+            free(output.data);
+            char *error = lower_error("E2S157", message.data, element);
+            free(message.data);
+            return error;
+        }
+        free(actual);
+        char *value = emit_expression(source, hir, element, bound);
+        if (strncmp(value, "error[", 6) == 0) {
+            free(output.data);
+            return value;
+        }
+        if (index > 0) buffer_append(&output, ", ");
+        buffer_append(&output, value);
+        free(value);
+        int64_t separator = skip_trivia(source, bound);
+        element = skip_trivia(source, token_end(source, separator));
+    }
+    buffer_append(&output, "}})");
+    return output.data;
+}
+
 /* A whole List[Int] value crosses function boundaries in one fixed-capacity
  * by-value carrier. Literals are copied at local bindings; direct literal
  * arguments and returns stay outside this bounded slice. */
@@ -11588,7 +11661,13 @@ static char *emit_primary(
                 source,
                 element_type
             ) >= 0;
+            bool text_element = strcmp(element_type, "Text") == 0;
             free(element_type);
+            /* #1803. A bracketed literal whose first element is Text is the
+             * real text list, lowered to its own carrier. */
+            if (text_element) {
+                return emit_text_list_literal(source, hir, cursor);
+            }
             if (record_element) {
                 return emit_list_record_literal(source, hir, cursor);
             }
@@ -11903,6 +11982,20 @@ static char *emit_primary(
                         emitted
                     );
                 }
+            } else if (strcmp(actual, "List[Text]") == 0) {
+                /* #1803. The text list's own length operation, named in the
+                 * emitted C so the carrier's use is visible in the proof. */
+                if (strncmp(emitted, "error[", 6) == 0) {
+                    free(actual);
+                    free(name);
+                    free(length.data);
+                    return emitted;
+                }
+                buffer_format(
+                    &length,
+                    "((int64_t)kofun_text_list_len(%s))",
+                    emitted
+                );
             } else if (strcmp(actual, "List") == 0 || strncmp(actual, "List[", 5) == 0) {
                 /* #1695. A bounded list of records is stored by value, so its
                  * length is the carrier's own `length` word. */
@@ -12363,6 +12456,33 @@ static char *emit_primary(
                     return index;
                 }
                 buffer_format(&output, "kofun_char_list_index(k_b%s, %s)", binding_id, index);
+                free(binding_id);
+                free(index);
+                return output.data;
+            }
+            /* #1803. Indexing the real text list yields a whole Text element
+             * through the carrier's own checked operation. */
+            if (
+                strcmp(subscript_type, "List[Text]") == 0 &&
+                open < end &&
+                token_equal(source, open, "[")
+            ) {
+                char *index = emit_list_int_subscript(
+                    source, hir, open, -1, "List[Text]"
+                );
+                free(subscript_type);
+                free(name);
+                if (strncmp(index, "error[", 6) == 0) {
+                    free(binding_id);
+                    free(output.data);
+                    return index;
+                }
+                buffer_format(
+                    &output,
+                    "kofun_text_list_index(k_b%s, %s)",
+                    binding_id,
+                    index
+                );
                 free(binding_id);
                 free(index);
                 return output.data;
@@ -21020,6 +21140,12 @@ static char *initializer_type_bounded(
                 function_open,
                 first
             );
+            /* #1803. A literal whose first element is Text is the real
+             * `List[Text]`, distinct from the `List` view `chars` produces. */
+            if (strcmp(element_type, "Text") == 0) {
+                free(element_type);
+                return owned_text("List[Text]");
+            }
             if (record_declaration_start(source, element_type) >= 0) {
                 Buffer text;
                 buffer_init(&text);
@@ -27935,6 +28061,10 @@ static const char *inferred_local_c_type(
         c_type = "KofunCharList";
     } else if (strcmp(binding_type, "List[Int]") == 0) {
         c_type = "KofunIntListValue";
+    } else if (strcmp(binding_type, "List[Text]") == 0) {
+        /* #1803. The string list owns its element pointers, unlike the
+         * `chars` view, so it gets its own by-value carrier. */
+        c_type = "KofunTextList";
     } else if (strncmp(binding_type, "List[", 5) == 0) {
         size_t inner = strlen(binding_type) - 6;
         char *element = malloc(inner + 1);
@@ -33370,6 +33500,35 @@ static bool source_uses_bytes(const char *source, const char *hir) {
     return false;
 }
 
+/* #1803. Whether a source can reach the text-list carrier. The prelude is
+ * emitted only for a source that does, so a program with no text list keeps
+ * byte-for-byte what it emitted before. */
+static bool source_uses_text_list(const char *source, const char *hir) {
+    int64_t line = hir_record_start(hir, "binding", 0);
+    while (line >= 0) {
+        char *type = hir_field(hir, line, 5);
+        bool text_list = strcmp(type, "List[Text]") == 0;
+        free(type);
+        if (text_list) return true;
+        line = hir_record_start(hir, "binding", line + 1);
+    }
+    int64_t length = source_length(source);
+    int64_t cursor = skip_trivia(source, 0);
+    while (cursor < length) {
+        if (token_equal(source, cursor, "[")) {
+            int64_t first = skip_trivia(source, token_end(source, cursor));
+            if (
+                first < length &&
+                strcmp(token_kind(source, first), "string") == 0
+            ) {
+                return true;
+            }
+        }
+        cursor = skip_trivia(source, token_end(source, cursor));
+    }
+    return false;
+}
+
 static bool source_calls_builtin(const char *source, const char *hir, const char *name) {
     if (strstr(source, name) == NULL) return false;
     int64_t length = source_length(source);
@@ -36618,6 +36777,21 @@ static char *lower_c_body(
             "    slot[0] = list.text[index];\n"
             "    slot[1] = '\\0';\n"
             "    return slot;\n"
+            "}\n"
+        );
+    }
+    if (source_uses_text_list(source, hir)) {
+        buffer_append(&output,
+            "typedef struct { uint64_t length; const char *elements[64]; } KofunTextList;\n"
+            "static inline int64_t kofun_text_list_len(KofunTextList list) {\n"
+            "    return (int64_t)list.length;\n"
+            "}\n"
+            "static inline const char *kofun_text_list_index(KofunTextList list, int64_t index) {\n"
+            "    if (index < 0 || (uint64_t)index >= list.length) {\n"
+            "        kofun_error(\"error[R010]: List[Text] index out of bounds\");\n"
+            "        return \"\";\n"
+            "    }\n"
+            "    return list.elements[index];\n"
             "}\n"
         );
     }
