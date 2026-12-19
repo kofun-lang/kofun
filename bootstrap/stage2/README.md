@@ -877,7 +877,8 @@ before reporting the primary and related panics in lexical order.
 The executable subset accepts `fn main() -> Int`, sequential `par` blocks,
 integer bindings, addition, subtraction, multiplication, explicit joins,
 integer printing, short literal panics, cancellation and unary integer helpers
-with checked access modes. It bounds a program at 64 tasks, 256 slots, 512
+with checked access modes. Each scope allows up to 256 parent accesses.
+The profile bounds a program at 64 tasks, 256 slots, 512
 statements and 2048 expression nodes. Nested scopes, projected captures,
 loops and general helper bodies need further lowering. The separate
 analysis commands cover a different surface. Cancellation cannot retract a

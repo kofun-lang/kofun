@@ -93,7 +93,20 @@ const spawns = (count) => Array.from({ length: count },
 cases.push(['stack-reuse', scoped(`${spawns(64)}
         print(h63.join() + h0.join() + h32.join())`), '98\n'])
 
+// Two parent accesses per assignment. Worker captures do not consume this
+// budget, and a second scope starts a fresh budget.
+const parentActions = count => main(`    let mut v = 0
+    par |s| {
+        s.spawn(fn() => 1)
+${'        v = v + 1\n'.repeat(count)}    }
+    par |t| {
+        t.spawn(fn() => 2)
+        print(v)
+    }`)
+cases.push(['parent-action-bound', parentActions(128), '128\n'])
+
 export const rejected = [
+    ['parent-action-overflow', parentActions(129), 'E2S188', 'a par has more than 256 parent actions', 41],
     ['unit-join-value', scoped(`        let no_result = s.spawn(fn() { })
         print(no_result.join())`), 'E2S154', 'a task without a result can only be joined as a statement', 105],
     ['capture-conflict', main(`    let mut value: Int = 1

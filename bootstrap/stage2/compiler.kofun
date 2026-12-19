@@ -26550,7 +26550,8 @@ fn spx_count(facts: Text, exprs: Int, stmts: Int, at: Int) -> Text {
     let statements = decimal_value(hir_field(facts, 0, 1)) + stmts
     if expressions > 2048 { return lower_error("E2S154", "too many scoped expressions", at) }
     if statements > 512 { return lower_error("E2S154", "too many scoped statements", at) }
-    return to_text(expressions) + "|" + to_text(statements) + "\n" + capture_tail(facts)
+    return to_text(expressions) + "|" + to_text(statements) + "|" +
+        hir_field(facts, 0, 2) + "|" + hir_field(facts, 0, 3) + "\n" + capture_tail(facts)
 }
 
 fn spx_emit(at: Int, code: Text, facts: Text, exprs: Int, stmts: Int) -> List[Text] {
@@ -26578,6 +26579,16 @@ fn spx_access(env: List[Text], facts: Text, name: Text, mode: Text, at: Int) -> 
     if slot == "" {
         return lower_error("E2S154", "unresolved scoped integer binding", at)
     }
+    let mut updated = facts
+    if env[2] != "" && env[5] == "" {
+        let actions = decimal_value(hir_field(facts, 0, 2)) + 1
+        let scope_at = hir_field(facts, 0, 3)
+        if actions > 256 {
+            return lower_error("E2S188", "a par has more than 256 parent actions", decimal_value(scope_at))
+        }
+        updated = hir_field(facts, 0, 0) + "|" + hir_field(facts, 0, 1) + "|" +
+            to_text(actions) + "|" + scope_at + "\n" + capture_tail(facts)
+    }
     if contains(facts, "\ntake|" + slot + "\n") {
         return lower_error("E2S186", "use of a transferred place", at)
     }
@@ -26587,7 +26598,6 @@ fn spx_access(env: List[Text], facts: Text, name: Text, mode: Text, at: Int) -> 
     let tag = "\ncap|" + slot + "|"
     let mut pos = find(facts, tag)
     let who = env[5]
-    let mut updated = facts
     let mut recorded = false
     while pos >= 0 {
         let task = hir_field(facts, pos + 1, 2)
@@ -26956,11 +26966,13 @@ fn scoped_executable_plan(source: Text) -> Text {
     let mut before = ""
     let mut tasks = ""
     let mut main_code = ""
-    let mut facts = "0|0\n"
+    let mut facts = "0|0|0|0\n"
     while at < len(source) {
         let word = spx_word(source, at)
         let next = spx_next(source, at)
         if word == "par" {
+            facts = hir_field(facts, 0, 0) + "|" + hir_field(facts, 0, 1) +
+                "|0|" + to_text(at) + "\n" + capture_tail(facts)
             if scope != "" {
                 return lower_error("E2S154", "nested scopes are outside the executable profile", next)
             }

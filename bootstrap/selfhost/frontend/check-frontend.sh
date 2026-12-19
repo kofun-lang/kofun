@@ -111,10 +111,12 @@ file == 2 && $1 == "binding" {
     if (surface == "Int") mapped = "int"
     if (surface == "Bool") mapped = "bool"
     if (surface == "Text") mapped = "text"
-    if (surface == "List") mapped = "list-text"
+    # Core distinguishes args() whole strings from the chars() byte view.
+    # Both have the frozen selfhost type list-text. Other lists must fail.
+    if (surface == "List" || surface == "List[Text]") mapped = "list-text"
     mut = $5 == "mutable" ? "mut" : "imm"
     at = $9
-    if (selfname[at] != $4 || selfmut[at] != mut || selftype[at] != mapped) {
+    if (mapped == "" || selfname[at] != $4 || selfmut[at] != mut || selftype[at] != mapped) {
         printf "binding mismatch at byte %s: %s/%s/%s vs %s/%s/%s\n", \
             at, selfname[at], selfmut[at], selftype[at], $4, mut, mapped \
             > "/dev/stderr"

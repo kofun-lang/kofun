@@ -58,7 +58,8 @@ typedef struct {
 } KspFunction;
 
 typedef struct {
-    const char *source, *at, *end, *statement;
+    const char *source, *at, *end, *statement, *scope_at;
+    int parent_actions;
     ScopedProgram *program;
     char scope[64], slots[KSP_SLOTS][64];
     unsigned char mut[KSP_SLOTS], moved[KSP_SLOTS], live[KSP_TASKS], unit[KSP_TASKS];
@@ -185,6 +186,12 @@ static int ksp_fresh(KspParser *p, const char *name) {
  * A take consumes the parent place even if a later join succeeds. */
 static int ksp_access(KspParser *p, int slot, int mode) {
     if (slot < 0) return ksp_error(p, 154, "unresolved scoped integer binding");
+    /* Count parent accesses, including multiple operands in one statement.
+     * Task captures and accesses outside the scope have separate lifetimes. */
+    if (p->scope[0] && p->task < 0 && ++p->parent_actions > 256) {
+        ksp_scan(p, p->scope_at);
+        return ksp_error(p, 188, "a par has more than 256 parent actions");
+    }
     if (p->moved[slot]) return ksp_error(p, 186, "use of a transferred place");
     if (mode == 2 && !p->mut[slot]) return ksp_error(p, 188, "edit requires a mutable binding");
     for (int i = p->task_base; i < p->program->task_count; ++i) {
@@ -404,7 +411,12 @@ static int ksp_scope(KspParser *p) {
     return ksp_stmt(p, KSP_EXIT, -1, -1);
 }
 static int ksp_parent(KspParser *p) {
-    if (ksp_eat(p, "par")) return ksp_scope(p);
+    if (ksp_is(p, "par")) {
+        p->scope_at = p->at;
+        p->parent_actions = 0;
+        ksp_scan(p, p->end);
+        return ksp_scope(p);
+    }
     if (ksp_eat(p, "let")) {
         char name[64];
         int mut = ksp_eat(p, "mut");
