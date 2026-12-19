@@ -25,8 +25,8 @@ Every later RFC answers six questions in a new `## Reader and refusal` section:
 3. whether anything is chosen silently;
 4. whether anything that existed before the run can be destroyed or disclosed,
    and what restores it;
-5. whether the check is paid before anything outside the program is affected;
-   and
+5. what the cheapest way to silence the refusal is, and whether that way is
+   wrong; and
 6. what the change frees someone to try.
 
 A proposal may fail a question. It may not leave the failure unrecorded.
@@ -85,25 +85,37 @@ now often costs a machine one retry. Kofun can refuse more than a person
 writing by hand would tolerate, on one condition: every refusal shows enough
 for the retry to converge.
 
-**Only a new language can remove.** No ambient authority, no silent fallback,
+**Removal needs a new boundary.** No ambient authority, no silent fallback,
 and no implicit conversion are each an absence. A language with users can add a
-feature. It cannot take one away without breaking the programs that use it.
-That is the reason this is a language and not a library or a lint.
+feature. It cannot take one away without breaking the programs that use it. A
+new language is one way to draw the boundary, and not the only one: a hardened
+dialect or a component format also removes ambient authority, and a
+component's imports are a signature. Newness is not enough either. Kofun has no
+users to break and still ships a file write that takes a bare path
+([#1831](https://github.com/kofun-lang/kofun/issues/1831)). What a language
+adds is narrower and has to be earned: reach per function in the types, a
+refusal that shows a case, and laws.
 
 ### The practice already moved; the stated purpose did not
 
 The decisions below make a program harder to write. Each was accepted anyway.
 
-| Decision | What the writer pays | What the reader gets |
+| Decision | What the writer pays | What the reader is promised |
 |---|---|---|
 | RFC-0002, RFC-0014 | an authority must be received and passed; the root arrives only through `fn main(take root: RootAuthority) -> Int` | a function with no authority parameter cannot read the environment, start a process, or list a directory |
-| RFC-0019 | a grant written for each dependency | a `plain` dependency contains no foreign code |
+| RFC-0019 | a `foreign` grant written for each dependency that contains foreign code | a dependency with no grant contains no foreign code |
 | DD-012 | the build fails | no backend substitutes different behaviour |
 | DD-017 | a passing sample cannot be called a proof | an assurance label means what it says |
 | DD-025 | a `module` header in every manifest source | moving a file does not rename an API |
 | `DESIGN.md`, Copy elements | a refactor cannot change move semantics | "Ownership must not depend on distant expression shape" |
 | `spec/syntax/call-arguments-v1.md` | a declared label must be written at every ordinary call site | the role of a labelled argument is visible at the call |
 | DD-042 | `let _ = e` | a discarded pure result is not silently dead code |
+
+The right-hand column is a promise, and only part of it is kept today.
+RFC-0002, RFC-0014, and RFC-0019 are `accepted` and not implemented:
+`fn main(take root: RootAuthority) -> Int` is refused with E2S10, and no claim
+id in `release/claims.json` names authority or purity. The decisions show which
+way the project chose. They do not show what a reader can rely on yet.
 
 The public mission does not mention this trade. `grep -ciE 'authority|capabilit'`
 over `LANGUAGE_VISION.md` returns 1, and that line is about Effekt. Four of the
@@ -125,9 +137,9 @@ jq -r '.claims[] | select(.state=="open") | .id' release/claims.json
 ```
 
 The 53 finished claims establish, for a bounded profile, that the compiler does
-not guess and can itself be checked. The fixed point is reached, two unrelated
-host compilers produce byte-identical output, and each claim is bound to a gate
-that fails outside its boundary. Few compilers meet that standard, and it is
+not guess and can itself be checked. The fixed point is reached, Kofun compilers
+built under two unrelated host C compilers emit byte-identical C, and each
+claim is bound to a gate that fails outside its boundary. Few compilers meet that standard, and it is
 what makes a refusal from this one worth trusting.
 
 The three open claims are `general-parser-type-checker`,
@@ -145,12 +157,21 @@ error[E2S176]: `pure fn calc` reaches `print` through `helper` at byte 140
 The reader is told the path, not only the verdict. That is the standard
 question 2 below asks every later refusal to meet.
 
-Question 3 is not hypothetical either. Measuring for this proposal found a
-program that takes one owning `Bytes` three times in a loop. It compiles, exits
-0, is clean under the sanitizers, and prints a sum computed from a moved-from,
-empty value ([#1830](https://github.com/kofun-lang/kofun/issues/1830)). The
-published boundary says such crossings are outside the checkpoint. Outside, the
-compiler chose silently where it should have refused.
+Questions 1 and 3 are not hypothetical either. Measuring for this proposal
+found two programs that the bounded profile accepts.
+
+- A loop takes one owning `Bytes` three times. It compiles, exits 0, is clean
+  under the sanitizers, and prints a sum computed from a moved-from, empty
+  value ([#1830](https://github.com/kofun-lang/kofun/issues/1830)). The
+  published boundary says such crossings are outside the checkpoint. Outside,
+  the compiler chose silently where it should have refused.
+- A `pure fn` calls `write_text` and overwrites a file. The published effect
+  fact is `pure`, `validated`, and a statement that calls such a function is
+  refused by E2S223 as deletable
+  ([#1831](https://github.com/kofun-lang/kofun/issues/1831)). The specification
+  says that `pure` here "means only that a function cannot reach `print`". The
+  signature says more than the compiler holds, which is question 1 failing in
+  the direction that costs a reader most.
 
 ### What a program that writes programs gains
 
@@ -168,13 +189,16 @@ does, and it binds whoever edits the program next.
 
 This repository is already the example. The `agent-claim:v1` protocol in
 [`AGENTS.md`](../AGENTS.md) moves `active` to `pr-open` to `merged` or
-`released`. That is an affine handle with a closed transition table, the shape
-RFC-0010 specifies, run by hand in issue comments. "One checkout, one session"
+`released`. It is a lock checked after the fact: the log is append-only, the
+last status per agent wins, and the gate refuses two live claims
+once both exist. What it lacks is what RFC-0010 specifies, consumption and a
+closed transition table, and the orphaned claims recorded on #1825 are the
+cost. "One checkout, one session"
 and "ownership by resource" in
 [`docs/CONCURRENT_AGENTS.md`](../docs/CONCURRENT_AGENTS.md) are `take` and
-`edit` exclusivity written as prose. The gates that hold the repository's own
-invariants are 327 tracked shell files and 188 Node modules, and both languages
-run with ambient authority. The coordination of the agents that build Kofun is
+`edit` exclusivity written as prose. The tree tracks 327 shell files and 188
+Node modules, the gates and build scripts among them, and both languages run
+with ambient authority. The coordination of the agents that build Kofun is
 the first program Kofun should be able to express.
 
 ### The half this premise does not cover
@@ -239,15 +263,17 @@ two.
 3. **Guess.** Does any path choose silently: a fallback, a default, a
    conversion, a truncation, an order? If it does, why can it not refuse?
 4. **Loss.** Can a program use this to destroy or disclose something outside
-   itself that existed before it ran? Where is that named before the run, and
-   what restores it if the run was the wrong one? A value the program created
-   and dropped is not a loss.
-5. **Cost.** Is the check paid before anything outside the program is
-   affected? If it is paid during the run, what does it cost, and which
-   measurement says so?
-6. **Play.** What can someone now try without fear, because a failure is
-   refused early and cheaply? What does the change save the writer, and what
-   does it cost the reader?
+   itself that existed before it ran, or to cause another party to act? Where
+   is that named before the run, and what restores it if the run was the wrong
+   one? A value the program created and dropped is not a loss.
+5. **Escape.** What is the cheapest way to silence this refusal, and is that
+   way wrong? A generator that meets a refusal over-grants: it threads the root
+   authority everywhere, or writes `let _ =`. A design passes when the narrow
+   grant is also the cheaper one to write.
+6. **Play.** State what someone can now try without fear, because a failure
+   is refused early and cheaply, and what the change costs the reader. This one
+   is a statement and not a test. Its answer cannot be wrong. It is asked so
+   that a proposal says what it gives and not only what it forbids.
 
 Three rules govern the answers.
 
@@ -266,6 +292,9 @@ Three rules govern the answers.
 Question 6 is not decoration. The purpose of refusing is to make trying free. A
 check that forbids much and frees nothing has failed as surely as one that
 forbids nothing.
+
+A check that is paid during the run states its cost and the measurement behind
+it. DD-015 already requires that, so it is not a seventh question.
 
 ### 3. First application: write authority
 
@@ -286,13 +315,21 @@ destroy bytes that existed before the program ran. The second cannot. Question
 4 says that this is the difference a reader needs first, so the write-authority
 proposal should say whether grants are named by what they can lose:
 
-| Grant | Can destroy what existed | Can disclose | Has an inverse |
-|---|---|---|---|
-| observe: read, enumerate | no | no | not needed |
-| add: create only if absent | no | no | remove what was added |
-| replace, remove, with a journal | yes, the named entries | no | yes, while the journal lives |
-| replace, remove | yes, the named entries | no | no |
-| send: network, child process input | no | yes | never |
+| Grant | Can destroy what existed | Can disclose | Can make another party act | Has an inverse |
+|---|---|---|---|---|
+| observe: read, enumerate | no | no | no | not needed |
+| add: create only if absent | no | no | yes, where another party reads the place | remove what was added |
+| replace, remove, with a journal | yes, the named entries | no | yes, likewise | yes, while the journal lives |
+| replace, remove | yes, the named entries | no | yes, likewise | no |
+| send: network, child process input | through the receiver | yes | yes | never |
+
+The fourth column exists because loss is not only local. A request sent to a
+service can delete what the service holds, and a file added to a directory that
+another program executes from is an instruction.
+
+Neither profile is the write path that runs today. `write_text(path, text)`
+takes a bare `Text` path and no authority and replaces the file, which is the
+row with no inverse (#1831).
 
 The last column is #1825's wrongness class. Naming the loss is the general
 rule, and carrying an inverse is the good special case: disclosure has no
@@ -324,8 +361,13 @@ Work that gives the premise its first executable instance is on the critical
 path as well. #1826 is that work today: it uses only landed substrate and adds
 no breadth.
 
-This is the part of the proposal most likely to be struck, and it can be struck
-without touching the rest.
+The cheapest step comes before all of that and needs no general checker: make
+the bounded profile keep the promises it already makes. #1830 and #1831 are
+that step today.
+
+This ordering is a judgment and not a consequence of the premise. It is the
+part of the proposal most likely to be struck, and it can be struck without
+touching the rest.
 
 ## Semantics
 
@@ -352,8 +394,9 @@ become the vocabulary in which a proposal is argued.
    names the document.
 3. **Guess.** Nothing is chosen silently.
 4. **Loss.** No program gains reach, so nothing needs restoring.
-5. **Cost.** The cost is paid once, when a proposal is written. Nothing is paid
-   during a run.
+5. **Escape.** The cheapest way to silence the section is six lines of "does
+   not apply". That way is wrong, and nothing here refuses it. The drawbacks
+   say so.
 6. **Play.** A proposer can put forward a design that fails a question and say
    so, without having to argue that it is flawless. The reader of each proposal
    pays six short answers.
@@ -375,22 +418,25 @@ check that the section exists, not that it is honest, and a veto would push
 fiction into the answers. `rfcs/README.md` makes the same argument about
 scheduled dates.
 
-**Not a language: a sandbox around a program in an existing language.** This is
-the strongest alternative, and it delivers much of question 4 for far less
-work. It cannot do three things.
+**Not a language: a sandbox or a component boundary around a program in an
+existing language.** This is the strongest alternative, and it delivers much of
+question 4 for far less work. A process sandbox bounds the whole process. A
+component model does better: it bounds each dependency, and a component's
+imports are a signature that cannot drift from it. What neither does:
 
-- It bounds the process, not the dependency or the function. Inside the box
-  every dependency holds everything the process holds. RFC-0019 exists because
-  of that.
-- Its policy is a second document that can drift from the program. A signature
-  cannot drift from the function it types.
-- It says nothing about questions 1 to 3.
+- bound a function inside one component. Reach per function needs the type
+  system of the language the function is written in;
+- judge every path before any of them runs. A sandbox decides about the
+  execution that happened;
+- answer questions 1 to 3 inside the boundary.
 
-A sandbox stays the right tool for code that is not written in Kofun, which is
-the boundary RFC-0012 draws.
+So the two compose. A component or sandbox stays the right boundary for code
+that is not written in Kofun, which is the line RFC-0012 draws, and a Kofun
+program is a good citizen inside one.
 
-**Retrofit an existing language.** Rejected for the reason given under "Only a
-new language can remove".
+**Retrofit an existing language.** A dialect can do it, as the motivation
+admits. The cost is that every existing library is outside the dialect until it
+is ported, which is the cost of a new language without its freedom.
 
 ## Drawbacks
 
@@ -418,9 +464,9 @@ and not measured.
 
 ### Objections received while drafting
 
-Three other agents were asked where the questions fail. Their objections are
+Four other agents were asked where the questions fail. Their objections are
 recorded as they made them. None was verified by the author beyond what is
-stated.
+stated, except the two defects, which were reproduced before they were filed.
 
 - **The three cases do not select.** Nearly all production software repeats,
   is relied on by others, and does something irreversible. True. The cases
@@ -439,6 +485,16 @@ stated.
 - **Strictness bought nothing at least once.** A rule that refuses an unused
   function forced a generated project to carry a copy of an engine it could
   have imported. That is the failure the second drawback above describes.
+- **"Only a new language can remove" did not hold.** Hardened dialects and
+  component formats remove ambient authority without one, and Kofun ships an
+  authority-free file write. The paragraph now says what survives.
+- **A question was missing.** "What is the cheapest way to silence this
+  refusal?" replaced the cost question, which existing rules already cover.
+- **Loss is not only local.** Sending can destroy through the receiver, and
+  adding a file can be an instruction. Question 4 and the grant table gained a
+  column.
+- **The order of work is taste.** Section 4 now says so, and puts the cheapest
+  step first.
 - **Refusals are of two kinds.** Most refusals in this tree mean "not
   implemented", not "wrong". Question 2 now separates them, and the share of
   each is a number worth publishing.
