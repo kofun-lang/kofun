@@ -12151,8 +12151,8 @@ fn optional_int_coalescing_null_context(source: Text, at: Int) -> Bool {
 # A tag comparison may be one leaf of a compound condition. Recognize the
 # two operands locally, but do not promote that leaf to a fact about the
 # whole branch. optional_int_refined still requires a single direct test.
-fn optional_int_test_at(source: Text, start: Int, end: Int, at: Int) -> Int {
-    if at < start || at >= end { return -1 }
+fn optional_int_test_at(source: Text, start: Int, end: Int, at: Int) -> Bool {
+    if at < start || at >= end { return false }
     let mut part = start
     while part <= at {
         let token = token_text(source, part)
@@ -12164,12 +12164,15 @@ fn optional_int_test_at(source: Text, start: Int, end: Int, at: Int) -> Int {
                 part = skip_trivia(source, token_end(source, part))
                 continue
             }
-            if stop <= part || stop > end { return -1 }
-            if at < stop { return optional_int_condition_binding(source, part, stop) }
+            if stop <= part || stop > end { return false }
+            if at < stop {
+                return (at == part || token_end(source, at) == stop) &&
+                    optional_int_condition(source, part, stop) != 0
+            }
             part = skip_trivia(source, stop)
         }
     }
-    return -1
+    return false
 }
 
 fn optional_int_null_context(source: Text, at: Int) -> Bool {
@@ -12220,7 +12223,7 @@ fn optional_int_null_context(source: Text, at: Int) -> Bool {
                     token_end(source, cursor)
                 )
                 let condition_close = condition_end(source, condition_start)
-                if optional_int_test_at(source, condition_start, condition_close, at) >= 0 {
+                if optional_int_test_at(source, condition_start, condition_close, at) {
                     return true
                 }
             } else {
@@ -12528,7 +12531,7 @@ fn validate_optional_uses(source: Text) -> Text {
                                     )
                                 }
                                 if cursor != carrier &&
-                                   optional_int_test_at(source, test_start, test_end, cursor) != cursor &&
+                                   !optional_int_test_at(source, test_start, test_end, cursor) &&
                                    !optional_int_coalescing_left_site(
                                        source,
                                        cursor
