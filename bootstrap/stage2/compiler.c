@@ -4020,6 +4020,7 @@ static bool reserved_type_name(const char *name) {
 }
 
 static char *function_return_type(const char *source, const char *wanted);
+static const char *builtin_return_type(const char *name);
 static char *function_return_type_containing(
     const char *source,
     int64_t position
@@ -16880,6 +16881,11 @@ static int64_t condition_end(const char *source, int64_t start) {
             balanced_end(source, member, "(", ")") == left_end) {
             char *name = token_copy(source, cursor);
             bool predicate = function_result_is_bool(source, name);
+            if (!predicate) {
+                const char *type = builtin_return_type(name);
+                predicate = type != NULL && strcmp(type, "Bool") == 0 &&
+                    function_start_named(source, name) < 0;
+            }
             free(name);
             if (predicate) return left_end;
         }

@@ -12811,7 +12811,9 @@ fn condition_end(source: Text, start: Int) -> Int {
         # followed by arithmetic is not itself a predicate.
         if member < left_end && token_text(source, member) == "(" &&
            balanced_end(source, member, "(", ")") == left_end &&
-           function_result_is_bool(source, first) {
+           (function_result_is_bool(source, first) ||
+            (builtin_return_type(first) == "Bool" &&
+             function_start_named(source, first) < 0)) {
             return left_end
         }
         return -1
