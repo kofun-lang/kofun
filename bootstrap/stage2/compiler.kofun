@@ -8773,6 +8773,12 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
 fn emit_unary(source: Text, hir: Text, start: Int, end: Int) -> Text {
     let cursor = skip_trivia(source, start)
     let token = token_text(source, cursor)
+    if (token == "+" || token == "-") &&
+       initializer_type_bounded(source, hir, enclosing_function_open(source, cursor),
+           skip_trivia(source, token_end(source, cursor)), end) == "Bool" {
+        return "error[E2S15]: unary operator requires a number, got Bool at byte " +
+        to_text(cursor)
+    }
     if token == "+" {
         let value_start = skip_trivia(source, token_end(source, cursor))
         return emit_unary(source, hir, value_start, end)
@@ -8899,8 +8905,8 @@ fn operator_operand_type(
 #
 # Only what is known is refused, and only known types are named. An aggregate
 # is one the classification names, never its `Int` fallback, and Text
-# arithmetic stays with `E2S155`, which the callers ask first. Bool and
-# mixed-numeric pairs are outside this rule.
+# arithmetic stays with `E2S155`, which the callers ask first. Bool supports
+# equality with another Bool. Mixed-numeric pairs are outside this rule.
 fn operator_operands_error(
     source: Text,
     hir: Text,
@@ -8930,6 +8936,9 @@ fn operator_operands_error(
     let right_text = right_type == "Text"
     let mut refused = operator_operand_aggregate(source, left_type) ||
         operator_operand_aggregate(source, right_type)
+    if left_type == "Bool" || right_type == "Bool" {
+        refused = left_type != right_type || (operator != "==" && operator != "!=")
+    }
     if !refused && comparison_operator(operator) &&
        ((left_text && !right_text) || (!left_text && right_text)) {
         refused = len(numeric_name(left_type)) > 0 ||
@@ -9600,10 +9609,11 @@ fn validate_core_types(source: Text, hir: Text) -> Text {
                             function_open,
                             condition
                         )
-                        if condition_type == "Int" ||
+                        if (condition_type == "Int" ||
                            condition_type == "Text" ||
                            condition_type == "List" ||
-                           condition_type == "List[Int]" {
+                           condition_type == "List[Int]") &&
+                           !(token_text(source, condition) == "(" && condition_end(source, condition) >= 0) {
                             if keyword == "if" {
                                 return "error[E2S23]: if condition must be Bool or an Int comparison at byte " +
                                 to_text(condition)
@@ -12138,6 +12148,30 @@ fn optional_int_coalescing_null_context(source: Text, at: Int) -> Bool {
         optional_int_coalescing_left_site(source, at)
 }
 
+# A tag comparison may be one leaf of a compound condition. Recognize the
+# two operands locally, but do not promote that leaf to a fact about the
+# whole branch. optional_int_refined still requires a single direct test.
+fn optional_int_test_at(source: Text, start: Int, end: Int, at: Int) -> Int {
+    if at < start || at >= end { return -1 }
+    let mut part = start
+    while part <= at {
+        let token = token_text(source, part)
+        if token == ")" || token == "&&" || token == "||" {
+            part = skip_trivia(source, token_end(source, part))
+        } else {
+            let stop = condition_atom_end(source, part)
+            if stop < 0 && token == "(" {
+                part = skip_trivia(source, token_end(source, part))
+                continue
+            }
+            if stop <= part || stop > end { return -1 }
+            if at < stop { return optional_int_condition_binding(source, part, stop) }
+            part = skip_trivia(source, stop)
+        }
+    }
+    return -1
+}
+
 fn optional_int_null_context(source: Text, at: Int) -> Bool {
     if token_text(source, at) != "null" {
         return false
@@ -12186,14 +12220,7 @@ fn optional_int_null_context(source: Text, at: Int) -> Bool {
                     token_end(source, cursor)
                 )
                 let condition_close = condition_end(source, condition_start)
-                let name_at = optional_int_condition_binding(
-                    source,
-                    condition_start,
-                    condition_close
-                )
-                if condition_close >= 0 && name_at >= 0 &&
-                   at >= condition_start && at < condition_close &&
-                   at != name_at {
+                if optional_int_test_at(source, condition_start, condition_close, at) >= 0 {
                     return true
                 }
             } else {
@@ -12363,6 +12390,8 @@ fn validate_optional_uses(source: Text) -> Text {
             body_open = skip_trivia(source, step)
         }
         let mut carrier = -1
+        let mut test_start = -1
+        let mut test_end = -1
         let mut cursor = function_close
         if body_open < function_close {
             cursor = skip_trivia(source, token_end(source, body_open))
@@ -12425,22 +12454,8 @@ fn validate_optional_uses(source: Text) -> Text {
             }
             if token_text(source, cursor) == "if" ||
                token_text(source, cursor) == "while" {
-                let condition_start = skip_trivia(
-                    source,
-                    token_end(source, cursor)
-                )
-                let condition_close = condition_end(source, condition_start)
-                if condition_close >= 0 && optional_int_condition(
-                    source,
-                    condition_start,
-                    condition_close
-                ) != 0 {
-                    carrier = optional_int_condition_binding(
-                        source,
-                        condition_start,
-                        condition_close
-                    )
-                }
+                test_start = skip_trivia(source, token_end(source, cursor))
+                test_end = condition_end(source, test_start)
             } else {
                 if token_text(source, cursor) == "return" &&
                    optional_int_result_containing(source, function_start) {
@@ -12513,6 +12528,7 @@ fn validate_optional_uses(source: Text) -> Text {
                                     )
                                 }
                                 if cursor != carrier &&
+                                   optional_int_test_at(source, test_start, test_end, cursor) != cursor &&
                                    !optional_int_coalescing_left_site(
                                        source,
                                        cursor
@@ -12761,7 +12777,7 @@ fn comparison_operator(token: Text) -> Bool {
     token == "<=" || token == ">" || token == ">="
 }
 
-fn condition_end(source: Text, start: Int) -> Int {
+fn condition_atom_end(source: Text, start: Int) -> Int {
     let cursor = skip_trivia(source, start)
     let first = token_text(source, cursor)
     if first == "true" || first == "false" {
@@ -12787,6 +12803,57 @@ fn condition_end(source: Text, start: Int) -> Int {
     return expression_end(source, right_start)
 }
 
+# Level 0 consumes one predicate, 1 a conjunction, 2 a disjunction.
+# Flat chains iterate. Only a parenthesized predicate adds a stack frame.
+# Try the ordinary comparison first to keep (x + 1) < y intact.
+fn condition_span(source: Text, start: Int, level: Int, depth: Int) -> Int {
+    let mut cursor = skip_trivia(source, start)
+    while cursor < len(source) {
+        let mut end = condition_atom_end(source, cursor)
+        if end < 0 && token_text(source, cursor) == "(" && depth < 64 {
+            let inner = condition_span(source, token_end(source, cursor), 2, depth + 1)
+            if inner < 0 { return -1 }
+            let close = skip_trivia(source, inner)
+            if token_text(source, close) != ")" { return -1 }
+            end = token_end(source, close)
+        }
+        if end < 0 || level == 0 { return end }
+        let op = skip_trivia(source, end)
+        let token = token_text(source, op)
+        if token != "&&" && (level < 2 || token != "||") { return end }
+        cursor = skip_trivia(source, token_end(source, op))
+    }
+    return -1
+}
+
+fn condition_end(source: Text, start: Int) -> Int {
+    return condition_span(source, start, 2, 0)
+}
+
+# The straight-line move checker cannot merge live and moved paths. Keep a
+# transfer out of a logical chain until the checker can account for both.
+fn condition_take_at(source: Text, hir: Text, start: Int, end: Int) -> Int {
+    let mut at = start
+    while at < end {
+        let next = skip_trivia(source, token_end(source, at))
+        let after = token_text(source, next)
+        if token_text(source, at) == "(" ||
+           (token_kind(source, at) == "identifier" && next < end &&
+            (after == ")" || after == "," || after == "|>")) {
+            let value = fixed_grouped_operand(source, at)
+            let id = hir_use_binding_id(hir, value)
+            if len(id) > 0 && !copy_type(hir_binding_field(hir, id, 5)) {
+                if pipeline_subject_take(source, at) ||
+                   call_argument_expected_mode(source, at) == "take" {
+                    return value
+                }
+            }
+        }
+        at = next
+    }
+    return -1
+}
+
 fn emit_condition_into(
     source: Text,
     hir: Text,
@@ -12798,6 +12865,51 @@ fn emit_condition_into(
 ) -> Text {
     let cursor = skip_trivia(source, start)
     let first = token_text(source, cursor)
+    if first == "(" && balanced_end(source, cursor, "(", ")") == end {
+        let inner = skip_trivia(source, token_end(source, cursor))
+        let close = condition_end(source, inner)
+        if close < 0 || token_end(source, skip_trivia(source, close)) != end {
+            return lower_error("E2S23", "expected grouped Bool condition", cursor)
+        }
+        return emit_condition_into(source, hir, inner, close, target, failure_result, indent)
+    }
+    # Split at || first. Each disjunct then lowers its && operands in order.
+    # Every term gets a block for its temporaries. Only the first runs
+    # unconditionally, but all are checked before we publish any C.
+    let mut bound = condition_span(source, cursor, 0, 0)
+    if bound >= 0 && bound < end {
+        let transfer = condition_take_at(source, hir, cursor, end)
+        if transfer >= 0 {
+            return lower_error("E2S123", "cannot take a binding in a short-circuit condition", transfer)
+        }
+        let mut level = 0
+        let mut test = target
+        let conjunction = condition_span(source, cursor, 1, 0)
+        if conjunction < end {
+            level = 1
+            bound = conjunction
+            test = "!" + target
+        }
+        let local = "kofun_logic_" + to_text(bound)
+        let nested = indent + "    "
+        let mut out = indent + "bool " + target + ";\n"
+        let mut part = cursor
+        while part < end {
+            if bound <= part || bound > end {
+                return lower_error("E2S23", "expected Bool operand", part)
+            }
+            let value = emit_condition_into(source, hir, part, bound, local, failure_result, nested)
+            if starts_with(value, "error[") { return value }
+            out = out + indent
+            if part != cursor { out = out + "if (" + test + ") " }
+            out = out + "{\n" + value + nested + target + " = " + local + ";\n" + indent + "}\n"
+            if bound == end { return out }
+            let op = skip_trivia(source, bound)
+            part = skip_trivia(source, token_end(source, op))
+            bound = condition_span(source, part, level, 0)
+        }
+        return lower_error("E2S23", "expected Bool operand", part)
+    }
     if first == "true" || first == "false" {
         return indent + "bool " + target + " = " + first + ";\n"
     }
@@ -12820,6 +12932,17 @@ fn emit_condition_into(
         # A rejected bare condition became the condition's C text.
         if starts_with(bare, "error[") {
             return bare
+        }
+        # Match guards see payloads before the arm's opening brace.
+        # Follow the resolved use instead of looking in the enclosing block.
+        let dot = skip_trivia(source, token_end(source, cursor))
+        if dot < left_end && token_text(source, dot) == "." {
+            let field = skip_trivia(source, token_end(source, dot))
+            let owner = hir_binding_field(hir, hir_use_binding_id(hir, cursor), 5)
+            if token_end(source, field) != left_end ||
+               record_field_type_named(source, owner, token_text(source, field)) != "Bool" {
+                return lower_error("E2S23", "expected Bool operand", cursor)
+            }
         }
         return indent + "bool " + target + " = " + bare + ";\n"
     }
@@ -12858,59 +12981,28 @@ fn emit_condition_into(
         enclosing_function_open(source, cursor),
         cursor
     )
+    # Test failure immediately after each side. A failed Text call returns an
+    # empty string, which must never make a comparison succeed.
+    let mut scalar = "int64_t "
+    let mut compare = ""
     if primary_is_text(source, hir, cursor) {
-        let mut comparison = "== 0"
-        if operator == "!=" {
-            comparison = "!= 0"
-        } else if operator == "<" {
-            comparison = "< 0"
-        } else if operator == "<=" {
-            comparison = "<= 0"
-        } else if operator == ">" {
-            comparison = "> 0"
-        } else if operator == ">=" {
-            comparison = ">= 0"
-        }
-        return indent + "const char *kofun_condition_left = " + left +
-        ";\n" + indent + "const char *kofun_condition_right = " + right +
-        ";\n" + indent + "bool " + target + " = strcmp(" +
-        "kofun_condition_left, kofun_condition_right) " + comparison +
-        ";\n"
+        scalar = "const char *"
+        compare = "strcmp"
+    } else if value_type == "Decimal" {
+        scalar = "KofunDecimal *"
+        compare = "kofun_decimal_compare"
+    } else if value_type == "Float" {
+        scalar = "double "
     }
-    if value_type == "Decimal" {
-        let mut comparison = "== 0"
-        if operator == "!=" {
-            comparison = "!= 0"
-        } else if operator == "<" {
-            comparison = "< 0"
-        } else if operator == "<=" {
-            comparison = "<= 0"
-        } else if operator == ">" {
-            comparison = "> 0"
-        } else if operator == ">=" {
-            comparison = ">= 0"
-        }
-        return indent + "KofunDecimal *kofun_condition_left = " + left +
-        ";\n" + indent + "KofunDecimal *kofun_condition_right = " +
-        right + ";\n" + indent + "bool " + target +
-        " = kofun_decimal_compare(kofun_condition_left, " +
-        "kofun_condition_right) " + comparison + ";\n"
+    let guard = indent + "if (kofun_failed) return " + failure_result + ";\n"
+    let prelude = indent + scalar + "kofun_condition_left = " + left + ";\n" +
+    guard + indent + scalar + "kofun_condition_right = " + right + ";\n" +
+    guard + indent + "bool " + target + " = "
+    if compare != "" {
+        return prelude + compare + "(kofun_condition_left, kofun_condition_right) " +
+            operator + " 0;\n"
     }
-    if value_type == "Float" {
-        return indent + "double kofun_condition_left = " + left + ";\n" +
-        indent + "double kofun_condition_right = " + right + ";\n" +
-        indent + "bool " + target + " = kofun_condition_left " +
-        operator + " kofun_condition_right;\n"
-    }
-    return indent + "int64_t kofun_condition_left = " +
-    left + ";\n" +
-    indent + "if (kofun_failed) return " + failure_result + ";\n" +
-    indent + "int64_t kofun_condition_right = " +
-    right + ";\n" +
-    indent + "if (kofun_failed) return " + failure_result + ";\n" +
-    indent + "bool " + target + " = kofun_condition_left " +
-    operator +
-    " kofun_condition_right;\n"
+    return prelude + "kofun_condition_left " + operator + " kofun_condition_right;\n"
 }
 
 fn value_if_branch_end(source: Text, start: Int) -> Int {
@@ -23535,7 +23627,8 @@ fn move_straight_line_from(source: Text, body: Int, target: Int) -> Bool {
             # Only the right operand is conditional, not a subsequent
             # statement or a later argument after that operand ends.
             let right = skip_trivia(source, token_end(source, cursor))
-            let end = expression_end(source, right)
+            let mut end = expression_end(source, right)
+            if token != "??" { end = condition_end(source, right) }
             if end < 0 || target < end {
                 return false
             }

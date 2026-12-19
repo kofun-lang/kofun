@@ -13002,6 +13002,15 @@ static char *emit_primary(
     return empty;
 }
 
+static bool bounded_bool_value(
+    const char *source, const char *hir, int64_t function_open, int64_t start, int64_t end
+) {
+    char *type = initializer_type_bounded(source, hir, function_open, start, end);
+    bool predicate = strcmp(type, "Bool") == 0;
+    free(type);
+    return predicate;
+}
+
 static char *emit_unary(
     const char *source,
     const char *hir,
@@ -13009,6 +13018,12 @@ static char *emit_unary(
     int64_t end
 ) {
     int64_t cursor = skip_trivia(source, start);
+    if (token_equal(source, cursor, "+") || token_equal(source, cursor, "-")) {
+        if (bounded_bool_value(source, hir, enclosing_function_open(source, cursor),
+                               skip_trivia(source, token_end(source, cursor)), end)) {
+            return lower_error("E2S15", "unary operator requires a number, got Bool", cursor);
+        }
+    }
     if (token_equal(source, cursor, "+")) {
         int64_t value_start = skip_trivia(source, token_end(source, cursor));
         return emit_unary(source, hir, value_start, end);
@@ -13040,6 +13055,7 @@ static char *emit_unary(
 
 static const char *numeric_name(const char *name);
 static bool comparison_operator(const char *source, int64_t cursor);
+static int64_t condition_end(const char *source, int64_t start);
 static bool arithmetic_operator_at(const char *source, int64_t cursor);
 
 /*
@@ -13162,8 +13178,8 @@ static char *operator_operand_type(
  *
  * Only what is known is refused, and only known types are named. An
  * aggregate is one the classification names, never its `Int` fallback, and
- * Text arithmetic stays with `E2S155`, which the callers ask first. Bool and
- * mixed-numeric pairs are outside this rule.
+ * Text arithmetic stays with `E2S155`, which the callers ask first. Bool
+ * supports equality with another Bool. Mixed-numeric pairs are outside this rule.
  */
 static char *operator_operands_error(
     const char *source,
@@ -13194,6 +13210,10 @@ static char *operator_operands_error(
     bool right_text = strcmp(right_type, "Text") == 0;
     bool refused = operator_operand_aggregate(source, left_type) ||
         operator_operand_aggregate(source, right_type);
+    if (strcmp(left_type, "Bool") == 0 || strcmp(right_type, "Bool") == 0) {
+        refused = strcmp(left_type, right_type) != 0 ||
+            (strcmp(operator_text, "==") != 0 && strcmp(operator_text, "!=") != 0);
+    }
     if (
         !refused && comparison_operator(source, operator_start) &&
         ((left_text && !right_text) || (!left_text && right_text))
@@ -14012,7 +14032,8 @@ static char *validate_core_types(const char *source, const char *hir) {
                         strcmp(condition_type, "List") == 0 ||
                         strcmp(condition_type, "List[Int]") == 0;
                     free(condition_type);
-                    if (wrong) {
+                    if (wrong && !(token_equal(source, condition, "(") &&
+                                   condition_end(source, condition) >= 0)) {
                         Buffer error;
                         buffer_init(&error);
                         if (token_equal(source, cursor, "if")) {
@@ -16810,7 +16831,7 @@ static bool comparison_operator(const char *source, int64_t cursor) {
            token_equal(source, cursor, ">=");
 }
 
-static int64_t condition_end(const char *source, int64_t start) {
+static int64_t condition_atom_end(const char *source, int64_t start) {
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, start);
     if (
@@ -16839,6 +16860,35 @@ static int64_t condition_end(const char *source, int64_t start) {
         token_end(source, operator_start)
     );
     return expression_end(source, right_start);
+}
+
+/* Level 0 consumes a predicate, 1 a conjunction and 2 a disjunction.
+ * Only parenthesized groups recurse. Try the comparison grammar first
+ * so (x + 1) < y remains an ordinary comparison. */
+static int64_t condition_span(
+    const char *source, int64_t start, int64_t level, int64_t depth
+) {
+    int64_t cursor = skip_trivia(source, start);
+    while (cursor < source_length(source)) {
+        int64_t end = condition_atom_end(source, cursor);
+        if (end < 0 && token_equal(source, cursor, "(") && depth < 64) {
+            int64_t inner = condition_span(source, token_end(source, cursor), 2, depth + 1);
+            if (inner < 0) return -1;
+            int64_t close = skip_trivia(source, inner);
+            if (!token_equal(source, close, ")")) return -1;
+            end = token_end(source, close);
+        }
+        if (end < 0 || level == 0) return end;
+        int64_t op = skip_trivia(source, end);
+        if (!token_equal(source, op, "&&") &&
+            (level < 2 || !token_equal(source, op, "||"))) return end;
+        cursor = skip_trivia(source, token_end(source, op));
+    }
+    return -1;
+}
+
+static int64_t condition_end(const char *source, int64_t start) {
+    return condition_span(source, start, 2, 0);
 }
 
 /*
@@ -17228,6 +17278,36 @@ static bool optional_int_coalescing_null_context(
         optional_int_coalescing_left_site(source, at);
 }
 
+/* Recognize the two operands of one tag test inside a compound condition.
+ * A branch refinement still requires a single direct test of the whole
+ * condition in optional_int_refined. */
+static int64_t optional_int_test_at(
+    const char *source, int64_t start, int64_t end, int64_t at
+) {
+    if (at < start || at >= end) return -1;
+    int64_t part = start;
+    while (part <= at) {
+        if (token_equal(source, part, ")") ||
+            token_equal(source, part, "&&") || token_equal(source, part, "||")) {
+            part = skip_trivia(source, token_end(source, part));
+        } else {
+            int64_t stop = condition_atom_end(source, part);
+            if (stop < 0 && token_equal(source, part, "(")) {
+                part = skip_trivia(source, token_end(source, part));
+                continue;
+            }
+            if (stop <= part || stop > end) return -1;
+            if (at < stop) {
+                int64_t binding = -1;
+                optional_int_condition(source, part, stop, &binding);
+                return binding;
+            }
+            part = skip_trivia(source, stop);
+        }
+    }
+    return -1;
+}
+
 static bool optional_int_null_context(const char *source, int64_t at) {
     if (!token_equal(source, at, "null")) return false;
     if (optional_int_coalescing_null_context(source, at)) {
@@ -17276,18 +17356,7 @@ static bool optional_int_null_context(const char *source, int64_t at) {
                 token_end(source, cursor)
             );
             int64_t condition_close = condition_end(source, condition_start);
-            int64_t name_at = -1;
-            if (
-                condition_close >= 0 &&
-                optional_int_condition(
-                    source,
-                    condition_start,
-                    condition_close,
-                    &name_at
-                ) != OPTIONAL_CONDITION_NONE &&
-                at >= condition_start && at < condition_close &&
-                at != name_at
-            ) {
+            if (optional_int_test_at(source, condition_start, condition_close, at) >= 0) {
                 return true;
             }
         } else if (optional_result && token_equal(source, cursor, "return")) {
@@ -17466,6 +17535,7 @@ static char *validate_optional_uses(const char *source) {
          * positions in the scope HIR.
          */
         int64_t carrier = -1;
+        int64_t test_start = -1, test_end = -1;
         int64_t cursor = body_open < function_close
             ? skip_trivia(source, token_end(source, body_open))
             : function_close;
@@ -17529,26 +17599,8 @@ static char *validate_optional_uses(const char *source) {
                 token_equal(source, cursor, "if") ||
                 token_equal(source, cursor, "while")
             ) {
-                int64_t condition_start = skip_trivia(
-                    source,
-                    token_end(source, cursor)
-                );
-                int64_t condition_close = condition_end(
-                    source,
-                    condition_start
-                );
-                int64_t name_at = -1;
-                if (
-                    condition_close >= 0 &&
-                    optional_int_condition(
-                        source,
-                        condition_start,
-                        condition_close,
-                        &name_at
-                    ) != OPTIONAL_CONDITION_NONE
-                ) {
-                    carrier = name_at;
-                }
+                test_start = skip_trivia(source, token_end(source, cursor));
+                test_end = condition_end(source, test_start);
             } else if (
                 token_equal(source, cursor, "return") &&
                 optional_int_result_containing(source, function_start)
@@ -17621,6 +17673,7 @@ static char *validate_optional_uses(const char *source) {
                         );
                     } else if (
                         cursor != carrier &&
+                        optional_int_test_at(source, test_start, test_end, cursor) != cursor &&
                         !optional_int_coalescing_left_site(source, cursor) &&
                         !optional_int_carrier_position(source, cursor) &&
                         !optional_int_refined(source, name, cursor)
@@ -17658,6 +17711,38 @@ static char *validate_optional_uses(const char *source) {
     return owned_text("ok");
 }
 
+static bool pipeline_subject_take(const char *source, int64_t cursor);
+static int64_t fixed_grouped_operand(const char *source, int64_t start);
+
+/* The straight-line move checker cannot merge live and moved paths. */
+static int64_t condition_take_at(
+    const char *source, const char *hir, int64_t start, int64_t end
+) {
+    for (int64_t at = start; at < end; ) {
+        int64_t next = skip_trivia(source, token_end(source, at));
+        if (token_equal(source, at, "(") ||
+            (strcmp(token_kind(source, at), "identifier") == 0 && next < end &&
+             (token_equal(source, next, ")") || token_equal(source, next, ",") ||
+              token_equal(source, next, "|>")))) {
+            int64_t value = fixed_grouped_operand(source, at);
+            char *id = hir_use_binding_id(hir, value);
+            char *type = hir_binding_field(hir, id, 5);
+            bool owned = id[0] != '\0' && !copy_type(type);
+            free(type);
+            free(id);
+            if (owned) {
+                if (pipeline_subject_take(source, at)) return value;
+                char *mode = call_argument_expected_mode(source, at);
+                bool taken = strcmp(mode, "take") == 0;
+                free(mode);
+                if (taken) return value;
+            }
+        }
+        at = next;
+    }
+    return -1;
+}
+
 static char *emit_condition_into(
     const char *source,
     const char *hir,
@@ -17668,6 +17753,64 @@ static char *emit_condition_into(
     const char *indent
 ) {
     int64_t cursor = skip_trivia(source, start);
+    if (token_equal(source, cursor, "(") && balanced_end(source, cursor, "(", ")") == end) {
+        int64_t inner = skip_trivia(source, token_end(source, cursor));
+        int64_t close = condition_end(source, inner);
+        if (close < 0 || token_end(source, skip_trivia(source, close)) != end) {
+            return lower_error("E2S23", "expected grouped Bool condition", cursor);
+        }
+        return emit_condition_into(source, hir, inner, close, target, failure_result, indent);
+    }
+    /* Split at || first, then &&. Every operand is checked before returning
+     * the C. Only the first executes unconditionally. The blocks keep each
+     * comparison's temporaries private, even for nested conditions. */
+    int64_t bound = condition_span(source, cursor, 0, 0);
+    if (bound >= 0 && bound < end) {
+        int64_t transfer = condition_take_at(source, hir, cursor, end);
+        if (transfer >= 0) {
+            return lower_error("E2S123", "cannot take a binding in a short-circuit condition", transfer);
+        }
+        int64_t level = 0;
+        int64_t conjunction = condition_span(source, cursor, 1, 0);
+        if (conjunction < end) {
+            level = 1;
+            bound = conjunction;
+        }
+        char local[48];
+        (void)snprintf(local, sizeof(local), "kofun_logic_%" PRId64, bound);
+        Buffer nested, out;
+        buffer_init(&nested);
+        buffer_format(&nested, "%s    ", indent);
+        buffer_init(&out);
+        buffer_format(&out, "%sbool %s;\n", indent, target);
+        int64_t part = cursor;
+        while (part < end && bound > part && bound <= end) {
+            char *value = emit_condition_into(
+                source, hir, part, bound, local, failure_result, nested.data
+            );
+            if (strncmp(value, "error[", 6) == 0) {
+                free(out.data);
+                free(nested.data);
+                return value;
+            }
+            buffer_append(&out, indent);
+            if (part != cursor) {
+                buffer_format(&out, "if (%s%s) ", level == 1 ? "!" : "", target);
+            }
+            buffer_format(&out, "{\n%s%s%s = %s;\n%s}\n", value, nested.data, target, local, indent);
+            free(value);
+            if (bound == end) {
+                free(nested.data);
+                return out.data;
+            }
+            int64_t op = skip_trivia(source, bound);
+            part = skip_trivia(source, token_end(source, op));
+            bound = condition_span(source, part, level, 0);
+        }
+        free(out.data);
+        free(nested.data);
+        return lower_error("E2S23", "expected Bool operand", part);
+    }
     if (
         token_equal(source, cursor, "true") ||
         token_equal(source, cursor, "false")
@@ -17721,6 +17864,25 @@ static char *emit_condition_into(
         char *value = emit_expression(source, hir, cursor, left_end);
         /* A rejected bare condition became the condition's C text. */
         if (strncmp(value, "error[", 6) == 0) return value;
+        /* A match guard can see a payload before the arm's opening brace.
+         * Use the resolved use, not the enclosing block's scope. */
+        int64_t dot = skip_trivia(source, token_end(source, cursor));
+        if (dot < left_end && token_equal(source, dot, ".")) {
+            int64_t field = skip_trivia(source, token_end(source, dot));
+            char *id = hir_use_binding_id(hir, cursor);
+            char *owner = hir_binding_field(hir, id, 5);
+            char *name = token_copy(source, field);
+            char *actual = record_field_type_named(source, owner, name);
+            bool predicate = token_end(source, field) == left_end && strcmp(actual, "Bool") == 0;
+            free(id);
+            free(owner);
+            free(name);
+            free(actual);
+            if (!predicate) {
+                free(value);
+                return lower_error("E2S23", "expected Bool operand", cursor);
+            }
+        }
         Buffer output;
         buffer_init(&output);
         buffer_format(
@@ -17780,82 +17942,34 @@ static char *emit_condition_into(
         function_open,
         cursor
     );
+    /* Each side can fail. Stop before evaluating the other operand or
+     * treating a failure sentinel as a legitimate comparison value. */
+    const char *scalar = "int64_t ";
+    const char *compare = NULL;
     if (primary_is_text(source, hir, cursor)) {
-        const char *comparison = "== 0";
-        if (strcmp(operator_text, "!=") == 0) comparison = "!= 0";
-        else if (strcmp(operator_text, "<") == 0) comparison = "< 0";
-        else if (strcmp(operator_text, "<=") == 0) comparison = "<= 0";
-        else if (strcmp(operator_text, ">") == 0) comparison = "> 0";
-        else if (strcmp(operator_text, ">=") == 0) comparison = ">= 0";
-        buffer_format(
-            &output,
-            "%sconst char *kofun_condition_left = %s;\n"
-            "%sconst char *kofun_condition_right = %s;\n"
-            "%sbool %s = strcmp(kofun_condition_left, "
-            "kofun_condition_right) %s;\n",
-            indent,
-            left,
-            indent,
-            right,
-            indent,
-            target,
-            comparison
-        );
+        scalar = "const char *";
+        compare = "strcmp";
     } else if (strcmp(type, "Decimal") == 0) {
-        const char *comparison = "== 0";
-        if (strcmp(operator_text, "!=") == 0) comparison = "!= 0";
-        else if (strcmp(operator_text, "<") == 0) comparison = "< 0";
-        else if (strcmp(operator_text, "<=") == 0) comparison = "<= 0";
-        else if (strcmp(operator_text, ">") == 0) comparison = "> 0";
-        else if (strcmp(operator_text, ">=") == 0) comparison = ">= 0";
-        buffer_format(
-            &output,
-            "%sKofunDecimal *kofun_condition_left = %s;\n"
-            "%sKofunDecimal *kofun_condition_right = %s;\n"
-            "%sbool %s = kofun_decimal_compare("
-            "kofun_condition_left, kofun_condition_right) %s;\n",
-            indent,
-            left,
-            indent,
-            right,
-            indent,
-            target,
-            comparison
-        );
+        scalar = "KofunDecimal *";
+        compare = "kofun_decimal_compare";
     } else if (strcmp(type, "Float") == 0) {
-        buffer_format(
-            &output,
-            "%sdouble kofun_condition_left = %s;\n"
-            "%sdouble kofun_condition_right = %s;\n"
-            "%sbool %s = kofun_condition_left %s kofun_condition_right;\n",
-            indent,
-            left,
-            indent,
-            right,
-            indent,
-            target,
-            operator_text
-        );
+        scalar = "double ";
+    }
+    buffer_format(
+        &output,
+        "%s%skofun_condition_left = %s;\n"
+        "%sif (kofun_failed) return %s;\n"
+        "%s%skofun_condition_right = %s;\n"
+        "%sif (kofun_failed) return %s;\n"
+        "%sbool %s = ",
+        indent, scalar, left, indent, failure_result,
+        indent, scalar, right, indent, failure_result, indent, target
+    );
+    if (compare != NULL) {
+        buffer_format(&output, "%s(kofun_condition_left, kofun_condition_right) %s 0;\n",
+                      compare, operator_text);
     } else {
-        buffer_format(
-            &output,
-            "%sint64_t kofun_condition_left = %s;\n"
-            "%sif (kofun_failed) return %s;\n"
-            "%sint64_t kofun_condition_right = %s;\n"
-            "%sif (kofun_failed) return %s;\n"
-            "%sbool %s = kofun_condition_left %s kofun_condition_right;\n",
-            indent,
-            left,
-            indent,
-            failure_result,
-            indent,
-            right,
-            indent,
-            failure_result,
-            indent,
-            target,
-            operator_text
-        );
+        buffer_format(&output, "kofun_condition_left %s kofun_condition_right;\n", operator_text);
     }
     free(left);
     free(operator_text);
@@ -34225,7 +34339,8 @@ static bool move_straight_line_from(
             /* Only the right operand is conditional, not a subsequent
              * statement or a later argument after that operand ends. */
             int64_t right = skip_trivia(source, token_end(source, cursor));
-            int64_t end = expression_end(source, right);
+            int64_t end = token_equal(source, cursor, "??")
+                ? expression_end(source, right) : condition_end(source, right);
             if (end < 0 || target < end) return false;
         }
         if (token_equal(source, cursor, "{")) {

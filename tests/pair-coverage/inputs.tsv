@@ -1596,6 +1596,7 @@ tests/ownership/affine-resource-handle/transport.kofun
 tests/ownership/affine-resource-handle/use_after_write.kofun
 tests/packages/consumer.kofun
 tests/stage2/else-if-chain/chain.kofun
+tests/stage2/else-if-chain/logical.kofun
 tests/stage2/else-if-chain/short_circuit_reached.kofun
 tests/stage2/else-if-chain/short_circuit_taken.kofun
 tests/stage2/else-if-chain/value_chain.kofun
