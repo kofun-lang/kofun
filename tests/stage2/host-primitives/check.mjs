@@ -95,6 +95,54 @@ for(const test of fixture.cases) {
 }
 console.log(`PASS: ${covered.size} identifier funnels, byte-identical C and strict C11 execution in both halves`);
 
+// #1838. Count real balanced-body walks in a private build. Only this test
+// binary can turn reuse off. Compare every public output before counting work.
+{
+  const isolation = run(native, ['--pair-function-ends']);
+  assert.equal(isolation.status, 0, `function-end cache isolation: ${isolation.stderr}`);
+  const scan = 'int64_t end = balanced_end(source, cursor, "{", "}");';
+  const enable = 'function_end_cache = &cache;';
+  for (const hook of [scan, enable]) assert.equal(cSource.split(hook).length, 2, hook);
+  const measured = buildNative('count-body-scans', cSource
+    .replace(scan, `fputc('.', stderr); ${scan}`)
+    .replace(enable, 'function_end_cache = getenv("PAIR_RESCAN") ? NULL : &cache;'));
+  const helpers = ['fn f0(x: Int) -> Int { return x }'];
+  for (let i = 1; i < 24; i++) helpers.push(`fn f${i}(x: Int) -> Int { return f${i-1}(x) }`);
+  const input = path.join(work, 'lookups.kofun');
+  const paths = ['c', 'ir', 'tokens'].map(ext => path.join(work, 'lookups.' + ext));
+  function measure(rescan) {
+    for (const file of paths) fs.rmSync(file, {force:true});
+    const env = {...process.env};
+    if (rescan) env.PAIR_RESCAN = '1';
+    else delete env.PAIR_RESCAN;
+    const result = run(measured, ['--compile-outcome', input, ...paths], {env});
+    assert.match(result.stderr, /^\.+$/);
+    const files = paths.map(file => fs.existsSync(file) ? fs.readFileSync(file) : null);
+    return {scans: result.stderr.length, outcome: [result.status, result.stdout, ...files]};
+  }
+  for (const call of ['f23(7)', 'f23()']) {
+    fs.writeFileSync(input, helpers.join('\n') + `\nfn main() -> Int { print(${call}) return 0 }\n`);
+    const cold = measure(true);
+    const warm = measure(false);
+    assert.deepEqual(warm.outcome, cold.outcome);
+    const [status, stdout, emitted, ir, tokens] = warm.outcome;
+    assert(ir?.length && tokens?.length);
+    if (call === 'f23()') {
+      assert.equal(status, 1);
+      assert.match(stdout, /^error\[E2S17\]/);
+      assert.equal(emitted, null);
+    } else {
+      assert.equal(status, 0, stdout);
+      assert(warm.scans * 5 <= cold.scans, `body scans: ${warm.scans} of ${cold.scans}`);
+      const program = buildProgram('function-lookups', emitted);
+      const execution = run(program, []);
+      assert.equal(execution.status, 0, execution.stderr);
+      assert.equal(execution.stdout, '7\n');
+    }
+  }
+  console.log('PASS: function-end cache isolation, fallback, scan bound and identical public outcomes');
+}
+
 // Scalars are checked at UTF-8 boundaries, including values that identifiers
 // cannot contain. Each typed failure has its own observable status.
 const kinds=['ok','index','end','continuation','malformed','overlong','surrogate','range'];

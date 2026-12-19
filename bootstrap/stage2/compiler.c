@@ -2583,7 +2583,33 @@ static int64_t parameter_count(const char *source, int64_t start) {
     return count;
 }
 
+/* Repeated declaration lookups visit every function in the same order.
+ * Cache only successful body scans for lower_c's immutable source. A full
+ * probe window falls back to scanning, without evicting the next lookup. */
+enum { FUNCTION_END_SLOTS = 2048, FUNCTION_END_PROBES = 16 };
+typedef struct {
+    int64_t start;
+    int64_t end; /* Zero denotes an unused slot, including for start == 0. */
+} FunctionEndEntry;
+typedef struct {
+    const char *source;
+    FunctionEndEntry entries[FUNCTION_END_SLOTS];
+} FunctionEndCache;
+static FunctionEndCache *function_end_cache;
+
 static int64_t function_end(const char *source, int64_t start) {
+    FunctionEndEntry *empty = NULL;
+    if (function_end_cache != NULL && function_end_cache->source == source) {
+        for (size_t probe = 0; probe < FUNCTION_END_PROBES; ++probe) {
+            size_t slot = ((uint64_t)start + probe) % FUNCTION_END_SLOTS;
+            FunctionEndEntry *entry = &function_end_cache->entries[slot];
+            if (entry->end == 0) {
+                empty = entry;
+                break;
+            }
+            if (entry->start == start) return entry->end;
+        }
+    }
     int64_t length = source_length(source);
     char *name = function_name(source, start);
     if (!token_equal(source, start, "fn") || name[0] == '\0') {
@@ -2609,7 +2635,9 @@ static int64_t function_end(const char *source, int64_t start) {
         if (type_tokens == 0) return -1;
     }
     if (cursor >= length || !token_equal(source, cursor, "{")) return -1;
-    return balanced_end(source, cursor, "{", "}");
+    int64_t end = balanced_end(source, cursor, "{", "}");
+    if (empty != NULL && end > 0) *empty = (FunctionEndEntry){start, end};
+    return end;
 }
 
 static char *type_name(const char *source, int64_t start) {
@@ -37167,7 +37195,11 @@ static char *lower_c_body(
 static char *lower_c(const char *source, const char *hir) {
     LowerCWorkspace workspace;
     memset(&workspace, 0, sizeof(workspace));
+    FunctionEndCache cache = {.source = source};
+    FunctionEndCache *previous = function_end_cache;
+    function_end_cache = &cache;
     char *result = lower_c_body(source, hir, &workspace);
+    function_end_cache = previous;
     for (int64_t index = 0; index < workspace.record_result_count; ++index) {
         free(workspace.record_result_types[index]);
     }
