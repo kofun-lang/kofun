@@ -884,6 +884,12 @@ loops and general helper bodies need further lowering. The separate
 analysis commands cover a different surface. Cancellation cannot retract a
 line a worker has already printed.
 
+The semantic event producer counts up to 64 `fn` tokens, including `main`,
+helpers and anonymous task bodies. A program with 64 tasks can therefore
+compile while its event stream reports a tooling limit (ETS04). Within
+that limit, scoped compilation errors carry the diagnostic code and byte
+span into the stream. Run `task stage2-events` to compare those errors.
+
 `bin/kofun build` selects the runtime only for scoped C. To compile such an
 emitted translation unit separately, use
 `cc -std=c11 -O2 -Ibootstrap/stage2 -pthread program.c -o program`.

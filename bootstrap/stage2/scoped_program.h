@@ -39,6 +39,7 @@ typedef struct {
     ScopedExpr exprs[KSP_NODES];
     ScopedStmt stmts[KSP_STMTS];
     ScopedTask tasks[KSP_TASKS];
+    char error_code[16];
     char error[512]; /* complete "error[E2S...]: ... at byte N", no newline */
     size_t error_start, error_end;
     int implicit_main_result;
@@ -114,8 +115,9 @@ static int ksp_error(KspParser *p, int code, const char *why) {
     if (!out->error[0]) {
         out->error_start = (size_t)(p->at - p->source);
         out->error_end = (size_t)(p->end - p->source);
-        snprintf(out->error, sizeof(out->error), "error[E2S%d]: %s at byte %zu",
-                 code, why, out->error_start);
+        snprintf(out->error_code, sizeof(out->error_code), "E2S%d", code);
+        snprintf(out->error, sizeof(out->error), "error[%s]: %s at byte %zu",
+                 out->error_code, why, out->error_start);
     }
     return -1;
 }

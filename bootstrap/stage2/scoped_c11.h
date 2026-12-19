@@ -92,26 +92,36 @@ static void scoped_emit_body(Buffer *out, const ScopedProgram *program, int task
 static char *lower_scoped_program(const char *source) {
     if (strstr(source, "par") == NULL) return NULL;
     ScopedProgram *plan = malloc(sizeof(*plan));
-    if (!plan) return owned_text("error[E2S154]: cannot allocate scoped plan at byte 0");
+    if (!plan) return lower_error("E2S154", "cannot allocate scoped plan", 0);
     int result = scoped_parse(source, plan);
     if (result <= 0) {
         /* The ordinary Stage 2 validator diagnoses malformed scope syntax
          * in implicit-Unit main functions before its profile refusal. */
-        char *error = result < 0 && !plan->implicit_main_result ? owned_text(plan->error) : NULL;
-        free(plan);
+        if (result == 0 || plan->implicit_main_result) {
+            free(plan);
+            return NULL;
+        }
         /* A valid Fixed declaration can precede the unsupported capture.
          * Resolve the binding before reporting a narrower grammar error. */
-        if (error && strstr(source, "Fixed")) {
+        if (strstr(source, "Fixed")) {
             char *hir = build_scope_hir_analysis_mode(source, false, true);
             if (strncmp(hir, "error[", 6) != 0) {
                 char *why = validate_fixed_value_positions(source, hir);
                 if (*why) {
-                    free(error);
-                    error = why;
-                } else free(why);
+                    free(hir);
+                    free(plan);
+                    return why;
+                }
+                free(why);
             }
             free(hir);
         }
+        /* The semantic producer consumes structured fields. Publish them
+         * only after the Fixed diagnostic has had a chance to take priority. */
+        stage2_diagnostic_set(plan->error_code, (int64_t)plan->error_start,
+                              (int64_t)plan->error_end, true, plan->error);
+        char *error = owned_text(plan->error);
+        free(plan);
         return error;
     }
     Buffer output;

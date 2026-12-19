@@ -342,7 +342,16 @@ do
     # `--check-scoped-ownership` (#1163), which task concurrency-ownership
     # compares with the accepted model. Ordinary compilation of the same
     # source must still refuse, identically in both producers, above.
-    test "$mode" != scoped-ownership || continue
+    if test "$mode" = scoped-ownership; then
+        # Executable lowering can refuse earlier than scoped analysis.
+        # Its own diagnostic must also survive in the structured stream.
+        actual_code=$(sed -n 's/^error\[\(E2S[0-9]*\)\].*/\1/p' "$WORK/plain/$case_name.authority")
+        test -n "$actual_code" || fail "missing compiler code for $case_name"
+        "$WORK/plain/validate-events" "$WORK/plain/$case_name.kse"
+        assert_grep "plain/$case_name.kse" \
+            -a -q "$actual_code" "$WORK/plain/$case_name.kse"
+        continue
+    fi
     cmp "${source%.kofun}.stderr" "$WORK/plain/$case_name.producer"
     assert_grep "plain/$case_name.producer" \
         -q "error\\[$code\\]" "$WORK/plain/$case_name.producer"
