@@ -832,13 +832,13 @@
     }
   ],
   "evidence_digests": {
-    ".github/workflows/native-hosts.yml": "76d3edbe30c1a65f7c9525d78464c14859f094ecc04aec9638ea586284fad9cb",
+    ".github/workflows/native-hosts.yml": "212c15d303c8adb242c6dd67e81b6936a67206c7cec27c817ddf7367d1d39bad",
     "Taskfile.yml": "cfad74813ee51a14bd88470189e999bcf66862166f8058ae5602f9e037fb2d46",
-    "bootstrap/native/README.md": "6b47e71fe8440576c0bef5d1bded2e4e580a3f94652d1949514d26dac796c984",
+    "bootstrap/native/README.md": "6dfaafe46612b9119af0859e891efc619b52e48b51266f2f1134a5e9edd97957",
     "bootstrap/native/check-macho64-signed.sh": "6fc51ddfec599ea85b8b06a5c16d68b6fdc994621cdb8ca4267e20be38141393",
     "bootstrap/native/check-macho64.sh": "d6bd52e3f6756aa607a2dc44a0117defeaaa55e64fa3f4221986da6406251e15",
     "bootstrap/native/check-pe32plus.sh": "c414d1d719092eaf1f931eb433c11c9f77207915a7359a8bb8392e2e7c07c539",
-    "bootstrap/native/check.sh": "7b7f18191ee3118562338f0ef2a765bd8f219cfa91ab4ab2c9f82b5d66cb35f8",
+    "bootstrap/native/check.sh": "f56cf68dbab6e7b8f43189ae8d33926b280c1b0026e082d856b0831add722dd4",
     "bootstrap/native/fixtures/function_all_traps_pressure.kofun": "8ecd1a2a6956db3812210a60b2f027bee406777db14b2faea3fc7008c280528a",
     "bootstrap/selfhost/check-diverse-double-compilation-refusals.sh": "55fc39166070b9bc612fca6898086938b1a8ca122b1c1fb8e928f1a5d4cde572",
     "bootstrap/selfhost/driver/corpus_builtin_rejects.tsv": "b1fa0b26247581aef797a81880554a94233a34109215530641706d76777087d4",

@@ -36,11 +36,22 @@ enum {
     PROGRAM_HEADER_COUNT = 2,
     TEXT_OFFSET = ELF_HEADER_SIZE +
         PROGRAM_HEADER_SIZE * PROGRAM_HEADER_COUNT,
-    PAGE_SIZE = 4096,
+    IMAGE_BASE = 0x400000,
+    SEGMENT_BUDGET = 4096,
+    A64_LOAD_ALIGN = 65536,
+    ELF_AARCH64 = 183,
 };
 
-static const uint64_t IMAGE_BASE = UINT64_C(0x400000);
-static const uint64_t DATA_ADDRESS = UINT64_C(0x401000);
+/* Keep the data at the same file offset. On AArch64, add one maximum
+ * Linux page to its virtual address so that rounding PT_LOAD down at
+ * 4, 16 or 64 KiB cannot map writable data over the entry point. */
+static const uint64_t X64_DATA_ADDRESS = IMAGE_BASE + SEGMENT_BUDGET;
+static const uint64_t A64_DATA_ADDRESS =
+    IMAGE_BASE + A64_LOAD_ALIGN + SEGMENT_BUDGET;
+
+static uint64_t elf_data_address(uint16_t machine) {
+    return machine == ELF_AARCH64 ? A64_DATA_ADDRESS : X64_DATA_ADDRESS;
+}
 
 typedef struct {
     uint8_t *data;
@@ -5184,7 +5195,7 @@ static void x64_text(
         x64_mov_r32_imm32(text, UINT8_C(0xb8), 1); /* write */
         x64_mov_r32_imm32(text, UINT8_C(0xbf), 1); /* stdout */
         x64_mov_r32_imm32(
-            text, UINT8_C(0xbe), (uint32_t)DATA_ADDRESS
+            text, UINT8_C(0xbe), (uint32_t)X64_DATA_ADDRESS
         );
         x64_mov_r32_imm32(text, UINT8_C(0xba), 3);
         x64_syscall(text);
@@ -6820,16 +6831,17 @@ static size_t x64_function_print_text_runtime(
 
 static uint64_t function_trap_data(
     Bytes *data,
+    uint64_t data_address,
     FunctionTrapKind kind,
     size_t *length
 ) {
     const char *message = function_trap_message(kind);
     *length = strlen(message);
-    if (data->length > PAGE_SIZE - 3 ||
-        *length > PAGE_SIZE - 3 - data->length) {
+    if (data->length > SEGMENT_BUDGET - 3 ||
+        *length > SEGMENT_BUDGET - 3 - data->length) {
         fatal("native function diagnostics exceed the bounded RW page");
     }
-    uint64_t address = DATA_ADDRESS + 3 + (uint64_t)data->length;
+    uint64_t address = data_address + 3 + (uint64_t)data->length;
     bytes_reserve(data, *length);
     memcpy(data->data + data->length, message, *length);
     data->length += *length;
@@ -6862,7 +6874,7 @@ static size_t x64_function_trap_stub(
     size_t runtime_at
 ) {
     size_t length = 0;
-    uint64_t address = function_trap_data(data, kind, &length);
+    uint64_t address = function_trap_data(data, X64_DATA_ADDRESS, kind, &length);
     size_t stub_at = text->length;
     byte(text, UINT8_C(0xbe)); /* mov esi, message */
     u32_le(text, (uint32_t)address);
@@ -7135,8 +7147,7 @@ static void a64_text(
     a64_msub(text, 5, 4, 3, 0);
     a64_add_immediate(text, 4, 4, 48);
     a64_add_immediate(text, 5, 5, 48);
-    a64_movz(text, 1, UINT16_C(0x1000));
-    a64_movk_lsl16(text, 1, UINT16_C(0x40));
+    a64_load_address(text, 1, A64_DATA_ADDRESS);
     a64_strb(text, 4, 1, 0);
     a64_strb(text, 5, 1, 1);
 
@@ -8287,7 +8298,7 @@ static size_t a64_function_print_runtime(Bytes *text) {
  * Print a Text value followed by a newline. The Text pointer (to
  * [i64 byte-length][UTF-8 bytes]) arrives in x0, mirroring
  * x64_function_print_text_runtime and the aggregate print(Text) path. The fixed
- * DATA_ADDRESS+2 byte supplies the newline, so no fixup is needed. This is a
+ * A64_DATA_ADDRESS+2 byte supplies the newline, so no fixup is needed. This is a
  * leaf routine: it preserves x30 and returns with ret.
  */
 static size_t a64_function_print_text_runtime(Bytes *text) {
@@ -8297,7 +8308,7 @@ static size_t a64_function_print_text_runtime(Bytes *text) {
     a64_movz(text, 0, 1);              /* x0 = 1 (stdout) */
     a64_movz(text, 8, 64);             /* x8 = 64 (write) */
     a64_svc(text);
-    a64_load_address(text, 1, DATA_ADDRESS + 2); /* newline byte */
+    a64_load_address(text, 1, A64_DATA_ADDRESS + 2); /* newline byte */
     a64_movz(text, 0, 1);              /* stdout */
     a64_movz(text, 2, 1);              /* length 1 */
     a64_movz(text, 8, 64);             /* write */
@@ -8325,7 +8336,7 @@ static size_t a64_function_trap_stub(
     size_t runtime_at
 ) {
     size_t length = 0;
-    uint64_t address = function_trap_data(data, kind, &length);
+    uint64_t address = function_trap_data(data, A64_DATA_ADDRESS, kind, &length);
     size_t stub_at = text->length;
     a64_load_address(text, 1, address);
     a64_movz(text, 2, (unsigned)length);
@@ -9701,7 +9712,7 @@ static void a64_core_runtime(
 }
 
 static void a64_core_bool_output(Bytes *text) {
-    a64_load_address(text, 1, DATA_ADDRESS);
+    a64_load_address(text, 1, A64_DATA_ADDRESS);
     size_t false_jump =
         a64_core_conditional(text, UINT32_C(0xb4000000)); /* cbz x0 */
     static const char true_text[] = "true\n";
@@ -9752,7 +9763,7 @@ static void a64_core_text(
         a64_msub(text, 5, 4, 3, 0);
         a64_add_immediate(text, 4, 4, 48);
         a64_add_immediate(text, 5, 5, 48);
-        a64_load_address(text, 1, DATA_ADDRESS);
+        a64_load_address(text, 1, A64_DATA_ADDRESS);
         a64_strb(text, 4, 1, 0);
         a64_strb(text, 5, 1, 1);
         a64_movz(text, 0, 1);              /* stdout */
@@ -9768,7 +9779,7 @@ static void a64_core_text(
         a64_movz(text, 0, 1);              /* stdout */
         a64_movz(text, 8, 64);             /* write */
         a64_svc(text);
-        a64_load_address(text, 1, DATA_ADDRESS + 2);
+        a64_load_address(text, 1, A64_DATA_ADDRESS + 2);
         a64_movz(text, 0, 1);              /* stdout */
         a64_movz(text, 2, 1);              /* newline */
         a64_movz(text, 8, 64);             /* write */
@@ -9820,7 +9831,8 @@ static void load_segment(
     uint64_t offset,
     uint64_t address,
     uint64_t file_size,
-    uint64_t memory_size
+    uint64_t memory_size,
+    uint64_t alignment
 ) {
     u32_le(image, 1); /* PT_LOAD */
     u32_le(image, flags);
@@ -9829,7 +9841,7 @@ static void load_segment(
     u64_le(image, address);
     u64_le(image, file_size);
     u64_le(image, memory_size);
-    u64_le(image, PAGE_SIZE);
+    u64_le(image, alignment);
 }
 
 static void elf_image(
@@ -9838,23 +9850,25 @@ static void elf_image(
     const Bytes *text,
     const Bytes *data
 ) {
-    if (text->length > PAGE_SIZE - TEXT_OFFSET) {
+    if (text->length > SEGMENT_BUDGET - TEXT_OFFSET) {
         fatal("native Core text exceeds the bounded static RX page");
     }
     size_t data_length = data == NULL ? 0 : data->length;
-    if (data_length > PAGE_SIZE - 3) {
+    if (data_length > SEGMENT_BUDGET - 3) {
         fatal("native Core data exceeds the bounded static RW page");
     }
     uint64_t rx_size = (uint64_t)TEXT_OFFSET + (uint64_t)text->length;
     elf_header(image, machine);
-    load_segment(image, 5, 0, IMAGE_BASE, rx_size, rx_size);
+    uint64_t alignment = machine == ELF_AARCH64 ? A64_LOAD_ALIGN : SEGMENT_BUDGET;
+    load_segment(image, 5, 0, IMAGE_BASE, rx_size, rx_size, alignment);
     load_segment(
         image,
         6,
-        PAGE_SIZE,
-        DATA_ADDRESS,
+        SEGMENT_BUDGET,
+        elf_data_address(machine),
         (uint64_t)(3 + data_length),
-        PAGE_SIZE
+        SEGMENT_BUDGET,
+        alignment
     );
     if (image->length != TEXT_OFFSET) {
         fatal("internal ELF header size differs");
@@ -9862,7 +9876,7 @@ static void elf_image(
     bytes_reserve(image, text->length);
     memcpy(image->data + image->length, text->data, text->length);
     image->length += text->length;
-    bytes_pad_to(image, PAGE_SIZE);
+    bytes_pad_to(image, SEGMENT_BUDGET);
     byte(image, 0);
     byte(image, 0);
     byte(image, UINT8_C('\n'));
@@ -10141,6 +10155,7 @@ static void section_header(
 
 static void elf_add_debug(
     Bytes *image,
+    uint16_t machine,
     const Bytes *text,
     const char *source_path,
     size_t main_line,
@@ -10232,8 +10247,8 @@ static void elf_add_debug(
     section_header(
         &sections,
         7, 1, 3,
-        DATA_ADDRESS,
-        PAGE_SIZE,
+        elf_data_address(machine),
+        SEGMENT_BUDGET,
         3,
         0, 0, 1, 0
     );
@@ -10339,7 +10354,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[2], "x86_64-linux") == 0) {
         machine = 62; /* EM_X86_64 */
     } else if (strcmp(argv[2], "aarch64-linux") == 0) {
-        machine = 183; /* EM_AARCH64 */
+        machine = ELF_AARCH64;
         aarch64 = true;
     } else {
         fprintf(stderr, "kofun native: unsupported target: %s\n", argv[2]);
@@ -10578,6 +10593,7 @@ int main(int argc, char **argv) {
     if (debug) {
         elf_add_debug(
             &image,
+            machine,
             &text,
             argv[1],
             parser.main_line,

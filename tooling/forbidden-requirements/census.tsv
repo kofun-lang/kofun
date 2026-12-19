@@ -98,6 +98,7 @@
 # a new row is the ordinary flow (#1474).
 #
 # requirement	kind	count	class	need	path
+cc	invoke	2	required-today	required	.github/workflows/native-hosts.yml
 cc	invoke	11	required-today	required	bin/kofun
 cc	invoke	3	required-today	required	bootstrap/c_abi/check.sh
 cc	invoke	4	required-today	required	bootstrap/native/check.sh

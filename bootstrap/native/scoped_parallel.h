@@ -468,8 +468,8 @@ static bool par_image(const ScopedProgram *plan, uint16_t machine, const char *p
     Bytes image;
     bytes_init(&image);
     elf_header(&image, machine);
-    load_segment(&image, 5, 0, IMAGE_BASE, size, size);
-    load_segment(&image, 6, rw_offset, PAR_BASE, 1, (1 + PAR_WORKERS) * PAR_PAGE);
+    load_segment(&image, 5, 0, IMAGE_BASE, size, size, PAR_PAGE);
+    load_segment(&image, 6, rw_offset, PAR_BASE, 1, (1 + PAR_WORKERS) * PAR_PAGE, PAR_PAGE);
     bytes_append(&image, &emitter.text);
     bytes_pad_to(&image, rw_offset + 1);
     bool ok = write_image(path, &image);

@@ -32,6 +32,30 @@ function runner(arch) {
     return null
 }
 
+// The loader rounds each mapping to host pages. Distinct byte ranges can
+// still share a page, replacing executable code with the worker stacks.
+function checkMappings(elf, context) {
+    const first = Number(elf.readBigUInt64LE(32))
+    const stride = elf.readUInt16LE(54)
+    assert.equal(elf.readUInt16LE(56), 2, context)
+    const segments = [first, first + stride].map((at, i) => {
+        assert.equal(elf.readUInt32LE(at), 1, context) // PT_LOAD
+        assert.equal(elf.readUInt32LE(at + 4), i ? 6 : 5, context) // RW or RX
+        const offset = elf.readBigUInt64LE(at + 8)
+        const start = elf.readBigUInt64LE(at + 16)
+        const size = elf.readBigUInt64LE(at + 40)
+        const align = elf.readBigUInt64LE(at + 48)
+        assert.equal(align, 65536n, context)
+        assert.equal(offset % align, start % align, context)
+        return { start, end: start + size }
+    })
+    const [code, data] = segments
+    for (const page of [4096n, 16384n, 65536n]) {
+        assert.ok((code.end + page - 1n) / page <= data.start / page,
+            `${context}: RX and RW mappings overlap on ${page}-byte pages`)
+    }
+}
+
 function build(arch, name, source) {
     const input = join(work, name + '.kofun')
     const output = join(work, name + '-' + arch)
@@ -51,6 +75,7 @@ try {
             const elf = readFileSync(output)
             assert.equal(elf.readUInt32BE(0), 0x7f454c46, context)
             assert.equal(elf.readUInt16LE(18), arch === 'x86_64' ? 62 : 183, context)
+            checkMappings(elf, context)
             if (run === null) continue
             for (let i = 0; i < (name === 'panic-precedence' ? 20 : 1); ++i) {
                 const observed = command([...run, output])
