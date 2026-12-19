@@ -197,7 +197,7 @@ cc	invoke	2	required-today	required	tests/conformance/modules/stage2-kif-produce
 cc	invoke	2	required-today	required	tests/conformance/modules/top-level-declarations/run.sh
 cc	invoke	1	required-today	required	tests/conformance/modules/visibility-access/run.sh
 cc	invoke	1	required-today	required	tests/conformance/modules/visibility-syntax/run.sh
-cc	invoke	1	required-today	required	tests/conformance/move-call-crossings/check.mjs
+cc	invoke	2	required-today	required	tests/conformance/move-call-crossings/check.mjs
 cc	invoke	3	required-today	required	tests/conformance/optional-coalescing/run.sh
 cc	invoke	2	required-today	required	tests/conformance/optional-construction/run.sh
 cc	invoke	3	required-today	required	tests/conformance/optional-narrowing/run.sh
