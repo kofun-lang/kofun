@@ -6209,6 +6209,18 @@ static void append_c_escaped(Buffer *output, char symbol) {
     buffer_append(output, single);
 }
 
+/* C11 only guarantees 4095 bytes after concatenating adjacent literals.
+ * Larger values use file-scope storage, including when returned by a helper. */
+/* The physical newline cannot occur inside an escaped user string. */
+static const char long_text_prefix[] = "((const char *)\n        kofun_long_text_";
+
+static char *long_text_reference(int64_t start) {
+    Buffer reference;
+    buffer_init(&reference);
+    buffer_format(&reference, "%s%" PRId64 ")", long_text_prefix, start);
+    return reference.data;
+}
+
 /*
  * Decode the literal at `start` and re-encode it as a canonical C string
  * literal, or return an `error[...]` the caller propagates.  The emitted C
@@ -6224,7 +6236,9 @@ static char *text_literal_c_form(const char *source, int64_t start) {
     buffer_init(&output);
     buffer_append(&output, "\"");
     int64_t cursor = start + 1;
+    int64_t decoded_length = 0;
     while (cursor < finish - 1) {
+        ++decoded_length;
         char symbol = source[cursor];
         if (symbol == '\\') {
             if (cursor + 1 >= finish - 1) {
@@ -6262,8 +6276,46 @@ static char *text_literal_c_form(const char *source, int64_t start) {
             cursor += 1;
         }
     }
+    if (decoded_length > 4095) {
+        free(output.data);
+        return long_text_reference(start);
+    }
     buffer_append(&output, "\"");
     return output.data;
+}
+
+/* Only emitted references need definitions. Walk the original token stream
+ * once, so a literal used multiple times still has a single address. */
+static void emit_long_text_declarations(
+    Buffer *out, const char *source, const char *prototypes, const char *bodies
+) {
+    int64_t length = source_length(source);
+    if (length < 4098 || (strstr(prototypes, long_text_prefix) == NULL &&
+                          strstr(bodies, long_text_prefix) == NULL)) {
+        return;
+    }
+    for (int64_t at = skip_trivia(source, 0); at < length;) {
+        int64_t finish = token_end(source, at);
+        if (finish <= at) return;
+        if (source[at] == '"' && finish - at > 4097) {
+            char *reference = long_text_reference(at);
+            bool used = strstr(prototypes, reference) != NULL || strstr(bodies, reference) != NULL;
+            free(reference);
+            if (used) {
+                buffer_format(out, "static const unsigned char kofun_long_text_%" PRId64 "[] = {", at);
+                size_t count = 0;
+                for (int64_t i = at + 1; i < finish - 1; ++i) {
+                    char byte = source[i];
+                    if (byte == '\\') byte = text_escape_byte(source[++i]);
+                    buffer_format(out, "%s%u,", count % 16 == 0 ? "\n    " : " ",
+                                  (unsigned)(unsigned char)byte);
+                    ++count;
+                }
+                buffer_append(out, " 0\n};\n");
+            }
+        }
+        at = skip_trivia(source, finish);
+    }
 }
 
 
@@ -37156,6 +37208,7 @@ static char *lower_c_body(
     char *widened_enum_typedef = enum_widened_typedef(source);
     buffer_append(&output, widened_enum_typedef);
     free(widened_enum_typedef);
+    emit_long_text_declarations(&output, source, prototypes.data, bodies.data);
     buffer_append(&output, prototypes.data);
     buffer_append(&output, "\n");
     buffer_append(&output, bodies.data);
