@@ -2931,6 +2931,16 @@ static bool record_declaration_at(const char *source, int64_t start) {
            token_equal(source, open, "{");
 }
 
+/* `type Name[T] = | ... | ...` with type binders (not `[const NAME: Int]`). */
+static bool adt_declaration_at(const char *source, int64_t start) {
+    if (!token_equal(source, start, "type")) return false;
+    int64_t equals = type_equals_token(source, start);
+    if (equals < 0) return false;
+    int64_t open = skip_trivia(source, token_end(source, equals));
+    return token_equal(source, equals, "=") &&
+           token_equal(source, open, "|");
+}
+
 /* The declaration a record type identity names. A const argument selects no
  * separate declaration — it is part of the *type*, never of the *declaration* —
  * so it is dropped here, and this is the single lookup funnel that makes every
@@ -2947,6 +2957,39 @@ static int64_t record_declaration_start(
         if (
             type_start >= 0 &&
             record_declaration_at(source, type_start)
+        ) {
+            char *name = type_name(source, type_start);
+            bool found = strcmp(name, wanted) == 0;
+            free(name);
+            if (found) {
+                free(wanted);
+                return type_start;
+            }
+        }
+        int64_t end = top_level_end(source, cursor);
+        if (end <= cursor) {
+            free(wanted);
+            return -1;
+        }
+        cursor = skip_trivia(source, end);
+    }
+    free(wanted);
+    return -1;
+}
+
+/* The declaration an ADT type identity names, with any type argument removed. */
+static int64_t adt_declaration_start(
+    const char *source,
+    const char *identity
+) {
+    int64_t length = (int64_t)strlen(source);
+    char *wanted = const_type_base(identity);
+    int64_t cursor = after_optional_module_header(source, 0);
+    while (cursor < length) {
+        int64_t type_start = type_declaration_start(source, cursor);
+        if (
+            type_start >= 0 &&
+            adt_declaration_at(source, type_start)
         ) {
             char *name = type_name(source, type_start);
             bool found = strcmp(name, wanted) == 0;
@@ -2989,6 +3032,11 @@ static char *parameter_list_type_text(
  * disagreeing.
  */
 static bool gr_executable_decl(const char *, int64_t);
+static bool ga_executable_decl(const char *, int64_t);
+static char *ga_binder_names(const char *, int64_t, const char *);
+static int64_t adt_declaration_start(const char *, const char *);
+static int64_t ga_application_end(const char *, int64_t);
+static char *ga_substitute_tokens(const char *, int64_t, int64_t, const char *, const char *);
 static int64_t gr_application_end(const char *, int64_t);
 static char *gr_substitute_tokens(const char *, int64_t, int64_t, const char *, const char *);
 static char *gr_field_substitution(const char *, int64_t, int64_t, int64_t, const char *);
@@ -3003,6 +3051,8 @@ static int64_t record_field_type_end(
 ) {
     int64_t generic_end = gr_application_end(source, field_type);
     if (generic_end >= 0) return generic_end;
+    int64_t adt_end = ga_application_end(source, field_type);
+    if (adt_end >= 0) return adt_end;
     int64_t list_end = parameter_list_type_end(source, field_type, limit);
     return list_end >= 0 ? list_end : token_end(source, field_type);
 }
@@ -3387,6 +3437,7 @@ static int64_t enum_declaration_start(
     const char *source,
     const char *wanted
 ) {
+    char *base = const_type_base(wanted);
     int64_t length = source_length(source);
     int64_t cursor = after_optional_module_header(source, 0);
     while (cursor < length) {
@@ -3394,15 +3445,22 @@ static int64_t enum_declaration_start(
         if (type_start >= 0) {
             char *name = type_name(source, type_start);
             bool found =
-                strcmp(name, wanted) == 0 &&
+                strcmp(name, base) == 0 &&
                 !record_declaration_at(source, type_start);
             free(name);
-            if (found) return type_start;
+            if (found) {
+                free(base);
+                return type_start;
+            }
         }
         int64_t end = top_level_end(source, cursor);
-        if (end <= cursor) return -1;
+        if (end <= cursor) {
+            free(base);
+            return -1;
+        }
         cursor = skip_trivia(source, end);
     }
+    free(base);
     return -1;
 }
 
@@ -3524,8 +3582,8 @@ static int64_t enum_constructor_count(
 ) {
     int64_t declaration = enum_declaration_start(source, enum_type);
     if (declaration < 0) return -1;
-    int64_t name = skip_trivia(source, token_end(source, declaration));
-    int64_t equals = skip_trivia(source, token_end(source, name));
+    int64_t equals = type_equals_token(source, declaration);
+    if (equals < 0) return -1;
     int64_t pipe = skip_trivia(source, token_end(source, equals));
     int64_t end = type_declaration_end(source, declaration);
     int64_t count = 0;
@@ -3552,8 +3610,8 @@ static int64_t enum_constructor_payload_arity(
 ) {
     int64_t declaration = enum_declaration_start(source, enum_type);
     if (declaration < 0) return -1;
-    int64_t name = skip_trivia(source, token_end(source, declaration));
-    int64_t equals = skip_trivia(source, token_end(source, name));
+    int64_t equals = type_equals_token(source, declaration);
+    if (equals < 0) return -1;
     int64_t pipe = skip_trivia(source, token_end(source, equals));
     int64_t end = type_declaration_end(source, declaration);
     while (pipe < end && token_equal(source, pipe, "|")) {
@@ -3586,8 +3644,8 @@ static char *enum_constructor_payload_record(
 ) {
     int64_t declaration = enum_declaration_start(source, enum_type);
     if (declaration < 0) return owned_text("");
-    int64_t name = skip_trivia(source, token_end(source, declaration));
-    int64_t equals = skip_trivia(source, token_end(source, name));
+    int64_t equals = type_equals_token(source, declaration);
+    if (equals < 0) return owned_text("");
     int64_t pipe = skip_trivia(source, token_end(source, equals));
     int64_t end = type_declaration_end(source, declaration);
     while (pipe < end && token_equal(source, pipe, "|")) {
@@ -3617,8 +3675,8 @@ static int64_t enum_constructor_index(
 ) {
     int64_t declaration = enum_declaration_start(source, enum_type);
     if (declaration < 0) return -1;
-    int64_t name = skip_trivia(source, token_end(source, declaration));
-    int64_t equals = skip_trivia(source, token_end(source, name));
+    int64_t equals = type_equals_token(source, declaration);
+    if (equals < 0) return -1;
     int64_t pipe = skip_trivia(source, token_end(source, equals));
     int64_t end = type_declaration_end(source, declaration);
     int64_t tag = 0;
@@ -3719,6 +3777,16 @@ static char *type_parameter_list_error(const char *source, int64_t start) {
     int64_t keyword = skip_trivia(source, token_end(source, bracket));
     if (gr_executable_decl(source, start)) {
         char *names = gr_binder_names(source,start);
+        if (strncmp(names,"error[",6) == 0 || *names != 0) {
+            free(name); free(error.data);
+            if (strncmp(names,"error[",6) == 0) return names;
+            free(names);
+            return owned_text("");
+        }
+        free(names);
+    }
+    if (ga_executable_decl(source, start)) {
+        char *names = ga_binder_names(source,start,"adt");
         if (strncmp(names,"error[",6) == 0 || *names != 0) {
             free(name); free(error.data);
             if (strncmp(names,"error[",6) == 0) return names;
@@ -6765,6 +6833,8 @@ static int64_t fixed_result_type_end(const char *source, int64_t type_start) {
 static char *annotation_type_text(const char *source, int64_t type_start) {
     int64_t generic_end = gr_application_end(source, type_start);
     if (generic_end >= 0) return gr_substitute_tokens(source,type_start,generic_end,"","");
+    int64_t adt_end = ga_application_end(source, type_start);
+    if (adt_end >= 0) return ga_substitute_tokens(source,type_start,adt_end,"","");
     char *specialization = fixed_result_type_text(source, type_start);
     if (specialization[0] != '\0') return specialization;
     free(specialization);
@@ -6798,6 +6868,8 @@ static char *annotation_type_text(const char *source, int64_t type_start) {
 static int64_t annotation_type_end(const char *source, int64_t type_start) {
     int64_t generic_end = gr_application_end(source, type_start);
     if (generic_end >= 0) return generic_end;
+    int64_t adt_end = ga_application_end(source, type_start);
+    if (adt_end >= 0) return adt_end;
     int64_t specialization_end = fixed_result_type_end(source, type_start);
     if (specialization_end >= 0) return specialization_end;
     int64_t length = source_length(source);
@@ -23865,6 +23937,24 @@ static char *build_scope_hir_analysis_mode(
                         source,
                         annotation_type_end(source, cursor)
                     );
+                    /* Skip constructor type arguments: `Some[Int](value: 42)`.
+                     * Without this, the walker would step into `[Int]` and
+                     * report `Int` as an unknown lexical binding. */
+                    if (
+                        enum_constructor_owner(source, name)[0] != '\0' &&
+                        after < length &&
+                        token_equal(source, after, "[")
+                    ) {
+                        int64_t bracket_end = balanced_end(
+                            source,
+                            after,
+                            "[",
+                            "]"
+                        );
+                        if (bracket_end >= 0) {
+                            after = skip_trivia(source, bracket_end);
+                        }
+                    }
                     const char *role = token_equal(source, after, "=") ?
                         "assign" : "read";
                     if (binding_id[0] != '\0') {
@@ -24086,10 +24176,24 @@ static char *build_scope_hir_analysis_mode(
                     }
                     free(scope_id);
                     free(binding_id);
+                    /* Advance past type arguments that annotation_type_end skipped
+                     * over (e.g. `Option[Int]`, `Some[Int]`), so the walker does not
+                     * step into `[Int]` and report `Int` as an unknown binding. */
+                    /* Advance past type arguments that annotation_type_end skipped
+                     * over (e.g. `Option[Int]`, `Some[Int]`), so the walker does not
+                     * step into `[Int]` and report `Int` as an unknown binding. */
+                    if (after > token_end(source, cursor)) {
+                        cursor = skip_trivia(source, after);
+                    } else {
+                        cursor = skip_trivia(source, token_end(source, cursor));
+                    }
+                } else {
+                    cursor = skip_trivia(source, token_end(source, cursor));
                 }
                 free(name);
+            } else {
+                cursor = skip_trivia(source, token_end(source, cursor));
             }
-            cursor = skip_trivia(source, token_end(source, cursor));
         }
         /* #1662. The typed `?` nodes come last, once this function's
          * bindings and uses are recorded, so an operand's type resolves
@@ -49884,6 +49988,44 @@ static bool gr_executable_decl(const char *source, int64_t decl) {
     if (open < 0) return false;
     int64_t first = skip_trivia(source, token_end(source, open));
     return !token_equal(source, first, "const") && record_declaration_at(source, decl);
+}
+
+/* `type Name[T] = | ... | ...` with type binders (not `[const NAME: Int]`). */
+static bool ga_executable_decl(const char *source, int64_t decl) {
+    if (decl < 0) return false;
+    int64_t open = type_parameter_open(source, decl);
+    if (open < 0) return false;
+    int64_t first = skip_trivia(source, token_end(source, open));
+    return !token_equal(source, first, "const") && adt_declaration_at(source, decl);
+}
+
+/* `type Name[T] = | ... | ...`: find the matching `]`. */
+static int64_t ga_application_end(const char *source, int64_t at) {
+    int64_t open = skip_trivia(source, token_end(source, at));
+    if (!token_equal(source, open, "[")) return -1;
+    char *name = token_copy(source, at);
+    int64_t decl = adt_declaration_start(source, name);
+    free(name);
+    return ga_executable_decl(source, decl) ? balanced_end(source, open, "[", "]") : -1;
+}
+
+/* Substitute binder names with argument spellings inside `at..end`. */
+static char *ga_substitute_tokens(const char *source, int64_t at, int64_t end,
+                                  const char *binders, const char *args) {
+    Buffer out;
+    buffer_init(&out);
+    while (at < end) {
+        char *token = token_copy(source, at);
+        int64_t ordinal = gr_binder_ordinal(binders, token);
+        if (ordinal >= 0 && *args != '\0') {
+            char *arg = gr_line(args, ordinal);
+            buffer_append(&out, arg);
+            free(arg);
+        } else buffer_append(&out, token);
+        free(token);
+        at = skip_trivia(source, token_end(source, at));
+    }
+    return out.data;
 }
 
 static int64_t gr_application_end(const char *source, int64_t at) {

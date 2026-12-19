@@ -2109,6 +2109,20 @@ fn record_declaration_at(source: Text, start: Int) -> Bool {
     token_text(source, open) == "{"
 }
 
+# `type Name[T] = | ... | ...` with type binders (not `[const NAME: Int]`).
+fn adt_declaration_at(source: Text, start: Int) -> Bool {
+    if token_text(source, start) != "type" {
+        return false
+    }
+    let equals = type_equals_token(source, start)
+    if equals < 0 {
+        return false
+    }
+    let open = skip_trivia(source, token_end(source, equals))
+    return token_text(source, equals) == "=" &&
+    token_text(source, open) == "|"
+}
+
 # The declaration a record type identity names. A const argument selects no
 # separate declaration — it is part of the *type*, never of the *declaration* —
 # so it is dropped here, and this is the single lookup funnel that makes every
@@ -2479,12 +2493,13 @@ fn next_function_start(source: Text, start: Int) -> Int {
 }
 
 fn enum_declaration_start(source: Text, wanted: Text) -> Int {
+    let base = const_type_base(wanted)
     let mut cursor = after_optional_module_header(source, 0)
     while cursor < len(source) {
         let type_start = type_declaration_start(source, cursor)
         if type_start >= 0 &&
            !record_declaration_at(source, type_start) &&
-           type_name(source, type_start) == wanted {
+           type_name(source, type_start) == base {
             return type_start
         }
         let end = top_level_end(source, cursor)
@@ -2598,8 +2613,10 @@ fn enum_constructor_count(source: Text, enum_type: Text) -> Int {
     if declaration < 0 {
         return -1
     }
-    let name = skip_trivia(source, token_end(source, declaration))
-    let equals = skip_trivia(source, token_end(source, name))
+    let equals = type_equals_token(source, declaration)
+    if equals < 0 {
+        return -1
+    }
     let mut pipe = skip_trivia(source, token_end(source, equals))
     let end = type_declaration_end(source, declaration)
     let mut count = 0
@@ -2626,8 +2643,10 @@ fn enum_constructor_payload_arity(
     if declaration < 0 {
         return -1
     }
-    let name = skip_trivia(source, token_end(source, declaration))
-    let equals = skip_trivia(source, token_end(source, name))
+    let equals = type_equals_token(source, declaration)
+    if equals < 0 {
+        return -1
+    }
     let mut pipe = skip_trivia(source, token_end(source, equals))
     let end = type_declaration_end(source, declaration)
     while pipe < end && token_text(source, pipe) == "|" {
@@ -2662,8 +2681,10 @@ fn enum_constructor_payload_record(
     if declaration < 0 {
         return ""
     }
-    let name = skip_trivia(source, token_end(source, declaration))
-    let equals = skip_trivia(source, token_end(source, name))
+    let equals = type_equals_token(source, declaration)
+    if equals < 0 {
+        return ""
+    }
     let mut pipe = skip_trivia(source, token_end(source, equals))
     let end = type_declaration_end(source, declaration)
     while pipe < end && token_text(source, pipe) == "|" {
@@ -2816,8 +2837,10 @@ fn enum_constructor_index(
     if declaration < 0 {
         return -1
     }
-    let name = skip_trivia(source, token_end(source, declaration))
-    let equals = skip_trivia(source, token_end(source, name))
+    let equals = type_equals_token(source, declaration)
+    if equals < 0 {
+        return -1
+    }
     let mut pipe = skip_trivia(source, token_end(source, equals))
     let end = type_declaration_end(source, declaration)
     let mut tag = 0
@@ -2979,6 +3002,11 @@ fn type_parameter_list_error(source: Text, start: Int) -> Text {
     let keyword = skip_trivia(source, token_end(source, bracket))
     if executable_record_generic(source, start) {
         let names = generic_record_binder_names(source, start)
+        if starts_with(names, "error[") { return names }
+        if len(names) > 0 { return "" }
+    }
+    if executable_adt_generic(source, start) {
+        let names = generic_adt_binder_names(source, start, "adt")
         if starts_with(names, "error[") { return names }
         if len(names) > 0 { return "" }
     }
@@ -11044,6 +11072,8 @@ fn fixed_result_type_end(source: Text, type_start: Int) -> Int {
 fn annotation_type_text(source: Text, type_start: Int) -> Text {
     let generic_end = executable_record_application_end(source, type_start)
     if generic_end >= 0 { return executable_record_substitute(source, type_start, generic_end, "", "") }
+    let adt_end = executable_adt_application_end(source, type_start)
+    if adt_end >= 0 { return executable_adt_substitute(source, type_start, adt_end, "", "") }
     let specialization = fixed_result_type_text(source, type_start)
     if len(specialization) > 0 {
         return specialization
@@ -11071,6 +11101,8 @@ fn annotation_type_text(source: Text, type_start: Int) -> Text {
 fn annotation_type_end(source: Text, type_start: Int) -> Int {
     let generic_end = executable_record_application_end(source, type_start)
     if generic_end >= 0 { return generic_end }
+    let adt_end = executable_adt_application_end(source, type_start)
+    if adt_end >= 0 { return adt_end }
     let specialization_end = fixed_result_type_end(source, type_start)
     if specialization_end >= 0 {
         return specialization_end
@@ -17522,6 +17554,17 @@ fn build_scope_hir_analysis_mode(
                         source,
                         annotation_type_end(source, cursor)
                     )
+                    # Skip constructor type arguments: `Some[Int](value: 42)`.
+                    # Without this, the walker would step into `[Int]` and
+                    # report `Int` as an unknown lexical binding.
+                    if len(enum_constructor_owner(source, name)) > 0 &&
+                       after < len(source) &&
+                       token_text(source, after) == "[" {
+                        let bracket_end = balanced_end(source, after, "[", "]")
+                        if bracket_end >= 0 {
+                            after = skip_trivia(source, bracket_end)
+                        }
+                    }
                     let mut role = "read"
                     if token_text(source, after) == "=" {
                         role = "assign"
@@ -17605,9 +17648,20 @@ fn build_scope_hir_analysis_mode(
                             name + "` at byte " + to_text(cursor)
                         }
                     }
+                    # Advance past type arguments that annotation_type_end skipped
+                    # over (e.g. `Option[Int]`, `Some[Int]`), so the walker does not
+                    # step into `[Int]` and report `Int` as an unknown binding.
+                    if after > token_end(source, cursor) {
+                        cursor = skip_trivia(source, after)
+                    } else {
+                        cursor = skip_trivia(source, token_end(source, cursor))
+                    }
+                } else {
+                    cursor = skip_trivia(source, token_end(source, cursor))
                 }
+            } else {
+                cursor = skip_trivia(source, token_end(source, cursor))
             }
-            cursor = skip_trivia(source, token_end(source, cursor))
         }
         # #1662. The typed `?` nodes come last, once this function's bindings
         # and uses are recorded, so an operand's type resolves against them.
@@ -19697,13 +19751,29 @@ fn lower_body(
                     to_text(value_start)
                 }
                 let constructor = token_text(source, value_start)
-                let initializer_open = skip_trivia(
+                let after_name = skip_trivia(
                     source,
                     token_end(source, value_start)
                 )
+                # Skip an optional type-argument list: `Some[Int](value: 42)`.
+                let mut ctor_open = after_name
+                if ctor_open < len(source) &&
+                   token_text(source, ctor_open) == "[" {
+                    let ctor_close = balanced_end(
+                        source,
+                        ctor_open,
+                        "[",
+                        "]"
+                    )
+                    if ctor_close < 0 {
+                        return "error[E2S32]: unterminated constructor type arguments at byte " +
+                        to_text(ctor_open)
+                    }
+                    ctor_open = skip_trivia(source, ctor_close)
+                }
                 let enum_call =
-                    initializer_open < len(source) &&
-                    token_text(source, initializer_open) == "(" &&
+                    ctor_open < len(source) &&
+                    token_text(source, ctor_open) == "(" &&
                     function_return_type(source, constructor) == binding_type
                 if enum_call {
                     let value_end = expression_end(source, value_start)
@@ -19737,12 +19807,8 @@ fn lower_body(
                     binding_type,
                     constructor
                 )
-                let after_constructor = skip_trivia(
-                    source,
-                    token_end(source, value_start)
-                )
-                let applied = after_constructor < len(source) &&
-                token_text(source, after_constructor) == "("
+                let applied = ctor_open < len(source) &&
+                token_text(source, ctor_open) == "("
                 if arity < 0 {
                     return "error[E2S32]: constructor `" + constructor +
                     "` of enum `" + binding_type +
@@ -19765,7 +19831,7 @@ fn lower_body(
                         arity_message = "constructor `" + constructor +
                         "` takes one `Int` payload"
                     } else {
-                        arity_byte = after_constructor
+                        arity_byte = ctor_open
                     }
                     return "error[E2S32]: " + arity_message + " at byte " +
                     to_text(arity_byte)
@@ -19779,7 +19845,7 @@ fn lower_body(
                 if arity == 1 {
                     let payload_start = skip_trivia(
                         source,
-                        token_end(source, after_constructor)
+                        token_end(source, ctor_open)
                     )
                     let payload_end = expression_end(source, payload_start)
                     let mut close = -1
@@ -37172,6 +37238,15 @@ fn executable_record_generic(source: Text, declaration: Int) -> Bool {
     return token_text(source, first) != "const" && record_declaration_at(source, declaration)
 }
 
+# `type Name[T] = | ... | ...` with type binders (not `[const NAME: Int]`).
+fn executable_adt_generic(source: Text, declaration: Int) -> Bool {
+    if declaration < 0 { return false }
+    let bracket = type_parameter_open(source, declaration)
+    if bracket < 0 { return false }
+    let first = skip_trivia(source, token_end(source, bracket))
+    return token_text(source, first) != "const" && adt_declaration_at(source, declaration)
+}
+
 fn executable_record_application_end(source: Text, at: Int) -> Int {
     let bracket = skip_trivia(source, token_end(source, at))
     if bracket >= len(source) || token_text(source, bracket) != "[" { return -1 }
@@ -37181,6 +37256,53 @@ fn executable_record_application_end(source: Text, at: Int) -> Int {
 }
 
 fn executable_record_substitute(source: Text, at: Int, end: Int, names: Text, arguments: Text) -> Text {
+    let mut cursor = at
+    let mut out = ""
+    while cursor < end {
+        let token = token_text(source, cursor)
+        let ordinal = generic_record_binder_ordinal(names, token)
+        if ordinal >= 0 && len(arguments) > 0 {
+            out = out + generic_record_line(arguments, ordinal)
+        } else {
+            out = out + token
+        }
+        cursor = skip_trivia(source, token_end(source, cursor))
+    }
+    return out
+}
+
+# The declaration an ADT type identity names, with any type argument removed.
+fn adt_declaration_start(source: Text, identity: Text) -> Int {
+    let wanted = const_type_base(identity)
+    let mut cursor = after_optional_module_header(source, 0)
+    while cursor < len(source) {
+        let type_start = type_declaration_start(source, cursor)
+        if type_start >= 0 &&
+           adt_declaration_at(source, type_start) &&
+           type_name(source, type_start) == wanted {
+            return type_start
+        }
+        let end = top_level_end(source, cursor)
+        if end <= cursor {
+            return -1
+        }
+        cursor = skip_trivia(source, end)
+    }
+    return -1
+}
+
+# The byte after `Name[T...]` when `Name` is a generic ADT declaration, or -1.
+fn executable_adt_application_end(source: Text, at: Int) -> Int {
+    let bracket = skip_trivia(source, token_end(source, at))
+    if bracket >= len(source) || token_text(source, bracket) != "[" { return -1 }
+    let decl = adt_declaration_start(source, token_text(source, at))
+    if !executable_adt_generic(source, decl) { return -1 }
+    return balanced_end(source, bracket, "[", "]")
+}
+
+# Substitute binder names with argument spellings inside `at..end`. With empty
+# names/arguments this is a pass-through that returns the authored text.
+fn executable_adt_substitute(source: Text, at: Int, end: Int, names: Text, arguments: Text) -> Text {
     let mut cursor = at
     let mut out = ""
     while cursor < end {
