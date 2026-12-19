@@ -1953,7 +1953,7 @@ assert_num 'semantic v2 manifest trust row count' \
 # The v3 event header contributes one input each to the main producer,
 # library producer and events roles. The four analyzer roles keep their
 # existing input closures.
-expected_manifest_inputs=65
+expected_manifest_inputs=69
 assert_num 'semantic v2 manifest profile row count' \
     "$(awk -F '\t' '$1 == "profile" { n++ } END { print n + 0 }' \
         "$bundle/manifest-v2.tsv")" -eq 12
@@ -1967,7 +1967,7 @@ assert_num 'semantic v2 manifest marker row count' \
     "$(awk -F '\t' '$1 == "marker" { n++ } END { print n + 0 }' \
         "$bundle/manifest-v2.tsv")" -eq 1
 assert_num 'semantic v2 canonical manifest row count' \
-    "$(wc -l <"$bundle/manifest-v2.tsv" | tr -d ' ')" -eq 94
+    "$(wc -l <"$bundle/manifest-v2.tsv" | tr -d ' ')" -eq 98
 awk -v inputs="$expected_manifest_inputs" 'BEGIN {
     print "schema"
     print "trust"
@@ -2497,6 +2497,8 @@ do
         "$input_manifest" \
         'bundle provenance manifest does not match current sources, compiler, members, roles, and profiles'
 done <<'EOF_NONPRIMARY_INPUT_MUTATIONS'
+scoped-c11|producer-main|bootstrap/stage2/scoped_c11.h
+scoped-program|producer-library|bootstrap/stage2/scoped_program.h
 kif-header|common-kif-v1-o2|bootstrap/stage2/kif_v1.h
 unicode-table|common-unicode-o2|unicode/kofun_unicode_tables.inc
 sha-header|common-sha256-o2|bootstrap/stage2/sha256.h

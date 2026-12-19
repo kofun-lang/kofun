@@ -507,7 +507,7 @@ do
 done
 assert_num 'manifest transitive repository source closure' \
     "$(awk -F '\t' '$1 == "source" { count++ } END { print count + 0 }' \
-        "$bundle/manifest-v1.tsv")" -eq 9
+        "$bundle/manifest-v1.tsv")" -eq 11
 assert_not_grep 'manifest source rows contain no checkout-specific path' \
     -F "source	$ROOT/" "$bundle/manifest-v1.tsv"
 
@@ -699,7 +699,7 @@ expect_invalid_bundle root-mode "$root_mode" \
     'object bundle directory is mutable (mode must be 0555)'
 
 # Content, not mtime, closes the source identity.  The probe carries the exact
-# nine-file tree but changes compiler.c and restores its original timestamp.
+# eleven-file tree. Change a single input and restore its timestamp.
 source_probe=$WORK/source-probe
 mkdir -p "$source_probe/bin"
 printf '%s\n' '#!/bin/sh' \
@@ -712,21 +712,24 @@ do
     mkdir -p "$source_probe/$(dirname -- "$source_path")"
     cp -p "$ROOT/$source_path" "$source_probe/$source_path"
 done
-cp -p "$source_probe/bootstrap/stage2/compiler.c" \
-    "$source_probe/compiler.reference"
-printf '\n' >>"$source_probe/bootstrap/stage2/compiler.c"
-touch -r "$source_probe/compiler.reference" \
-    "$source_probe/bootstrap/stage2/compiler.c"
-equal_mtime_status=0
-kofun_stage2_fuzz_sanitizer_objects_validate \
-    "$source_probe" "$bundle" "$real_cc" \
-    >"$WORK/equal-mtime.stdout" \
-    2>"$WORK/equal-mtime.stderr" || equal_mtime_status=$?
-assert_num 'equal-mtime source mutation refusal status' \
-    "$equal_mtime_status" -ne 0
-assert_grep 'equal-mtime source mutation refusal diagnostic' \
-    -Fq 'bundle provenance does not match current compiler, profile, source closure, and object bytes' \
-    "$WORK/equal-mtime.stderr"
+for input in compiler.c scoped_c11.h scoped_program.h; do
+    cp -p "$source_probe/bootstrap/stage2/$input" \
+        "$source_probe/compiler.reference"
+    printf '\n' >>"$source_probe/bootstrap/stage2/$input"
+    touch -r "$source_probe/compiler.reference" \
+        "$source_probe/bootstrap/stage2/$input"
+    equal_mtime_status=0
+    kofun_stage2_fuzz_sanitizer_objects_validate \
+        "$source_probe" "$bundle" "$real_cc" \
+        >"$WORK/equal-mtime.stdout" \
+        2>"$WORK/equal-mtime.stderr" || equal_mtime_status=$?
+    assert_num 'equal-mtime source mutation refusal status' \
+        "$equal_mtime_status" -ne 0
+    assert_grep 'equal-mtime source mutation refusal diagnostic' \
+        -Fq 'bundle provenance does not match current compiler, profile, source closure, and object bytes' \
+        "$WORK/equal-mtime.stderr"
+    cp -p "$source_probe/compiler.reference" "$source_probe/bootstrap/stage2/$input"
+done
 
 # Direct argv mutations use an always-success compiler.  Every one must refuse
 # before that compiler is reached or a census row is appended.
