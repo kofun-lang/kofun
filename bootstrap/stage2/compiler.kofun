@@ -26529,11 +26529,38 @@ fn spx_number(word: Text) -> Text {
     return to_text(value)
 }
 
-fn spx_fail(code: Text, reason: Text, at: Int) -> List[Text] {
-    return ["-1", lower_error(code, reason, at), ""]
+# Function boundaries in the bootstrap subset carry Text. Encode each part
+# by length because the emitted plan, ownership facts and diagnostic may all
+# contain row delimiters. No field is read from an external serialized input.
+fn spx_part(value: Text) -> Text {
+    return to_text(len(value)) + ":" + value
 }
 
-fn spx_need(word: Text, at: Int) -> List[Text] {
+fn spx_result(next: Text, code: Text, facts: Text) -> Text {
+    return spx_part(next) + spx_part(code) + spx_part(facts)
+}
+
+fn spx_field(row: Text, index: Int) -> Text {
+    let mut at = 0
+    let mut field = 0
+    while at < len(row) {
+        let colon = text_find_from(row, ":", at)
+        if colon < 0 { return "" }
+        let size = decimal_value(text_slice(row, at, colon))
+        let start = colon + 1
+        if size < 0 || size > len(row) - start { return "" }
+        at = start + size
+        if field == index { return text_slice(row, start, at) }
+        field = field + 1
+    }
+    return ""
+}
+
+fn spx_fail(code: Text, reason: Text, at: Int) -> Text {
+    return spx_result("-1", lower_error(code, reason, at), "")
+}
+
+fn spx_need(word: Text, at: Int) -> Text {
     return spx_fail("E2S154", "expected '" + word + "' in scoped program", at)
 }
 
@@ -26554,10 +26581,10 @@ fn spx_count(facts: Text, exprs: Int, stmts: Int, at: Int) -> Text {
         hir_field(facts, 0, 2) + "|" + hir_field(facts, 0, 3) + "\n" + capture_tail(facts)
 }
 
-fn spx_emit(at: Int, code: Text, facts: Text, exprs: Int, stmts: Int) -> List[Text] {
+fn spx_emit(at: Int, code: Text, facts: Text, exprs: Int, stmts: Int) -> Text {
     let counted = spx_count(facts, exprs, stmts, at)
-    if starts_with(counted, "error[") { return ["-1", counted, ""] }
-    return [to_text(at), code, counted]
+    if starts_with(counted, "error[") { return spx_result("-1", counted, "") }
+    return spx_result(to_text(at), code, counted)
 }
 
 fn spx_mode(word: Text) -> Bool {
@@ -26574,13 +26601,13 @@ fn spx_op(word: Text) -> Text {
 # The immutable environment holds function summaries, local slots, the scope
 # name, current handles, earlier handles, and the task name (empty for parent).
 # The ledger records transfers permanently and joins by absolute task index.
-fn spx_access(env: List[Text], facts: Text, name: Text, mode: Text, at: Int) -> Text {
-    let slot = spx_lookup(env[1], name, 1)
+fn spx_access(env: Text, facts: Text, name: Text, mode: Text, at: Int) -> Text {
+    let slot = spx_lookup(spx_field(env, 1), name, 1)
     if slot == "" {
         return lower_error("E2S154", "unresolved scoped integer binding", at)
     }
     let mut updated = facts
-    if env[2] != "" && env[5] == "" {
+    if spx_field(env, 2) != "" && spx_field(env, 5) == "" {
         let actions = decimal_value(hir_field(facts, 0, 2)) + 1
         let scope_at = hir_field(facts, 0, 3)
         if actions > 256 {
@@ -26592,12 +26619,12 @@ fn spx_access(env: List[Text], facts: Text, name: Text, mode: Text, at: Int) -> 
     if contains(facts, "\ntake|" + slot + "\n") {
         return lower_error("E2S186", "use of a transferred place", at)
     }
-    if mode == "edit" && spx_lookup(env[1], name, 2) != "mut" {
+    if mode == "edit" && spx_lookup(spx_field(env, 1), name, 2) != "mut" {
         return lower_error("E2S188", "edit requires a mutable binding", at)
     }
     let tag = "\ncap|" + slot + "|"
     let mut pos = find(facts, tag)
-    let who = env[5]
+    let who = spx_field(env, 5)
     let mut recorded = false
     while pos >= 0 {
         let task = hir_field(facts, pos + 1, 2)
@@ -26619,7 +26646,7 @@ fn spx_access(env: List[Text], facts: Text, name: Text, mode: Text, at: Int) -> 
         pos = text_find_from(facts, tag, pos + 1)
     }
     if who != "" && !recorded {
-        let id = spx_lookup(env[3], who, 1)
+        let id = spx_lookup(spx_field(env, 3), who, 1)
         updated = updated + "cap|" + slot + "|" + id + "|" + who + "|" + mode + "\n"
     }
     if mode == "take" { updated = updated + "take|" + slot + "\n" }
@@ -26628,7 +26655,7 @@ fn spx_access(env: List[Text], facts: Text, name: Text, mode: Text, at: Int) -> 
 
 # A helper is a unary integer function. Its checked mode, target and
 # optional operation are recorded once, before the entry body is parsed.
-fn spx_function(source: Text, start: Int, name: Text) -> List[Text] {
+fn spx_function(source: Text, start: Int, name: Text) -> Text {
     if spx_word(source, start) != "(" { return spx_need("(", start) }
     let mut at = spx_next(source, start)
     let mut mode = "read"
@@ -26681,15 +26708,15 @@ fn spx_function(source: Text, start: Int, name: Text) -> List[Text] {
     }
     if spx_word(source, at) != "}" { return spx_need("}", at) }
     let row = name + "|" + mode + "|" + action + "|" + op + "|" + operand + "\n"
-    return [to_text(spx_next(source, at)), row, ""]
+    return spx_result(to_text(spx_next(source, at)), row, "")
 }
 
-fn spx_call(source: Text, start: Int, name: Text, env: List[Text], facts: Text, statement: Bool) -> List[Text] {
+fn spx_call(source: Text, start: Int, name: Text, env: Text, facts: Text, statement: Bool) -> Text {
     let mut at = start
-    if env[5] != "" && name == "cancelled" && spx_word(source, at) == ")" {
+    if spx_field(env, 5) != "" && name == "cancelled" && spx_word(source, at) == ")" {
         return spx_emit(spx_next(source, at), "cancelled\n", facts, 1, 0)
     }
-    let mode = spx_lookup(env[0], name, 1)
+    let mode = spx_lookup(spx_field(env, 0), name, 1)
     if mode == "" { return spx_fail("E2S154", "unsupported scoped call", at) }
     let supplied = spx_word(source, at)
     if spx_mode(supplied) {
@@ -26703,21 +26730,21 @@ fn spx_call(source: Text, start: Int, name: Text, env: List[Text], facts: Text, 
     at = spx_next(source, at)
     if spx_word(source, at) != ")" { return spx_need(")", at) }
     at = spx_next(source, at)
-    let slot = spx_lookup(env[1], arg, 1)
-    if slot == "" && (arg == env[2] || spx_lookup(env[3] + env[4], arg, 1) != "") {
+    let slot = spx_lookup(spx_field(env, 1), arg, 1)
+    if slot == "" && (arg == spx_field(env, 2) || spx_lookup(spx_field(env, 3) + spx_field(env, 4), arg, 1) != "") {
         return spx_fail("E2S187", "scope tokens and handles cannot be passed", at)
     }
     let updated = spx_access(env, facts, arg, mode, at)
-    if starts_with(updated, "error[") { return ["-1", updated, ""] }
+    if starts_with(updated, "error[") { return spx_result("-1", updated, "") }
     let mut code = "local|" + slot + "\n"
-    let op = spx_lookup(env[0], name, 3)
+    let op = spx_lookup(spx_field(env, 0), name, 3)
     let mut nodes = 1
     if op != "" {
-        code = code + "int|" + spx_lookup(env[0], name, 4) + "\n" + op + "\n"
+        code = code + "int|" + spx_lookup(spx_field(env, 0), name, 4) + "\n" + op + "\n"
         nodes = 3
     }
-    if spx_lookup(env[0], name, 2) == "set" {
-        if env[5] == "" { return spx_fail("E2S154", "edit operation requires a task body", at) }
+    if spx_lookup(spx_field(env, 0), name, 2) == "set" {
+        if spx_field(env, 5) == "" { return spx_fail("E2S154", "edit operation requires a task body", at) }
         if !statement || spx_op(spx_word(source, at)) != "" {
             return spx_fail("E2S154", "edit operation is a statement, not an Int", at)
         }
@@ -26726,15 +26753,15 @@ fn spx_call(source: Text, start: Int, name: Text, env: List[Text], facts: Text, 
     return spx_emit(at, code, updated, nodes, 0)
 }
 
-fn spx_atom(source: Text, start: Int, env: List[Text], facts: Text, depth: Int) -> List[Text] {
+fn spx_atom(source: Text, start: Int, env: Text, facts: Text, depth: Int) -> Text {
     let word = spx_word(source, start)
     let mut at = spx_next(source, start)
     if word == "(" {
         let inner = spx_expr(source, at, env, facts, 0, depth + 1)
-        if inner[0] == "-1" { return inner }
-        at = decimal_value(inner[0])
+        if spx_field(inner, 0) == "-1" { return inner }
+        at = decimal_value(spx_field(inner, 0))
         if spx_word(source, at) != ")" { return spx_need(")", at) }
-        return [to_text(spx_next(source, at)), inner[1], inner[2]]
+        return spx_result(to_text(spx_next(source, at)), spx_field(inner, 1), spx_field(inner, 2))
     }
     if word == "-" || is_digit(text_slice(word, 0, 1)) {
         let mut number = word
@@ -26753,11 +26780,11 @@ fn spx_atom(source: Text, start: Int, env: List[Text], facts: Text, depth: Int) 
         return spx_emit(at, "int|" + value + "\n", facts, 1, 0)
     }
     if !spx_name(word) { return spx_fail("E2S154", "expected a bounded identifier", start) }
-    if word == env[2] { return spx_fail("E2S187", "scope token may not escape", at) }
+    if word == spx_field(env, 2) { return spx_fail("E2S187", "scope token may not escape", at) }
     if spx_word(source, at) == "." {
         at = spx_next(source, at)
-        let id = spx_lookup(env[3], word, 1)
-        if env[5] != "" || env[2] == "" || id == "" {
+        let id = spx_lookup(spx_field(env, 3), word, 1)
+        if spx_field(env, 5) != "" || spx_field(env, 2) == "" || id == "" {
             return spx_fail("E2S187", "task handle outside its owning scope", at)
         }
         if spx_word(source, at) != "join" {
@@ -26782,38 +26809,38 @@ fn spx_atom(source: Text, start: Int, env: List[Text], facts: Text, depth: Int) 
     if spx_word(source, at) == "(" {
         return spx_call(source, spx_next(source, at), word, env, facts, false)
     }
-    let slot = spx_lookup(env[1], word, 1)
-    if slot == "" && spx_lookup(env[3] + env[4], word, 1) != "" {
+    let slot = spx_lookup(spx_field(env, 1), word, 1)
+    if slot == "" && spx_lookup(spx_field(env, 3) + spx_field(env, 4), word, 1) != "" {
         return spx_fail("E2S187", "task handle may not escape", at)
     }
     let updated = spx_access(env, facts, word, "read", at)
-    if starts_with(updated, "error[") { return ["-1", updated, ""] }
+    if starts_with(updated, "error[") { return spx_result("-1", updated, "") }
     return spx_emit(at, "local|" + slot + "\n", updated, 1, 0)
 }
 
-fn spx_expr(source: Text, start: Int, env: List[Text], facts: Text, prec: Int, depth: Int) -> List[Text] {
+fn spx_expr(source: Text, start: Int, env: Text, facts: Text, prec: Int, depth: Int) -> Text {
     if depth > 64 { return spx_fail("E2S154", "scoped expression exceeds depth limit", start) }
     let left = spx_atom(source, start, env, facts, depth)
-    if left[0] == "-1" { return left }
-    let mut at = decimal_value(left[0])
-    let mut code = left[1]
-    let mut updated = left[2]
+    if spx_field(left, 0) == "-1" { return left }
+    let mut at = decimal_value(spx_field(left, 0))
+    let mut code = spx_field(left, 1)
+    let mut updated = spx_field(left, 2)
     while at < len(source) {
         let op = spx_op(spx_word(source, at))
         let mut priority = 1
         if op == "mul" { priority = 2 }
         if op == "" || priority <= prec { break }
         let right = spx_expr(source, spx_next(source, at), env, updated, priority, depth + 1)
-        if right[0] == "-1" { return right }
-        at = decimal_value(right[0])
-        code = code + right[1] + op + "\n"
-        updated = spx_count(right[2], 1, 0, at)
-        if starts_with(updated, "error[") { return ["-1", updated, ""] }
+        if spx_field(right, 0) == "-1" { return right }
+        at = decimal_value(spx_field(right, 0))
+        code = code + spx_field(right, 1) + op + "\n"
+        updated = spx_count(spx_field(right, 2), 1, 0, at)
+        if starts_with(updated, "error[") { return spx_result("-1", updated, "") }
     }
-    return [to_text(at), code, updated]
+    return spx_result(to_text(at), code, updated)
 }
 
-fn spx_statement(source: Text, start: Int, env: List[Text], facts: Text, final: Bool) -> List[Text] {
+fn spx_statement(source: Text, start: Int, env: Text, facts: Text, final: Bool) -> Text {
     let word = spx_word(source, start)
     let next = spx_next(source, start)
     let mut at = start
@@ -26825,34 +26852,34 @@ fn spx_statement(source: Text, start: Int, env: List[Text], facts: Text, final: 
         if spx_word(source, next) != "(" { return spx_need("(", next) }
         at = spx_next(source, next)
         action = "print"
-    } else if env[5] != "" && spx_word(source, next) == "(" && spx_lookup(env[0], word, 2) == "set" {
+    } else if spx_field(env, 5) != "" && spx_word(source, next) == "(" && spx_lookup(spx_field(env, 0), word, 2) == "set" {
         return spx_call(source, spx_next(source, next), word, env, facts, true)
     } else if spx_name(word) && spx_word(source, next) == "=" {
         at = spx_next(source, next)
-        if env[5] != "" {
+        if spx_field(env, 5) != "" {
             ledger = spx_access(env, facts, word, "edit", at)
-            if starts_with(ledger, "error[") { return ["-1", ledger, ""] }
+            if starts_with(ledger, "error[") { return spx_result("-1", ledger, "") }
         }
-        action = "set|" + spx_lookup(env[1], word, 1)
+        action = "set|" + spx_lookup(spx_field(env, 1), word, 1)
     }
-    if action == "eval" && env[5] == "" {
+    if action == "eval" && spx_field(env, 5) == "" {
         ledger = ledger + "statement|" + to_text(at) + "\n"
     }
     let value = spx_expr(source, at, env, ledger, 0, 1)
-    if value[0] == "-1" { return value }
-    at = decimal_value(value[0])
-    ledger = value[2]
+    if spx_field(value, 0) == "-1" { return value }
+    at = decimal_value(spx_field(value, 0))
+    ledger = spx_field(value, 2)
     if action == "print" {
         if spx_word(source, at) != ")" { return spx_need(")", at) }
         at = spx_next(source, at)
-    } else if starts_with(action, "set|") && env[5] == "" {
+    } else if starts_with(action, "set|") && spx_field(env, 5) == "" {
         ledger = spx_access(env, ledger, word, "edit", at)
-        if starts_with(ledger, "error[") { return ["-1", ledger, ""] }
+        if starts_with(ledger, "error[") { return spx_result("-1", ledger, "") }
     }
-    return spx_emit(at, value[1] + action + "\n", ledger, 0, 1)
+    return spx_emit(at, spx_field(value, 1) + action + "\n", ledger, 0, 1)
 }
 
-fn spx_task(source: Text, start: Int, env: List[Text], facts: Text, id: Int) -> List[Text] {
+fn spx_task(source: Text, start: Int, env: Text, facts: Text, id: Int) -> Text {
     let mut at = start
     let prefix = ["(", "fn", "(", ")"]
     let mut i = 0
@@ -26884,7 +26911,7 @@ fn spx_task(source: Text, start: Int, env: List[Text], facts: Text, id: Int) -> 
                 return spx_fail("E2S154", "expected a short literal panic message", at)
             }
             ledger = spx_count(ledger, 0, 1, at)
-            if starts_with(ledger, "error[") { return ["-1", ledger, ""] }
+            if starts_with(ledger, "error[") { return spx_result("-1", ledger, "") }
             code = code + "panic|" + text_slice(literal, 1, len(literal) - 1) + "\n"
             at = spx_next(source, at)
             if spx_word(source, at) != ")" { return spx_need(")", at) }
@@ -26893,16 +26920,16 @@ fn spx_task(source: Text, start: Int, env: List[Text], facts: Text, id: Int) -> 
         }
         if !final && spx_word(source, at) == "}" {
             ledger = spx_count(ledger, 1, 1, at)
-            if starts_with(ledger, "error[") { return ["-1", ledger, ""] }
+            if starts_with(ledger, "error[") { return spx_result("-1", ledger, "") }
             ledger = ledger + "unit|" + to_text(id) + "\n"
             code = code + "int|0\nreturn\n"
             break
         }
         let value = spx_statement(source, at, env, ledger, final)
-        if value[0] == "-1" { return value }
-        at = decimal_value(value[0])
-        code = code + value[1]
-        ledger = value[2]
+        if spx_field(value, 0) == "-1" { return value }
+        at = decimal_value(spx_field(value, 0))
+        code = code + spx_field(value, 1)
+        ledger = spx_field(value, 2)
         if final { break }
     }
     if block {
@@ -26938,10 +26965,10 @@ fn scoped_executable_plan(source: Text) -> Text {
             return lower_error("E2S154", "duplicate scoped function", at)
         }
         let summary = spx_function(source, at, name)
-        if summary[0] == "-1" { return summary[1] }
-        functions = functions + summary[1]
+        if spx_field(summary, 0) == "-1" { return spx_field(summary, 1) }
+        functions = functions + spx_field(summary, 1)
         function_count = function_count + 1
-        at = decimal_value(summary[0])
+        at = decimal_value(spx_field(summary, 0))
     }
     let signature = ["(", ")", "->", "Int", "{"]
     let mut i = 0
@@ -27011,16 +27038,17 @@ fn scoped_executable_plan(source: Text) -> Text {
             at = next
             continue
         }
-        let env = [functions, slots, scope, handles, previous, ""]
+        let shared = spx_part(functions) + spx_part(slots) + spx_part(scope)
+        let env = shared + spx_part(handles) + spx_part(previous) + spx_part("")
         if word == "return" {
             if scope != "" { return lower_error("E2S187", "return cannot escape a parallel scope", next) }
             let value = spx_statement(source, next, env, facts, true)
-            if value[0] == "-1" { return value[1] }
-            at = decimal_value(value[0])
+            if spx_field(value, 0) == "-1" { return spx_field(value, 1) }
+            at = decimal_value(spx_field(value, 0))
             if spx_word(source, at) != "}" { return lower_error("E2S154", "expected '}' in scoped program", at) }
             at = spx_next(source, at)
             if at != len(source) { return lower_error("E2S154", "expected end of scoped program", at) }
-            return tasks + "main\n" + main_code + value[1]
+            return tasks + "main\n" + main_code + spx_field(value, 1)
         }
         let mut name = ""
         let mut mutable = ""
@@ -27071,32 +27099,33 @@ fn scoped_executable_plan(source: Text) -> Text {
             }
             if bare { name = "#" + to_text(task_count - base) }
             handles = handles + name + "|" + to_text(task_count) + "\n"
-            let task_env = [functions, slots, scope, handles, previous, name]
+            # A capture needs the id just added to the handle table.
+            let task_env = shared + spx_part(handles) + spx_part(previous) + spx_part(name)
             let body = spx_task(source, spx_next(source, at), task_env, facts, task_count)
-            if body[0] == "-1" { return body[1] }
-            at = decimal_value(body[0])
-            tasks = tasks + body[1]
-            facts = body[2]
+            if spx_field(body, 0) == "-1" { return spx_field(body, 1) }
+            at = decimal_value(spx_field(body, 0))
+            tasks = tasks + spx_field(body, 1)
+            facts = spx_field(body, 2)
             main_code = main_code + "spawn|" + to_text(task_count) + "\n"
             task_count = task_count + 1
             continue
         }
         if name != "" {
             let initial = spx_expr(source, at, env, facts, 0, 1)
-            if initial[0] == "-1" { return initial[1] }
-            at = decimal_value(initial[0])
+            if spx_field(initial, 0) == "-1" { return spx_field(initial, 1) }
+            at = decimal_value(spx_field(initial, 0))
             if slot_count >= 256 { return lower_error("E2S154", "scoped binding limit is 256", at) }
             slots = slots + name + "|" + to_text(slot_count) + "|" + mutable + "\n"
-            main_code = main_code + initial[1] + "set|" + to_text(slot_count) + "\n"
+            main_code = main_code + spx_field(initial, 1) + "set|" + to_text(slot_count) + "\n"
             slot_count = slot_count + 1
-            facts = spx_count(initial[2], 0, 1, at)
+            facts = spx_count(spx_field(initial, 2), 0, 1, at)
             if starts_with(facts, "error[") { return facts }
         } else {
             let statement = spx_statement(source, at, env, facts, false)
-            if statement[0] == "-1" { return statement[1] }
-            at = decimal_value(statement[0])
-            main_code = main_code + statement[1]
-            facts = statement[2]
+            if spx_field(statement, 0) == "-1" { return spx_field(statement, 1) }
+            at = decimal_value(spx_field(statement, 0))
+            main_code = main_code + spx_field(statement, 1)
+            facts = spx_field(statement, 2)
         }
     }
     return lower_error("E2S154", "expected a bounded identifier", at)

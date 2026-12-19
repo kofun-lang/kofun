@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { cases, rejected } from './programs.mjs'
+import { bytes, loadCompiler, text } from '../../../../bootstrap/stage2/host-driver.mjs'
 
 const root = fileURLToPath(new URL('../../../../', import.meta.url))
 const work = mkdtempSync(join(tmpdir(), 'kofun-scoped-c11-'))
@@ -27,6 +28,21 @@ function build(name, source) {
 }
 
 try {
+    // The executable parser is part of the compiler's own input. Catch an
+    // unsupported helper signature before the much longer self-compile.
+    const source = readFileSync(join(root, 'bootstrap/stage2/compiler.kofun'), 'utf8')
+    const start = source.indexOf('fn spx_letter(')
+    const end = source.indexOf('fn lower_scoped_program(', start)
+    assert.ok(start >= 0 && end > start)
+    const compiler = loadCompiler({ source })
+    const parser = source.slice(start, end)
+    assert.equal(text(compiler.validate_list_int_annotations(bytes(parser))), 'ok')
+    const unsupported = parser.replace('fn spx_letter(c: Text)', 'fn spx_letter(c: List[Text])')
+    assert.match(text(compiler.validate_list_int_annotations(bytes(unsupported))), /^error\[E2S157\]/)
+    const fields = ['-1', 'panic|2:a\n|b', '']
+    const frame = compiler.spx_result(...fields.map(bytes))
+    assert.deepEqual(fields.map((_, i) => text(compiler.spx_field(frame, BigInt(i)))), fields)
+
     for (const [name, source, stdout, stderr = ''] of cases) {
         const {input, binary, c, result} = build(name, source)
         assert.deepEqual(result, [0, binary + '\n', ''], name)
