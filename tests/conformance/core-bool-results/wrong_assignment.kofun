@@ -1,0 +1,7 @@
+fn ready() -> Bool { return true }
+fn main() -> Int {
+    let mut value = 0
+    value = ready()
+    print(value)
+    return 0
+}

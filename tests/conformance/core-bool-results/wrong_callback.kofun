@@ -1,0 +1,6 @@
+fn good(x: Int) -> Bool { return x > 0 }
+fn apply(f: (Int) -> Int) -> Int { return f(1) }
+fn main() -> Int {
+    print(apply(good))
+    return 0
+}

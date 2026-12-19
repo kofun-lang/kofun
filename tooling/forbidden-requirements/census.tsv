@@ -162,6 +162,7 @@ cc	invoke	1	required-today	required	tests/conformance/command-operands/run.sh
 cc	invoke	1	required-today	required	tests/conformance/concurrency/ownership/check.mjs
 cc	invoke	1	required-today	required	tests/conformance/concurrency/runtime/run.sh
 cc	invoke	7	required-today	required	tests/conformance/const-generics/run.sh
+cc	invoke	1	required-today	required	tests/conformance/core-bool-results/run.sh
 cc	invoke	1	required-today	required	tests/conformance/core-text-io/run.sh
 cc	invoke	2	required-today	required	tests/conformance/decimal-fixed/arithmetic/run.sh
 cc	invoke	4	required-today	required	tests/conformance/decimal-fixed/carrier/run.sh
@@ -332,6 +333,7 @@ node	invoke	2	required-today	required	tests/conformance/callable-purity/run.sh
 node	invoke	2	required-today	required	tests/conformance/command-operands/run.sh
 node	invoke	1	required-today	required	tests/conformance/concurrency/ownership/run.sh
 node	invoke	2	required-today	required	tests/conformance/concurrency/runtime/run.sh
+node	invoke	1	required-today	required	tests/conformance/core-bool-results/run.sh
 node	invoke	2	required-today	required	tests/conformance/core-text-io/run.sh
 node	invoke	2	required-today	required	tests/conformance/decimal-fixed/arithmetic/run.sh
 node	invoke	2	required-today	required	tests/conformance/decimal-fixed/carrier/run.sh
@@ -731,6 +733,7 @@ shell-build-driver	source	1	required-today	required	tests/conformance/command-op
 shell-build-driver	source	1	required-today	required	tests/conformance/concurrency/ownership/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/concurrency/runtime/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/const-generics/run.sh
+shell-build-driver	source	1	required-today	required	tests/conformance/core-bool-results/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/core-text-io/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/decimal-fixed/arithmetic/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/decimal-fixed/carrier/run.sh

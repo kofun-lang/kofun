@@ -1,0 +1,12 @@
+fn check_divisor(n: Int) -> Bool {
+    return 10 // n == 2
+}
+
+fn main() -> Int {
+    if check_divisor(0) {
+        write_text("entered", "then")
+    } else {
+        write_text("entered", "else")
+    }
+    return 0
+}

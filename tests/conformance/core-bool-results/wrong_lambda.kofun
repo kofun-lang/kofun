@@ -1,0 +1,6 @@
+fn good(x: Int) -> Bool { return x < 0 }
+fn main() -> Int {
+    let f = fn(x: Int) => good(x)
+    print(f(1) + 7)
+    return 0
+}

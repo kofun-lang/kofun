@@ -1,0 +1,89 @@
+#!/bin/sh
+# #1834. Verify both compilers and exercise the C they agree on.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+CASES="$ROOT/tests/conformance/core-bool-results"
+LIST="$ROOT/tests/stage2/list-int-signatures"
+ASSERT_CONTEXT='Core Bool results'
+. "$ROOT/tests/assertions/assert.sh"
+. "$ROOT/bootstrap/stage2/build.sh"
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/kofun-bool-results.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+CC=${CC:-cc}
+kofun_stage2_build "$ROOT" "$WORK/stage2"
+
+# Exercise the actual helper that stopped the full-source probe, without
+# compiling the entire compiler or depending on the generated range tables.
+sed -n '/^fn unicode_hex_value(/,/^}/p; /^fn unicode_in_ranges(/,/^}/p' \
+    "$ROOT/bootstrap/stage2/compiler.kofun" >"$WORK/ranges.kofun"
+cat >>"$WORK/ranges.kofun" <<'KOFUN'
+fn main() -> Int {
+    let ranges = "00004100005A00006100007A"
+    if unicode_in_ranges(65, ranges) { print(1) } else { print(2) }
+    if unicode_in_ranges(91, ranges) { print(3) } else { print(4) }
+    if unicode_in_ranges(122, ranges) { print(5) } else { print(6) }
+    return 0
+}
+KOFUN
+printf '1\n4\n5\n' >"$WORK/ranges.stdout"
+set -- "$CASES"/*.kofun "$LIST/direct_bool_result.kofun" "$WORK/ranges.kofun"
+node "$ROOT/tests/conformance/callable-purity/pair.mjs" \
+    "$WORK/stage2" "$WORK/pair" "$@"
+
+# The pair check compares the C bytes, including absence on failure. Give
+# each case an independent oracle so two identical mistakes fail as well.
+for source
+do
+    stem=$(basename "$source" .kofun)
+    c="$WORK/pair/c/$stem.c"
+    case $stem in
+        minimal|predicates|direct_bool_result|failure|ranges|chain) ;;
+        *)
+            rc=0
+            "$WORK/stage2" --compile-outcome "$source" "$WORK/$stem.c" \
+                "$WORK/$stem.ir" "$WORK/$stem.tokens" \
+                >"$WORK/$stem.out" 2>"$WORK/$stem.err" || rc=$?
+            assert_num "$stem status" "$rc" -eq 1
+            assert_file_empty "$stem stderr" "$WORK/$stem.err"
+            cmp "$CASES/$stem.stdout" "$WORK/$stem.out"
+            assert_absent "$stem refused C" "$WORK/$stem.c"
+            assert_absent "$stem C seed output" "$c"
+            assert_absent "$stem Kofun output" "$WORK/pair/kofun/$stem.c"
+            continue
+            ;;
+    esac
+
+    assert_grep "$stem declares a Bool result" -Fq 'static bool kofun_fn_' "$c"
+    for opt in -O0 -O2
+    do
+        (
+            # The Nix compiler wrapper enables glibc fortification even
+            # at -O0, where glibc requires that it be turned off.
+            if test "$opt" = -O0 && test -n "${NIX_HARDENING_ENABLE:-}"; then
+                NIX_HARDENING_ENABLE=$(printf ' %s \n' "$NIX_HARDENING_ENABLE" |
+                    sed 's/ fortify / /g; s/ fortify3 / /g')
+                export NIX_HARDENING_ENABLE
+            fi
+            "$CC" -std=c11 "$opt" -Wall -Wextra -Werror -pedantic "$c" -o "$WORK/program"
+        )
+        rc=0
+        (cd "$WORK" && ./program) >"$WORK/out" 2>"$WORK/err" || rc=$?
+        if test "$stem" = failure; then
+            # print() checks kofun_failed itself and would hide an entry
+            # into the wrong branch. A file records the entry directly.
+            assert_num "$stem $opt status" "$rc" -eq 1
+            assert_absent "$stem $opt entered a branch" "$WORK/entered"
+            assert_file_empty "$stem $opt stdout" "$WORK/out"
+            cmp "$CASES/failure.stderr" "$WORK/err"
+        else
+            assert_num "$stem $opt status" "$rc" -eq 0
+            assert_file_empty "$stem $opt stderr" "$WORK/err"
+            case $stem in
+                minimal) assert_file_empty "$stem $opt stdout" "$WORK/out" ;;
+                *) cmp "${source%.kofun}.stdout" "$WORK/out" ;;
+            esac
+        fi
+    done
+done
+echo 'PASS: Core Bool results, branch selection, checked failure and typed refusals'

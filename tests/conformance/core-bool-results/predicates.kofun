@@ -1,0 +1,26 @@
+fn in_bounds(value: Int, ranges: Text) -> Bool {
+    if value < 0 { return false }
+    return value < len(ranges)
+}
+
+fn ready() -> Bool { return true }
+
+fn forwarded() -> Bool { return ready() }
+
+fn selected(value: Int) -> Bool {
+    if value == 4 { return true } else { return false }
+}
+
+fn word(value: Text) -> Bool { value == "abc" }
+
+fn main() -> Int {
+    if in_bounds(0 - 1, "abc") { print(1) } else { print(2) }
+    if in_bounds(2, "abc") { print(3) } else { print(4) }
+    if in_bounds(3, "abc") { print(5) } else { print(6) }
+    if forwarded() { print(7) } else { print(8) }
+    if selected(4) { print(9) } else { print(10) }
+    if selected(3) { print(11) } else { print(12) }
+    if word("abc") { print(13) } else { print(14) }
+    if word("") { print(15) } else { print(16) }
+    return 0
+}
