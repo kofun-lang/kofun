@@ -15,7 +15,7 @@ Measured against `origin/main@c500cf40` and `kofun-lang/kofun-site@6f43776a` on
 ## Summary
 
 Kofun's premise becomes one sentence: **a program's consequences can be decided
-before it runs, by someone who did not write it.** That someone may be a
+before they happen, by someone who did not write it.** That someone may be a
 person, another program, or the compiler.
 
 Every later RFC answers six questions in a new `## Reader and refusal` section:
@@ -25,7 +25,8 @@ Every later RFC answers six questions in a new `## Reader and refusal` section:
 3. whether anything is chosen silently;
 4. whether anything that existed before the run can be destroyed or disclosed,
    and what restores it;
-5. when the check is paid for; and
+5. whether the check is paid before anything outside the program is affected;
+   and
 6. what the change frees someone to try.
 
 A proposal may fail a question. It may not leave the failure unrecorded.
@@ -200,14 +201,19 @@ confirmation.
 
 ### 1. The premise
 
-> A program's consequences can be decided before it runs, by someone who did
-> not write it.
+> A program's consequences can be decided before they happen, by someone who
+> did not write it.
+
+"Before they happen" is deliberate. A static check qualifies. So does a plan
+that is reviewed before it is committed, and so does a replay of a recorded run
+that is examined before anything outside the program is touched. A check that
+arrives after the effect does not.
 
 On acceptance this becomes the first paragraph of the public mission, with this
 wording:
 
-> Kofun exists so that a program's consequences can be decided before it runs,
-> by someone who did not write it. Ask for what you want in any way you like.
+> Kofun exists so that a program's consequences can be decided before they
+> happen, by someone who did not write it. Ask for what you want in any way you like.
 > Kofun is where the request becomes a record that means the same thing
 > tomorrow, and where a wrong record is answered with a case that shows why.
 
@@ -221,18 +227,24 @@ premise, not a rival to it.
 two.
 
 1. **Outside.** What can a reader now learn about a function's reach beyond its
-   arguments from its signature alone? What still requires reading a body?
+   arguments from its signature alone? What still requires reading a body? A
+   signature states reach, not order: what a `par` block does first is not in
+   it, and an answer says so where order matters.
 2. **Refusal.** Which wrong program is refused that was accepted before? What
    does the refusal show: a path, a counterexample, a conflicting use, a
-   missing grant? If the change accepts more programs, which refused program is
-   now accepted, and why is it not wrong?
+   missing grant? Where does it say to repair? Is it "this program is wrong" or
+   "this compiler cannot do this yet"? Those are different promises and are
+   never given the same code. If the change accepts more programs, which
+   refused program is now accepted, and why is it not wrong?
 3. **Guess.** Does any path choose silently: a fallback, a default, a
    conversion, a truncation, an order? If it does, why can it not refuse?
-4. **Loss.** Can a program use this to destroy or disclose something that
-   existed before it ran? Where is that named before the run, and what restores
-   it if the run was the wrong one?
-5. **Cost.** Is the check paid before the run? If it is paid during the run,
-   what does it cost, and which measurement says so?
+4. **Loss.** Can a program use this to destroy or disclose something outside
+   itself that existed before it ran? Where is that named before the run, and
+   what restores it if the run was the wrong one? A value the program created
+   and dropped is not a loss.
+5. **Cost.** Is the check paid before anything outside the program is
+   affected? If it is paid during the run, what does it cost, and which
+   measurement says so?
 6. **Play.** What can someone now try without fear, because a failure is
    refused early and cheaply? What does the change save the writer, and what
    does it cost the reader?
@@ -404,6 +416,33 @@ This document argues a purpose. The repository's own rule is evidence, and
 until the experiment under "Unresolved questions" runs, the premise is argued
 and not measured.
 
+### Objections received while drafting
+
+Three other agents were asked where the questions fail. Their objections are
+recorded as they made them. None was verified by the author beyond what is
+stated.
+
+- **The three cases do not select.** Nearly all production software repeats,
+  is relied on by others, and does something irreversible. True. The cases
+  separate a language from speech, not one language from another. The six
+  questions do the second job.
+- **"Before the run" was too strong.** A framework built on Kofun caught an
+  N+1 query and a missed cache invalidation only by replaying a recorded run.
+  The premise now says "before they happen".
+- **A signature is not enough for a framework.** Logging and other
+  cross-cutting concerns, run-time configuration, and leaks that arise only
+  from composition do not show in any one signature. The reply offered was a
+  signature paired with a manifest printed at build time. Question 1 does not
+  yet say how the pair is kept in step.
+- **Lazy loading has no good spelling.** Without closures that escape or async,
+  it becomes a hand-written state machine. Reader-first does not excuse that.
+- **Strictness bought nothing at least once.** A rule that refuses an unused
+  function forced a generated project to carry a copy of an engine it could
+  have imported. That is the failure the second drawback above describes.
+- **Refusals are of two kinds.** Most refusals in this tree mean "not
+  implemented", not "wrong". Question 2 now separates them, and the share of
+  each is a number worth publishing.
+
 ## Compatibility and migration
 
 Category: `none`. No program, artifact, schema, diagnostic, or claim changes.
@@ -451,6 +490,22 @@ Kofun says "do not use me".
 
 **Does question 6 have a number?** One candidate is the time from a wrong edit
 to its refusal.
+
+**Decided under which observation?** Two programs can agree under one
+observation and differ under another, and observing can change what is
+observed. The law system already makes the observation explicit: a named check
+supplies its equality, and DD-037 withholds a Monad law from `flat_map` "until
+the observation model prices in timing, demand, and cancellation". The six
+questions fix the observation at reach: what is destroyed, what is disclosed.
+Whether a proposal should also name the observation its refusal is relative to
+is open. A worked case, two motions that agree at every sampled position and
+differ once one point is tracked, is in
+[#1829](https://github.com/kofun-lang/kofun/pull/1829).
+
+**What share of refusals mean "wrong"?** `tests/diagnostics/registry.tsv`
+does not record whether a code refuses a wrong program or an unsupported one.
+Until it does, nobody can say how much of what Kofun refuses is judgment and
+how much is absence.
 
 **Should a law reach beyond algebraic families?**
 [`docs/LAW_SYSTEM.md`](../docs/LAW_SYSTEM.md) defines a law as "narrower than an
