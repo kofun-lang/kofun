@@ -13,8 +13,9 @@
 #      `kofun_write_text` and `KofunTextList` -- and compiles under
 #      `-std=c11 -O2 -Wall -Wextra -Werror -pedantic`;
 #   2. the plan's bytes are identical across -O0 and -O2 builds and across
-#      repeated runs, and `bin/kofun digest` -- the tool the repository's own
-#      manifests are verified with -- agrees with sha256sum on them;
+#      repeated runs, measured with `bin/kofun digest` -- the tool the
+#      repository's own manifests are verified with, and the only digest
+#      oracle a call site may reach for (#1213);
 #   3. both halves of the Stage 2 pair lower the emitter identically;
 #   4. the plan's shape is what the format says: header, adjacent
 #      effect/inverse pairs over the bounded vocabulary, `end`, every line
@@ -44,7 +45,6 @@ fail() {
 
 command -v "$CC" >/dev/null 2>&1 || fail 'a C11 compiler is required'
 command -v node >/dev/null 2>&1 || fail 'node is required for the pair check'
-command -v sha256sum >/dev/null 2>&1 || fail 'sha256sum is required for byte identity'
 case $WORK in
     */effect-plan|*/effect-plan.*) ;;
     *) fail "work directory must end in effect-plan[.suffix]: $WORK" ;;
@@ -87,15 +87,14 @@ test -f "$WORK/run-o0/plan.txt" || fail 'the emitter wrote no plan at -O0'
 (cd "$WORK/run-again" && "$WORK/emit-o2") || fail 'the emitter failed on a repeated run'
 test -f "$WORK/run-again/plan.txt" || fail 'the emitter wrote no plan on a repeated run'
 
-HASH_O2=$(sha256sum "$WORK/run-o2/plan.txt" | cut -d' ' -f1)
-HASH_O0=$(sha256sum "$WORK/run-o0/plan.txt" | cut -d' ' -f1)
-HASH_AGAIN=$(sha256sum "$WORK/run-again/plan.txt" | cut -d' ' -f1)
+HASH_O2=$("$ROOT/bin/kofun" digest "$WORK/run-o2/plan.txt" | cut -d' ' -f1) ||
+    fail 'bin/kofun digest failed on the -O2 plan'
+HASH_O0=$("$ROOT/bin/kofun" digest "$WORK/run-o0/plan.txt" | cut -d' ' -f1) ||
+    fail 'bin/kofun digest failed on the -O0 plan'
+HASH_AGAIN=$("$ROOT/bin/kofun" digest "$WORK/run-again/plan.txt" | cut -d' ' -f1) ||
+    fail 'bin/kofun digest failed on the repeated-run plan'
 test "$HASH_O2" = "$HASH_O0" || fail 'the -O0 and -O2 plans differ'
 test "$HASH_O2" = "$HASH_AGAIN" || fail 'repeated runs produce different plans'
-KOFUN_HASH=$("$ROOT/bin/kofun" digest "$WORK/run-o2/plan.txt" | cut -d' ' -f1) ||
-    fail 'bin/kofun digest failed on the plan'
-test "$KOFUN_HASH" = "$HASH_O2" ||
-    fail 'bin/kofun digest and sha256sum disagree on the plan'
 test "$HASH_O2" = "$APPROVED" ||
     fail "the emitted plan drifted from the approved bytes: $HASH_O2"
 
