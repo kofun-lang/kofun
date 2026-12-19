@@ -376,6 +376,22 @@ if test "${1:-}" = "--prove"; then
     prove_case bad-arity 1 "$PROVE/bad-arity.kofun" "$LED" "$CC_SRC" \
         prove_arity_zz
 
+    # A quoted argument counts once, even when empty or containing commas,
+    # parentheses, escaped quotes or the start of a comment. A missing one
+    # must still be rejected.
+    cp "$SRC" "$PROVE/quoted-arity.kofun"
+    cat >>"$PROVE/quoted-arity.kofun" <<'QUOTED'
+fn prove_one_zz(value: Text) -> Text { return value }
+fn prove_quoted_zz() -> Text {
+    return prove_one_zz("") + prove_one_zz("z(,#\")")
+}
+QUOTED
+    prove_case quoted-arity 0 "$PROVE/quoted-arity.kofun" "$LED" "$CC_SRC" ""
+    sed 's/prove_one_zz("")/prove_one_zz()/' "$PROVE/quoted-arity.kofun" \
+        >"$PROVE/missing-argument.kofun"
+    prove_case missing-argument 1 "$PROVE/missing-argument.kofun" "$LED" "$CC_SRC" \
+        "prove_one_zz: declared 1, called with 0"
+
     # 3 and 4. The scanner's two assumptions, which are the difference between
     # this gate and the naive pattern that reports 90 findings and no real ones:
     # this file carries the whole emitted C runtime as string literals.
@@ -445,7 +461,9 @@ awk '
             i++
             continue
         }
-        if (ch == "\"") { in_string = 1; i++; continue }
+        # Preserve one expression token, even for the empty string. Dropping
+        # the literal would turn a one-argument call into a zero-argument call.
+        if (ch == "\"") { out = out " 0 "; in_string = 1; i++; continue }
         if (ch == "#") break
         out = out ch
         i++
