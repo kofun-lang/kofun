@@ -19422,6 +19422,218 @@ fn bool_result_end(source: Text, hir: Text, function_open: Int, start: Int) -> I
     return end
 }
 
+# Keep the Bool match walk separate from the enum and Fixed cases. Each
+# lowering function must itself fit the per-function lexical scope budget.
+fn lower_bool_match(
+    source: Text,
+    hir: Text,
+    match_start: Int,
+    is_main: Bool,
+    function_open: Int,
+    bytes_cleanup: Text,
+    bytes_comma: Text,
+    failure_result: Text
+) -> Text {
+    let value_start = skip_trivia(source, token_end(source, match_start))
+    let value_end = condition_end(source, value_start)
+    if value_end < 0 {
+        return "error[E2S24]: bounded match scrutinee must be Bool at byte " +
+        to_text(value_start)
+    }
+    let arms_open = skip_trivia(source, value_end)
+    if arms_open >= len(source) ||
+       token_text(source, arms_open) != "{" {
+        return "error[E2S24]: expected `{` after match scrutinee at byte " +
+        to_text(arms_open)
+    }
+    let mut arm_cursor = skip_trivia(
+        source,
+        token_end(source, arms_open)
+    )
+    let mut covered_true = false
+    let mut covered_false = false
+    let mut seen_catchall = false
+    let mut dispatch = ""
+    while arm_cursor < len(source) &&
+          token_text(source, arm_cursor) != "}" {
+        let pattern_start = arm_cursor
+        let pattern_info = pattern_summary(source, pattern_start)
+        let pattern_kind = pattern_summary_kind(pattern_info)
+        let pattern = token_text(source, pattern_start)
+        let pattern_true = pattern_kind == "LiteralPattern" &&
+        pattern == "true"
+        let pattern_false = pattern_kind == "LiteralPattern" &&
+        pattern == "false"
+        let pattern_catchall = pattern_kind == "WildcardPattern"
+        if seen_catchall {
+            return "error[E2S26]: pattern after catch-all is unreachable at byte " +
+            to_text(pattern_start)
+        }
+        if pattern_true && covered_true {
+            return "error[E2S26]: duplicate `true` pattern is unreachable at byte " +
+            to_text(pattern_start)
+        }
+        if pattern_false && covered_false {
+            return "error[E2S26]: duplicate `false` pattern is unreachable at byte " +
+            to_text(pattern_start)
+        }
+        if pattern_catchall && covered_true && covered_false {
+            return "error[E2S26]: catch-all pattern is unreachable at byte " +
+            to_text(pattern_start)
+        }
+        if !pattern_true && !pattern_false && !pattern_catchall {
+            return "error[E2S24]: bounded Bool pattern must be `true`, `false`, or `_` at byte " +
+            to_text(pattern_start)
+        }
+        let after_pattern = skip_trivia(
+            source,
+            pattern_summary_end(pattern_info)
+        )
+        let mut guarded = false
+        let mut guard_start = -1
+        let mut guard_end = -1
+        let mut arrow = after_pattern
+        if arrow < len(source) &&
+           token_text(source, arrow) == "if" {
+            guarded = true
+            guard_start = skip_trivia(
+                source,
+                token_end(source, arrow)
+            )
+            guard_end = condition_end(source, guard_start)
+            if guard_end < 0 {
+                return "error[E2S29]: match guard must be Bool or an Int comparison at byte " +
+                to_text(guard_start)
+            }
+            arrow = skip_trivia(source, guard_end)
+        }
+        if arrow >= len(source) ||
+           token_text(source, arrow) != "=>" {
+            return "error[E2S24]: expected `=>` after Bool pattern at byte " +
+            to_text(arrow)
+        }
+        let arm_open = skip_trivia(
+            source,
+            token_end(source, arrow)
+        )
+        if arm_open >= len(source) ||
+           token_text(source, arm_open) != "{" {
+            return "error[E2S24]: bounded Bool match arm must use a block at byte " +
+            to_text(arm_open)
+        }
+        let arm_close = balanced_end(source, arm_open, "{", "}")
+        if arm_close < 0 {
+            return "error[E2S24]: missing `}` after match arm at byte " +
+            to_text(arm_open)
+        }
+        let arm_body = lower_body(
+            source,
+            hir,
+            arm_open,
+            is_main,
+            false,
+            function_open,
+            bytes_cleanup,
+            bytes_comma
+        )
+        if starts_with(arm_body, "error[") {
+            return arm_body
+        }
+
+        let mut pattern_condition = "true"
+        if pattern_true {
+            pattern_condition = "kofun_match_value"
+        } else if pattern_false {
+            pattern_condition = "!kofun_match_value"
+        }
+        if guarded {
+            # Refused whole rather than spliced (#1658).
+            let guard = emit_condition_into(
+                source,
+                hir,
+                guard_start,
+                guard_end,
+                "kofun_match_guard",
+                failure_result,
+                "            "
+            )
+            if starts_with(guard, "error[") {
+                return guard
+            }
+            dispatch = dispatch +
+            "        if (!kofun_match_selected && " +
+            pattern_condition + ") {\n" + guard +
+            "            if (kofun_match_guard) {\n" +
+            arm_body +
+            "                kofun_match_selected = true;\n" +
+            "            }\n" +
+            "        }\n"
+        } else {
+            dispatch = dispatch +
+            "        if (!kofun_match_selected && " +
+            pattern_condition + ") {\n" +
+            arm_body +
+            "            kofun_match_selected = true;\n" +
+            "        }\n"
+            if pattern_true {
+                covered_true = true
+            } else if pattern_false {
+                covered_false = true
+            } else {
+                covered_true = true
+                covered_false = true
+                seen_catchall = true
+            }
+        }
+        arm_cursor = skip_trivia(source, arm_close)
+        if arm_cursor < len(source) &&
+           token_text(source, arm_cursor) == "," {
+            arm_cursor = skip_trivia(
+                source,
+                token_end(source, arm_cursor)
+            )
+        } else if arm_cursor >= len(source) ||
+                  token_text(source, arm_cursor) != "}" {
+            return "error[E2S24]: expected `,` between match arms at byte " +
+            to_text(arm_cursor)
+        }
+    }
+    if arm_cursor >= len(source) ||
+       token_text(source, arm_cursor) != "}" {
+        return "error[E2S24]: missing `}` after match arms at byte " +
+        to_text(arms_open)
+    }
+    if !covered_true && !covered_false {
+        return "error[E2S25]: non-exhaustive Bool match; missing patterns `true`, `false` at byte " +
+        to_text(match_start)
+    }
+    if !covered_true {
+        return "error[E2S25]: non-exhaustive Bool match; missing pattern `true` at byte " +
+        to_text(match_start)
+    }
+    if !covered_false {
+        return "error[E2S25]: non-exhaustive Bool match; missing pattern `false` at byte " +
+        to_text(match_start)
+    }
+    let scrutinee = emit_condition_into(
+        source,
+        hir,
+        value_start,
+        value_end,
+        "kofun_match_value",
+        failure_result,
+        "        "
+    )
+    if starts_with(scrutinee, "error[") {
+        return scrutinee
+    }
+    return "    {\n" + scrutinee +
+    "        (void)kofun_match_value;\n" +
+    "        bool kofun_match_selected = false;\n" +
+    dispatch +
+    "    }\n"
+}
+
 fn lower_body(
     source: Text,
     hir: Text,
@@ -20651,205 +20863,14 @@ fn lower_body(
                 let match_end = enum_match_end(source, match_start)
                 cursor = skip_trivia(source, match_end)
             } else {
-            let value_end = condition_end(source, value_start)
-            if value_end < 0 {
-                return "error[E2S24]: bounded match scrutinee must be Bool at byte " +
-                to_text(value_start)
-            }
-            let arms_open = skip_trivia(source, value_end)
-            if arms_open >= len(source) ||
-               token_text(source, arms_open) != "{" {
-                return "error[E2S24]: expected `{` after match scrutinee at byte " +
-                to_text(arms_open)
-            }
-            let mut arm_cursor = skip_trivia(
-                source,
-                token_end(source, arms_open)
-            )
-            let mut covered_true = false
-            let mut covered_false = false
-            let mut seen_catchall = false
-            let mut dispatch = ""
-            while arm_cursor < len(source) &&
-                  token_text(source, arm_cursor) != "}" {
-                let pattern_start = arm_cursor
-                let pattern_info = pattern_summary(source, pattern_start)
-                let pattern_kind = pattern_summary_kind(pattern_info)
-                let pattern = token_text(source, pattern_start)
-                let pattern_true = pattern_kind == "LiteralPattern" &&
-                pattern == "true"
-                let pattern_false = pattern_kind == "LiteralPattern" &&
-                pattern == "false"
-                let pattern_catchall = pattern_kind == "WildcardPattern"
-                if seen_catchall {
-                    return "error[E2S26]: pattern after catch-all is unreachable at byte " +
-                    to_text(pattern_start)
-                }
-                if pattern_true && covered_true {
-                    return "error[E2S26]: duplicate `true` pattern is unreachable at byte " +
-                    to_text(pattern_start)
-                }
-                if pattern_false && covered_false {
-                    return "error[E2S26]: duplicate `false` pattern is unreachable at byte " +
-                    to_text(pattern_start)
-                }
-                if pattern_catchall && covered_true && covered_false {
-                    return "error[E2S26]: catch-all pattern is unreachable at byte " +
-                    to_text(pattern_start)
-                }
-                if !pattern_true && !pattern_false && !pattern_catchall {
-                    return "error[E2S24]: bounded Bool pattern must be `true`, `false`, or `_` at byte " +
-                    to_text(pattern_start)
-                }
-                let after_pattern = skip_trivia(
-                    source,
-                    pattern_summary_end(pattern_info)
+                let match_body = lower_bool_match(
+                    source, hir, match_start, is_main, function_open,
+                    bytes_cleanup, bytes_comma, failure_result
                 )
-                let mut guarded = false
-                let mut guard_start = -1
-                let mut guard_end = -1
-                let mut arrow = after_pattern
-                if arrow < len(source) &&
-                   token_text(source, arrow) == "if" {
-                    guarded = true
-                    guard_start = skip_trivia(
-                        source,
-                        token_end(source, arrow)
-                    )
-                    guard_end = condition_end(source, guard_start)
-                    if guard_end < 0 {
-                        return "error[E2S29]: match guard must be Bool or an Int comparison at byte " +
-                        to_text(guard_start)
-                    }
-                    arrow = skip_trivia(source, guard_end)
-                }
-                if arrow >= len(source) ||
-                   token_text(source, arrow) != "=>" {
-                    return "error[E2S24]: expected `=>` after Bool pattern at byte " +
-                    to_text(arrow)
-                }
-                let arm_open = skip_trivia(
-                    source,
-                    token_end(source, arrow)
-                )
-                if arm_open >= len(source) ||
-                   token_text(source, arm_open) != "{" {
-                    return "error[E2S24]: bounded Bool match arm must use a block at byte " +
-                    to_text(arm_open)
-                }
-                let arm_close = balanced_end(source, arm_open, "{", "}")
-                if arm_close < 0 {
-                    return "error[E2S24]: missing `}` after match arm at byte " +
-                    to_text(arm_open)
-                }
-                let arm_body = lower_body(
-                    source,
-                    hir,
-                    arm_open,
-                    is_main,
-                    false,
-                    function_open,
-                    bytes_cleanup,
-                    bytes_comma
-                )
-                if starts_with(arm_body, "error[") {
-                    return arm_body
-                }
-
-                let mut pattern_condition = "true"
-                if pattern_true {
-                    pattern_condition = "kofun_match_value"
-                } else if pattern_false {
-                    pattern_condition = "!kofun_match_value"
-                }
-                if guarded {
-                    # Refused whole rather than spliced (#1658).
-                    let guard = emit_condition_into(
-                        source,
-                        hir,
-                        guard_start,
-                        guard_end,
-                        "kofun_match_guard",
-                        failure_result,
-                        "            "
-                    )
-                    if starts_with(guard, "error[") {
-                        return guard
-                    }
-                    dispatch = dispatch +
-                    "        if (!kofun_match_selected && " +
-                    pattern_condition + ") {\n" + guard +
-                    "            if (kofun_match_guard) {\n" +
-                    arm_body +
-                    "                kofun_match_selected = true;\n" +
-                    "            }\n" +
-                    "        }\n"
-                } else {
-                    dispatch = dispatch +
-                    "        if (!kofun_match_selected && " +
-                    pattern_condition + ") {\n" +
-                    arm_body +
-                    "            kofun_match_selected = true;\n" +
-                    "        }\n"
-                    if pattern_true {
-                        covered_true = true
-                    } else if pattern_false {
-                        covered_false = true
-                    } else {
-                        covered_true = true
-                        covered_false = true
-                        seen_catchall = true
-                    }
-                }
-                arm_cursor = skip_trivia(source, arm_close)
-                if arm_cursor < len(source) &&
-                   token_text(source, arm_cursor) == "," {
-                    arm_cursor = skip_trivia(
-                        source,
-                        token_end(source, arm_cursor)
-                    )
-                } else if arm_cursor >= len(source) ||
-                          token_text(source, arm_cursor) != "}" {
-                    return "error[E2S24]: expected `,` between match arms at byte " +
-                    to_text(arm_cursor)
-                }
-            }
-            if arm_cursor >= len(source) ||
-               token_text(source, arm_cursor) != "}" {
-                return "error[E2S24]: missing `}` after match arms at byte " +
-                to_text(arms_open)
-            }
-            if !covered_true && !covered_false {
-                return "error[E2S25]: non-exhaustive Bool match; missing patterns `true`, `false` at byte " +
-                to_text(match_start)
-            }
-            if !covered_true {
-                return "error[E2S25]: non-exhaustive Bool match; missing pattern `true` at byte " +
-                to_text(match_start)
-            }
-            if !covered_false {
-                return "error[E2S25]: non-exhaustive Bool match; missing pattern `false` at byte " +
-                to_text(match_start)
-            }
-            let scrutinee = emit_condition_into(
-                source,
-                hir,
-                value_start,
-                value_end,
-                "kofun_match_value",
-                failure_result,
-                "        "
-            )
-            if starts_with(scrutinee, "error[") {
-                return scrutinee
-            }
-            emitted = emitted +
-            "    {\n" + scrutinee +
-            "        (void)kofun_match_value;\n" +
-            "        bool kofun_match_selected = false;\n" +
-            dispatch +
-            "    }\n"
-            cursor = skip_trivia(source, token_end(source, arm_cursor))
+                if starts_with(match_body, "error[") { return match_body }
+                emitted = emitted + match_body
+                let arms_open = skip_trivia(source, condition_end(source, value_start))
+                cursor = skip_trivia(source, balanced_end(source, arms_open, "{", "}"))
             }
         } else if statement == "return" {
             let value_start = skip_trivia(source, token_end(source, cursor))
