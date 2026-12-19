@@ -31,6 +31,8 @@ const refusals = [
   'append_loop',
   'bytes_branch',
   'bytes_else',
+  'bytes_grouped_condition',
+  'bytes_grouped_edit',
   'bytes_local_alias',
   'bytes_local_double',
   'bytes_local_shadow',
@@ -155,6 +157,7 @@ for (const [label, before, after] of mutations) {
 // Reintroduce each externally visible defect independently. A mutant that
 // fails to build is never counted as a successful regression witness.
 for (const [label, before, after, fixture] of [
+  ['unrecorded-grouped-take', 'if (argument == target || value == target || grouped) {', 'if (argument == target || value == target || (false && grouped)) {', 'bytes_grouped_condition'],
   ['unrecorded-loop-take', 'return local ? 1 : -1;', 'return local ? 1 : 0;', 'bytes_loop'],
   ['unrecorded-append', 'return local ? 1 : -1;', 'return local ? 1 : 0;', 'append_loop'],
   ['unrecorded-local-take', 'return local ? 1 : -1;', 'return local ? move_straight_line_position(source, cursor) : -1;', 'record_local_double'],
@@ -172,7 +175,11 @@ for (const [label, before, after, fixture] of [
     const observed = run(join(work, `${label}.bin`), [], 'the mutant must reproduce the empty second and third transfers')
     assert.equal(observed.stdout, '4\n')
   }
+  if (fixture === 'bytes_grouped_condition') {
+    const observed = run(join(work, `${label}.bin`), [], 'the mutant must expose an emptied owner')
+    assert.equal(observed.stdout, '1\n0\n')
+  }
 }
-console.log('PASS: move-call-crossings exact Bytes/record diagnostics and spans, CLI no-C/no-binary refusals, accepted borrowing/shadowing, O0/O2 sanitizer execution, three existing move spellings, seven semantic-boundary mutations, six list-append element mutations, a structured-diagnostic mutation and five missing-rule witnesses including repeated takes')
+console.log('PASS: move-call-crossings exact Bytes/record diagnostics and spans, CLI no-C/no-binary refusals, accepted borrowing/shadowing, O0/O2 sanitizer execution, three existing move spellings, seven semantic-boundary mutations, six list-append element mutations, a structured-diagnostic mutation and six missing-rule witnesses including grouped and repeated takes')
 if (process.env.KOFUN_MOVE_KEEP_WORK) console.log(`Evidence directory: ${work}`)
 else rmSync(work, { recursive: true })

@@ -30,7 +30,7 @@ fn main() -> Int {
     while index < 2 {
         let chunk = stage2_bytes_empty()
         stage2_bytes_assign_zeroed(chunk, 4)
-        print(transfer(chunk))
+        print(transfer(((chunk))))
         let header: Header = Header(name: stage2_bytes_empty(), value: stage2_bytes_empty())
         stage2_list_append(headers, header)
         index = index + 1

@@ -7473,6 +7473,10 @@ static bool call_has_labelled_argument(const char *source, int64_t open) {
     return false;
 }
 
+static int64_t optional_int_coalescing_transparent_bound(
+    const char *source, int64_t start, int64_t end, bool want_start
+);
+
 /*
  * Expected type or ownership mode of the call argument beginning exactly at
  * `target`.
@@ -7526,7 +7530,25 @@ static char *call_argument_parameter_property(
                                 );
                             }
                         }
-                        if (argument == target || value == target) {
+                        /* The Bytes emitter transfers a parenthesized binding
+                         * just as it does a bare one. Resolve the identifier
+                         * only when it occupies the entire positional slot. */
+                        bool grouped = false;
+                        if (label < 0 && value < target && token_equal(source, value, "(") &&
+                            strcmp(property, "type") != 0 &&
+                            strcmp(token_kind(source, target), "identifier") == 0) {
+                            int64_t bound = argument_end(source, value);
+                            if (bound > target &&
+                                optional_int_coalescing_transparent_bound(source, value, bound, true) == target &&
+                                optional_int_coalescing_transparent_bound(source, value, bound, false) == token_end(source, target)) {
+                                char *callee = token_copy(source, cursor);
+                                char *type = function_parameter_type(source, callee, positional_index);
+                                grouped = strcmp(type, "Bytes") == 0;
+                                free(type);
+                                free(callee);
+                            }
+                        }
+                        if (argument == target || value == target || grouped) {
                             if (strcmp(property, "callee") == 0) {
                                 if (previous >= 0 && token_equal(source, previous, ".")) {
                                     return owned_text("");
