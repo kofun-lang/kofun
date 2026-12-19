@@ -1,0 +1,25 @@
+type Book = { debit: Fixed[2], active: Bool, credit: Fixed[2] }
+fn show(read price: Fixed[2]) -> Int {
+    print(Decimal.format(price, 2))
+    return 7
+}
+fn cents() -> Result[Fixed[2], DecimalError] {
+    let amount: Fixed[2] = Fixed.from_decimal(1.25, HalfUp)?
+    let other: Fixed[2] = Fixed.from_decimal(3.75, HalfUp)?
+    if 1 == 1 {
+        let left: Fixed[2] = Fixed.clone(amount)?
+        let right: Fixed[2] = Fixed.clone(other)?
+        let book: Book = Book(debit: left, active: true, credit: right)
+        print(show(book.credit))
+    }
+    return Ok(amount)
+}
+
+fn main() -> Int {
+    let result: Result[Fixed[2], DecimalError] = cents()
+    match take result {
+        Ok(value) => { print(Decimal.format(value, 2)) },
+        Err(error) => { print(DecimalError.code(error)) },
+    }
+    return 0
+}

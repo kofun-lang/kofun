@@ -1,0 +1,9 @@
+fn show(read price: Fixed[2]) -> Int {
+    print(Decimal.format(price, 2))
+    return 7
+}
+fn identity(take price: Fixed[2]) -> Fixed[2] {
+    return price
+    print(show(price))
+}
+fn main() -> Int { return 0 }

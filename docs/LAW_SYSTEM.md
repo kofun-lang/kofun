@@ -7,6 +7,9 @@ This document is the accepted target design for issue
 entry `--emit-law-hir` resolves the concrete Boolean/Optional family, named
 implementation and check, and publishes
 [typed declarations](../spec/law-declaration-hir-v1/README.md).
+The [private operation body check](../spec/law-declaration-hir-v1/README.md#private-operation-bodies)
+accepts pure Boolean returns in the identity and conjunction examples. It
+records the selected function bodies without evaluating the laws.
 `./bin/kofun check` currently rejects the checked-in `law monad` examples with
 `E2S02`; no counterexample is computed and no law result participates in a
 normal build.

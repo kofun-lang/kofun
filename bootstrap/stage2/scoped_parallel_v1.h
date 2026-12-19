@@ -5,9 +5,8 @@
  * Scoped parallelism runtime, RFC-0003 implementation step 5 (#1164): the
  * bounded scheduler and the scope-exit drain for the C11 Stage 2 host target.
  *
- * This file is the runtime only. `par` is still refused with E2S154, and
- * #1166 owns the lowering that emits these calls. A lowered
- * `par |scope| { ... }` is expected to read:
+ * The scoped C11 emitter and scoped_execution.h implement the following
+ * sequence for the executable subset of `par |scope| { ... }`:
  *
  *     KofunParScope scope;
  *     kofun_par_scope_enter(&scope, workers, spawn_sites, trace, context);

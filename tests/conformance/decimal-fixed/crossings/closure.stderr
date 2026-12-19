@@ -1,0 +1,1 @@
+error[E2S15]: a Fixed owner cannot be captured by a closure or task at byte 223

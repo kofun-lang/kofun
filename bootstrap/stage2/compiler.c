@@ -2996,11 +2996,16 @@ static char *gr_binder_names(const char *, int64_t);
 static char *gr_record_symbol(const char *, const char *);
 static bool gr_executable_enabled(const char *);
 static char *gr_executable_layouts(const char *);
+static int64_t annotation_type_end(const char *source, int64_t type_start);
+static char *annotation_type_text(const char *source, int64_t type_start);
+
 static int64_t record_field_type_end(
     const char *source,
     int64_t field_type,
     int64_t limit
 ) {
+    if (token_equal(source, field_type, "Fixed"))
+        return annotation_type_end(source, field_type);
     int64_t generic_end = gr_application_end(source, field_type);
     if (generic_end >= 0) return generic_end;
     int64_t list_end = parameter_list_type_end(source, field_type, limit);
@@ -3059,6 +3064,8 @@ static bool admissible_record_field_token(
     const char *source,
     int64_t index
 ) {
+    if (token_equal(source, index, "Fixed"))
+        return annotation_type_end(source, index) > token_end(source, index);
     if (token_equal(source, index, "Bytes")) return true;
     return admissible_composite_member_token(source, index);
 }
@@ -3098,6 +3105,8 @@ static int64_t payload_member_type_token(
  * one yet, and admitting a name this source cannot see would be the same
  * unexamined position the check exists to close.
  */
+static bool record_has_fixed_field(const char *source, const char *record_type);
+
 static bool admissible_payload_type_token(
     const char *source,
     int64_t index,
@@ -3106,7 +3115,7 @@ static bool admissible_payload_type_token(
     if (admissible_composite_member_token(source, index)) return true;
     if (parameter_list_type_end(source, index, close) >= 0) return true;
     char *text = token_copy(source, index);
-    bool declared = record_declaration_start(source, text) >= 0 ||
+    bool declared = (record_declaration_start(source, text) >= 0 && !record_has_fixed_field(source, text)) ||
                     enum_declaration_start(source, text) >= 0;
     free(text);
     return declared;
@@ -3217,6 +3226,8 @@ static char *record_field_text(
         int64_t colon = skip_trivia(source, token_end(source, cursor));
         int64_t field_type = skip_trivia(source, token_end(source, colon));
         if (index == wanted_index) {
+            if (want_type && token_equal(source, field_type, "Fixed"))
+                return annotation_type_text(source, field_type);
             if (want_type && (gr_executable_decl(source, declaration) ||
                               gr_application_end(source, field_type) >= 0))
                 return gr_field_substitution(source, declaration, field_type, close, record_type);
@@ -3264,6 +3275,19 @@ static int64_t record_field_index(
         if (found) return index;
     }
     return -1;
+}
+
+/* A direct Fixed field makes a whole record an owner. */
+static bool record_has_fixed_field(const char *source, const char *record_type) {
+    if (strstr(source, "Fixed") == NULL) return false;
+    int64_t fields = record_field_count(source, record_type);
+    for (int64_t i = 0; i < fields; ++i) {
+        char *type = record_field_text(source, record_type, i, true);
+        bool fixed = strncmp(type, "Fixed[", 6) == 0;
+        free(type);
+        if (fixed) return true;
+    }
+    return false;
 }
 
 /*
@@ -4342,7 +4366,8 @@ static char *validate_trailing_lambda_surface(const char *source) {
      * spelling in tests/conformance/syntax/issues_35_47.
      */
     int64_t cursor = skip_trivia(source, 0);
-    int64_t previous = -1;
+    int64_t previous = -1, before = -1, receiver_dot = -1;
+    bool in_scoped_source = false;
     while (cursor < length) {
         /*
          * #1398 admits the block body in the trailing position and only
@@ -4354,7 +4379,11 @@ static char *validate_trailing_lambda_surface(const char *source) {
          * rather than whichever misparse the span happens to produce.
          */
         if (token_equal(source, cursor, "fn") && previous >= 0 &&
-            !token_equal(source, previous, ")"))
+            !token_equal(source, previous, ")") &&
+            !(in_scoped_source && receiver_dot >= 0 &&
+              token_equal(source, receiver_dot, ".") &&
+              token_equal(source, before, "spawn") &&
+              token_equal(source, previous, "(")))
         {
             int64_t lambda_open = skip_trivia(
                 source,
@@ -4400,6 +4429,11 @@ static char *validate_trailing_lambda_surface(const char *source) {
                 }
             }
         }
+        if (token_equal(source, cursor, "par") &&
+            token_equal(source, skip_trivia(source, token_end(source, cursor)), "|"))
+            in_scoped_source = true;
+        receiver_dot = before;
+        before = previous;
         previous = cursor;
         cursor = skip_trivia(source, token_end(source, cursor));
     }
@@ -7264,6 +7298,19 @@ static char *validate_const_erasure(const char *source) {
                 );
                 if (field_type < close) {
                     char *field_type_text = token_copy(source, field_type);
+                    char *owner_parameter = const_parameter_name(source, type_start);
+                    bool generic_fixed = strcmp(field_type_text, "Fixed") == 0 &&
+                        (owner_parameter[0] != '\0' || gr_executable_decl(source, type_start));
+                    free(owner_parameter);
+                    if (generic_fixed || record_has_fixed_field(source, field_type_text) ||
+                        strcmp(field_type_text, "Decimal") == 0) {
+                        free(field_type_text);
+                        Buffer error;
+                        buffer_init(&error);
+                        buffer_format(&error, "error[E2S32]: Decimal and nested or generic Fixed fields are unavailable at byte %" PRId64,
+                            field_type);
+                        return const_generic_refusal(&error);
+                    }
                     char *parameter = const_parameter_of_type(
                         source,
                         field_type_text
@@ -7292,7 +7339,7 @@ static char *validate_const_erasure(const char *source) {
                 }
                 int64_t separator = skip_trivia(
                     source,
-                    token_end(source, field_type)
+                    record_field_type_end(source, field_type, close)
                 );
                 if (separator < close && token_equal(source, separator, ",")) {
                     field = skip_trivia(source, token_end(source, separator));
@@ -7981,9 +8028,10 @@ static bool source_has_list_int_local(const char *source) {
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, 0);
     while (cursor < length) {
-        if (token_equal(source, cursor, "chars") &&
+        const char *constructor = token_equal(source, cursor, "args") ? "args" : "chars";
+        if (token_equal(source, cursor, constructor) &&
             token_equal(source, skip_trivia(source, token_end(source, cursor)), "(") &&
-            function_start_named(source, "chars") < 0) return true;
+            function_start_named(source, constructor) < 0) return true;
         if (token_equal(source, cursor, "let")) {
             int64_t name = skip_trivia(source, token_end(source, cursor));
             if (token_equal(source, name, "mut")) {
@@ -8832,7 +8880,7 @@ static char *fixed_carrier_prelude(const char *source) {
         buffer_format(
             &prelude,
             "typedef struct { KofunDecimal value; } %s;\n"
-            "typedef struct { bool ok; int32_t code; KofunDecimal value; } %s;\n"
+            "typedef struct { bool ok; int32_t code; union { struct { KofunDecimal value; }; %s payload; }; } %s;\n"
             "static inline %s kofun_fixed_ok__%s(KofunDecimal value) {\n"
             "    %s result;\n"
             "    result.ok = true; result.code = 0; result.value = value;\n"
@@ -8864,7 +8912,7 @@ static char *fixed_carrier_prelude(const char *source) {
             "    return result;\n"
             "}\n",
             fixed_type,
-            result_type,
+            fixed_type, result_type,
             result_type, scale,
             result_type,
             result_type, scale,
@@ -8888,6 +8936,21 @@ static char *fixed_carrier_prelude(const char *source) {
             "}\n",
             scale,
             result_type
+        );
+        buffer_format(
+            &prelude,
+            "static inline %s kofun_fixed_move__%s(%s *source) {\n"
+            "    %s moved = { kofun_fixed_take__%s(source) };\n"
+            "    return moved;\n"
+            "}\n"
+            "static inline %s kofun_fixed_clone__%s(const %s *source) {\n"
+            "    KofunDecimal cloned;\n"
+            "    KofunDecimalStatus status = kofun_fixed_clone(&source->value, &cloned);\n"
+            "    if (status != KOFUN_DECIMAL_OK) return kofun_fixed_err__%s((int32_t)status);\n"
+            "    return kofun_fixed_ok__%s(cloned);\n"
+            "}\n",
+            fixed_type, scale, fixed_type, fixed_type, scale,
+            result_type, scale, fixed_type, scale, scale
         );
         free(result_type);
         free(fixed_type);
@@ -9185,6 +9248,102 @@ static char *format_two(const char *name, const char *left, const char *right) {
     return output.data;
 }
 
+/* #1664. An owned Fixed is inline. A read/edit parameter and a borrowing
+ * match payload already denote a pointer to storage owned by the caller. */
+static bool fixed_borrow(const char *hir, const char *id) {
+    char *mode = hir_binding_field(hir, id, 6);
+    bool borrowed = strcmp(mode, "read") == 0 || strcmp(mode, "edit") == 0;
+    free(mode);
+    return borrowed;
+}
+
+static char *fixed_place_type(const char *source, const char *hir, int64_t at) {
+    char *id = hir_use_binding_id(hir, at);
+    char *type = hir_binding_field(hir, id, 5);
+    free(id);
+    int64_t next = skip_trivia(source, token_end(source, at));
+    if (token_equal(source, next, ".") && record_has_fixed_field(source, type)) {
+        int64_t field = skip_trivia(source, token_end(source, next));
+        char *name = token_copy(source, field);
+        char *member = record_field_type_named(source, type, name);
+        free(name);
+        free(type);
+        return member;
+    }
+    return type;
+}
+
+static char *fixed_crossing(
+    const char *source, const char *hir, int64_t at, int64_t end,
+    const char *expected, const char *mode
+) {
+    int64_t next = skip_trivia(source, token_end(source, at));
+    bool take = strcmp(mode, "take") == 0;
+    bool edit = strcmp(mode, "edit") == 0;
+    bool fixed = strncmp(expected, "Fixed[", 6) == 0;
+    if (next < end && token_equal(source, next, "(") && take &&
+        balanced_end(source, next, "(", ")") == end) {
+        char *name = token_copy(source, at);
+        char *result = function_return_type(source, name);
+        bool match = strcmp(result, expected) == 0;
+        free(name);
+        free(result);
+        if (match) return emit_primary(source, hir, at, end);
+    }
+    char *id = hir_use_binding_id(hir, at);
+    char *type = hir_binding_field(hir, id, 5);
+    bool field = next < end && token_equal(source, next, ".");
+    char *member = NULL;
+    if (field) {
+        int64_t field_at = skip_trivia(source, token_end(source, next));
+        char *name = token_copy(source, field_at);
+        char *field_type = record_field_type_named(source, type, name);
+        member = record_c_field_name(name);
+        free(name);
+        free(type);
+        type = field_type;
+        next = skip_trivia(source, token_end(source, field_at));
+    }
+    char *access = hir_binding_field(hir, id, 6);
+    char *mutability = hir_binding_field(hir, id, 4);
+    char *error = NULL;
+    Buffer value;
+    buffer_init(&value);
+    if (id[0] == '\0' || next < end || strcmp(type, expected) != 0) {
+        error = lower_error("E409", "a Fixed crossing requires the same type and scale", at);
+    } else if (field && (take || edit)) {
+        error = lower_error("E2S122", "a Fixed field can only be borrowed for reading", at);
+    } else if (take && fixed_borrow(hir, id)) {
+        error = lower_error("E2S122", "cannot move a borrowed Fixed owner", at);
+    } else if (edit && strcmp(access, "edit") != 0 && strcmp(mutability, "mutable") != 0) {
+        error = lower_error("E2S22", "editing a Fixed value requires a mutable binding", at);
+    } else if (field) {
+        buffer_format(&value, "&k_b%s.%s", id, member);
+    } else if (!fixed) {
+        if (take) {
+            char *carrier = record_c_type_name(expected);
+            buffer_format(&value, "%s_move(&k_b%s)", carrier, id);
+            free(carrier);
+        } else {
+            buffer_format(&value, "k_b%s", id);
+        }
+    } else if (take) {
+        char *scale = const_argument_of(expected);
+        buffer_format(&value, "kofun_fixed_move__%s(&k_b%s)", scale, id);
+        free(scale);
+    } else {
+        buffer_format(&value, "%sk_b%s", fixed_borrow(hir, id) ? "" : "&", id);
+    }
+    free(access);
+    free(mutability);
+    free(member);
+    free(type);
+    free(id);
+    if (error == NULL) return value.data;
+    free(value.data);
+    return error;
+}
+
 static char *emit_record_value(
     const char *source,
     const char *hir,
@@ -9193,6 +9352,8 @@ static char *emit_record_value(
     const char *record_type
 ) {
     int64_t cursor = skip_trivia(source, start);
+    if (record_has_fixed_field(source, record_type))
+        return fixed_crossing(source, hir, cursor, end, record_type, "take");
     if (strcmp(token_kind(source, cursor), "identifier") != 0) {
         return lower_error(
             "E2S32",
@@ -9642,6 +9803,13 @@ static char *emit_argument(
         callee,
         argument_index
     );
+    if (strncmp(expected_type, "Fixed[", 6) == 0 || record_has_fixed_field(source, expected_type)) {
+        char *mode = function_parameter_mode(source, callee, argument_index);
+        char *value = fixed_crossing(source, hir, cursor, end, expected_type, mode);
+        free(mode);
+        free(expected_type);
+        return value;
+    }
     if (strcmp(expected_type, "Int?") == 0) {
         char *value = optional_int_value(source, hir, cursor, end);
         free(expected_type);
@@ -10392,14 +10560,16 @@ static char *emit_fixed_slot_call(
  * An expression-bodied lambda has no brace to bound it, so its extent is what
  * `lambda_parameters_end` spans and its statements begin after the arrow.
  */
-static int64_t chars_constructor_index(
+static int64_t text_list_constructor_index(
     const char *source, const char *hir, int64_t start, int64_t end
 ) {
     int64_t cursor = start;
     while (cursor < end && token_equal(source, cursor, "(")) {
         cursor = skip_trivia(source, token_end(source, cursor));
     }
-    if (cursor >= end || !token_equal(source, cursor, "chars")) return -1;
+    if (cursor >= end) return -1;
+    const char *name = token_equal(source, cursor, "args") ? "args" : "chars";
+    if (!token_equal(source, cursor, name)) return -1;
     int64_t open = skip_trivia(source, token_end(source, cursor));
     if (open >= end || !token_equal(source, open, "(")) return -1;
     int64_t close = balanced_end(source, open, "(", ")");
@@ -10409,7 +10579,7 @@ static int64_t chars_constructor_index(
         after = skip_trivia(source, token_end(source, after));
     }
     if (after >= end || !token_equal(source, after, "[")) return -1;
-    return call_resolves_to_builtin(source, hir, cursor, "chars") ? after : -1;
+    return call_resolves_to_builtin(source, hir, cursor, name) ? after : -1;
 }
 
 static int64_t grouped_char_list_index(
@@ -10451,7 +10621,7 @@ static char *emit_fixed_slot_call_temporaries(
                 if (strcmp(callee, "replace") == 0 && call_resolves_to_builtin(source, hir, cursor, callee)) {
                     buffer_format(&output, "    const char *kofun_replace_args_%" PRId64 "[3];\n", cursor);
                 }
-                if (strcmp(callee, "chars") == 0 && chars_constructor_index(source, hir, cursor, close) >= 0) {
+                if (strcmp(callee, "chars") == 0 && text_list_constructor_index(source, hir, cursor, close) >= 0) {
                     buffer_format(&output, "    KofunCharList kofun_char_receiver_%" PRId64 ";\n", cursor);
                 }
                 bool labelled = call_has_labelled_argument(source, open);
@@ -10936,6 +11106,8 @@ static char *emit_list_int_literal(
     return output.data;
 }
 
+static bool source_calls_builtin(const char *source, const char *hir, const char *name);
+
 /* #1803. A list of Text is a fixed-capacity value, not the `chars` view: each
  * element is a whole string, so `len` counts strings and a subscript reads one
  * instead of one character. */
@@ -10957,15 +11129,14 @@ static char *emit_text_list_literal(
     }
     Buffer output;
     buffer_init(&output);
+    bool with_args = source_calls_builtin(source, hir, "args");
     if (count == 0) {
-        buffer_append(&output, "((KofunTextList){UINT64_C(0), {NULL}})");
+        buffer_append(&output, with_args
+            ? "((KofunTextList){UINT64_C(0), {NULL}, NULL})"
+            : "((KofunTextList){UINT64_C(0), {NULL}})");
         return output.data;
     }
-    buffer_format(
-        &output,
-        "((KofunTextList){UINT64_C(%" PRId64 "), {",
-        count
-    );
+    buffer_format(&output, "((KofunTextList){UINT64_C(%" PRId64 "), {", count);
     int64_t element = skip_trivia(source, token_end(source, open));
     for (int64_t index = 0; index < count; ++index) {
         int64_t bound = expression_end(source, element);
@@ -11005,7 +11176,7 @@ static char *emit_text_list_literal(
         int64_t separator = skip_trivia(source, bound);
         element = skip_trivia(source, token_end(source, separator));
     }
-    buffer_append(&output, "}})");
+    buffer_append(&output, with_args ? "}, NULL})" : "}})");
     return output.data;
 }
 
@@ -11623,7 +11794,7 @@ static char *emit_primary(
         free(binding);
         return output.data;
     }
-    int64_t subscript = chars_constructor_index(source, hir, cursor, end);
+    int64_t subscript = text_list_constructor_index(source, hir, cursor, end);
     if (subscript >= 0) {
         int64_t call = cursor;
         while (token_equal(source, call, "(")) {
@@ -11636,9 +11807,13 @@ static char *emit_primary(
         if (strncmp(index, "error[", 6) == 0) { free(receiver); return index; }
         Buffer output;
         buffer_init(&output);
-        buffer_format(&output, "(kofun_char_receiver_%" PRId64 " = %s, "
-            "kofun_char_list_index(kofun_char_receiver_%" PRId64 ", %s))",
-            call, receiver, call, index);
+        if (token_equal(source, call, "args")) {
+            buffer_format(&output, "kofun_text_list_index(%s, %s)", receiver, index);
+        } else {
+            buffer_format(&output, "(kofun_char_receiver_%" PRId64 " = %s, "
+                "kofun_char_list_index(kofun_char_receiver_%" PRId64 ", %s))",
+                call, receiver, call, index);
+        }
         free(receiver);
         free(index);
         return output.data;
@@ -11762,9 +11937,12 @@ static char *emit_primary(
                     );
                 } else if (strcmp(conversion, "Decimal.from_fixed") == 0) {
                     char *binding = hir_use_binding_id(hir, first);
-                    buffer_format(
+                    if (token_equal(source, skip_trivia(source, token_end(source, first)), ".")) {
+                        buffer_format(&converted, "kofun_decimal_value_from_fixed(&%s.value)", first_value);
+                    } else buffer_format(
                         &converted,
-                        "kofun_decimal_value_from_fixed(&k_b%s.value)",
+                        fixed_borrow(hir, binding) ? "kofun_decimal_value_from_fixed(&k_b%s->value)" :
+                            "kofun_decimal_value_from_fixed(&k_b%s.value)",
                         binding
                     );
                     free(binding);
@@ -11826,18 +12004,16 @@ static char *emit_primary(
                         argument_end(source, scale)
                     );
                     char *format_binding = hir_use_binding_id(hir, first);
-                    char *format_type = hir_binding_field(
-                        hir,
-                        format_binding,
-                        5
-                    );
+                    char *format_type = fixed_place_type(source, hir, first);
                     const char *receiver = first_value;
                     Buffer fixed_receiver;
                     buffer_init(&fixed_receiver);
                     if (strncmp(format_type, "Fixed[", 6) == 0) {
-                        buffer_format(
+                        if (token_equal(source, skip_trivia(source, token_end(source, first)), ".")) {
+                            buffer_format(&fixed_receiver, "&%s.value", first_value);
+                        } else buffer_format(
                             &fixed_receiver,
-                            "&k_b%s.value",
+                            fixed_borrow(hir, format_binding) ? "&k_b%s->value" : "&k_b%s.value",
                             format_binding
                         );
                         receiver = fixed_receiver.data;
@@ -12160,6 +12336,14 @@ static char *emit_primary(
             );
             free(name);
             return call;
+        }
+        if (
+            open < end && token_equal(source, open, "(") &&
+            strcmp(name, "args") == 0 &&
+            call_resolves_to_builtin(source, hir, cursor, name)
+        ) {
+            free(name);
+            return owned_text("kofun_args()");
         }
         /* #1666. The bounded C11 command surface, lowered directly to its own
          * runtime helpers. All three are ordinary expressions: the count is
@@ -13965,6 +14149,24 @@ static char *validate_core_types(const char *source, const char *hir) {
         int64_t function_close = function_end(source, function_start);
         char *name = function_name(source, function_start);
         char *declared = function_return_type(source, name);
+        if (strcmp(declared, "Decimal") == 0 || strcmp(declared, "Result") == 0) {
+            int64_t params = parameter_open(source, function_start);
+            int64_t close = balanced_end(source, params, "(", ")");
+            int64_t arrow = skip_trivia(source, close);
+            int64_t result = skip_trivia(source, token_end(source, arrow));
+            bool decimal = token_equal(source, result, "Decimal");
+            int64_t bracket = skip_trivia(source, token_end(source, result));
+            int64_t inner = skip_trivia(source, token_end(source, bracket));
+            if (decimal || (token_equal(source, bracket, "[") && token_equal(source, inner, "Fixed"))) {
+                free(name);
+                free(declared);
+                if (decimal)
+                    return lower_error("E2S15", "plain Decimal results are unavailable", result);
+                int64_t comma = skip_trivia(source, annotation_type_end(source, inner));
+                return lower_error("E2S15", "a Fixed Result requires DecimalError",
+                    skip_trivia(source, token_end(source, comma)));
+            }
+        }
         int64_t function_open = enclosing_function_open(
             source,
             function_start < function_close ?
@@ -15374,6 +15576,7 @@ static char *validate_core_calls(const char *source, const char *hir) {
                         strcmp(name, "to_text") == 0 ||
                         strcmp(name, "stage2_bytes_empty") == 0 ||
                         strcmp(name, "stage2_bytes_assign_zeroed") == 0 ||
+                        strcmp(name, "args") == 0 ||
                         strcmp(name, "stage2_command_operand_count") == 0 ||
                         strcmp(name, "stage2_command_operand_text") == 0 ||
                         strcmp(name, "stage2_command_stderr") == 0 ||
@@ -16514,7 +16717,36 @@ static char *core_parameters(
         int64_t type_end = -1;
         char *binding_id = hir_definition_id_at(hir, name_at);
         char *declarator = NULL;
-        if (callable_end >= 0 && callable_end <= parameters_end) {
+        const char *mode = parameter_ownership_mode(source, cursor);
+        char *identity = annotation_type_text(source, type_cursor);
+        bool fixed = strncmp(identity, "Fixed[", 6) == 0;
+        bool fixed_record = record_has_fixed_field(source, identity);
+        if (strcmp(identity, "Decimal") == 0) {
+            free(name);
+            free(binding_id);
+            free(emitted.data);
+            free(identity);
+            return lower_error("E2S15", "plain Decimal parameters are unavailable", type_cursor);
+        }
+        if ((fixed || fixed_record) && mode[0] == '\0') {
+            free(name);
+            free(binding_id);
+            free(emitted.data);
+            free(identity);
+            return lower_error("E411", "a Fixed owner requires an explicit ownership mode", cursor);
+        }
+        char *fixed_carrier = fixed ? fixed_c_type_name(identity) : NULL;
+        free(identity);
+        if (fixed) {
+            type_end = annotation_type_end(source, type_cursor);
+            Buffer declaration;
+            buffer_init(&declaration);
+            buffer_format(&declaration, "%s%s %sk_b%s",
+                strcmp(mode, "read") == 0 ? "const " : "", fixed_carrier,
+                strcmp(mode, "take") == 0 ? "" : "*", binding_id);
+            declarator = declaration.data;
+            free(fixed_carrier);
+        } else if (callable_end >= 0 && callable_end <= parameters_end) {
             type_end = callable_end;
             Buffer pointer_name;
             buffer_init(&pointer_name);
@@ -18788,6 +19020,7 @@ static int64_t core_body_open(
             strcmp(result_type, "Int") == 0 ||
             strcmp(result_type, "Text") == 0 ||
             strcmp(result_type, "Bytes") == 0 ||
+            (strcmp(result_type, "Fixed") == 0 && annotation_type_end(source, cursor) > token_end(source, cursor)) ||
             fixed_result_supported ||
             enum_constructor_count(source, result_type) >= 0 ||
             record_declaration_start(source, result_type) >= 0;
@@ -20542,12 +20775,6 @@ static int64_t scope_depth_for_open(
     return -1;
 }
 
-/*
- * Result types of the 17 profile builtins for `let` initializer typing.
- * The scope-HIR type vocabulary stays the existing single tokens
- * (Int/Bool/Text/List/Void); List[Text] element typing belongs to the
- * selfhost-HIR emitter. Returns NULL for a non-builtin name.
- */
 static int64_t grouped_char_list_index(
     const char *source, const char *hir, int64_t start, int64_t end
 ) {
@@ -20576,12 +20803,13 @@ static int64_t grouped_char_list_index(
     return list ? after : -1;
 }
 
+/* Core distinguishes whole text elements from the byte view of chars. */
 static const char *builtin_return_type(const char *name) {
     static const struct {
         const char *name;
         const char *result;
     } builtins[] = {
-        {"args", "List"},
+        {"args", "List[Text]"},
         {"chars", "List"},
         {"contains", "Bool"},
         {"fail", "Void"},
@@ -20952,13 +21180,14 @@ static bool function_result_is_record(
     return result;
 }
 
-/* The bounded `Result[Fixed[S], DecimalError]` specialization (#1250). */
-static bool function_result_is_fixed_result(
+/* Both an owned Fixed and its bounded Result select a scale-indexed C result. */
+static bool function_result_uses_fixed_carrier(
     const char *source,
     const char *name
 ) {
     char *type = function_return_type(source, name);
-    bool result = strncmp(type, "Result[Fixed[", 13) == 0;
+    bool result = strncmp(type, "Result[Fixed[", 13) == 0 ||
+        strncmp(type, "Fixed[", 6) == 0;
     free(type);
     return result;
 }
@@ -21014,6 +21243,46 @@ static char *initializer_type(
     );
 }
 
+static int64_t fixed_match_next(const char *source, int64_t at);
+
+static char *fixed_clone_type(
+    const char *source, const char *hir, int64_t function_open, int64_t at, bool propagate
+) {
+    if (!fixed_conversion_head(source, at)) return owned_text("");
+    int64_t member = fixed_match_next(source, fixed_match_next(source, at));
+    if (!token_equal(source, member, "clone")) return owned_text("");
+    int64_t open = fixed_match_next(source, member);
+    if (!token_equal(source, open, "(")) return owned_text("");
+    int64_t arg = fixed_match_next(source, open);
+    int64_t block = parent_block_open(source, function_open, arg);
+    char *scope = hir_scope_id_for_open(hir, block);
+    char *name = token_copy(source, arg);
+    char *binding = hir_resolve_binding(hir, scope, arg, name);
+    char *type = hir_binding_field(hir, binding, 5);
+    free(scope);
+    free(name);
+    free(binding);
+    int64_t dot = fixed_match_next(source, arg);
+    if (token_equal(source, dot, ".")) {
+        char *field = token_copy(source, fixed_match_next(source, dot));
+        char *actual = record_field_type_named(source, type, field);
+        free(field);
+        free(type);
+        type = actual;
+    }
+    if (strncmp(type, "Fixed[", 6) != 0) {
+        free(type);
+        return owned_text("");
+    }
+    int64_t end = balanced_end(source, open, "(", ")");
+    if (propagate && end >= 0 && token_equal(source, skip_trivia(source, end), "?")) return type;
+    Buffer result;
+    buffer_init(&result);
+    buffer_format(&result, "Result[%s, DecimalError]", type);
+    free(type);
+    return result.data;
+}
+
 /* Bounded classification keeps operators after one subexpression from
  * changing that subexpression's type. */
 static char *initializer_type_bounded(
@@ -21024,6 +21293,11 @@ static char *initializer_type_bounded(
     int64_t bounded_end
 ) {
     int64_t length = source_length(source);
+    if (fixed_conversion_head(source, initializer)) {
+        char *clone = fixed_clone_type(source, hir, function_open, initializer, true);
+        if (clone[0] != '\0') return clone;
+        free(clone);
+    }
     int64_t end = expression_end(source, initializer);
     if (bounded_end >= 0) {
         end = bounded_end;
@@ -21119,7 +21393,7 @@ static char *initializer_type_bounded(
         walk = skip_trivia(source, previous_end);
     }
     if (optional_coalescing) return owned_text("Int");
-    if (chars_constructor_index(source, hir, initializer, end) >= 0 ||
+    if (text_list_constructor_index(source, hir, initializer, end) >= 0 ||
         grouped_char_list_index(source, hir, initializer, end) >= 0) return owned_text("Text");
     int64_t cursor = skip_trivia(source, initializer);
     while (
@@ -22116,7 +22390,7 @@ static char *fixed_expected_result_type(
     if (!token_equal(source, operand, "match")) {
         if (!fixed_conversion_head(source, operand)) return owned_text("");
         int64_t member = fixed_match_next(source, fixed_match_next(source, operand));
-        if (!token_equal(source, member, "from_decimal")) return owned_text("");
+        if (!token_equal(source, member, "from_decimal") && !token_equal(source, member, "clone")) return owned_text("");
     }
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, token_end(source, function_open));
@@ -22185,6 +22459,9 @@ static char *propagation_operand_type(
     if (fixed_result[0] != '\0') return fixed_result;
     free(fixed_result);
     if (fixed_conversion_head(source, operand)) {
+        char *clone = fixed_clone_type(source, hir, function_open, operand, false);
+        if (clone[0] != '\0') return clone;
+        free(clone);
         return owned_text("Fixed.unconstrained");
     }
     int64_t after_head = token_end(source, operand);
@@ -23761,13 +24038,16 @@ static char *build_scope_hir_analysis_mode(
                         }
                         buffer_format(
                             &hir,
-                            "binding|%" PRId64 "|%s|%s|immutable|%s|copy|"
+                            "binding|%" PRId64 "|%s|%s|immutable|%s|%s|"
                             "initialized|%" PRId64 "|%" PRId64 "|%" PRId64
                             "\n",
                             next_binding_id++,
                             scope_id,
                             name_text,
                             pattern_binding_type,
+                            strncmp(pattern_binding_type, "Fixed[", 6) == 0 &&
+                                !token_equal(source, fixed_match_next(source, cursor), "take")
+                                ? "read" : "copy",
                             binding_start,
                             token_end(source, binding_start),
                             token_end(source, binding_start)
@@ -23877,8 +24157,7 @@ static char *build_scope_hir_analysis_mode(
                     buffer_init(&message);
                     buffer_format(
                         &message,
-                        "error[E2S154]: scoped parallelism `par` is specified "
-                        "but not implemented at byte %" PRId64,
+                        "error[E2S154]: executable par requires fn main() -> Int at byte %" PRId64,
                         cursor
                     );
                     stage2_diagnostic_set(
@@ -26102,7 +26381,8 @@ static char *lower_record_binding(
             function_open,
             value
         );
-        if (strcmp(actual, expected) != 0) {
+        bool fixed = strncmp(expected, "Fixed[", 6) == 0;
+        if (!fixed && strcmp(actual, expected) != 0) {
             Buffer message;
             buffer_init(&message);
             buffer_format(
@@ -26122,11 +26402,18 @@ static char *lower_record_binding(
             return error;
         }
         free(actual);
-        char *field_value =
+        char *field_value = fixed ? fixed_crossing(source, hir, value, end, expected, "take") :
             token_equal(source, value, "true") ||
             token_equal(source, value, "false")
                 ? token_copy(source, value)
                 : emit_expression(source, hir, value, end);
+        if (strncmp(field_value, "error[", 6) == 0) {
+            free(expected);
+            free(field);
+            free(covered.data);
+            free(emitted.data);
+            return field_value;
+        }
         char *c_field = record_c_field_name(field);
         buffer_format(
             &emitted,
@@ -26668,6 +26955,19 @@ static char *bytes_parameter_releases(
             out = grown;
             free(binding_id);
         }
+        if (strcmp(parameter_ownership_mode(source, cursor), "take") == 0) {
+            char *type = annotation_type_text(source, type_cursor);
+            char *id = hir_definition_id_at(hir, name_at);
+            if (strncmp(type, "Fixed[", 6) == 0) {
+                buffer_format(&out, "kofun_fixed_drop(&k_b%s.value)%s", id, comma_form ? ", " : "; ");
+            } else if (record_has_fixed_field(source, type)) {
+                char *carrier = record_c_type_name(type);
+                buffer_format(&out, "%s_drop(&k_b%s)%s", carrier, id, comma_form ? ", " : "; ");
+                free(carrier);
+            }
+            free(id);
+            free(type);
+        }
         int64_t separator = skip_trivia(source, type_cursor);
         while (
             separator < parameters_end &&
@@ -26771,6 +27071,28 @@ static char *fixed_from_decimal_call(
         );
     }
     int64_t member = skip_trivia(source, token_end(source, dot));
+    if (token_equal(source, member, "clone")) {
+        int64_t open = fixed_match_next(source, member);
+        if (!token_equal(source, open, "(") || call_arity(source, open) != 1)
+            return lower_error("E2S17", "`Fixed.clone` expects one argument", member);
+        int64_t arg = fixed_match_next(source, open);
+        int64_t end = argument_end(source, arg);
+        int64_t close = end < 0 ? -1 : skip_trivia(source, end);
+        if (end < 0 || !token_equal(source, close, ")"))
+            return lower_error("E2S17", "`Fixed.clone` expects one argument", member);
+        Buffer expected;
+        buffer_init(&expected);
+        buffer_format(&expected, "Fixed[%s]", scale);
+        char *borrow = fixed_crossing(source, hir, arg, end, expected.data, "read");
+        free(expected.data);
+        if (strncmp(borrow, "error[", 6) == 0) return borrow;
+        Buffer call;
+        buffer_init(&call);
+        buffer_format(&call, "kofun_fixed_clone__%s(%s)", scale, borrow);
+        free(borrow);
+        *call_end = token_end(source, close);
+        return call.data;
+    }
     if (!token_equal(source, member, "from_decimal")) {
         return lower_error(
             "E407",
@@ -27020,7 +27342,8 @@ static char *lower_fixed_let_statement(
     int64_t *next_cursor
 ) {
     int64_t length = source_length(source);
-    int64_t type_end = annotation_type_end(source, annotation_start);
+    int64_t type_end = token_equal(source, annotation_start, "=")
+        ? annotation_start : annotation_type_end(source, annotation_start);
     int64_t equals = skip_trivia(source, type_end);
     if (equals >= length || !token_equal(source, equals, "=")) {
         return lower_error("E2S11", "expected `=`", equals);
@@ -27059,7 +27382,8 @@ static char *lower_fixed_let_statement(
         free(emitted.data);
         return owned_text("N");
     }
-    if (mutable) {
+    if (mutable && result_annotation) {
+        free(emitted.data);
         return lower_error(
             "E2S144",
             "mutable Fixed and Result bindings are outside this lowering slice",
@@ -27250,8 +27574,8 @@ static char *lower_fixed_let_statement(
             buffer_format(
                 &emitted,
                 "    KofunDecimal %s;\n"
-                "    KofunDecimalStatus %s_status = %s(&k_b%s.value, "
-                "&k_b%s.value, &%s);\n"
+                "    KofunDecimalStatus %s_status = %s(&k_b%s%svalue, "
+                "&k_b%s%svalue, &%s);\n"
                 "    if (%s_status != KOFUN_DECIMAL_OK) { "
                 "kofun_decimal_free(&%s); %sreturn kofun_fixed_err__%s("
                 "(int32_t)%s_status); }\n"
@@ -27259,8 +27583,8 @@ static char *lower_fixed_let_statement(
                 temporary.data,
                 temporary.data,
                 operation,
-                left_id,
-                right_id,
+                left_id, fixed_borrow(hir, left_id) ? "->" : ".",
+                right_id, fixed_borrow(hir, right_id) ? "->" : ".",
                 temporary.data,
                 temporary.data,
                 temporary.data,
@@ -27298,6 +27622,21 @@ static char *lower_fixed_let_statement(
         free(arith_pack);
     }
     if (fixed_annotation && !token_equal(source, value_start, "Fixed") && !has_question) {
+        if (token_equal(source, operand_open, "(")) {
+            char *value = fixed_crossing(source, hir, value_start, operand_end, annotation, "take");
+            if (strncmp(value, "error[", 6) == 0) {
+                free(emitted.data);
+                return value;
+            }
+            char *carrier = fixed_c_type_name(annotation);
+            buffer_format(&emitted, "    %s k_b%s = %s;\n", carrier, binding_id, value);
+            free(carrier);
+            free(value);
+            buffer_format(&workspace->release_cleanup, "kofun_fixed_drop(&k_b%s.value); ", binding_id);
+            buffer_format(&workspace->release_comma, "kofun_fixed_drop(&k_b%s.value), ", binding_id);
+            *next_cursor = operand_end;
+            return emitted.data;
+        }
         if (token_kind(source, value_start) != NULL &&
             strcmp(token_kind(source, value_start), "decimal") == 0) {
             free(emitted.data);
@@ -27755,14 +28094,8 @@ static char *lower_fixed_result_match(
 ) {
     int64_t length = source_length(source);
     int64_t take = skip_trivia(source, token_end(source, match_start));
-    if (take >= length || !token_equal(source, take, "take")) {
-        return lower_error(
-            "E2S15",
-            "a Fixed Result match requires `match take <binding>`",
-            take
-        );
-    }
-    int64_t scrutinee = skip_trivia(source, token_end(source, take));
+    bool consuming = token_equal(source, take, "take");
+    int64_t scrutinee = consuming ? fixed_match_next(source, take) : take;
     char *binding_id = hir_use_binding_id(hir, scrutinee);
     char *binding_type = hir_binding_field(hir, binding_id, 5);
     if (strncmp(binding_type, "Result[Fixed[", 13) != 0) {
@@ -27796,6 +28129,35 @@ static char *lower_fixed_result_match(
     }
     /* Two arms, Ok first and Err second, each with one payload binding and an
      * unguarded block body. */
+    if (!consuming) {
+        for (int64_t scan = fixed_match_next(source, arms_open); scan < match_end;
+             scan = fixed_match_next(source, scan)) {
+            char *use = hir_use_binding_id(hir, scan);
+            bool same = strcmp(use, binding_id) == 0;
+            free(use);
+            if (same) {
+                int64_t after = fixed_match_next(source, scan);
+                if (!token_equal(source, after, "{")) {
+                    free(scale);
+                    free(result_type);
+                    free(binding_id);
+                    return lower_error("E2S122", "cannot consume a Result while its payload is borrowed", scan);
+                }
+            }
+            if (token_equal(source, scan, "take")) {
+                int64_t target = fixed_match_next(source, scan);
+                char *moved = hir_use_binding_id(hir, target);
+                bool conflict = strcmp(moved, binding_id) == 0;
+                free(moved);
+                if (conflict) {
+                    free(scale);
+                    free(result_type);
+                    free(binding_id);
+                    return lower_error("E2S122", "cannot consume a Result while its payload is borrowed", target);
+                }
+            }
+        }
+    }
     int64_t arm = skip_trivia(source, token_end(source, arms_open));
     char *ok_name = owned_text("");
     char *err_name = owned_text("");
@@ -27958,8 +28320,8 @@ static char *lower_fixed_result_match(
         is_main,
         false,
         function_open,
-        ok_cleanup.data,
-        ok_comma.data
+        consuming ? ok_cleanup.data : workspace->release_cleanup.data,
+        consuming ? ok_comma.data : workspace->release_comma.data
     );
     free(ok_comma.data);
     free(ok_cleanup.data);
@@ -27992,7 +28354,20 @@ static char *lower_fixed_result_match(
     }
     Buffer emitted;
     buffer_init(&emitted);
-    buffer_format(
+    if (!consuming) {
+        buffer_format(&emitted,
+            "    if (k_b%s.ok) {\n"
+            "        const KofunFixed__%s *k_b%s = &k_b%s.payload;\n"
+            "        (void)k_b%s;\n"
+            "%s"
+            "    } else {\n"
+            "        KofunDecimalError k_b%s = { k_b%s.code };\n"
+            "        (void)k_b%s;\n"
+            "%s"
+            "    }\n",
+            binding_id, scale, ok_name, binding_id, ok_name, ok_body,
+            err_name, binding_id, err_name, err_body);
+    } else buffer_format(
         &emitted,
         "    {\n"
         "        %s kofun_match_value = k_b%s;\n"
@@ -28195,6 +28570,12 @@ static char *lower_body_with_workspace(
     bool returns_bytes = strcmp(body_result_type, "Bytes") == 0;
     bool returns_fixed_result =
         strncmp(body_result_type, "Result[Fixed[", 13) == 0;
+    bool returns_fixed = strncmp(body_result_type, "Fixed[", 6) == 0;
+    if (returns_fixed) {
+        char *c_type = fixed_c_type_name(body_result_type);
+        buffer_format(&workspace->failure_record, "((%s){0})", c_type);
+        free(c_type);
+    }
     if (returns_record) {
         char *c_type = record_c_type_name(body_result_type);
         buffer_format(&workspace->failure_record, "((%s){0})", c_type);
@@ -28217,7 +28598,7 @@ static char *lower_body_with_workspace(
         failure_result = "1";
     } else if (returns_enum) {
         failure_result = "KOFUN_ENUM_ZERO";
-    } else if (returns_record || returns_fixed_result) {
+    } else if (returns_record || returns_fixed_result || returns_fixed) {
         failure_result = workspace->failure_record.data;
     } else if (returns_optional_int) {
         failure_result = "KOFUN_OPTIONAL_INT_NONE";
@@ -28405,6 +28786,8 @@ static char *lower_body_with_workspace(
             bool annotated = false;
             cursor = skip_trivia(source, token_end(source, cursor));
             char *local_type = hir_binding_field(hir, binding_id, 5);
+            bool inferred_fixed = token_equal(source, cursor, "=") &&
+                (strncmp(local_type, "Fixed[", 6) == 0 || strncmp(local_type, "Result[Fixed[", 13) == 0);
             bool error_binding = strcmp(local_type, "DecimalError") == 0;
             free(local_type);
             if (error_binding) {
@@ -28429,15 +28812,10 @@ static char *lower_body_with_workspace(
                 cursor = fixed_match_next(source, value);
                 continue;
             }
-            if (cursor < length && token_equal(source, cursor, ":")) {
-                int64_t fixed_annotation_start = skip_trivia(
-                    source,
-                    token_end(source, cursor)
-                );
-                char *fixed_annotation = annotation_type_text(
-                    source,
-                    fixed_annotation_start
-                );
+            if (inferred_fixed || (cursor < length && token_equal(source, cursor, ":"))) {
+                int64_t fixed_annotation_start = inferred_fixed ? cursor : fixed_match_next(source, cursor);
+                char *fixed_annotation = inferred_fixed ? hir_binding_field(hir, binding_id, 5) :
+                    annotation_type_text(source, fixed_annotation_start);
                 if (
                     strncmp(fixed_annotation, "Fixed[", 6) == 0 ||
                     strncmp(fixed_annotation, "Result[Fixed[", 13) == 0 ||
@@ -28653,6 +29031,8 @@ static char *lower_body_with_workspace(
                 );
                 if (enum_constructor_count(source, inferred_type) >= 0) {
                     enum_type = inferred_type;
+                } else if (record_has_fixed_field(source, inferred_type)) {
+                    record_type = inferred_type;
                 } else {
                     free(inferred_type);
                 }
@@ -28744,6 +29124,22 @@ static char *lower_body_with_workspace(
                 continue;
             }
             if (record_type != NULL) {
+                if (record_has_fixed_field(source, record_type)) {
+                    char *carrier = record_c_type_name(record_type);
+                    buffer_format(&workspace->release_cleanup, "%s_drop(&k_b%s); ", carrier, binding_id);
+                    buffer_format(&workspace->release_comma, "%s_drop(&k_b%s), ", carrier, binding_id);
+                    Buffer release;
+                    buffer_init(&release);
+                    buffer_format(&release, "    %s_drop(&k_b%s);\n%s", carrier, binding_id,
+                        workspace->fixed_release.data);
+                    free(workspace->fixed_release.data);
+                    workspace->fixed_release = release;
+                    free(carrier);
+                    workspace->failure_with_release_text.length = 0;
+                    workspace->failure_with_release_text.data[0] = '\0';
+                    buffer_format(&workspace->failure_with_release_text, "(%s%s)", bytes_comma, failure_base);
+                    failure_result = failure_with_release;
+                }
                 if (mutable) {
                     free(record_type);
                     free(enum_type);
@@ -29588,7 +29984,7 @@ static char *lower_body_with_workspace(
                 function_open,
                 value_start
             );
-            if (strcmp(value_type, "List") == 0) {
+            if (strcmp(value_type, "List") == 0 || strcmp(value_type, "List[Text]") == 0) {
                 free(value);
                 free(value_type);
                 free(emitted.data);
@@ -29992,7 +30388,12 @@ static char *lower_body_with_workspace(
                 source,
                 token_end(source, value_start)
             );
-            if (token_equal(source, value_start, "take")) {
+            char *plain_binding = hir_use_binding_id(hir, value_start);
+            char *plain_type = hir_binding_field(hir, plain_binding, 5);
+            bool plain_fixed_result = strncmp(plain_type, "Result[Fixed[", 13) == 0;
+            free(plain_type);
+            free(plain_binding);
+            if (token_equal(source, value_start, "take") || plain_fixed_result) {
                 int64_t next_cursor = -1;
                 char *fixed_match = lower_fixed_result_match(
                     source,
@@ -30017,21 +30418,6 @@ static char *lower_body_with_workspace(
                 direct_end < length &&
                 token_equal(source, direct_end, "{")
             ) {
-                char *plain_binding = hir_use_binding_id(hir, value_start);
-                char *plain_type = hir_binding_field(hir, plain_binding, 5);
-                bool plain_fixed_result =
-                    strncmp(plain_type, "Result[Fixed[", 13) == 0;
-                free(plain_type);
-                free(plain_binding);
-                if (plain_fixed_result) {
-                    free(emitted.data);
-                    return lower_error(
-                        "E2S222",
-                        "a match over Result[Fixed[S], DecimalError] must be "
-                        "`match take`, which moves the whole payload",
-                        value_start
-                    );
-                }
                 char *value_name = token_copy(source, value_start);
                 char *enum_binding = hir_use_binding_id(hir, value_start);
                 char *enum_type = hir_binding_field(
@@ -30489,6 +30875,25 @@ static char *lower_body_with_workspace(
                 free(transfer);
                 free(returned);
                 cursor = skip_trivia(source, value_end);
+            } else if (returns_fixed) {
+                int64_t end = expression_end(source, value_start);
+                char *type = function_return_type_containing(source, function_open);
+                char *value = fixed_crossing(source, hir, value_start, end, type, "take");
+                char *carrier = fixed_c_type_name(type);
+                free(type);
+                if (strncmp(value, "error[", 6) == 0) {
+                    free(carrier);
+                    free(emitted.data);
+                    return value;
+                }
+                buffer_format(&emitted,
+                    "    {\n"
+                    "        %s kofun_result = %s;\n"
+                    "        %sreturn kofun_result;\n"
+                    "    }\n", carrier, value, bytes_cleanup);
+                free(carrier);
+                free(value);
+                cursor = skip_trivia(source, end);
             } else if (returns_fixed_result) {
                 char *return_type = function_return_type_containing(
                     source,
@@ -31242,6 +31647,40 @@ static char *lower_body_with_workspace(
                     return error;
                 }
                 char *mutability = hir_binding_field(hir, binding_id, 4);
+                char *target_type = hir_binding_field(hir, binding_id, 5);
+                char *target_mode = hir_binding_field(hir, binding_id, 6);
+                if (strncmp(target_type, "Fixed[", 6) == 0 &&
+                    (strcmp(mutability, "mutable") == 0 || strcmp(target_mode, "edit") == 0)) {
+                    int64_t value_at = fixed_match_next(source, equals);
+                    int64_t end = expression_end(source, value_at);
+                    char *value = fixed_crossing(source, hir, value_at, end, target_type, "take");
+                    char *carrier = fixed_c_type_name(target_type);
+                    const char *address = strcmp(target_mode, "edit") == 0 ? "" : "&";
+                    if (strncmp(value, "error[", 6) != 0) {
+                        buffer_format(&emitted,
+                            "    {\n"
+                            "        %s kofun_replacement = %s;\n"
+                            "        %s *kofun_dest = %sk_b%s;\n"
+                            "        kofun_fixed_drop(&kofun_dest->value);\n"
+                            "        *kofun_dest = kofun_replacement;\n"
+                            "    }\n", carrier, value, carrier, address, binding_id);
+                    }
+                    free(carrier);
+                    free(target_mode);
+                    free(target_type);
+                    free(mutability);
+                    free(binding_id);
+                    free(name);
+                    if (strncmp(value, "error[", 6) == 0) {
+                        free(emitted.data);
+                        return value;
+                    }
+                    free(value);
+                    cursor = skip_trivia(source, end);
+                    continue;
+                }
+                free(target_type);
+                free(target_mode);
                 if (strcmp(mutability, "mutable") != 0) {
                     char *error = assignment_error(
                         "cannot assign to immutable binding",
@@ -32239,6 +32678,11 @@ static bool text_operand(
     char *name = token_copy(source, cursor);
     int64_t open = skip_trivia(source, token_end(source, cursor));
     if (open < length && token_equal(source, open, "(")) {
+        if (strcmp(name, "args") == 0 &&
+            text_list_constructor_index(source, hir, start, primary_end(source, start)) >= 0) {
+            free(name);
+            return true;
+        }
         char *declared = function_return_type(source, name);
         const char *builtin = builtin_return_type(name);
         result = strcmp(declared, "Text") == 0 ||
@@ -32255,7 +32699,8 @@ static bool text_operand(
     char *binding_type = binding_id[0] == '\0'
         ? owned_text("")
         : hir_binding_field(hir, binding_id, 5);
-    result = strcmp(binding_type, "Text") == 0;
+    result = strcmp(binding_type, "Text") == 0 ||
+        (strcmp(binding_type, "List[Text]") == 0 && token_equal(source, open, "["));
     if (!result && token_equal(source, open, ".")) {
         int64_t field_cursor = skip_trivia(source, token_end(source, open));
         char *field = token_copy(source, field_cursor);
@@ -33612,7 +34057,10 @@ static char *emit_record_c_declaration(
                  * by coincidence for 1- and 8-byte scalars, and the
                  * coincidence ends at #1183.
                  */
+                char *fixed_type = strncmp(field_type, "Fixed[", 6) == 0
+                    ? fixed_c_type_name(field_type) : NULL;
                 const char *c_field_type =
+                    fixed_type != NULL ? fixed_type :
                     strcmp(field_type, "Bool") == 0 ? "bool" :
                     strcmp(field_type, "Text") == 0 ? "const char *" :
                     strcmp(field_type, "List[Int]") == 0
@@ -33631,7 +34079,8 @@ static char *emit_record_c_declaration(
                 int64_t field_size =
                     strcmp(field_type, "Bool") == 0 ? 1 :
                     strcmp(field_type, "List[Int]") == 0 ? 520 :
-                    strcmp(field_type, "Bytes") == 0 ? 24 : 8;
+                    strcmp(field_type, "Bytes") == 0 ? 24 :
+                    strncmp(field_type, "Fixed[", 6) == 0 ? 32 : 8;
                 int64_t field_alignment =
                     strcmp(field_type, "Bool") == 0 ? 1 : 8;
                 int64_t offset = record_align_up(
@@ -33648,11 +34097,34 @@ static char *emit_record_c_declaration(
                     c_field_type,
                     c_field
                 );
+                free(fixed_type);
                 free(c_field);
                 free(field_type);
                 free(field);
             }
             buffer_format(&declarations, "} %s;\n", c_type);
+            if (record_has_fixed_field(source, record_type)) {
+                buffer_format(&declarations,
+                    "static inline %s %s_move(%s *source) {\n"
+                    "    %s moved = *source;\n"
+                    "    *source = (%s){0};\n"
+                    "    return moved;\n"
+                    "}\n"
+                    "static inline void %s_drop(%s *owner) {\n",
+                    c_type, c_type, c_type, c_type, c_type, c_type, c_type);
+                for (int64_t i = fields; i > 0; --i) {
+                    char *type = record_field_text(source, record_type, i - 1, true);
+                    if (strncmp(type, "Fixed[", 6) == 0) {
+                        char *name = record_field_text(source, record_type, i - 1, false);
+                        char *member = record_c_field_name(name);
+                        buffer_format(&declarations, "    kofun_fixed_drop(&owner->%s.value);\n", member);
+                        free(member);
+                        free(name);
+                    }
+                    free(type);
+                }
+                buffer_append(&declarations, "}\n");
+            }
             extent = record_align_up(extent, record_alignment);
             int64_t running = 0;
             for (int64_t index = 0; index < fields; ++index) {
@@ -33679,7 +34151,8 @@ static char *emit_record_c_declaration(
                 int64_t field_size =
                     strcmp(field_type, "Bool") == 0 ? 1 :
                     strcmp(field_type, "List[Int]") == 0 ? 520 :
-                    strcmp(field_type, "Bytes") == 0 ? 24 : 8;
+                    strcmp(field_type, "Bytes") == 0 ? 24 :
+                    strncmp(field_type, "Fixed[", 6) == 0 ? 32 : 8;
                 int64_t field_alignment =
                     strcmp(field_type, "Bool") == 0 ? 1 : 8;
                 int64_t offset = record_align_up(running, field_alignment);
@@ -34450,7 +34923,7 @@ static char *fixed_owner_copy_error(
     char *value_type = hir_binding_field(hir, value_id, 5);
     free(value_id);
     bool owner = strncmp(value_type, "Fixed[", 6) == 0 ||
-        strncmp(value_type, "Result[Fixed[", 13) == 0;
+        strncmp(value_type, "Result[Fixed[", 13) == 0 || record_has_fixed_field(source, value_type);
     if (owner && annotated) {
         char *name_id = hir_definition_id_at(hir, name);
         char *name_type = hir_binding_field(hir, name_id, 5);
@@ -34469,6 +34942,56 @@ static char *fixed_owner_copy_error(
     return error;
 }
 
+static bool fixed_transfer_at(const char *source, const char *hir, int64_t at);
+
+static char *fixed_owner_access_error(
+    const char *source, const char *hir, const char *id,
+    int64_t before, int64_t previous, int64_t at
+) {
+    int64_t next = fixed_match_next(source, at);
+    if (token_equal(source, next, ".")) {
+        char *member = fixed_place_type(source, hir, at);
+        bool field = strncmp(member, "Fixed[", 6) == 0;
+        free(member);
+        if (field) {
+            char *expected = call_argument_expected_type(source, at);
+            bool parameter = strncmp(expected, "Fixed[", 6) == 0;
+            free(expected);
+            bool observer = previous >= 0 && token_equal(source, previous, "(") && before >= 0 &&
+                (token_equal(source, before, "clone") || token_equal(source, before, "from_fixed") ||
+                 token_equal(source, before, "format"));
+            if (!observer && !parameter)
+                return lower_error("E2S122", "a Fixed field can only be borrowed for reading", at);
+        }
+    }
+    int64_t body = enclosing_function_open(source, at);
+    if (body >= 0 && lambda_scope_open_mode(source, body, at, true) >= 0)
+        return lower_error("E2S15", "a Fixed owner cannot be captured by a closure or task", at);
+    if (previous >= 0 && (token_equal(source, previous, "take") ||
+        (token_equal(source, previous, "(") && before >= 0 && token_equal(source, before, "Ok"))) &&
+        fixed_borrow(hir, id))
+        return lower_error("E2S122", "cannot move a borrowed Fixed owner", at);
+    if (fixed_transfer_at(source, hir, at) && previous >= 0 &&
+        !token_equal(source, previous, "return") && !fixed_ok_move_position(source, hir, id, at))
+        return lower_error("E2S123", "cannot move an enclosing Fixed owner from a conditional or repeated scope", at);
+    char *mode = call_argument_expected_mode(source, at);
+    bool exclusive = strcmp(mode, "take") == 0 || strcmp(mode, "edit") == 0;
+    free(mode);
+    if (!exclusive) return NULL;
+    char *position = call_argument_parameter_property(source, at, "callee");
+    int64_t call = position[0] == '\0' ? -1 : decimal_value(position);
+    free(position);
+    if (call < 0) return NULL;
+    int64_t open = fixed_match_next(source, call);
+    int64_t end = balanced_end(source, open, "(", ")");
+    for (int64_t other = fixed_match_next(source, open); other < end;
+         other = fixed_match_next(source, other)) {
+        if (other != at && move_same_binding(hir, at, other))
+            return lower_error("E2S122", "an exclusive Fixed argument cannot overlap another use", other > at ? other : at);
+    }
+    return NULL;
+}
+
 static char *validate_fixed_value_positions(const char *source, const char *hir) {
     if (strstr(source, "Fixed") == NULL) return owned_text("");
     int64_t length = source_length(source);
@@ -34477,7 +35000,7 @@ static char *validate_fixed_value_positions(const char *source, const char *hir)
         int64_t next = skip_trivia(source, token_end(source, cursor));
         if (fixed_conversion_head(source, cursor)) {
             int64_t member = skip_trivia(source, token_end(source, next));
-            if (!token_equal(source, member, "from_decimal"))
+            if (!token_equal(source, member, "from_decimal") && !token_equal(source, member, "clone"))
                 return lower_error("E2S15", "unsupported Fixed member in the Stage 2 carrier profile", member);
             if (previous >= 0 && (token_equal(source, previous, "(") ||
                 token_equal(source, previous, ",") || token_equal(source, previous, ":")))
@@ -34502,6 +35025,14 @@ static char *validate_fixed_value_positions(const char *source, const char *hir)
             char *type = hir_binding_field(hir, binding, 5);
             bool fixed = strncmp(type, "Fixed[", 6) == 0 || strncmp(type, "Result[Fixed[", 13) == 0 ||
                 strcmp(type, "DecimalError") == 0;
+            if (value == cursor && (fixed || record_has_fixed_field(source, type))) {
+                char *error = fixed_owner_access_error(source, hir, binding, before, previous, value);
+                if (error != NULL) {
+                    free(type);
+                    free(binding);
+                    return error;
+                }
+            }
             if (fixed) {
                 char *after = token_copy(source, value_end);
                 char *prior = previous >= 0 ? token_copy(source, previous) : owned_text("");
@@ -34620,7 +35151,7 @@ static char *validate_fixed_value_positions(const char *source, const char *hir)
                 if (previous >= 0 && (token_equal(source, previous, "(") ||
                     token_equal(source, previous, ",") || token_equal(source, previous, ":"))) {
                     char *expected = call_argument_expected_type(source, cursor);
-                    bool has_parameter = expected[0] != '\0';
+                    bool has_parameter = expected[0] != '\0' && strncmp(expected, "Fixed[", 6) != 0;
                     free(expected);
                     if (has_parameter) {
                         free(binding);
@@ -34652,6 +35183,46 @@ static char *validate_fixed_owner_copies(const char *source, const char *hir) {
         cursor = skip_trivia(source, token_end(source, cursor));
     }
     return owned_text("");
+}
+
+static bool fixed_transfer_at(const char *source, const char *hir, int64_t at) {
+    if (strstr(source, "Fixed") == NULL) return false;
+    char *id = hir_use_binding_id(hir, at);
+    char *type = hir_binding_field(hir, id, 5);
+    bool owner = strncmp(type, "Fixed[", 6) == 0 || record_has_fixed_field(source, type);
+    free(type);
+    free(id);
+    if (!owner || expression_end(source, at) != token_end(source, at)) return false;
+    char *mode = call_argument_expected_mode(source, at);
+    bool take = strcmp(mode, "take") == 0;
+    free(mode);
+    if (take) return true;
+    int64_t before = -1, previous = -1;
+    for (int64_t scan = enclosing_function_open(source, at);
+         scan >= 0 && scan < at; scan = fixed_match_next(source, scan)) {
+        before = previous;
+        previous = scan;
+    }
+    if (previous < 0) return false;
+    if (token_equal(source, previous, "return")) return true;
+    if (token_equal(source, previous, "=") && before >= 0) {
+        char *target = hir_use_binding_id(hir, before);
+        char *target_type = hir_binding_field(hir, target, 5);
+        bool assignment = strncmp(target_type, "Fixed[", 6) == 0;
+        free(target_type);
+        free(target);
+        return assignment;
+    }
+    if (!token_equal(source, previous, ":")) return false;
+    char *position = call_argument_parameter_property(source, at, "callee");
+    bool construction = false;
+    if (position[0] != '\0') {
+        char *name = token_copy(source, decimal_value(position));
+        construction = record_has_fixed_field(source, name);
+        free(name);
+    }
+    free(position);
+    return construction;
 }
 
 static bool move_call_binding(
@@ -34688,6 +35259,7 @@ static bool move_call_binding(
     }
     free(binding);
     if (!resolved) return false;
+    if (fixed_transfer_at(source, hir, cursor)) return true;
     /* Existing labelled and pipeline rules retain their type scope. Ordinary
      * positional calls add only the #1540 direct, bare, owning v1 slice, and
      * a list append's element is that same slice (#1737). */
@@ -35687,13 +36259,9 @@ static char *lower_c_body(
      * only for a source that can reach them. `calloc`/`free` in every program
      * is degradation the call-arguments gate correctly refuses. */
     bool uses_bytes = source_uses_bytes(source, hir);
-    /* #1666. The bounded C11 command surface is emitted only for a source
-     * that can reach it, the way the Bytes carrier is: a program that never
-     * spells `stage2_command_` keeps `int main(void)` and carries no argument
-     * globals, so a program using neither surface is byte-for-byte what it
-     * was before. The test is the same raw-source substring test in both
-     * halves of the pair, so the two cannot disagree about whether to emit
-     * the surface. */
+    /* The bounded command family and the resolved args builtin can coexist.
+     * Neither comments nor user functions named args require process state. */
+    bool uses_args = source_calls_builtin(source, hir, "args");
     bool uses_command = strstr(source, "stage2_command_") != NULL;
     /* #1667. The bounded chunked-read surface is emitted only for a source
      * that can reach it, the way the Bytes and command surfaces are. The test
@@ -35939,9 +36507,10 @@ static char *lower_c_body(
             c_result = "KofunIntListValue";
         } else if (function_result_is_bytes(source, name)) {
             c_result = "KofunBytesValue";
-        } else if (function_result_is_fixed_result(source, name)) {
+        } else if (function_result_uses_fixed_carrier(source, name)) {
             char *result_type = function_return_type(source, name);
-            c_result_record = fixed_result_c_type_name(result_type);
+            c_result_record = strncmp(result_type, "Fixed[", 6) == 0
+                ? fixed_c_type_name(result_type) : fixed_result_c_type_name(result_type);
             free(result_type);
             workspace->record_result_types[
                 workspace->record_result_count++
@@ -36064,7 +36633,7 @@ static char *lower_c_body(
         if (is_main) {
             buffer_append(
                 &bodies,
-                uses_command
+                uses_command || uses_args
                     ? "int main(int argc, char **argv) {\n"
                     : "int main(void) {\n"
             );
@@ -36091,6 +36660,14 @@ static char *lower_c_body(
                     &bodies,
                     "    kofun_command_argc = (int64_t)argc;\n"
                     "    kofun_command_argv = argv;\n"
+                );
+            }
+            if (uses_args) {
+                buffer_append(&bodies,
+                    "    if (argc > 0) {\n"
+                    "        kofun_program_args.length = (uint64_t)(argc - 1);\n"
+                    "        kofun_program_args.arguments = argv + 1;\n"
+                    "    }\n"
                 );
             }
             {
@@ -36780,9 +37357,13 @@ static char *lower_c_body(
             "}\n"
         );
     }
-    if (source_uses_text_list(source, hir)) {
+    if (uses_args || source_uses_text_list(source, hir)) {
+        /* argv and its strings live until program termination. Borrow that
+         * vector without applying literal capacity or command I/O limits. */
+        buffer_append(&output, "typedef struct { uint64_t length; const char *elements[64]; ");
+        if (uses_args) buffer_append(&output, "char *const *arguments; ");
         buffer_append(&output,
-            "typedef struct { uint64_t length; const char *elements[64]; } KofunTextList;\n"
+            "} KofunTextList;\n"
             "static inline int64_t kofun_text_list_len(KofunTextList list) {\n"
             "    return (int64_t)list.length;\n"
             "}\n"
@@ -36791,9 +37372,20 @@ static char *lower_c_body(
             "        kofun_error(\"error[R010]: List[Text] index out of bounds\");\n"
             "        return \"\";\n"
             "    }\n"
+        );
+        if (uses_args) {
+            buffer_append(&output, "    if (list.arguments != NULL) return list.arguments[index];\n");
+        }
+        buffer_append(&output,
             "    return list.elements[index];\n"
             "}\n"
         );
+        if (uses_args) {
+            buffer_append(&output,
+                "static KofunTextList kofun_program_args;\n"
+                "static inline KofunTextList kofun_args(void) { return kofun_program_args; }\n"
+            );
+        }
     }
     if (source_calls_builtin(source, hir, "read_text")) {
         buffer_append(&output,
@@ -38154,6 +38746,8 @@ static bool unsupported_lowering_error(const char *diagnostic) {
            ) == 0;
 }
 
+#include "scoped_c11.h"
+
 #ifdef KOFUN_STAGE2_AUTHORITY_API
 static void stage2_diagnostic_reset(Stage2AuthorityContext *context) {
     if (context != NULL) memset(context, 0, sizeof(*context));
@@ -38253,6 +38847,18 @@ static bool stage2_compile_outcome(
         goto done;
     }
     free(pure_check);
+
+    lowered = lower_scoped_program(source);
+    if (lowered != NULL) {
+        if (strncmp(lowered, "error[", 6) == 0) {
+            result->diagnostic = lowered;
+            result->exit_class = 1u;
+        } else {
+            free(lowered);
+            result->exit_class = 0u;
+        }
+        goto done;
+    }
 
     pattern_check = validate_executable_patterns(source);
     if (strncmp(pattern_check, "error[", 6) == 0) {
@@ -38642,6 +39248,20 @@ static int compile_file_with_bundle(
             return 1;
         }
         free(pure_check);
+        char *scoped = lower_scoped_program(source);
+        if (scoped != NULL) {
+            int status = strncmp(scoped, "error[", 6) == 0 ? 1 : 0;
+            if (status) puts(scoped);
+            else {
+                write_file(output, scoped);
+                puts(output);
+            }
+            free(scoped);
+            free(ir);
+            free(tokens);
+            free(source);
+            return status;
+        }
         char *pattern_check = validate_executable_patterns(source);
         if (strncmp(pattern_check, "error[", 6) == 0) {
             int status = unsupported_lowering_error(pattern_check) ? 3 : 1;
@@ -39258,7 +39878,8 @@ static ShExpr *sh_parse_primary(Sh *sh, int64_t *cursor) {
             }
             const char *result = "Void";
             if (strcmp(call->text, "print") != 0) {
-                result = builtin_return_type(call->text);
+                /* The selfhost tree retains its single List token. */
+                result = strcmp(call->text, "args") == 0 ? "List" : builtin_return_type(call->text);
             }
             if (strcmp(call->text, "len") == 0) {
                 const char *argument_type = call->arguments[0]->type;
@@ -49886,7 +50507,63 @@ static const char *law_equations(LawReader *r, LawDeclarations *d) {
     return json;
 }
 
-static const char *law_bindings(LawReader *r, LawDeclarations *d) {
+static void law_body_error(LawReader *r, int token, const char *message) {
+    r->error = law_format(r, "error[E2S232]: %s at bytes %d..%d", message,
+                          r->tokens[token].start, r->tokens[token].end);
+    longjmp(r->refusal, 1);
+}
+
+/* The binding has already matched the ground signature. Re-enter that exact
+ * definition to recover its parameter identities. Only Bool constants, local
+ * reads and && have constructors here, so every accepted expression is pure. */
+static const char *law_operation_body(LawReader *r, const LawSymbol *function) {
+    int saved = r->at;
+    const char *type = function->type;
+    if (strcmp(type,"()->Bool") && strcmp(type,"(Bool)->Bool") && strcmp(type,"(Bool,Bool)->Bool")) {
+        law_body_error(r,function->definition,"unsupported law operation signature");
+    }
+    r->at = function->definition + 1;
+    LawParameters params = law_params(r,NULL,NULL);
+    law_take(r,"->");
+    law_take(r,"Bool");
+    int open = r->at;
+    law_take(r,"{");
+    if (!law_is(r,"return")) law_body_error(r,r->at,"expected a single law operation return");
+    int first = ++r->at;
+    const char *operands = "";
+    int count = 0;
+    for (;;) {
+        LawToken token = r->tokens[r->at];
+        const char *node;
+        if (law_is(r,"true") || law_is(r,"false")) {
+            node = law_format(r,"\"kind\":\"literal\",\"value\":%s",token.word);
+        } else {
+            if (!token.identifier) law_body_error(r,r->at,"expected a Bool literal or parameter");
+            if (strcmp(r->tokens[r->at+1].word,"(") == 0) {
+                law_body_error(r,r->at,"calls are unsupported in law operations");
+            }
+            const LawSymbol *local = law_lookup(&params.symbols,token.word);
+            if (!local) law_body_error(r,r->at,"unbound law operation parameter");
+            node = law_format(r,"\"kind\":\"ref\",\"target\":%d",r->tokens[local->definition].start);
+        }
+        operands = law_join(r,operands,law_format(r,"{%s,\"type\":\"Bool\",\"span\":[%d,%d]}",
+                                                  node,token.start,token.end));
+        ++count;
+        ++r->at;
+        if (!law_is(r,"&&")) break;
+        ++r->at;
+    }
+    if (!law_is(r,"}")) law_body_error(r,r->at,"unsupported law operation syntax");
+    const char *expr = count == 1 ? operands : law_format(r,
+        "{\"kind\":\"and\",\"operands\":[%s],\"type\":\"Bool\",\"span\":[%d,%d]}",
+        operands,r->tokens[first].start,r->tokens[r->at-1].end);
+    int end = r->tokens[r->at].end;
+    r->at = saved;
+    return law_format(r,",\"type\":\"%s\",\"parameters\":[%s],\"effects\":[],\"body_span\":[%d,%d],\"return\":%s",
+                      type,params.json,r->tokens[open].start,end,expr);
+}
+
+static const char *law_bindings(LawReader *r, LawDeclarations *d, bool bodies) {
     LawScope seen = {0};
     const char *json = "";
     r->at = d->instance_open + 1;
@@ -49901,9 +50578,10 @@ static const char *law_bindings(LawReader *r, LawDeclarations *d) {
         if (strcmp(operation->type,function->type) != 0) {
             law_error(r,"E2S230","law operation binding has incompatible function signature",r->tokens[target].start);
         }
-        json = law_join(r,json,law_format(r,"{%s,\"operation\":%d,\"function\":%d,\"target_span\":[%d,%d]}",
+        const char *body = bodies ? law_operation_body(r,function) : "";
+        json = law_join(r,json,law_format(r,"{%s,\"operation\":%d,\"function\":%d,\"target_span\":[%d,%d]%s}",
             law_named(r,name),r->tokens[operation->definition].start,r->tokens[function->definition].start,
-            r->tokens[target].start,r->tokens[target].end));
+            r->tokens[target].start,r->tokens[target].end,body));
     }
     for (LawSymbol *needed=d->operations.first; needed; needed=needed->next) {
         if (!law_lookup(&seen,needed->name)) {
@@ -49913,7 +50591,7 @@ static const char *law_bindings(LawReader *r, LawDeclarations *d) {
     return json;
 }
 
-static const char *law_document(LawReader *r, const char *path) {
+static const char *law_document(LawReader *r, const char *path, bool bodies) {
     if (setjmp(r->refusal)) return r->error;
     if (strlen(r->source) > 16384) law_error(r,"E2S228","law declaration source exceeds 16384 bytes",0);
     law_lex(r);
@@ -49923,9 +50601,14 @@ static const char *law_document(LawReader *r, const char *path) {
     law_substitutions(r,&d);
     const char *policy = law_check(r,&d);
     law_operations(r,&d);
-    const char *bindings = law_bindings(r,&d);
+    const char *bindings = law_bindings(r,&d,false);
     const char *equations = law_equations(r,&d);
     char *id = law_keep(r,scoped_hir_file_id(path));
+    if (bodies) {
+        const char *checked = law_bindings(r,&d,true);
+        return law_format(r,"{\"file_id\":\"%s\",\"implementation\":%d,\"bodies\":[%s]}\n",
+                          id,r->tokens[d.instance].start,checked);
+    }
     policy = law_decl_span(r,policy,d.check-2,d.check_end);
     return law_format(r,"{\"schema\":\"kofun.law-declaration-hir/v1\",\"file_id\":\"%s\",\"functions\":[%s],"
         "\"family\":{%s,\"declaration_span\":[%d,%d],\"slots\":[%s],\"operations\":[%s],\"equations\":[%s]},"
@@ -49934,7 +50617,7 @@ static const char *law_document(LawReader *r, const char *path) {
         law_named(r,d.instance),r->tokens[d.instance-1].start,r->tokens[d.instance_end].end,r->tokens[d.family].start,bindings,policy);
 }
 
-static int emit_law_hir_file(const char *input, const char *output, const char *path) {
+static int emit_law_hir_file(const char *input, const char *output, const char *path, bool bodies) {
     Stage2FileIdentity identity = stage2_same_file(input,output);
     if (identity == STAGE2_FILE_LOOKUP_ERROR) { stage2_host_lookup_error(); return 2; }
     if (identity == STAGE2_FILE_SAME) {
@@ -49952,7 +50635,7 @@ static int emit_law_hir_file(const char *input, const char *output, const char *
         puts(message); free(source); return 1;
     }
     LawReader reader = {.source=source};
-    const char *artifact = law_document(&reader,path);
+    const char *artifact = law_document(&reader,path,bodies);
     int status = 0;
     if (reader.error) { puts(reader.error); status = 1; }
     else if (!write_file_transactional(output,artifact)) { puts("error[E2S228]: cannot publish law declaration HIR at byte 0"); status = 1; }
@@ -50001,7 +50684,10 @@ int main(int argc, char **argv) {
         return emit_scope_hir_v2_file(argv[2], argv[3], argv[4]);
     }
     if (argc == 5 && strcmp(argv[1], "--emit-law-hir") == 0) {
-        return emit_law_hir_file(argv[2], argv[3], argv[4]);
+        return emit_law_hir_file(argv[2], argv[3], argv[4], false);
+    }
+    if (argc == 5 && strcmp(argv[1], "--emit-law-operation-bodies") == 0) {
+        return emit_law_hir_file(argv[2], argv[3], argv[4], true);
     }
     if (argc == 5 && strcmp(argv[1], "--emit-generic-record-hir") == 0) {
         return emit_generic_record_hir_file(argv[2], argv[3], argv[4]);
@@ -50033,6 +50719,7 @@ int main(int argc, char **argv) {
             "       kofun-stage2 --emit-scope-hir INPUT.kofun OUTPUT.scope-hir\n"
             "       kofun-stage2 --emit-scope-hir-v2 INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --emit-law-hir INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
+            "       kofun-stage2 --emit-law-operation-bodies INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --emit-generic-record-hir INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --emit-generic-adt-hir INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --emit-capture-hir-v2 INPUT.kofun OUTPUT.json LOGICAL-PATH\n"

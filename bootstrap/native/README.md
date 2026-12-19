@@ -7,6 +7,55 @@ instruction bytes, target-parameterized ELF64 headers, and PE32+ headers and
 sections, Mach-O 64 headers/load commands, big-endian code-signing records,
 and SHA-256 digests directly. It does not emit assembly or invoke a linker.
 
+## Scoped tasks on Linux
+
+Both Linux targets compile the checked integer profile of RFC-0003 directly
+to ELF. For example, this program prints `42` and exits with status zero.
+
+```kofun
+fn main() -> Int {
+    let base = 6
+    par |scope| {
+        let first = scope.spawn(fn() => base * 5)
+        let second = scope.spawn(fn() { return 15 - 3 })
+        print(first.join() + second.join())
+    }
+    return 0
+}
+```
+
+The shared source checker in `../stage2/scoped_program.h` resolves each
+binding and checks the lifetime of each capture before the writer opens the
+output. The executable profile uses Int places, straight-line blocks and up
+to 64 lexical spawn sites per program. Nested scopes, projected places and
+debug information for scoped programs remain unsupported. An unused handle
+and a bare spawn both join at the end of the scope. A second join, an escape,
+an access after a take or overlapping mutable accesses are errors.
+
+`scoped_parallel.h` emits the task bodies and a bounded Linux scheduler.
+There are four reusable 64 KiB stacks. Each spawn waits for its stack to be
+free, snapshots read and take captures and starts a worker with `clone`.
+An edit refers to the original place. If a thread cannot be started, the
+caller runs the body synchronously. Each task has its own completion word
+and result, so reusing a stack leaves earlier results available for a later
+join. A join waits with `futex` until the kernel clears the completion word
+on thread exit. The zero-filled state and stacks occupy a separate writable
+segment, aligned for Linux systems with 4, 16 or 64 KiB pages.
+
+A task can call `cancelled()` to observe a request from `scope.cancel()` or
+a sibling failure. A failing join skips the rest of the parent block. All
+started tasks finish before the parent reports an error. A task panic or
+integer overflow takes precedence over cancellation. The first panicking
+task in spawn order supplies the primary message, with any later panics
+reported in that order as related. Both panic and cancellation exit with
+status one.
+
+`sh tests/conformance/concurrency/runtime/native.sh` exercises the two
+targets through `bin/kofun build`. The gate runs each image on the matching
+Linux host or under QEMU if present. Set `QEMU_AARCH64` or `QEMU_X86_64` to
+select a particular emulator. The scoped tests also run as part of
+`task concurrency-runtime`.
+
 ## PE32+ image checkpoint
 
 `pe32plus_image(machine, code)` is the first Windows image-writing slice of

@@ -10320,6 +10320,8 @@ static void usage(void) {
     );
 }
 
+#include "scoped_parallel.h"
+
 int main(int argc, char **argv) {
     if (argc != 4 && argc != 5) {
         usage();
@@ -10362,6 +10364,20 @@ int main(int argc, char **argv) {
         free(source);
         return 1;
     }
+
+    ScopedProgram *scope = allocate(sizeof(*scope));
+    int scoped = scoped_parse(source, scope);
+    if (scoped != 0) {
+        int status = 1;
+        if (scoped < 0) fprintf(stderr, "%s\n", scope->error);
+        else if (debug)
+            fputs("kofun native: -g for scoped Core is unsupported\n", stderr);
+        else if (par_image(scope, machine, output_path)) status = 0;
+        free(scope);
+        free(source);
+        return status;
+    }
+    free(scope);
 
     FunctionProgram function_program;
     char function_error_text[256] = {0};

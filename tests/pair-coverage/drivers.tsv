@@ -56,6 +56,7 @@ date-time
 decimal
 decimal-arithmetic
 decimal-fixed
+decimal-fixed-crossings
 decimal-fixed-identity
 decimal-fixed-runtime
 diagnostics
@@ -93,6 +94,7 @@ kif-v1
 kofun-digest-model
 kotest
 law-declaration-hir
+law-operation-bodies
 list-int-signatures
 list-int-values
 live-https-get-adapter-decision

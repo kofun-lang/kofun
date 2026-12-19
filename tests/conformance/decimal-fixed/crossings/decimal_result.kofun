@@ -1,0 +1,2 @@
+fn price() -> Decimal { return 1.25 }
+fn main() -> Int { return 0 }

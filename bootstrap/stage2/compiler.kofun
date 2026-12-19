@@ -2142,6 +2142,9 @@ fn record_declaration_start(source: Text, identity: Text) -> Int {
 # `parameter_list_type_end` instead of restating the `List [ X ]` shape: two
 # parsers for one syntax is how the two ends of a field list start disagreeing.
 fn record_field_type_end(source: Text, field_type: Int, limit: Int) -> Int {
+    if token_text(source, field_type) == "Fixed" {
+        return annotation_type_end(source, field_type)
+    }
     let generic_end = executable_record_application_end(source, field_type)
     if generic_end >= 0 { return generic_end }
     let list_end = parameter_list_type_end(source, field_type, limit)
@@ -2177,6 +2180,9 @@ fn admissible_composite_member_token(source: Text, index: Int) -> Bool {
 # field must not widen a payload by accident. Kept a separate predicate for
 # exactly that reason.
 fn admissible_record_field_token(source: Text, index: Int) -> Bool {
+    if token_text(source, index) == "Fixed" {
+        return annotation_type_end(source, index) > token_end(source, index)
+    }
     if token_text(source, index) == "Bytes" {
         return true
     }
@@ -2219,7 +2225,7 @@ fn admissible_payload_type_token(source: Text, index: Int, close: Int) -> Bool {
     }
     let text = token_text(source, index)
     if record_declaration_start(source, text) >= 0 {
-        return true
+        return !record_has_fixed_field(source, text)
     }
     return enum_declaration_start(source, text) >= 0
 }
@@ -2322,6 +2328,9 @@ fn record_field_text(
         let field_type = skip_trivia(source, token_end(source, colon))
         if index == wanted_index {
             if want_type {
+                if token_text(source, field_type) == "Fixed" {
+                    return annotation_type_text(source, field_type)
+                }
                 if executable_record_generic(source, declaration) ||
                    executable_record_application_end(source, field_type) >= 0 {
                     let end = generic_record_type_end(source, field_type, close)
@@ -2367,6 +2376,18 @@ fn record_field_index(
         index = index + 1
     }
     return -1
+}
+
+# A direct Fixed field makes a whole record an owner.
+fn record_has_fixed_field(source: Text, record_type: Text) -> Bool {
+    if !contains(source, "Fixed") { return false }
+    let fields = record_field_count(source, record_type)
+    let mut i = 0
+    while i < fields {
+        if starts_with(record_field_text(source, record_type, i, true), "Fixed[") { return true }
+        i = i + 1
+    }
+    return false
 }
 
 # #1694. Whether a nominal record holds a managed `Bytes` carrier inline. Such
@@ -3346,6 +3367,9 @@ fn validate_trailing_lambda_surface(source: Text) -> Text {
     # declaration.
     let mut scan = skip_trivia(source, 0)
     let mut previous = -1
+    let mut before = -1
+    let mut receiver_dot = -1
+    let mut in_scoped_source = false
     while scan < len(source) {
         # #1398 admits the block body in the trailing position and only there.
         # Elsewhere it was refused by accident — a `let` initializer reported
@@ -3354,7 +3378,11 @@ fn validate_trailing_lambda_surface(source: Text) -> Text {
         # turned that accident into a different one. Naming the position is
         # what keeps the boundary a refusal the author can act on.
         if token_text(source, scan) == "fn" && previous >= 0 &&
-           token_text(source, previous) != ")" {
+           token_text(source, previous) != ")" &&
+           !(in_scoped_source && receiver_dot >= 0 &&
+             token_text(source, receiver_dot) == "." &&
+             token_text(source, before) == "spawn" &&
+             token_text(source, previous) == "(") {
             let lambda_open = skip_trivia(source, token_end(source, scan))
             if lambda_open < len(source) &&
                token_text(source, lambda_open) == "(" {
@@ -3387,6 +3415,12 @@ fn validate_trailing_lambda_surface(source: Text) -> Text {
                 }
             }
         }
+        if token_text(source, scan) == "par" &&
+           token_text(source, skip_trivia(source, token_end(source, scan))) == "|" {
+            in_scoped_source = true
+        }
+        receiver_dot = before
+        before = previous
         previous = scan
         scan = skip_trivia(source, token_end(source, scan))
     }
@@ -4502,9 +4536,10 @@ fn list_type_end(source: Text, type_start: Int) -> Int {
 fn source_has_list_int_local(source: Text) -> Bool {
     let mut cursor = skip_trivia(source, 0)
     while cursor < len(source) {
-        if token_text(source, cursor) == "chars" &&
+        let constructor = token_text(source, cursor)
+        if (constructor == "chars" || constructor == "args") &&
            token_text(source, skip_trivia(source, token_end(source, cursor))) == "(" &&
-           function_start_named(source, "chars") < 0 { return true }
+           function_start_named(source, constructor) < 0 { return true }
         if token_text(source, cursor) == "let" {
             let mut name = skip_trivia(source, token_end(source, cursor))
             if token_text(source, name) == "mut" {
@@ -5396,7 +5431,7 @@ fn fixed_carrier_prelude(source: Text) -> Text {
         let result_type = fixed_result_c_type_name(identity)
         prelude = prelude +
         "typedef struct { KofunDecimal value; } " + fixed_type + ";\n" +
-        "typedef struct { bool ok; int32_t code; KofunDecimal value; } " +
+        "typedef struct { bool ok; int32_t code; union { struct { KofunDecimal value; }; " + fixed_type + " payload; }; } " +
         result_type + ";\n" +
         "static inline " + result_type + " kofun_fixed_ok__" + scale +
         "(KofunDecimal value) {\n" +
@@ -5442,6 +5477,17 @@ fn fixed_carrier_prelude(source: Text) -> Text {
         "    KofunDecimal moved = source->value;\n" +
         "    kofun_decimal_init(&source->value);\n" +
         "    return moved;\n" +
+        "}\n"
+        prelude = prelude +
+        "static inline " + fixed_type + " kofun_fixed_move__" + scale + "(" + fixed_type + " *source) {\n" +
+        "    " + fixed_type + " moved = { kofun_fixed_take__" + scale + "(source) };\n" +
+        "    return moved;\n" +
+        "}\n" +
+        "static inline " + result_type + " kofun_fixed_clone__" + scale + "(const " + fixed_type + " *source) {\n" +
+        "    KofunDecimal cloned;\n" +
+        "    KofunDecimalStatus status = kofun_fixed_clone(&source->value, &cloned);\n" +
+        "    if (status != KOFUN_DECIMAL_OK) return kofun_fixed_err__" + scale + "((int32_t)status);\n" +
+        "    return kofun_fixed_ok__" + scale + "(cloned);\n" +
         "}\n"
         index = index + 1
     }
@@ -5500,6 +5546,66 @@ fn record_field_type_named(
     return record_field_text(source, record_type, index, true)
 }
 
+# #1664. Only borrows hold a pointer to storage owned by another binding.
+fn fixed_borrow(hir: Text, id: Text) -> Bool {
+    let mode = hir_binding_field(hir, id, 6)
+    return mode == "read" || mode == "edit"
+}
+
+fn fixed_place_type(source: Text, hir: Text, at: Int) -> Text {
+    let ty = hir_binding_field(hir, hir_use_binding_id(hir, at), 5)
+    let next = fixed_match_next(source, at)
+    if token_text(source, next) == "." && record_has_fixed_field(source, ty) {
+        return record_field_type_named(source, ty, token_text(source, fixed_match_next(source, next)))
+    }
+    return ty
+}
+
+fn fixed_crossing(
+    source: Text, hir: Text, at: Int, end: Int, expected: Text, mode: Text
+) -> Text {
+    let mut next = skip_trivia(source, token_end(source, at))
+    let take_value = mode == "take"
+    let edit_value = mode == "edit"
+    if next < end && token_text(source, next) == "(" && take_value &&
+       balanced_end(source, next, "(", ")") == end &&
+       function_return_type(source, token_text(source, at)) == expected {
+        return emit_primary(source, hir, at, end)
+    }
+    let id = hir_use_binding_id(hir, at)
+    let mut ty = hir_binding_field(hir, id, 5)
+    let field = next < end && token_text(source, next) == "."
+    let mut member = ""
+    if field {
+        let field_at = skip_trivia(source, token_end(source, next))
+        let name = token_text(source, field_at)
+        ty = record_field_type_named(source, ty, name)
+        member = record_c_field_name(name)
+        next = skip_trivia(source, token_end(source, field_at))
+    }
+    if len(id) == 0 || next < end || ty != expected {
+        return lower_error("E409", "a Fixed crossing requires the same type and scale", at)
+    }
+    if field && (take_value || edit_value) {
+        return lower_error("E2S122", "a Fixed field can only be borrowed for reading", at)
+    }
+    if take_value && fixed_borrow(hir, id) {
+        return lower_error("E2S122", "cannot move a borrowed Fixed owner", at)
+    }
+    if edit_value && hir_binding_field(hir, id, 6) != "edit" &&
+       hir_binding_field(hir, id, 4) != "mutable" {
+        return lower_error("E2S22", "editing a Fixed value requires a mutable binding", at)
+    }
+    if field { return "&k_b" + id + "." + member }
+    if !starts_with(expected, "Fixed[") {
+        if take_value { return record_c_type_name(expected) + "_move(&k_b" + id + ")" }
+        return "k_b" + id
+    }
+    if take_value { return "kofun_fixed_move__" + const_argument_of(expected) + "(&k_b" + id + ")" }
+    if fixed_borrow(hir, id) { return "k_b" + id }
+    return "&k_b" + id
+}
+
 fn emit_record_value(
     source: Text,
     hir: Text,
@@ -5508,6 +5614,9 @@ fn emit_record_value(
     record_type: Text
 ) -> Text {
     let cursor = skip_trivia(source, start)
+    if record_has_fixed_field(source, record_type) {
+        return fixed_crossing(source, hir, cursor, end, record_type, "take")
+    }
     if token_kind(source, cursor) != "identifier" {
         return "error[E2S32]: nominal record value must be a binding or function call at byte " +
         to_text(cursor)
@@ -5588,6 +5697,10 @@ fn emit_argument(
         callee,
         argument_index
     )
+    if starts_with(expected_type, "Fixed[") || record_has_fixed_field(source, expected_type) {
+        return fixed_crossing(source, hir, cursor, end, expected_type,
+            function_parameter_mode(source, callee, argument_index))
+    }
     if expected_type == "Int?" {
         return optional_int_value(source, hir, cursor, end)
     }
@@ -5979,6 +6092,17 @@ fn bytes_parameter_releases(
                 out = "kofun_bytes_release(&k_b" + binding_id + "), " + out
             } else {
                 out = "kofun_bytes_release(&k_b" + binding_id + "); " + out
+            }
+        }
+        if parameter_ownership_mode(source, cursor) == "take" {
+            let ty = annotation_type_text(source, type_cursor)
+            let id = hir_definition_id_at(hir, name_at)
+            let mut suffix = "; "
+            if comma_form { suffix = ", " }
+            if starts_with(ty, "Fixed[") {
+                out = out + "kofun_fixed_drop(&k_b" + id + ".value)" + suffix
+            } else if record_has_fixed_field(source, ty) {
+                out = out + record_c_type_name(ty) + "_drop(&k_b" + id + ")" + suffix
             }
         }
         let mut separator = skip_trivia(source, type_cursor)
@@ -7069,15 +7193,17 @@ fn emit_fixed_slot_call(
 #
 # An expression-bodied lambda has no brace to bound it, so its extent is what
 # `lambda_parameters_end` spans and its statements begin after the arrow.
-# Find a subscript on the byte-list constructor, including a grouped call.
+# Find a subscript on chars or args, including a grouped call.
 # The caller supplies its expression bound so this never consumes an index
 # belonging to an enclosing call.
-fn chars_constructor_index(source: Text, hir: Text, start: Int, end: Int) -> Int {
+fn text_list_constructor_index(source: Text, hir: Text, start: Int, end: Int) -> Int {
     let mut cursor = start
     while cursor < end && token_text(source, cursor) == "(" {
         cursor = skip_trivia(source, token_end(source, cursor))
     }
-    if cursor >= end || token_text(source, cursor) != "chars" { return -1 }
+    if cursor >= end { return -1 }
+    let name = token_text(source, cursor)
+    if name != "chars" && name != "args" { return -1 }
     let open = skip_trivia(source, token_end(source, cursor))
     if open >= end || token_text(source, open) != "(" { return -1 }
     let close = balanced_end(source, open, "(", ")")
@@ -7087,7 +7213,7 @@ fn chars_constructor_index(source: Text, hir: Text, start: Int, end: Int) -> Int
         after = skip_trivia(source, token_end(source, after))
     }
     if after >= end || token_text(source, after) != "[" { return -1 }
-    if !call_resolves_to_builtin(source, hir, cursor, "chars") { return -1 }
+    if !call_resolves_to_builtin(source, hir, cursor, name) { return -1 }
     return after
 }
 
@@ -7146,7 +7272,7 @@ fn emit_fixed_slot_call_temporaries(
                 if callee == "replace" && call_resolves_to_builtin(source, hir, cursor, callee) {
                     emitted = emitted + "    const char *kofun_replace_args_" + to_text(cursor) + "[3];\n"
                 }
-                if callee == "chars" && chars_constructor_index(source, hir, cursor, close) >= 0 {
+                if callee == "chars" && text_list_constructor_index(source, hir, cursor, close) >= 0 {
                     emitted = emitted + "    KofunCharList kofun_char_receiver_" +
                         to_text(cursor) + ";\n"
                 }
@@ -7494,7 +7620,9 @@ fn emit_text_list_literal(
         return "error[E2S157]: List[Text] literal capacity is 64 elements at byte " +
         to_text(open)
     }
+    let with_args = source_calls_builtin(source, hir, "args")
     if count == 0 {
+        if with_args { return "((KofunTextList){UINT64_C(0), {NULL}, NULL})" }
         return "((KofunTextList){UINT64_C(0), {NULL}})"
     }
     let mut emitted = "((KofunTextList){UINT64_C(" + to_text(count) + "), {"
@@ -7528,6 +7656,7 @@ fn emit_text_list_literal(
         let separator = skip_trivia(source, bound)
         element = skip_trivia(source, token_end(source, separator))
     }
+    if with_args { return emitted + "}, NULL})" }
     return emitted + "}})"
 }
 
@@ -7968,7 +8097,7 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
         if starts_with(index, "error[") { return index }
         return "kofun_char_list_index(k_b" + hir_use_binding_id(hir, name) + ", " + index + ")"
     }
-    let subscript = chars_constructor_index(source, hir, cursor, end)
+    let subscript = text_list_constructor_index(source, hir, cursor, end)
     if subscript >= 0 {
         let mut call = cursor
         while token_text(source, call) == "(" {
@@ -7979,6 +8108,9 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
         if starts_with(receiver, "error[") { return receiver }
         let index = emit_list_int_subscript(source, hir, subscript, -1, "List[Text]")
         if starts_with(index, "error[") { return index }
+        if token_text(source, call) == "args" {
+            return "kofun_text_list_index(" + receiver + ", " + index + ")"
+        }
         let temporary = "kofun_char_receiver_" + to_text(call)
         return "(" + temporary + " = " + receiver + ", kofun_char_list_index(" +
             temporary + ", " + index + "))"
@@ -8039,10 +8171,16 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             }
             if numeric_member == "Decimal.from_fixed" {
                 let binding_id = hir_use_binding_id(hir, first)
-                let binding_type = hir_binding_field(hir, binding_id, 5)
+                let binding_type = fixed_place_type(source, hir, first)
                 if !starts_with(binding_type, "Fixed[") {
                     return "error[E407]: `Decimal.from_fixed` accepts a Fixed local at byte " +
                     to_text(first)
+                }
+                if token_text(source, fixed_match_next(source, first)) == "." {
+                    return "kofun_decimal_value_from_fixed(&" + emit_expression(source, hir, first, first_end) + ".value)"
+                }
+                if fixed_borrow(hir, binding_id) {
+                    return "kofun_decimal_value_from_fixed(&k_b" + binding_id + "->value)"
                 }
                 return "kofun_decimal_value_from_fixed(&k_b" +
                 binding_id + ".value)"
@@ -8082,8 +8220,13 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
                 let mut receiver = emit_expression(
                     source, hir, first, first_end)
                 if starts_with(first_type, "Fixed[") {
-                    receiver = "&k_b" +
-                    hir_use_binding_id(hir, first) + ".value"
+                    let id = hir_use_binding_id(hir, first)
+                    if token_text(source, fixed_match_next(source, first)) == "." {
+                        receiver = "&" + receiver + ".value"
+                    } else {
+                        receiver = "&k_b" + id + ".value"
+                        if fixed_borrow(hir, id) { receiver = "&k_b" + id + "->value" }
+                    }
                 }
                 return "kofun_decimal_value_format(" + receiver + ", " +
                 emit_expression(
@@ -8280,6 +8423,10 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
            bytes_family_builtin(name) &&
            call_resolves_to_builtin(source, hir, cursor, name) {
             return emit_bytes_mutation_call(source, hir, name, cursor, open)
+        }
+        if open < end && token_text(source, open) == "(" &&
+           name == "args" && call_resolves_to_builtin(source, hir, cursor, name) {
+            return "kofun_args()"
         }
         # #1666. The bounded C11 command surface, lowered directly to its own
         # runtime helpers. All three are ordinary expressions: the count is
@@ -9565,6 +9712,21 @@ fn validate_core_types(source: Text, hir: Text) -> Text {
         let function_close = function_end(source, function_start)
         let name = function_name(source, function_start)
         let declared = function_return_type(source, name)
+        if declared == "Decimal" || declared == "Result" {
+            let params = parameter_open(source, function_start)
+            let close = balanced_end(source, params, "(", ")")
+            let arrow = skip_trivia(source, close)
+            let result = fixed_match_next(source, arrow)
+            if token_text(source, result) == "Decimal" {
+                return lower_error("E2S15", "plain Decimal results are unavailable", result)
+            }
+            let bracket = fixed_match_next(source, result)
+            let inner = fixed_match_next(source, bracket)
+            if token_text(source, bracket) == "[" && token_text(source, inner) == "Fixed" {
+                let comma = skip_trivia(source, annotation_type_end(source, inner))
+                return lower_error("E2S15", "a Fixed Result requires DecimalError", fixed_match_next(source, comma))
+            }
+        }
         let mut probe = function_start
         if function_start < function_close {
             probe = function_close - 1
@@ -10521,6 +10683,7 @@ fn validate_core_calls(source: Text, hir: Text) -> Text {
                        name == "text_slice" || name == "to_text" ||
                        name == "stage2_bytes_empty" ||
                        name == "stage2_bytes_assign_zeroed" ||
+                       name == "args" ||
                        name == "stage2_command_operand_count" ||
                        name == "stage2_command_operand_text" ||
                        name == "stage2_command_stderr" ||
@@ -10615,7 +10778,22 @@ fn core_parameters(
         let callable_end = callable_type_end(source, type_cursor)
         let mut type_end = -1
         let mut declarator = ""
-        if callable_end >= 0 && callable_end <= parameters_end {
+        let ownership = parameter_ownership_mode(source, cursor)
+        let identity = annotation_type_text(source, type_cursor)
+        let fixed = starts_with(identity, "Fixed[")
+        if identity == "Decimal" {
+            return lower_error("E2S15", "plain Decimal parameters are unavailable", type_cursor)
+        }
+        if (fixed || record_has_fixed_field(source, identity)) && ownership == "" {
+            return lower_error("E411", "a Fixed owner requires an explicit ownership mode", cursor)
+        }
+        if fixed {
+            type_end = annotation_type_end(source, type_cursor)
+            let mut carrier = fixed_c_type_name(identity) + " "
+            if ownership == "read" { carrier = "const " + carrier }
+            if ownership != "take" { carrier = carrier + "*" }
+            declarator = carrier + "k_b" + hir_definition_id_at(hir, name_at)
+        } else if callable_end >= 0 && callable_end <= parameters_end {
             type_end = callable_end
             declarator = callable_c_declarator(
                 source,
@@ -11483,6 +11661,12 @@ fn validate_const_erasure(source: Text) -> Text {
             while field < close && token_text(source, field) != "}" {
                 let colon = skip_trivia(source, token_end(source, field))
                 let field_type = skip_trivia(source, token_end(source, colon))
+                let field_head = token_text(source, field_type)
+                if (field_head == "Fixed" && (len(const_parameter_name(source, type_start)) > 0 ||
+                    executable_record_generic(source, type_start))) || record_has_fixed_field(source, field_head) ||
+                   field_head == "Decimal" {
+                    return lower_error("E2S32", "Decimal and nested or generic Fixed fields are unavailable", field_type)
+                }
                 if field_type < close &&
                    len(const_parameter_of_type(
                        source,
@@ -11496,7 +11680,7 @@ fn validate_const_erasure(source: Text) -> Text {
                 }
                 let separator = skip_trivia(
                     source,
-                    token_end(source, field_type)
+                    record_field_type_end(source, field_type, close)
                 )
                 if separator < close && token_text(source, separator) == "," {
                     field = skip_trivia(source, token_end(source, separator))
@@ -13954,6 +14138,7 @@ fn core_body_open(
            (token_text(source, cursor) != "Int" &&
             token_text(source, cursor) != "Text" &&
             token_text(source, cursor) != "Bytes" &&
+            (token_text(source, cursor) != "Fixed" || annotation_type_end(source, cursor) == token_end(source, cursor)) &&
             len(fixed_result_type_text(source, cursor)) == 0 &&
             enum_constructor_count(
                 source,
@@ -15203,14 +15388,10 @@ fn scope_depth_for_open(
     return -1
 }
 
-# Result types of the 16 profile builtins for `let` initializer typing.
-# The scope-HIR type vocabulary stays the existing single tokens
-# (Int/Bool/Text/List/Void); List[Text] element typing belongs to the
-# selfhost-HIR emitter. Returns "" for a non-builtin name.
+# Core distinguishes whole text elements from the byte view of chars.
 fn builtin_return_type(name: Text) -> Text {
-    if name == "args" || name == "chars" {
-        return "List"
-    }
+    if name == "args" { return "List[Text]" }
+    if name == "chars" { return "List" }
     # #1666. The bounded C11 command surface: an `Int` count, a `Text` operand,
     # and the `Int` status of the standard-error line. The status is the
     # decision's #1665 Q6 observation surface, so it is a value a program can
@@ -15572,6 +15753,29 @@ fn initializer_type(
 # The same initializer classification with an explicit token bound. This is
 # what keeps a comparison after `Optional(Int) ?? Int` from being mistaken for
 # part of the fallback's type.
+# Clone takes its scale from the resolved source even in an inferred let.
+fn fixed_clone_type(
+    source: Text, hir: Text, function_open: Int, at: Int, propagate: Bool
+) -> Text {
+    if !fixed_conversion_head(source, at) { return "" }
+    let member = fixed_match_next(source, fixed_match_next(source, at))
+    if token_text(source, member) != "clone" { return "" }
+    let open = fixed_match_next(source, member)
+    if token_text(source, open) != "(" { return "" }
+    let arg = fixed_match_next(source, open)
+    let scope = hir_scope_id_for_open(hir, parent_block_open(source, function_open, arg))
+    let binding = hir_resolve_binding(hir, scope, arg, token_text(source, arg))
+    let mut ty = hir_binding_field(hir, binding, 5)
+    let dot = fixed_match_next(source, arg)
+    if token_text(source, dot) == "." {
+        ty = record_field_type_named(source, ty, token_text(source, fixed_match_next(source, dot)))
+    }
+    if !starts_with(ty, "Fixed[") { return "" }
+    let end = balanced_end(source, open, "(", ")")
+    if propagate && end >= 0 && token_text(source, skip_trivia(source, end)) == "?" { return ty }
+    return "Result[" + ty + ", DecimalError]"
+}
+
 fn initializer_type_bounded(
     source: Text,
     hir: Text,
@@ -15579,6 +15783,10 @@ fn initializer_type_bounded(
     initializer: Int,
     bounded_end: Int
 ) -> Text {
+    if fixed_conversion_head(source, initializer) {
+        let clone = fixed_clone_type(source, hir, function_open, initializer, true)
+        if len(clone) > 0 { return clone }
+    }
     let mut end = expression_end(source, initializer)
     if bounded_end >= 0 {
         end = bounded_end
@@ -15669,7 +15877,7 @@ fn initializer_type_bounded(
     if optional_coalescing {
         return "Int"
     }
-    if chars_constructor_index(source, hir, initializer, end) >= 0 ||
+    if text_list_constructor_index(source, hir, initializer, end) >= 0 ||
        grouped_char_list_index(source, hir, initializer, end) >= 0 { return "Text" }
     let mut cursor = skip_trivia(source, initializer)
     while cursor < end &&
@@ -16316,7 +16524,7 @@ fn fixed_expected_result_type(
     if token_text(source, operand) != "match" {
         if !fixed_conversion_head(source, operand) { return "" }
         let member = fixed_match_next(source, fixed_match_next(source, operand))
-        if token_text(source, member) != "from_decimal" { return "" }
+        if token_text(source, member) != "from_decimal" && token_text(source, member) != "clone" { return "" }
     }
     let mut cursor = skip_trivia(source, token_end(source, function_open))
     while cursor < operand {
@@ -16364,6 +16572,8 @@ fn propagation_operand_type(
         return fixed_result
     }
     if fixed_conversion_head(source, operand) {
+        let clone = fixed_clone_type(source, hir, function_open, operand, false)
+        if len(clone) > 0 { return clone }
         return "Fixed.unconstrained"
     }
     let head = token_text(source, operand)
@@ -17417,11 +17627,16 @@ fn build_scope_hir_analysis_mode(
                                     return "error[E2S35]: lexical binding limit is 256 per function at byte " +
                                     to_text(binding_start)
                                 }
+                                let mut pattern_mode = "copy"
+                                if starts_with(pattern_binding_type, "Fixed[") &&
+                                   token_text(source, fixed_match_next(source, cursor)) != "take" {
+                                    pattern_mode = "read"
+                                }
                                 hir = hir + "binding|" +
                                 to_text(next_binding_id) + "|" + scope_id +
                                 "|" + token_text(source, binding_start) +
                                 "|immutable|" + pattern_binding_type +
-                                "|copy|initialized|" +
+                                "|" + pattern_mode + "|initialized|" +
                                 to_text(binding_start) + "|" +
                                 to_text(token_end(source, binding_start)) +
                                 "|" +
@@ -17537,8 +17752,7 @@ fn build_scope_hir_analysis_mode(
                     return par_fault
                 }
                 if !scoped_analysis {
-                    return "error[E2S154]: scoped parallelism `par` is specified " +
-                    "but not implemented at byte " + to_text(cursor)
+                    return "error[E2S154]: executable par requires fn main() -> Int at byte " + to_text(cursor)
                 }
                 let bar = skip_trivia(source, token_end(source, cursor))
                 let name = skip_trivia(source, token_end(source, bar))
@@ -18279,16 +18493,20 @@ fn lower_record_binding(
             function_open,
             value
         )
-        if actual != expected {
+        if !starts_with(expected, "Fixed[") && actual != expected {
             return "error[E2S32]: record field `" + field +
             "` expects " + expected + ", got " + actual + " at byte " +
             to_text(value)
         }
         let mut field_value = emit_expression(source, hir, value, end)
+        if starts_with(expected, "Fixed[") {
+            field_value = fixed_crossing(source, hir, value, end, expected, "take")
+        }
         if token_text(source, value) == "true" ||
            token_text(source, value) == "false" {
             field_value = token_text(source, value)
         }
+        if starts_with(field_value, "error[") { return field_value }
         emitted = emitted + "    k_b" + binding_id + "." +
         record_c_field_name(field) + " = " + field_value + ";\n"
         let separator = skip_trivia(source, end)
@@ -18576,6 +18794,22 @@ fn fixed_from_decimal_call(
         to_text(call_start)
     }
     let member = skip_trivia(source, token_end(source, dot))
+    if token_text(source, member) == "clone" {
+        let open = fixed_match_next(source, member)
+        if token_text(source, open) != "(" || call_arity(source, open) != 1 {
+            return "E@@" + lower_error("E2S17", "`Fixed.clone` expects one argument", member)
+        }
+        let arg = fixed_match_next(source, open)
+        let end = argument_end(source, arg)
+        let mut close = -1
+        if end >= 0 { close = skip_trivia(source, end) }
+        if end < 0 || token_text(source, close) != ")" {
+            return "E@@" + lower_error("E2S17", "`Fixed.clone` expects one argument", member)
+        }
+        let borrow = fixed_crossing(source, hir, arg, end, "Fixed[" + scale + "]", "read")
+        if starts_with(borrow, "error[") { return "E@@" + borrow }
+        return "C@@" + to_text(token_end(source, close)) + "@@kofun_fixed_clone__" + scale + "(" + borrow + ")"
+    }
     if member >= len(source) || token_text(source, member) != "from_decimal" {
         return "E@@error[E407]: `Fixed.from_decimal` has no expected `Fixed[S]` result type at byte " +
         to_text(call_start)
@@ -18733,7 +18967,10 @@ fn lower_fixed_let_statement(
     cleanup: Text,
     comma: Text
 ) -> Text {
-    let type_end = annotation_type_end(source, annotation_start)
+    let mut type_end = annotation_start
+    if token_text(source, annotation_start) != "=" {
+        type_end = annotation_type_end(source, annotation_start)
+    }
     let equals = skip_trivia(source, type_end)
     if equals >= len(source) || token_text(source, equals) != "=" {
         return "E@@error[E2S11]: expected `=` at byte " + to_text(equals)
@@ -18760,7 +18997,7 @@ fn lower_fixed_let_statement(
         }
         return "N"
     }
-    if mutable {
+    if mutable && starts_with(annotation, "Result[") {
         return "E@@error[E2S144]: mutable Fixed and Result bindings are outside this lowering slice at byte " +
         to_text(value_start)
     }
@@ -18858,10 +19095,14 @@ fn lower_fixed_let_statement(
             }
             let error_scale = const_argument_of(fixed_identity_of(enclosing))
             let temporary = "kofun_fixed_arith_" + binding_id
+            let mut left_access = "."
+            let mut right_access = "."
+            if fixed_borrow(hir, left_id) { left_access = "->" }
+            if fixed_borrow(hir, right_id) { right_access = "->" }
             let emitted = "    KofunDecimal " + temporary + ";\n" +
             "    KofunDecimalStatus " + temporary + "_status = " +
-            operation + "(&k_b" + left_id + ".value, &k_b" + right_id +
-            ".value, &" + temporary + ");\n" +
+            operation + "(&k_b" + left_id + left_access + "value, &k_b" + right_id +
+            right_access + "value, &" + temporary + ");\n" +
             "    if (" + temporary + "_status != KOFUN_DECIMAL_OK) { kofun_decimal_free(&" +
             temporary + "); " + cleanup + "return kofun_fixed_err__" +
             error_scale + "((int32_t)" + temporary + "_status); }\n" +
@@ -18876,6 +19117,14 @@ fn lower_fixed_let_statement(
         token_text(source, skip_trivia(source, operand_end)) == "?")
     if starts_with(annotation, "Fixed[") &&
        token_text(source, value_start) != "Fixed" && !has_question {
+        if token_text(source, operand_open) == "(" {
+            let value = fixed_crossing(source, hir, value_start, operand_end, annotation, "take")
+            if starts_with(value, "error[") { return "E@@" + value }
+            return "L@@" + to_text(operand_end) + "@@" +
+            "kofun_fixed_drop(&k_b" + binding_id + ".value); @@" +
+            "kofun_fixed_drop(&k_b" + binding_id + ".value), @@" +
+            "    " + fixed_c_type_name(annotation) + " k_b" + binding_id + " = " + value + ";\n"
+        }
         if token_kind(source, value_start) == "decimal" {
             return "E@@error[E409]: a Decimal value is not a Fixed implicitly; use `Fixed.from_decimal(value, mode)` at byte " +
             to_text(value_start)
@@ -19107,11 +19356,9 @@ fn lower_fixed_result_match(
     comma: Text
 ) -> Text {
     let take = skip_trivia(source, token_end(source, match_start))
-    if take >= len(source) || token_text(source, take) != "take" {
-        return "E@@error[E2S15]: a Fixed Result match requires `match take <binding>` at byte " +
-        to_text(take)
-    }
-    let scrutinee = skip_trivia(source, token_end(source, take))
+    let consuming = token_text(source, take) == "take"
+    let mut scrutinee = take
+    if consuming { scrutinee = fixed_match_next(source, take) }
     let binding_id = hir_use_binding_id(hir, scrutinee)
     let binding_type = hir_binding_field(hir, binding_id, 5)
     if !starts_with(binding_type, "Result[Fixed[") {
@@ -19129,6 +19376,19 @@ fn lower_fixed_result_match(
     if match_end < 0 {
         return "E@@error[E2S24]: unterminated match at byte " +
         to_text(arms_open)
+    }
+    if !consuming {
+        let mut scan = fixed_match_next(source, arms_open)
+        while scan < match_end {
+            let after = fixed_match_next(source, scan)
+            if hir_use_binding_id(hir, scan) == binding_id && token_text(source, after) != "{" {
+                return "E@@" + lower_error("E2S122", "cannot consume a Result while its payload is borrowed", scan)
+            }
+            if token_text(source, scan) == "take" && hir_use_binding_id(hir, after) == binding_id {
+                return "E@@" + lower_error("E2S122", "cannot consume a Result while its payload is borrowed", after)
+            }
+            scan = after
+        }
     }
     let mut arm = skip_trivia(source, token_end(source, arms_open))
     let mut ok_name = ""
@@ -19210,6 +19470,12 @@ fn lower_fixed_result_match(
     # arm body -- a `?`, a `return`, a failed statement -- releases it with the
     # owners inherited from outside. Its release at the arm's end stays for the
     # arm that falls through.
+    let mut ok_cleanup = cleanup
+    let mut ok_comma = comma
+    if consuming {
+        ok_cleanup = cleanup + "kofun_fixed_drop(&k_b" + ok_name + ".value); "
+        ok_comma = comma + "kofun_fixed_drop(&k_b" + ok_name + ".value), "
+    }
     let ok_body = lower_body(
         source,
         hir,
@@ -19217,8 +19483,8 @@ fn lower_fixed_result_match(
         is_main,
         false,
         function_open,
-        cleanup + "kofun_fixed_drop(&k_b" + ok_name + ".value); ",
-        comma + "kofun_fixed_drop(&k_b" + ok_name + ".value), "
+        ok_cleanup,
+        ok_comma
     )
     if starts_with(ok_body, "error[") {
         return "E@@" + ok_body
@@ -19235,6 +19501,18 @@ fn lower_fixed_result_match(
     )
     if starts_with(err_body, "error[") {
         return "E@@" + err_body
+    }
+    if !consuming {
+        return "M@@" + to_text(match_end) + "@@" +
+        "    if (k_b" + binding_id + ".ok) {\n" +
+        "        const KofunFixed__" + scale + " *k_b" + ok_name + " = &k_b" + binding_id + ".payload;\n" +
+        "        (void)k_b" + ok_name + ";\n" +
+        ok_body +
+        "    } else {\n" +
+        "        KofunDecimalError k_b" + err_name + " = { k_b" + binding_id + ".code };\n" +
+        "        (void)k_b" + err_name + ";\n" +
+        err_body +
+        "    }\n"
     }
     let emitted = "    {\n" +
     "        " + result_type + " kofun_match_value = k_b" + binding_id +
@@ -19388,6 +19666,8 @@ fn lower_body(
         failure_result = "KOFUN_ENUM_ZERO"
     } else if returns_record {
         failure_result = "((" + record_c_type_name(result_type) + "){0})"
+    } else if starts_with(result_type, "Fixed[") {
+        failure_result = "((" + fixed_c_type_name(result_type) + "){0})"
     } else if returns_fixed_result {
         failure_result = "kofun_fixed_err__" +
         const_argument_of(fixed_identity_of(result_type)) +
@@ -19517,15 +19797,16 @@ fn lower_body(
                 cursor = fixed_match_next(source, value)
                 continue
             }
-            if cursor < len(source) && token_text(source, cursor) == ":" {
-                let fixed_annotation_start = skip_trivia(
-                    source,
-                    token_end(source, cursor)
-                )
-                let fixed_annotation = annotation_type_text(
-                    source,
-                    fixed_annotation_start
-                )
+            let local_type = hir_binding_field(hir, binding_id, 5)
+            let inferred_fixed = token_text(source, cursor) == "=" &&
+                (starts_with(local_type, "Fixed[") || starts_with(local_type, "Result[Fixed["))
+            if inferred_fixed || (cursor < len(source) && token_text(source, cursor) == ":") {
+                let mut fixed_annotation_start = cursor
+                let mut fixed_annotation = local_type
+                if !inferred_fixed {
+                    fixed_annotation_start = fixed_match_next(source, cursor)
+                    fixed_annotation = annotation_type_text(source, fixed_annotation_start)
+                }
                 if starts_with(fixed_annotation, "Fixed[") ||
                    starts_with(fixed_annotation, "Result[Fixed[") ||
                    fixed_annotation == "Decimal" {
@@ -19677,7 +19958,7 @@ fn lower_body(
                     function_open,
                     value_start
                 )
-                if enum_constructor_count(source, inferred_type) >= 0 {
+                if enum_constructor_count(source, inferred_type) >= 0 || record_has_fixed_field(source, inferred_type) {
                     binding_type = inferred_type
                 }
             }
@@ -19757,6 +20038,13 @@ fn lower_body(
                     if token_kind(source, value_start) != "identifier" {
                         return "error[E2S32]: nominal record initializer must name its record type at byte " +
                         to_text(value_start)
+                    }
+                    if record_has_fixed_field(source, binding_type) {
+                        let drop = record_c_type_name(binding_type) + "_drop(&k_b" + binding_id + ")"
+                        bytes_cleanup = bytes_cleanup + drop + "; "
+                        bytes_comma = bytes_comma + drop + ", "
+                        fixed_release = "    " + drop + ";\n" + fixed_release
+                        failure_result = "(" + bytes_comma + failure_base + ")"
                     }
                     let initializer = annotation_type_text(source, value_start)
                     if initializer != binding_type {
@@ -20199,7 +20487,7 @@ fn lower_body(
                     function_open,
                     value_start
                 )
-                if value_type == "List" {
+                if value_type == "List" || value_type == "List[Text]" {
                     return "error[E2S15]: print requires a scalar, got List[Text] at byte " +
                         to_text(value_start)
                 }
@@ -20474,7 +20762,9 @@ fn lower_body(
                 source,
                 token_end(source, value_start)
             )
-            if token_text(source, value_start) == "take" {
+            let plain_binding = hir_use_binding_id(hir, value_start)
+            let plain_type = hir_binding_field(hir, plain_binding, 5)
+            if token_text(source, value_start) == "take" || starts_with(plain_type, "Result[Fixed[") {
                 let fixed_pack = lower_fixed_result_match(
                     source,
                     hir,
@@ -20502,12 +20792,6 @@ fn lower_body(
             if token_kind(source, value_start) == "identifier" &&
                direct_end < len(source) &&
                token_text(source, direct_end) == "{" {
-                let plain_binding = hir_use_binding_id(hir, value_start)
-                let plain_type = hir_binding_field(hir, plain_binding, 5)
-                if starts_with(plain_type, "Result[Fixed[") {
-                    return "error[E2S222]: a match over Result[Fixed[S], DecimalError] must be `match take`, which moves the whole payload at byte " +
-                    to_text(value_start)
-                }
                 let value_name = token_text(source, value_start)
                 let enum_binding = hir_use_binding_id(hir, value_start)
                 let enum_type = hir_binding_field(hir, enum_binding, 5)
@@ -20760,6 +21044,15 @@ fn lower_body(
                 }
                 emitted = emitted + emit_bytes_return(returned, bytes_cleanup)
                 cursor = skip_trivia(source, value_end)
+            } else if starts_with(result_type, "Fixed[") {
+                let end = expression_end(source, value_start)
+                let value = fixed_crossing(source, hir, value_start, end, result_type, "take")
+                if starts_with(value, "error[") { return value }
+                emitted = emitted + "    {\n" +
+                "        " + fixed_c_type_name(result_type) + " kofun_result = " + value + ";\n" +
+                "        " + bytes_cleanup + "return kofun_result;\n" +
+                "    }\n"
+                cursor = skip_trivia(source, end)
             } else if returns_fixed_result {
                 let result_identity = function_return_type_containing(
                     source,
@@ -21159,6 +21452,25 @@ fn lower_body(
                     "; declare it before assignment"
                 }
                 let mutability = hir_binding_field(hir, binding_id, 4)
+                let target_type = hir_binding_field(hir, binding_id, 5)
+                let target_mode = hir_binding_field(hir, binding_id, 6)
+                if starts_with(target_type, "Fixed[") && (mutability == "mutable" || target_mode == "edit") {
+                    let value_at = fixed_match_next(source, equals)
+                    let end = expression_end(source, value_at)
+                    let value = fixed_crossing(source, hir, value_at, end, target_type, "take")
+                    if starts_with(value, "error[") { return value }
+                    let carrier = fixed_c_type_name(target_type)
+                    let mut address = "&"
+                    if target_mode == "edit" { address = "" }
+                    emitted = emitted + "    {\n" +
+                    "        " + carrier + " kofun_replacement = " + value + ";\n" +
+                    "        " + carrier + " *kofun_dest = " + address + "k_b" + binding_id + ";\n" +
+                    "        kofun_fixed_drop(&kofun_dest->value);\n" +
+                    "        *kofun_dest = kofun_replacement;\n" +
+                    "    }\n"
+                    cursor = skip_trivia(source, end)
+                    continue
+                }
                 if mutability != "mutable" {
                     return "error[E2S22]: cannot assign to immutable binding `" +
                     name + "` at byte " + to_text(assignment_start) +
@@ -21699,6 +22011,9 @@ fn text_operand(
     let name = token_text(source, cursor)
     let open = skip_trivia(source, token_end(source, cursor))
     if open < len(source) && token_text(source, open) == "(" {
+        if name == "args" && text_list_constructor_index(source, hir, start, primary_end(source, start)) >= 0 {
+            return true
+        }
         return function_return_type(source, name) == "Text" ||
         builtin_return_type(name) == "Text"
     }
@@ -21713,7 +22028,7 @@ fn text_operand(
     if len(binding_id) > 0 {
         binding_type = hir_binding_field(hir, binding_id, 5)
     }
-    if binding_type == "Text" {
+    if binding_type == "Text" || (binding_type == "List[Text]" && token_text(source, open) == "[") {
         return true
     }
     if token_text(source, open) == "." {
@@ -23193,6 +23508,9 @@ fn emit_record_c_declaration(
             # data pointer); `managed` drop, so the record is not Copy.
             c_field_type = "KofunBytesValue"
             field_size = 24
+        } else if starts_with(field_type, "Fixed[") {
+            c_field_type = fixed_c_type_name(field_type)
+            field_size = 32
         }
         let offset = record_align_up(extent, field_alignment)
         if field_alignment > record_alignment {
@@ -23204,6 +23522,25 @@ fn emit_record_c_declaration(
         index = index + 1
     }
     declarations = declarations + "} " + c_type + ";\n"
+    if record_has_fixed_field(source, record_type) {
+        declarations = declarations +
+        "static inline " + c_type + " " + c_type + "_move(" + c_type + " *source) {\n" +
+        "    " + c_type + " moved = *source;\n" +
+        "    *source = (" + c_type + "){0};\n" +
+        "    return moved;\n" +
+        "}\n" +
+        "static inline void " + c_type + "_drop(" + c_type + " *owner) {\n"
+        let mut i = fields
+        while i > 0 {
+            i = i - 1
+            if starts_with(record_field_text(source, record_type, i, true), "Fixed[") {
+                let name = record_field_text(source, record_type, i, false)
+                declarations = declarations + "    kofun_fixed_drop(&owner->" +
+                record_c_field_name(name) + ".value);\n"
+            }
+        }
+        declarations = declarations + "}\n"
+    }
     extent = record_align_up(extent, record_alignment)
     let mut running = 0
     index = 0
@@ -23233,6 +23570,8 @@ fn emit_record_c_declaration(
             field_size = 520
         } else if field_type == "Bytes" {
             field_size = 24
+        } else if starts_with(field_type, "Fixed[") {
+            field_size = 32
         }
         let offset = record_align_up(running, field_alignment)
         declarations = declarations +
@@ -23751,7 +24090,7 @@ fn fixed_owner_copy_error(source: Text, hir: Text, cursor: Int) -> Text {
     }
     let value_type = hir_binding_field(hir, hir_use_binding_id(hir, value), 5)
     let mut owner = starts_with(value_type, "Fixed[") ||
-        starts_with(value_type, "Result[Fixed[")
+        starts_with(value_type, "Result[Fixed[") || record_has_fixed_field(source, value_type)
     if owner && annotated {
         owner = hir_binding_field(hir, hir_definition_id_at(hir, name), 5) ==
             value_type
@@ -23760,6 +24099,50 @@ fn fixed_owner_copy_error(source: Text, hir: Text, cursor: Int) -> Text {
         return ""
     }
     return fixed_owner_alias_error(token_text(source, value), value_type, value)
+}
+
+fn fixed_owner_access_error(
+    source: Text, hir: Text, id: Text, before: Int, previous: Int, at: Int
+) -> Text {
+    let next = fixed_match_next(source, at)
+    if token_text(source, next) == "." && starts_with(fixed_place_type(source, hir, at), "Fixed[") {
+        let parameter = starts_with(call_argument_expected_type(source, at), "Fixed[")
+        let observer = previous >= 0 && token_text(source, previous) == "(" && before >= 0 &&
+            (token_text(source, before) == "clone" || token_text(source, before) == "from_fixed" ||
+             token_text(source, before) == "format")
+        if !observer && !parameter {
+            return lower_error("E2S122", "a Fixed field can only be borrowed for reading", at)
+        }
+    }
+    let body = enclosing_function_open(source, at)
+    if body >= 0 && lambda_scope_open_mode(source, body, at, true) >= 0 {
+        return lower_error("E2S15", "a Fixed owner cannot be captured by a closure or task", at)
+    }
+    if previous >= 0 && (token_text(source, previous) == "take" ||
+       (token_text(source, previous) == "(" && before >= 0 && token_text(source, before) == "Ok")) &&
+       fixed_borrow(hir, id) {
+        return lower_error("E2S122", "cannot move a borrowed Fixed owner", at)
+    }
+    if fixed_transfer_at(source, hir, at) && previous >= 0 &&
+       token_text(source, previous) != "return" && !fixed_ok_move_position(source, hir, id, at) {
+        return lower_error("E2S123", "cannot move an enclosing Fixed owner from a conditional or repeated scope", at)
+    }
+    let mode = call_argument_expected_mode(source, at)
+    if mode != "take" && mode != "edit" { return "" }
+    let position = call_argument_parameter_property(source, at, "callee")
+    if len(position) == 0 { return "" }
+    let open = fixed_match_next(source, decimal_value(position))
+    let end = balanced_end(source, open, "(", ")")
+    let mut other = fixed_match_next(source, open)
+    while other < end {
+        if other != at && move_same_binding(hir, at, other) {
+            let mut span = at
+            if other > at { span = other }
+            return lower_error("E2S122", "an exclusive Fixed argument cannot overlap another use", span)
+        }
+        other = fixed_match_next(source, other)
+    }
+    return ""
 }
 
 fn validate_fixed_value_positions(source: Text, hir: Text) -> Text {
@@ -23776,7 +24159,7 @@ fn validate_fixed_value_positions(source: Text, hir: Text) -> Text {
         let next = skip_trivia(source, token_end(source, cursor))
         if fixed_conversion_head(source, cursor) {
             let member = skip_trivia(source, token_end(source, next))
-            if token_text(source, member) != "from_decimal" {
+            if token_text(source, member) != "from_decimal" && token_text(source, member) != "clone" {
                 return lower_error("E2S15", "unsupported Fixed member in the Stage 2 carrier profile", member)
             }
             if previous == "(" || previous == "," || previous == ":" {
@@ -23804,6 +24187,10 @@ fn validate_fixed_value_positions(source: Text, hir: Text) -> Text {
         if len(binding) > 0 {
             let ty = hir_binding_field(hir, binding, 5)
             let fixed = starts_with(ty, "Fixed[") || starts_with(ty, "Result[Fixed[")
+            if value == cursor && (fixed || ty == "DecimalError" || record_has_fixed_field(source, ty)) {
+                let error = fixed_owner_access_error(source, hir, binding, before_at, previous_at, value)
+                if len(error) > 0 { return error }
+            }
             if fixed || ty == "DecimalError" {
                 let following = token_text(source, value_end)
                 let mut operator_token = ""
@@ -23871,7 +24258,8 @@ fn validate_fixed_value_positions(source: Text, hir: Text) -> Text {
                     return lower_error("E2S15", "a parenthesized Fixed carrier cannot initialize a scalar binding", value)
                 }
                 if previous == "(" || previous == "," || previous == ":" {
-                    if len(call_argument_expected_type(source, cursor)) > 0 {
+                    let expected = call_argument_expected_type(source, cursor)
+                    if len(expected) > 0 && !starts_with(expected, "Fixed[") {
                         return lower_error("E2S15", "a Fixed carrier cannot cross an ordinary call parameter", value)
                     }
                 }
@@ -23903,6 +24291,32 @@ fn validate_fixed_owner_copies(source: Text, hir: Text) -> Text {
     return ""
 }
 
+# Only a whole owner moves. A field read keeps its base record live.
+fn fixed_transfer_at(source: Text, hir: Text, at: Int) -> Bool {
+    if !contains(source, "Fixed") { return false }
+    let ty = hir_binding_field(hir, hir_use_binding_id(hir, at), 5)
+    if (!starts_with(ty, "Fixed[") && !record_has_fixed_field(source, ty)) ||
+       expression_end(source, at) != token_end(source, at) { return false }
+    if call_argument_expected_mode(source, at) == "take" { return true }
+    let mut before = -1
+    let mut previous = -1
+    let mut scan = enclosing_function_open(source, at)
+    while scan >= 0 && scan < at {
+        before = previous
+        previous = scan
+        scan = fixed_match_next(source, scan)
+    }
+    if previous < 0 { return false }
+    if token_text(source, previous) == "return" { return true }
+    if token_text(source, previous) == "=" && before >= 0 {
+        let target = hir_use_binding_id(hir, before)
+        return starts_with(hir_binding_field(hir, target, 5), "Fixed[")
+    }
+    if token_text(source, previous) != ":" { return false }
+    let position = call_argument_parameter_property(source, at, "callee")
+    return len(position) > 0 && record_has_fixed_field(source, token_text(source, decimal_value(position)))
+}
+
 fn move_call_binding(
     source: Text,
     hir: Text,
@@ -23912,6 +24326,7 @@ fn move_call_binding(
        len(hir_use_binding_id(hir, cursor)) == 0 {
         return false
     }
+    if fixed_transfer_at(source, hir, cursor) { return true }
     # Existing labelled and pipeline rules retain their type scope. Ordinary
     # positional calls add only the #1540 direct, bare, owning v1 slice, and
     # a list append's element is that same slice (#1737).
@@ -24322,12 +24737,9 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
         "    exit(2);\n" +
         "}\n"
     }
-    # #1666. The bounded C11 command surface is emitted only for a source that
-    # can reach it, the way the Bytes carrier is: a program that never spells
-    # `stage2_command_` keeps `int main(void)` and carries no argument globals,
-    # so a program using neither surface is byte-for-byte what it was before.
-    # The test is the same raw-source substring test in both halves of the
-    # pair, so the two cannot disagree about whether to emit the surface.
+    # The bounded command family and the resolved args builtin can coexist.
+    # Neither comments nor user functions named args require process state.
+    let uses_args = source_calls_builtin(source, hir, "args")
     let mut command_prelude = ""
     let mut command_main_open = "int main(void) {\n"
     let mut command_main_setup = ""
@@ -24376,6 +24788,14 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
         "    fputc('\\n', stderr);\n" +
         "    return 0;\n" +
         "}\n"
+    }
+    if uses_args {
+        command_main_open = "int main(int argc, char **argv) {\n"
+        command_main_setup = command_main_setup +
+        "    if (argc > 0) {\n" +
+        "        kofun_program_args.length = (uint64_t)(argc - 1);\n" +
+        "        kofun_program_args.arguments = argv + 1;\n" +
+        "    }\n"
     }
     # #1696. The checked origin construction is emitted only for a source that
     # can reach it, the way the Bytes and command surfaces are, and by the same
@@ -24576,6 +24996,8 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
             c_result = "KofunIntListValue"
         } else if function_result_is_bytes(source, name) {
             c_result = "KofunBytesValue"
+        } else if starts_with(function_return_type(source, name), "Fixed[") {
+            c_result = fixed_c_type_name(function_return_type(source, name))
         } else if function_result_is_fixed_result(source, name) {
             c_result = fixed_result_c_type_name(
                 function_return_type(source, name)
@@ -24762,9 +25184,13 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
         "}\n"
     }
     let mut text_list_prelude = ""
-    if source_uses_text_list(source, hir) {
-        text_list_prelude =
-        "typedef struct { uint64_t length; const char *elements[64]; } KofunTextList;\n" +
+    if uses_args || source_uses_text_list(source, hir) {
+        # argv and its strings live until program termination. Borrow that
+        # vector without applying literal capacity or command I/O limits.
+        text_list_prelude = "typedef struct { uint64_t length; const char *elements[64]; "
+        if uses_args { text_list_prelude = text_list_prelude + "char *const *arguments; " }
+        text_list_prelude = text_list_prelude +
+        "} KofunTextList;\n" +
         "static inline int64_t kofun_text_list_len(KofunTextList list) {\n" +
         "    return (int64_t)list.length;\n" +
         "}\n" +
@@ -24772,9 +25198,19 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
         "    if (index < 0 || (uint64_t)index >= list.length) {\n" +
         "        kofun_error(\"error[R010]: List[Text] index out of bounds\");\n" +
         "        return \"\";\n" +
-        "    }\n" +
+        "    }\n"
+        if uses_args {
+            text_list_prelude = text_list_prelude +
+            "    if (list.arguments != NULL) return list.arguments[index];\n"
+        }
+        text_list_prelude = text_list_prelude +
         "    return list.elements[index];\n" +
         "}\n"
+        if uses_args {
+            text_list_prelude = text_list_prelude +
+            "static KofunTextList kofun_program_args;\n" +
+            "static inline KofunTextList kofun_args(void) { return kofun_program_args; }\n"
+        }
     }
     let mut read_text_prelude = ""
     if source_calls_builtin(source, hir, "read_text") {
@@ -26024,6 +26460,727 @@ fn compiler_output_aliases_input(
     return stage2_same_file(input_path, tokens_path)
 }
 
+# RFC-0003 executable Int profile. This parser consumes source tokens and
+# builds postfix code in evaluation order. A result carries the next byte
+# offset, the code, and the updated lexical ownership facts. Offset -1
+# carries a diagnostic instead. None of these offsets depend on scheduling.
+# The executable profile has ASCII names and Int literals. In particular,
+# "1..2" cannot consume a decimal point, and two bars are separate tokens.
+fn spx_letter(c: Text) -> Bool {
+    return len(c) == 1 && contains("_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", c)
+}
+
+fn spx_skip(source: Text, start: Int) -> Int {
+    let s = chars(source)
+    let mut at = start
+    while at < len(source) {
+        if contains(" \t\n\r", s[at]) {
+            at = at + 1
+        } else if s[at] == "#" {
+            at = capture_line_end(source, at)
+        } else { break }
+    }
+    return at
+}
+
+fn spx_end(source: Text, start: Int) -> Int {
+    if start >= len(source) { return start }
+    let s = chars(source)
+    let mut at = start + 1
+    if spx_letter(s[start]) {
+        while at < len(source) && (spx_letter(s[at]) || is_digit(s[at])) { at = at + 1 }
+    } else if is_digit(s[start]) {
+        while at < len(source) && is_digit(s[at]) { at = at + 1 }
+    } else if s[start] == "\"" {
+        while at < len(source) && s[at] != "\"" {
+            if s[at] == "\\" && at + 1 < len(source) { at = at + 1 }
+            at = at + 1
+        }
+        if at < len(source) { at = at + 1 }
+    } else if at < len(source) {
+        let pair = text_slice(source, start, at + 1)
+        if pair == "->" || pair == "=>" || pair == "==" { at = at + 1 }
+    }
+    return at
+}
+
+fn spx_word(source: Text, at: Int) -> Text {
+    return text_slice(source, at, spx_end(source, at))
+}
+
+fn spx_next(source: Text, at: Int) -> Int {
+    return spx_skip(source, spx_end(source, at))
+}
+
+fn spx_name(word: Text) -> Bool {
+    return len(word) < 64 && spx_letter(text_slice(word, 0, 1))
+}
+
+fn spx_number(word: Text) -> Text {
+    if len(word) == 0 { return "" }
+    let mut value = 0
+    let mut at = 0
+    while at < len(word) {
+        let d = find("0123456789", text_slice(word, at, at + 1))
+        if d < 0 || value > (9223372036854775807 - d) // 10 { return "" }
+        value = value * 10 + d
+        at = at + 1
+    }
+    return to_text(value)
+}
+
+fn spx_fail(code: Text, reason: Text, at: Int) -> List[Text] {
+    return ["-1", lower_error(code, reason, at), ""]
+}
+
+fn spx_need(word: Text, at: Int) -> List[Text] {
+    return spx_fail("E2S154", "expected '" + word + "' in scoped program", at)
+}
+
+fn spx_lookup(rows: Text, name: Text, column: Int) -> Text {
+    let row = find(rows, "\n" + name + "|")
+    if row < 0 { return "" }
+    return hir_field(rows, row + 1, column)
+}
+
+# Keep counts on the first ledger row. A capacity error belongs to the
+# operation that first crosses the bound, even inside a partially read body.
+fn spx_count(facts: Text, exprs: Int, stmts: Int, at: Int) -> Text {
+    let expressions = decimal_value(hir_field(facts, 0, 0)) + exprs
+    let statements = decimal_value(hir_field(facts, 0, 1)) + stmts
+    if expressions > 2048 { return lower_error("E2S154", "too many scoped expressions", at) }
+    if statements > 512 { return lower_error("E2S154", "too many scoped statements", at) }
+    return to_text(expressions) + "|" + to_text(statements) + "\n" + capture_tail(facts)
+}
+
+fn spx_emit(at: Int, code: Text, facts: Text, exprs: Int, stmts: Int) -> List[Text] {
+    let counted = spx_count(facts, exprs, stmts, at)
+    if starts_with(counted, "error[") { return ["-1", counted, ""] }
+    return [to_text(at), code, counted]
+}
+
+fn spx_mode(word: Text) -> Bool {
+    return word == "read" || word == "edit" || word == "take"
+}
+
+fn spx_op(word: Text) -> Text {
+    if word == "+" { return "add" }
+    if word == "-" { return "sub" }
+    if word == "*" { return "mul" }
+    return ""
+}
+
+# The immutable environment holds function summaries, local slots, the scope
+# name, current handles, earlier handles, and the task name (empty for parent).
+# The ledger records transfers permanently and joins by absolute task index.
+fn spx_access(env: List[Text], facts: Text, name: Text, mode: Text, at: Int) -> Text {
+    let slot = spx_lookup(env[1], name, 1)
+    if slot == "" {
+        return lower_error("E2S154", "unresolved scoped integer binding", at)
+    }
+    if contains(facts, "\ntake|" + slot + "\n") {
+        return lower_error("E2S186", "use of a transferred place", at)
+    }
+    if mode == "edit" && spx_lookup(env[1], name, 2) != "mut" {
+        return lower_error("E2S188", "edit requires a mutable binding", at)
+    }
+    let tag = "\ncap|" + slot + "|"
+    let mut pos = find(facts, tag)
+    let who = env[5]
+    let mut updated = facts
+    let mut recorded = false
+    while pos >= 0 {
+        let task = hir_field(facts, pos + 1, 2)
+        let other = hir_field(facts, pos + 1, 3)
+        let previous = hir_field(facts, pos + 1, 4)
+        if !contains(facts, "\njoin|" + task + "\n") {
+            if other == who {
+                recorded = true
+                if previous == "read" || mode == "take" {
+                    let prefix = tag + task + "|" + other + "|"
+                    updated = replace(facts, prefix + previous + "\n", prefix + mode + "\n")
+                }
+            } else if previous != "read" || mode != "read" {
+                let conflict = mode + " conflicts with task " + other + " " + previous + " on " + name
+                if who == "" { return lower_error("E2S185", "parent " + conflict, at) }
+                return lower_error("E2S183", "task " + who + " " + conflict, at)
+            }
+        }
+        pos = text_find_from(facts, tag, pos + 1)
+    }
+    if who != "" && !recorded {
+        let id = spx_lookup(env[3], who, 1)
+        updated = updated + "cap|" + slot + "|" + id + "|" + who + "|" + mode + "\n"
+    }
+    if mode == "take" { updated = updated + "take|" + slot + "\n" }
+    return updated
+}
+
+# A helper is a unary integer function. Its checked mode, target and
+# optional operation are recorded once, before the entry body is parsed.
+fn spx_function(source: Text, start: Int, name: Text) -> List[Text] {
+    if spx_word(source, start) != "(" { return spx_need("(", start) }
+    let mut at = spx_next(source, start)
+    let mut mode = "read"
+    if spx_mode(spx_word(source, at)) {
+        mode = spx_word(source, at)
+        at = spx_next(source, at)
+    }
+    let arg = spx_word(source, at)
+    if !spx_name(arg) { return spx_fail("E2S154", "expected a bounded identifier", at) }
+    at = spx_next(source, at)
+    if spx_word(source, at) != ":" { return spx_need(":", at) }
+    at = spx_next(source, at)
+    if spx_word(source, at) != "Int" { return spx_need("Int", at) }
+    at = spx_next(source, at)
+    if spx_word(source, at) != ")" { return spx_need(")", at) }
+    at = spx_next(source, at)
+    let mut action = "set"
+    if spx_word(source, at) == "->" {
+        action = "value"
+        at = spx_next(source, at)
+        if spx_word(source, at) != "Int" { return spx_need("Int", at) }
+        at = spx_next(source, at)
+    } else if mode != "edit" {
+        return spx_fail("E2S154", "expected an edit function", at)
+    }
+    if spx_word(source, at) != "{" { return spx_need("{", at) }
+    at = spx_next(source, at)
+    if action == "set" {
+        if spx_word(source, at) != arg { return spx_need(arg, at) }
+        at = spx_next(source, at)
+        if spx_word(source, at) != "=" { return spx_need("=", at) }
+    } else if spx_word(source, at) != "return" {
+        return spx_need("return", at)
+    }
+    at = spx_next(source, at)
+    if spx_word(source, at) != arg { return spx_need(arg, at) }
+    at = spx_next(source, at)
+    let mut op = ""
+    let mut operand = ""
+    if spx_word(source, at) != "}" {
+        op = spx_op(spx_word(source, at))
+        if op == "" { return spx_fail("E2S154", "unsupported scoped function body", at) }
+        at = spx_next(source, at)
+        operand = spx_number(spx_word(source, at))
+        if operand == "" {
+            if is_digit(text_slice(source, at, at + 1)) { return spx_fail("E2S154", "integer exceeds Int", at) }
+            return spx_fail("E2S154", "expected an integer", at)
+        }
+        at = spx_next(source, at)
+    }
+    if spx_word(source, at) != "}" { return spx_need("}", at) }
+    let row = name + "|" + mode + "|" + action + "|" + op + "|" + operand + "\n"
+    return [to_text(spx_next(source, at)), row, ""]
+}
+
+fn spx_call(source: Text, start: Int, name: Text, env: List[Text], facts: Text, statement: Bool) -> List[Text] {
+    let mut at = start
+    if env[5] != "" && name == "cancelled" && spx_word(source, at) == ")" {
+        return spx_emit(spx_next(source, at), "cancelled\n", facts, 1, 0)
+    }
+    let mode = spx_lookup(env[0], name, 1)
+    if mode == "" { return spx_fail("E2S154", "unsupported scoped call", at) }
+    let supplied = spx_word(source, at)
+    if spx_mode(supplied) {
+        at = spx_next(source, at)
+        if supplied != mode {
+            return spx_fail("E2S188", "argument mode differs from declaration", at)
+        }
+    }
+    let arg = spx_word(source, at)
+    if !spx_name(arg) { return spx_fail("E2S154", "expected a bounded identifier", at) }
+    at = spx_next(source, at)
+    if spx_word(source, at) != ")" { return spx_need(")", at) }
+    at = spx_next(source, at)
+    let slot = spx_lookup(env[1], arg, 1)
+    if slot == "" && (arg == env[2] || spx_lookup(env[3] + env[4], arg, 1) != "") {
+        return spx_fail("E2S187", "scope tokens and handles cannot be passed", at)
+    }
+    let updated = spx_access(env, facts, arg, mode, at)
+    if starts_with(updated, "error[") { return ["-1", updated, ""] }
+    let mut code = "local|" + slot + "\n"
+    let op = spx_lookup(env[0], name, 3)
+    let mut nodes = 1
+    if op != "" {
+        code = code + "int|" + spx_lookup(env[0], name, 4) + "\n" + op + "\n"
+        nodes = 3
+    }
+    if spx_lookup(env[0], name, 2) == "set" {
+        if env[5] == "" { return spx_fail("E2S154", "edit operation requires a task body", at) }
+        if !statement || spx_op(spx_word(source, at)) != "" {
+            return spx_fail("E2S154", "edit operation is a statement, not an Int", at)
+        }
+        return spx_emit(at, code + "set|" + slot + "\nint|0\neval\n", updated, nodes + 1, 2)
+    }
+    return spx_emit(at, code, updated, nodes, 0)
+}
+
+fn spx_atom(source: Text, start: Int, env: List[Text], facts: Text, depth: Int) -> List[Text] {
+    let word = spx_word(source, start)
+    let mut at = spx_next(source, start)
+    if word == "(" {
+        let inner = spx_expr(source, at, env, facts, 0, depth + 1)
+        if inner[0] == "-1" { return inner }
+        at = decimal_value(inner[0])
+        if spx_word(source, at) != ")" { return spx_need(")", at) }
+        return [to_text(spx_next(source, at)), inner[1], inner[2]]
+    }
+    if word == "-" || is_digit(text_slice(word, 0, 1)) {
+        let mut number = word
+        let mut number_at = start
+        if word == "-" {
+            number_at = at
+            number = spx_word(source, at)
+            at = spx_next(source, at)
+        }
+        let mut value = spx_number(number)
+        if value == "" {
+            if !is_digit(text_slice(number, 0, 1)) { return spx_fail("E2S154", "expected an integer", number_at) }
+            return spx_fail("E2S154", "integer exceeds Int", number_at)
+        }
+        if word == "-" && value != "0" { value = "-" + value }
+        return spx_emit(at, "int|" + value + "\n", facts, 1, 0)
+    }
+    if !spx_name(word) { return spx_fail("E2S154", "expected a bounded identifier", start) }
+    if word == env[2] { return spx_fail("E2S187", "scope token may not escape", at) }
+    if spx_word(source, at) == "." {
+        at = spx_next(source, at)
+        let id = spx_lookup(env[3], word, 1)
+        if env[5] != "" || env[2] == "" || id == "" {
+            return spx_fail("E2S187", "task handle outside its owning scope", at)
+        }
+        if spx_word(source, at) != "join" {
+            return spx_fail("E2S188", "expected a live task handle for join", at)
+        }
+        at = spx_next(source, at)
+        if contains(facts, "\njoin|" + id + "\n") {
+            return spx_fail("E2S188", "expected a live task handle for join", at)
+        }
+        if spx_word(source, at) != "(" { return spx_need("(", at) }
+        at = spx_next(source, at)
+        if spx_word(source, at) != ")" { return spx_need(")", at) }
+        let after = spx_next(source, at)
+        if contains(facts, "\nunit|" + id + "\n") &&
+           (!contains(facts, "\nstatement|" + to_text(start) + "\n") ||
+            spx_op(spx_word(source, after)) != "") {
+            return spx_fail("E2S154", "a task without a result can only be joined as a statement", after)
+        }
+        let joined = "join|" + id + "\n"
+        return spx_emit(spx_next(source, at), joined, facts + joined, 1, 0)
+    }
+    if spx_word(source, at) == "(" {
+        return spx_call(source, spx_next(source, at), word, env, facts, false)
+    }
+    let slot = spx_lookup(env[1], word, 1)
+    if slot == "" && spx_lookup(env[3] + env[4], word, 1) != "" {
+        return spx_fail("E2S187", "task handle may not escape", at)
+    }
+    let updated = spx_access(env, facts, word, "read", at)
+    if starts_with(updated, "error[") { return ["-1", updated, ""] }
+    return spx_emit(at, "local|" + slot + "\n", updated, 1, 0)
+}
+
+fn spx_expr(source: Text, start: Int, env: List[Text], facts: Text, prec: Int, depth: Int) -> List[Text] {
+    if depth > 64 { return spx_fail("E2S154", "scoped expression exceeds depth limit", start) }
+    let left = spx_atom(source, start, env, facts, depth)
+    if left[0] == "-1" { return left }
+    let mut at = decimal_value(left[0])
+    let mut code = left[1]
+    let mut updated = left[2]
+    while at < len(source) {
+        let op = spx_op(spx_word(source, at))
+        let mut priority = 1
+        if op == "mul" { priority = 2 }
+        if op == "" || priority <= prec { break }
+        let right = spx_expr(source, spx_next(source, at), env, updated, priority, depth + 1)
+        if right[0] == "-1" { return right }
+        at = decimal_value(right[0])
+        code = code + right[1] + op + "\n"
+        updated = spx_count(right[2], 1, 0, at)
+        if starts_with(updated, "error[") { return ["-1", updated, ""] }
+    }
+    return [to_text(at), code, updated]
+}
+
+fn spx_statement(source: Text, start: Int, env: List[Text], facts: Text, final: Bool) -> List[Text] {
+    let word = spx_word(source, start)
+    let next = spx_next(source, start)
+    let mut at = start
+    let mut action = "eval"
+    let mut ledger = facts
+    if final {
+        action = "return"
+    } else if word == "print" {
+        if spx_word(source, next) != "(" { return spx_need("(", next) }
+        at = spx_next(source, next)
+        action = "print"
+    } else if env[5] != "" && spx_word(source, next) == "(" && spx_lookup(env[0], word, 2) == "set" {
+        return spx_call(source, spx_next(source, next), word, env, facts, true)
+    } else if spx_name(word) && spx_word(source, next) == "=" {
+        at = spx_next(source, next)
+        if env[5] != "" {
+            ledger = spx_access(env, facts, word, "edit", at)
+            if starts_with(ledger, "error[") { return ["-1", ledger, ""] }
+        }
+        action = "set|" + spx_lookup(env[1], word, 1)
+    }
+    if action == "eval" && env[5] == "" {
+        ledger = ledger + "statement|" + to_text(at) + "\n"
+    }
+    let value = spx_expr(source, at, env, ledger, 0, 1)
+    if value[0] == "-1" { return value }
+    at = decimal_value(value[0])
+    ledger = value[2]
+    if action == "print" {
+        if spx_word(source, at) != ")" { return spx_need(")", at) }
+        at = spx_next(source, at)
+    } else if starts_with(action, "set|") && env[5] == "" {
+        ledger = spx_access(env, ledger, word, "edit", at)
+        if starts_with(ledger, "error[") { return ["-1", ledger, ""] }
+    }
+    return spx_emit(at, value[1] + action + "\n", ledger, 0, 1)
+}
+
+fn spx_task(source: Text, start: Int, env: List[Text], facts: Text, id: Int) -> List[Text] {
+    let mut at = start
+    let prefix = ["(", "fn", "(", ")"]
+    let mut i = 0
+    while i < len(prefix) {
+        if spx_word(source, at) != prefix[i] { return spx_need(prefix[i], at) }
+        at = spx_next(source, at)
+        i = i + 1
+    }
+    if id >= 64 { return spx_fail("E2S188", "scoped task limit is 64", at) }
+    let block = spx_word(source, at) == "{"
+    if !block && spx_word(source, at) != "=>" { return spx_need("=>", at) }
+    at = spx_next(source, at)
+    let mut code = "task|" + to_text(id) + "\n"
+    let mut ledger = facts
+    while true {
+        let mut final = !block
+        if block && spx_word(source, at) == "return" {
+            final = true
+            at = spx_next(source, at)
+        }
+        if spx_word(source, at) == "panic" {
+            at = spx_next(source, at)
+            if spx_word(source, at) != "(" { return spx_need("(", at) }
+            at = spx_next(source, at)
+            let literal = spx_word(source, at)
+            if len(literal) < 2 || len(literal) > 129 || !starts_with(literal, "\"") ||
+               text_slice(literal, len(literal) - 1, len(literal)) != "\"" ||
+               contains(literal, "\\") || contains(literal, "\n") {
+                return spx_fail("E2S154", "expected a short literal panic message", at)
+            }
+            ledger = spx_count(ledger, 0, 1, at)
+            if starts_with(ledger, "error[") { return ["-1", ledger, ""] }
+            code = code + "panic|" + text_slice(literal, 1, len(literal) - 1) + "\n"
+            at = spx_next(source, at)
+            if spx_word(source, at) != ")" { return spx_need(")", at) }
+            at = spx_next(source, at)
+            break
+        }
+        if !final && spx_word(source, at) == "}" {
+            ledger = spx_count(ledger, 1, 1, at)
+            if starts_with(ledger, "error[") { return ["-1", ledger, ""] }
+            ledger = ledger + "unit|" + to_text(id) + "\n"
+            code = code + "int|0\nreturn\n"
+            break
+        }
+        let value = spx_statement(source, at, env, ledger, final)
+        if value[0] == "-1" { return value }
+        at = decimal_value(value[0])
+        code = code + value[1]
+        ledger = value[2]
+        if final { break }
+    }
+    if block {
+        if spx_word(source, at) != "}" { return spx_need("}", at) }
+        at = spx_next(source, at)
+    }
+    if spx_word(source, at) != ")" { return spx_need(")", at) }
+    return spx_emit(spx_next(source, at), code, ledger, 0, 1)
+}
+
+fn scoped_executable_plan(source: Text) -> Text {
+    if !contains(source, "par") { return "" }
+    let first = spx_skip(source, 0)
+    let mut at = first
+    while at < len(source) {
+        let next = spx_next(source, at)
+        if spx_word(source, at) == "par" && spx_word(source, next) == "|" { break }
+        at = next
+    }
+    if at >= len(source) { return "" }
+    at = first
+    let mut functions = "\n"
+    let mut function_count = 0
+    while true {
+        if spx_word(source, at) != "fn" { return lower_error("E2S154", "expected 'fn' in scoped program", at) }
+        at = spx_next(source, at)
+        let name = spx_word(source, at)
+        if !spx_name(name) { return lower_error("E2S154", "expected a bounded identifier", at) }
+        at = spx_next(source, at)
+        if name == "main" { break }
+        if function_count >= 64 { return lower_error("E2S154", "too many scoped functions", at) }
+        if spx_lookup(functions, name, 1) != "" {
+            return lower_error("E2S154", "duplicate scoped function", at)
+        }
+        let summary = spx_function(source, at, name)
+        if summary[0] == "-1" { return summary[1] }
+        functions = functions + summary[1]
+        function_count = function_count + 1
+        at = decimal_value(summary[0])
+    }
+    let signature = ["(", ")", "->", "Int", "{"]
+    let mut i = 0
+    while i < len(signature) {
+        if i == 2 && spx_word(source, at) == "{" {
+            return ""
+        }
+        if spx_word(source, at) != signature[i] {
+            return lower_error("E2S154", "expected '" + signature[i] + "' in scoped program", at)
+        }
+        at = spx_next(source, at)
+        i = i + 1
+    }
+    let mut slots = "\n"
+    let mut slot_count = 0
+    let mut task_count = 0
+    let mut base = 0
+    let mut scope = ""
+    let mut handles = "\n"
+    let mut previous = "\n"
+    let mut outer = ""
+    let mut before = ""
+    let mut tasks = ""
+    let mut main_code = ""
+    let mut facts = "0|0\n"
+    while at < len(source) {
+        let word = spx_word(source, at)
+        let next = spx_next(source, at)
+        if word == "par" {
+            if scope != "" {
+                return lower_error("E2S154", "nested scopes are outside the executable profile", next)
+            }
+            if spx_word(source, next) != "|" { return lower_error("E2S154", "expected '|' in scoped program", next) }
+            at = spx_next(source, next)
+            scope = spx_word(source, at)
+            if !spx_name(scope) { return lower_error("E2S154", "expected a bounded identifier", at) }
+            at = spx_next(source, at)
+            if spx_word(source, at) != "|" { return lower_error("E2S154", "expected '|' in scoped program", at) }
+            at = spx_next(source, at)
+            if spx_word(source, at) != "{" { return lower_error("E2S154", "expected '{' in scoped program", at) }
+            at = spx_next(source, at)
+            if spx_lookup(slots, scope, 1) != "" {
+                return lower_error("E2S188", "scope shadows a binding", at)
+            }
+            facts = spx_count(facts, 0, 1, at)
+            if starts_with(facts, "error[") { return facts }
+            outer = slots
+            before = main_code
+            main_code = ""
+            base = task_count
+            continue
+        }
+        if word == "}" && scope != "" {
+            facts = spx_count(facts, 0, 1, next)
+            if starts_with(facts, "error[") { return facts }
+            main_code = before + "enter|" + to_text(task_count - base) + "\n" + main_code + "exit\n"
+            while base < task_count {
+                facts = facts + "join|" + to_text(base) + "\n"
+                base = base + 1
+            }
+            previous = handles + previous
+            handles = "\n"
+            slots = outer
+            scope = ""
+            at = next
+            continue
+        }
+        let env = [functions, slots, scope, handles, previous, ""]
+        if word == "return" {
+            if scope != "" { return lower_error("E2S187", "return cannot escape a parallel scope", next) }
+            let value = spx_statement(source, next, env, facts, true)
+            if value[0] == "-1" { return value[1] }
+            at = decimal_value(value[0])
+            if spx_word(source, at) != "}" { return lower_error("E2S154", "expected '}' in scoped program", at) }
+            at = spx_next(source, at)
+            if at != len(source) { return lower_error("E2S154", "expected end of scoped program", at) }
+            return tasks + "main\n" + main_code + value[1]
+        }
+        let mut name = ""
+        let mut mutable = ""
+        let mut annotated = false
+        if word == "let" {
+            at = next
+            if spx_word(source, at) == "mut" {
+                mutable = "mut"
+                at = spx_next(source, at)
+            }
+            name = spx_word(source, at)
+            if !spx_name(name) { return lower_error("E2S154", "expected a bounded identifier", at) }
+            at = spx_next(source, at)
+            if name == scope || spx_lookup(slots, name, 1) != "" || spx_lookup(handles, name, 1) != "" {
+                return lower_error("E2S188", "duplicate binding in scoped program", at)
+            }
+            if spx_word(source, at) == ":" {
+                annotated = true
+                at = spx_next(source, at)
+                if spx_word(source, at) != "Int" { return lower_error("E2S154", "expected 'Int' in scoped program", at) }
+                at = spx_next(source, at)
+            }
+            if spx_word(source, at) != "=" { return lower_error("E2S154", "expected '=' in scoped program", at) }
+            at = spx_next(source, at)
+        }
+        if scope != "" && spx_word(source, at) == scope {
+            at = spx_next(source, at)
+            let bare = name == ""
+            if !bare && (annotated || mutable != "" || spx_word(source, at) != ".") {
+                return lower_error("E2S187", "a scope token may only create a local task handle", at)
+            }
+            if spx_word(source, at) != "." { return lower_error("E2S187", "scope token may not escape", at) }
+            at = spx_next(source, at)
+            if bare && spx_word(source, at) == "cancel" {
+                at = spx_next(source, at)
+                if spx_word(source, at) != "(" { return lower_error("E2S154", "expected '(' in scoped program", at) }
+                at = spx_next(source, at)
+                if spx_word(source, at) != ")" { return lower_error("E2S154", "expected ')' in scoped program", at) }
+                at = spx_next(source, at)
+                facts = spx_count(facts, 0, 1, at)
+                if starts_with(facts, "error[") { return facts }
+                main_code = main_code + "cancel\n"
+                continue
+            }
+            if spx_word(source, at) != "spawn" {
+                if bare { return lower_error("E2S188", "expected spawn or cancel on scope token", at) }
+                return lower_error("E2S187", "a scope token may only create a local task handle", at)
+            }
+            if bare { name = "#" + to_text(task_count - base) }
+            handles = handles + name + "|" + to_text(task_count) + "\n"
+            let task_env = [functions, slots, scope, handles, previous, name]
+            let body = spx_task(source, spx_next(source, at), task_env, facts, task_count)
+            if body[0] == "-1" { return body[1] }
+            at = decimal_value(body[0])
+            tasks = tasks + body[1]
+            facts = body[2]
+            main_code = main_code + "spawn|" + to_text(task_count) + "\n"
+            task_count = task_count + 1
+            continue
+        }
+        if name != "" {
+            let initial = spx_expr(source, at, env, facts, 0, 1)
+            if initial[0] == "-1" { return initial[1] }
+            at = decimal_value(initial[0])
+            if slot_count >= 256 { return lower_error("E2S154", "scoped binding limit is 256", at) }
+            slots = slots + name + "|" + to_text(slot_count) + "|" + mutable + "\n"
+            main_code = main_code + initial[1] + "set|" + to_text(slot_count) + "\n"
+            slot_count = slot_count + 1
+            facts = spx_count(initial[2], 0, 1, at)
+            if starts_with(facts, "error[") { return facts }
+        } else {
+            let statement = spx_statement(source, at, env, facts, false)
+            if statement[0] == "-1" { return statement[1] }
+            at = decimal_value(statement[0])
+            main_code = main_code + statement[1]
+            facts = statement[2]
+        }
+    }
+    return lower_error("E2S154", "expected a bounded identifier", at)
+}
+
+# Emit one C statement per evaluation step. A join with an unsuccessful
+# outcome drains its siblings immediately, before any later expression runs.
+fn lower_scoped_program(source: Text) -> Text {
+    if !contains(source, "par") { return "" }
+    let plan = scoped_executable_plan(source)
+    if len(plan) == 0 { return "" }
+    if starts_with(plan, "error[") {
+        if contains(source, "Fixed") {
+            let hir = build_scope_hir_analysis_mode(source, false, true)
+            if !starts_with(hir, "error[") {
+                let why = validate_fixed_value_positions(source, hir)
+                if len(why) > 0 { return why }
+            }
+        }
+        return plan
+    }
+    let mut output = "#define _POSIX_C_SOURCE 200809L\n#include \"scoped_execution.h\"\n"
+    let mut worker = false
+    let mut depth = 0
+    let mut line = 0
+    while line < len(plan) {
+        let end = capture_line_end(plan, line)
+        let op = hir_field(plan, line, 0)
+        let value = text_slice(plan, line + len(op) + 1, end)
+        let top = to_text(depth)
+        if op == "task" || op == "main" {
+            if line > 0 { output = output + "}\n" }
+            worker = op == "task"
+            if worker {
+                output = output + "static KofunParOutcome task" + value +
+                "(KofunParTask *self, void *data) {\n" +
+                "    KofunTaskEnv *env = data;\n" +
+                "    int64_t *slots = env->slots;\n" +
+                "    (void)self;\n"
+            } else {
+                output = output + "int main(void) {\n" +
+                "    KofunScopedFrame frame = {0};\n" +
+                "    int64_t *slots = frame.slots;\n"
+            }
+            output = output + "    int64_t v[65];\n    (void)v;\n    (void)slots;\n"
+        } else if op == "int" || op == "local" || op == "cancelled" || op == "join" {
+            if op == "join" {
+                output = output + "    if (scoped_join(&frame, " + value + ", &v[" + top + "])) return 1;\n"
+            } else {
+                let mut rhs = value
+                if op == "local" { rhs = "slots[" + value + "]" }
+                if op == "cancelled" { rhs = "kofun_par_cancel_requested(self)" }
+                output = output + "    v[" + top + "] = " + rhs + ";\n"
+            }
+            depth = depth + 1
+        } else if op == "add" || op == "sub" || op == "mul" {
+            let mut failure = "scoped_finish(&frame, \"integer overflow\")"
+            if worker { failure = "kofun_par_task_panic(self, \"integer overflow\")" }
+            output = output + "    if (!scoped_" + op + "(&v[" + to_text(depth - 2) +
+            "], v[" + to_text(depth - 1) + "])) return " + failure + ";\n"
+            depth = depth - 1
+        } else {
+            depth = 0
+            if op == "set" {
+                output = output + "    slots[" + value + "] = v[0];\n"
+            } else if op == "print" {
+                output = output + "    printf(\"%\" PRId64 \"\\n\", v[0]);\n"
+            } else if op == "eval" {
+                output = output + "    (void)v[0];\n"
+            } else if op == "return" {
+                if worker {
+                    output = output + "    env->result = v[0];\n    return KOFUN_PAR_SUCCESS;\n"
+                } else {
+                    output = output + "    return (int)v[0];\n"
+                }
+            } else if op == "panic" {
+                output = output + "    return kofun_par_task_panic(self, \"" +
+                replace(value, "?", "\\?") + "\");\n"
+            } else if op == "enter" {
+                output = output + "    if (scoped_status(kofun_par_scope_enter(&frame.scope, " +
+                "kofun_par_default_workers(), " + value + ", NULL, NULL))) return 1;\n"
+            } else if op == "spawn" {
+                output = output + "    if (scoped_spawn(&frame, " + value + ", task" + value + ")) return 1;\n"
+            } else if op == "cancel" {
+                output = output + "    kofun_par_scope_cancel(&frame.scope);\n"
+            } else if op == "exit" {
+                output = output + "    if (scoped_finish(&frame, NULL)) return 1;\n"
+            } else {
+                return lower_error("E2S154", "unknown scoped operation", 0)
+            }
+        }
+        line = end + 1
+    }
+    return output + "}\n"
+}
+
 fn compile_file(input_path: Text, output_path: Text, ir_path: Text, tokens_path: Text) -> Int {
     return compile_file_outputs(0, "", input_path, output_path, ir_path, tokens_path)
 }
@@ -26103,6 +27260,16 @@ fn compile_file_outputs(
         if starts_with(pure_check, "error[") {
             print(pure_check)
             return 1
+        }
+        let scoped = lower_scoped_program(source)
+        if len(scoped) > 0 {
+            if starts_with(scoped, "error[") {
+                print(scoped)
+                return 1
+            }
+            write_text(output_path, scoped)
+            print(output_path)
+            return 0
         }
         let pattern_check = validate_executable_patterns(source)
         if starts_with(pattern_check, "error[") {
@@ -26888,7 +28055,10 @@ fn selfhost_parse_call(
             return selfhost_error("E2S17", at, "wrong builtin arity")
         }
         result_type = "Void"
-        if name != "print" {
+        # The selfhost tree retains its single List token.
+        if name == "args" {
+            result_type = "List"
+        } else if name != "print" {
             result_type = builtin_return_type(name)
         }
         let count = selfhost_function_count(functions)
@@ -36716,7 +37886,65 @@ fn law_equations(source: Text, open: Int, slots: Text, ops: Text, domains: Text,
     return json
 }
 
-fn law_bindings(source: Text, open: Int, ops: Text, functions: Text) -> Text {
+fn law_body_error(source: Text, at: Int, message: Text) -> Text {
+    return "error[E2S232]: " + message + " at bytes " + to_text(at) + ".." + to_text(token_end(source, at))
+}
+
+# The binding has already matched the ground signature. Re-enter that exact
+# definition to recover its parameter identities. Only Bool constants, local
+# reads and && have constructors here, so every accepted expression is pure.
+fn law_operation_body(source: Text, bound: Text) -> Text {
+    let definition = decimal_value(law_target(bound))
+    let signature = law_type_of(bound)
+    if signature != "()->Bool" && signature != "(Bool)->Bool" && signature != "(Bool,Bool)->Bool" {
+        return law_body_error(source, definition, "unsupported law operation signature")
+    }
+    let params = law_parameters(source, law_next(source, definition), "", "", false)
+    if law_bad(params) { return params }
+    let locals = law_field(params, 3)
+    let arrow = skip_lexical_trivia(source, law_end(params))
+    let open = law_next(source, law_next(source, arrow))
+    let statement = law_next(source, open)
+    if token_text(source, statement) != "return" {
+        return law_body_error(source, statement, "expected a single law operation return")
+    }
+    let first = law_next(source, statement)
+    let mut at = first
+    let mut end = first
+    let mut operands = ""
+    let mut count = 0
+    while true {
+        let word = token_text(source, at)
+        end = token_end(source, at)
+        let next = skip_lexical_trivia(source, end)
+        let mut node = ""
+        if word == "true" || word == "false" {
+            node = "\"kind\":\"literal\",\"value\":" + word
+        } else {
+            if !law_id(source, at) { return law_body_error(source, at, "expected a Bool literal or parameter") }
+            if token_text(source, next) == "(" {
+                return law_body_error(source, at, "calls are unsupported in law operations")
+            }
+            let local = law_get(locals, word)
+            if len(local) == 0 { return law_body_error(source, at, "unbound law operation parameter") }
+            node = "\"kind\":\"ref\",\"target\":" + law_target(local)
+        }
+        operands = law_join(operands, "{" + node + ",\"type\":\"Bool\",\"span\":" + law_span(at, end) + "}")
+        count = count + 1
+        at = next
+        if token_text(source, at) != "&&" { break }
+        at = law_next(source, at)
+    }
+    if token_text(source, at) != "}" { return law_body_error(source, at, "unsupported law operation syntax") }
+    let mut expr = operands
+    if count > 1 {
+        expr = "{\"kind\":\"and\",\"operands\":[" + operands + "],\"type\":\"Bool\",\"span\":" + law_span(first, end) + "}"
+    }
+    return ",\"type\":\"" + signature + "\",\"parameters\":[" + law_field(params, 2) +
+        "],\"effects\":[],\"body_span\":" + law_span(open, token_end(source, at)) + ",\"return\":" + expr
+}
+
+fn law_bindings(source: Text, open: Int, ops: Text, functions: Text, bodies: Bool) -> Text {
     let mut at = law_next(source, open)
     let mut seen = ""
     let mut json = ""
@@ -36735,8 +37963,13 @@ fn law_bindings(source: Text, open: Int, ops: Text, functions: Text) -> Text {
         if law_type_of(operation) != law_type_of(bound) {
             return law_error("E2S230", "law operation binding has incompatible function signature", target)
         }
+        let mut body = ""
+        if bodies {
+            body = law_operation_body(source, bound)
+            if law_bad(body) { return body }
+        }
         json = law_join(json, "{" + law_name(source, at) + ",\"operation\":" + law_target(operation) +
-            ",\"function\":" + law_target(bound) + ",\"target_span\":" + law_span(target, token_end(source, target)) + "}")
+            ",\"function\":" + law_target(bound) + ",\"target_span\":" + law_span(target, token_end(source, target)) + body + "}")
         at = law_next(source, target)
     }
     let mut cursor = 0
@@ -36752,7 +37985,7 @@ fn law_bindings(source: Text, open: Int, ops: Text, functions: Text) -> Text {
     return json
 }
 
-fn law_document(source: Text, path: Text) -> Text {
+fn law_document(source: Text, path: Text, bodies: Bool) -> Text {
     if len(source) > 16384 { return law_error("E2S228", "law declaration source exceeds 16384 bytes", 0) }
     let mut at = skip_lexical_trivia(source, 0)
     let mut count = 0
@@ -36778,10 +38011,18 @@ fn law_document(source: Text, path: Text) -> Text {
     let operations = law_operations(source, body, slots)
     if law_bad(operations) { return operations }
     let ops = law_field(operations, 0)
-    let bindings = law_bindings(source, decimal_value(law_field(substitution, 1)), ops, law_field(index, 1))
+    let open = decimal_value(law_field(substitution, 1))
+    let functions = law_field(index, 1)
+    let bindings = law_bindings(source, open, ops, functions, false)
     if law_bad(bindings) { return bindings }
     let equations = law_equations(source, body, slots, ops, law_field(policy, 0), law_field(policy, 1))
     if law_bad(equations) { return equations }
+    if bodies {
+        let checked_bodies = law_bindings(source, open, ops, functions, true)
+        if law_bad(checked_bodies) { return checked_bodies }
+        return "{\"file_id\":\"" + scoped_hir_file_id(path) + "\",\"implementation\":" +
+            to_text(instance) + ",\"bodies\":[" + checked_bodies + "]}\n"
+    }
     let family_span = law_span(decimal_value(law_get(names, "start.law")), decimal_value(law_get(names, "end.law")))
     let instance_span = law_span(decimal_value(law_get(names, "start.impl")), decimal_value(law_get(names, "end.impl")))
     let checked = law_decl_span(law_field(policy, 2), decimal_value(law_get(names, "start.check")), decimal_value(law_get(names, "end.check")))
@@ -36792,7 +38033,7 @@ fn law_document(source: Text, path: Text) -> Text {
         ",\"declaration_span\":" + instance_span + ",\"family\":" + to_text(family) + ",\"bindings\":[" + bindings + "]},\"check\":" + checked + "}\n"
 }
 
-fn emit_law_hir_file(input: Text, output: Text, logical_path: Text) -> Bool {
+fn emit_law_hir_file(input: Text, output: Text, logical_path: Text, bodies: Bool) -> Bool {
     if stage2_same_file(input, output) == 1 {
         print(law_error("E2S228", "law HIR input and output must be distinct", 0))
         return false
@@ -36804,7 +38045,7 @@ fn emit_law_hir_file(input: Text, output: Text, logical_path: Text) -> Bool {
     let source = read_text(input)
     let invalid = validate_unicode_source(source)
     if len(invalid) > 0 { print(invalid) return false }
-    let document = law_document(source, logical_path)
+    let document = law_document(source, logical_path, bodies)
     if law_bad(document) { print(document) return false }
     write_text(output, document)
     return true
@@ -37218,7 +38459,11 @@ fn main() -> Int {
         return 0
     }
     if len(arguments) == 4 && arguments[0] == "--emit-law-hir" {
-        if !emit_law_hir_file(arguments[1], arguments[2], arguments[3]) { return 1 }
+        if !emit_law_hir_file(arguments[1], arguments[2], arguments[3], false) { return 1 }
+        return 0
+    }
+    if len(arguments) == 4 && arguments[0] == "--emit-law-operation-bodies" {
+        if !emit_law_hir_file(arguments[1], arguments[2], arguments[3], true) { return 1 }
         return 0
     }
     if len(arguments) == 4 && arguments[0] == "--emit-generic-record-hir" {
@@ -37265,6 +38510,7 @@ fn main() -> Int {
             "       kofun-stage2 --emit-scope-hir INPUT.kofun OUTPUT.scope-hir\n" +
             "       kofun-stage2 --emit-scope-hir-v2 INPUT.kofun OUTPUT.json LOGICAL-PATH\n" +
             "       kofun-stage2 --emit-law-hir INPUT.kofun OUTPUT.json LOGICAL-PATH\n" +
+            "       kofun-stage2 --emit-law-operation-bodies INPUT.kofun OUTPUT.json LOGICAL-PATH\n" +
             "       kofun-stage2 --emit-generic-record-hir INPUT.kofun OUTPUT.json LOGICAL-PATH\n" +
             "       kofun-stage2 --emit-generic-adt-hir INPUT.kofun OUTPUT.json LOGICAL-PATH\n" +
             "       kofun-stage2 --emit-capture-hir-v2 INPUT.kofun OUTPUT.json LOGICAL-PATH\n" +

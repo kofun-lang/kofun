@@ -1,0 +1,2 @@
+type Box[T] = { value: T, price: Fixed[2] }
+fn main() -> Int { return 0 }

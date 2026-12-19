@@ -1,0 +1,1 @@
+error[E2S123]: `price` was moved by `take` and cannot be used again at bytes 170..175; moved by `take` at bytes 149..154

@@ -1,0 +1,47 @@
+# Two equal point masses start at -2 and +2 on a line. Compare passing
+# through with a perfectly elastic collision. The second model swaps their
+# velocities at contact. Integer ticks sample the exact trajectories.
+fn main() -> Int {
+    let mut tick = 0
+    let mut same_positions = 0
+    let mut first_identity_difference = -1
+    let mut first_intervention_difference = -1
+    while tick <= 6 {
+        let through_a = -2 + tick
+        let through_b = 2 - tick
+        let mut bounce_a = -2 + tick
+        let mut bounce_b = 2 - tick
+        if tick > 2 {
+            bounce_a = 0 - (tick - 2)
+            bounce_b = tick - 2
+        }
+        if through_a == bounce_a {
+            if through_b == bounce_b {
+                same_positions = same_positions + 1
+            }
+        } else {
+            if through_a == bounce_b {
+                if through_b == bounce_a {
+                    same_positions = same_positions + 1
+                }
+            }
+            if first_identity_difference == -1 {
+                first_identity_difference = tick
+            }
+        }
+
+        # A different experiment. A physical marker slows A to rest.
+        # Its position changes even if both worlds use the pass-through rule.
+        let marked_a = -2
+        if marked_a != through_a {
+            if first_intervention_difference == -1 {
+                first_intervention_difference = tick
+            }
+        }
+        tick = tick + 1
+    }
+    print(same_positions)
+    print(first_identity_difference)
+    print(first_intervention_difference)
+    return 0
+}

@@ -56,7 +56,7 @@ export const GROUPS = Object.freeze([
             'concurrency-captures-direct', 'concurrency-captures', 'concurrency-capture-events', 'concurrency-ownership',
             'concurrency-runtime',
             'schedule-trace', 'type-reduction-trace',
-            'generics', 'const-generics', 'generic-record-hir', 'generic-records-stage2', 'generic-adt-hir', 'law-declaration-hir', 'hm-levels', 'effect-inference',
+            'generics', 'const-generics', 'generic-record-hir', 'generic-records-stage2', 'generic-adt-hir', 'law-declaration-hir', 'law-operation-bodies', 'hm-levels', 'effect-inference',
             'pure-boundary', 'traits',
             'trait-dictionary-c11',
             'fixed-decimal-profile', 'decimal-backend-profiles',
@@ -68,7 +68,7 @@ export const GROUPS = Object.freeze([
             'list-int-signatures',
             'adt-exhaustiveness', 'adt-usefulness-v2',
             'enum-match-value', 'module-constants',
-            'decimal', 'decimal-arithmetic', 'decimal-fixed', 'decimal-fixed-carrier', 'decimal-fixed-conversion', 'decimal-fixed-arithmetic', 'callable-purity', 'decimal-fixed-identity', 'decimal-fixed-runtime',
+            'decimal', 'decimal-arithmetic', 'decimal-fixed', 'decimal-fixed-carrier', 'decimal-fixed-crossings', 'decimal-fixed-conversion', 'decimal-fixed-arithmetic', 'callable-purity', 'decimal-fixed-identity', 'decimal-fixed-runtime',
             'date-time', 'syntax'
         ]
     },

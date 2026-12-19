@@ -32,6 +32,14 @@
 # `kofun_text_list_len`, and `kofun_text_list_index`, and that an index outside
 # the list ends the program with exit 1, prints nothing, and reports the
 # registered runtime diagnostic (R010) on a second run as well.
+#
+# #1804 lowers `args() -> List[Text]`: the process arguments as one of those
+# lists, the program name excluded. Its positive program prints the number of
+# user arguments and, when there is one, the first; the gate builds it through
+# the real `bin/kofun build --emit-c` path, strict-compiles the emitted C
+# under the same flags, requires the `kofun_args()` call in the emitted C, and
+# runs the program with no arguments, with two user arguments whose first
+# contains a space, and with an empty first argument.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
@@ -155,6 +163,103 @@ alpha
 charlie" ||
     fail "the text-list program printed $(cat "$WORK/text_list.stdout")"
 
+# ---------------------------------------------------------- the arguments
+#
+# #1804. `args()` is the process arguments as an ordinary List[Text], the
+# program name excluded, so this fixture is built through the path a program
+# actually takes: `bin/kofun build --emit-c`. The emitted C is compiled a
+# second time under the strict flags, and the name the gate requires is the
+# call, so a helper the prelude carries without a call site would not pass.
+"$ROOT/bin/kofun" build "$CASES/args.kofun" \
+    --emit-c "$WORK/args.c" -o "$WORK/args.bin" \
+    >"$WORK/args.build.stdout" 2>"$WORK/args.build.stderr" ||
+    fail "args.kofun did not build: $(head -n 1 "$WORK/args.build.stderr")"
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
+    "$WORK/args.c" -o "$WORK/args" 2>"$WORK/args.cc" ||
+    fail "args.kofun emitted C that does not compile: $(head -n 1 "$WORK/args.cc")"
+grep -q 'kofun_args()' "$WORK/args.c" ||
+    fail 'the emitted C does not call the arguments helper'
+
+# With no arguments the list is empty, so the program prints 0 and never
+# indexes it; indexing would end the program with the list refusal instead.
+"$WORK/args" >"$WORK/args.none.stdout" 2>"$WORK/args.none.stderr" ||
+    fail "the arguments program exited $? instead of 0 with no arguments"
+test ! -s "$WORK/args.none.stderr" ||
+    fail 'the arguments program wrote to stderr with no arguments'
+test "$(cat "$WORK/args.none.stdout")" = "0" ||
+    fail "with no arguments the program printed $(cat "$WORK/args.none.stdout") instead of 0"
+
+# Two user arguments: the program name is not one of them, and a space inside
+# an argument does not split it.
+"$WORK/args" 'first argument' second \
+    >"$WORK/args.two.stdout" 2>"$WORK/args.two.stderr" ||
+    fail "the arguments program exited $? instead of 0 with two arguments"
+test ! -s "$WORK/args.two.stderr" ||
+    fail 'the arguments program wrote to stderr with two arguments'
+test "$(cat "$WORK/args.two.stdout")" = "2
+first argument" ||
+    fail "with two arguments the program printed $(cat "$WORK/args.two.stdout")"
+
+# An empty argument is kept as an element rather than dropped: the length is
+# still 2, and the first element prints as an empty line, so the output is
+# exactly three bytes.
+"$WORK/args" '' trailing \
+    >"$WORK/args.empty.stdout" 2>"$WORK/args.empty.stderr" ||
+    fail "the arguments program exited $? instead of 0 with an empty argument"
+test ! -s "$WORK/args.empty.stderr" ||
+    fail 'the arguments program wrote to stderr with an empty argument'
+test "$(cat "$WORK/args.empty.stdout")" = "2" ||
+    fail "with an empty argument the program printed $(cat "$WORK/args.empty.stdout")"
+test "$(wc -c <"$WORK/args.empty.stdout" | tr -d ' ')" -eq 3 ||
+    fail 'the empty first argument was not kept as an element of the list'
+
+# Process arguments borrow the complete strings and vector. Neither the
+# 64-element literal capacity nor the bounded command I/O limits apply.
+long_argument=$(cat "$WORK/inputs/over_bound.txt")
+set -- "$long_argument"
+while test "$#" -lt 257; do set -- "$@" next; done
+"$WORK/args" "$@" >"$WORK/args.many.stdout" 2>"$WORK/args.many.stderr" ||
+    fail 'args() refused 257 user arguments or a 256-byte argument'
+printf '%s\n' 257 "$long_argument" >"$WORK/args.many.expected"
+cmp "$WORK/args.many.expected" "$WORK/args.many.stdout" >/dev/null ||
+    fail 'args() truncated the vector or the first argument'
+test ! -s "$WORK/args.many.stderr" || fail 'args() wrote to stderr for a long argument'
+
+# Direct calls need the carrier even when no binding or literal requests it.
+# Read beyond the literal capacity, then read from an empty list.
+printf '%s\n' 'fn main() -> Int { print(args()[len(args()) - 1]) return 0 }' \
+    >"$WORK/direct.kofun"
+build "$WORK/direct" "$WORK/direct.kofun"
+test "$("$WORK/direct" "$@")" = next ||
+    fail 'direct indexing did not read the last of 257 arguments'
+status=0
+"$WORK/direct" >"$WORK/direct.stdout" 2>"$WORK/direct.stderr" || status=$?
+test "$status" -eq 1 && test ! -s "$WORK/direct.stdout" ||
+    fail 'direct indexing of an empty argument list did not stop at the subscript'
+cmp "$CASES/text_list_index_out_of_range.stderr" "$WORK/direct.stderr" >/dev/null ||
+    fail 'direct indexing of an empty argument list did not report R010'
+
+# Both bound and direct subscripts are Text, including in larger expressions.
+printf '%s\n' 'fn main() -> Int { let xs = args() print(xs[0] + 1) return 0 }' >"$WORK/mixed.kofun"
+status=0
+"$COMPILER" --compile-outcome "$WORK/mixed.kofun" "$WORK/mixed.c" \
+    "$WORK/mixed.ir" "$WORK/mixed.tokens" >"$WORK/mixed.stdout" || status=$?
+test "$status" -eq 1 && test ! -e "$WORK/mixed.c" ||
+    fail 'adding an Int to an argument did not fail before emission'
+grep -qF 'error[E2S155]:' "$WORK/mixed.stdout" ||
+    fail 'adding an Int to an argument did not report an operand mismatch'
+
+# A source declaration shadows the builtin even when it has the same arity.
+printf '%s\n' 'fn args() -> Int { return 42 }' \
+    'fn main() -> Int { print(args()) return 0 }' >"$WORK/shadow.kofun"
+build "$WORK/shadow" "$WORK/shadow.kofun"
+grep -qF 'int main(void) {' "$WORK/shadow.c" ||
+    fail 'a user-defined args function changed the entry point'
+if grep -qF 'kofun_args(' "$WORK/shadow.c"; then
+    fail 'a user-defined args function selected the builtin'
+fi
+test "$("$WORK/shadow")" = 42 || fail 'the user-defined args function did not run'
+
 # ------------------------------------------------------------- the refusals
 #
 # Each fixture is a whole program that reads or writes, then prints. The
@@ -190,12 +295,14 @@ runtime_refusal text_list_index_out_of_range R010
 # ----------------------------------------------------------------- the pair
 #
 # Every fixture, through both halves, on outcome, emitted C, and scope HIR.
-node "$CASES/pair.mjs" "$COMPILER" "$WORK/pair" "$CASES"/*.kofun
+node "$CASES/pair.mjs" "$COMPILER" "$WORK/pair" "$CASES"/*.kofun \
+    "$WORK/direct.kofun" "$WORK/mixed.kofun" "$WORK/shadow.kofun"
 
 printf '%s\n' \
     "PASS: a compiled program reads a file with read_text, the emitted C names the helper and compiles under -std=c11 -O2 -Wall -Wextra -Werror -pedantic, and the program prints the file's length and its text" \
     "PASS: a compiled program writes a file with write_text, the emitted C names the helper, and the bytes on disk are the bytes the program wrote, checked with kofun digest" \
     'PASS: a compiled program holds a List[Text] with len and a checked subscript, the emitted C names KofunTextList and both operations, and the program prints the list length and its first and last element' \
+    'PASS: a compiled program reads the process arguments with args(), the emitted C calls kofun_args() and compiles under -std=c11 -O2 -Wall -Wextra -Werror -pedantic, and the program prints 0 with no arguments, 2 and the whole first argument for two user arguments, and keeps an empty first argument' \
     'PASS: an index outside the List[Text] ends the program with exit 1, prints nothing, and reports exactly its registered runtime diagnostic (R010), on a second run as well' \
     'PASS: a path that cannot be opened, a file over the 255-byte Text bound, and a path that cannot be written each end the program with exit 1, print nothing, and report exactly their registered runtime diagnostic (R042, R043, R044), on a second run as well' \
     'PASS: the surface is lowered identically in both halves of the pair: same outcome, same emitted C, same scope HIR'

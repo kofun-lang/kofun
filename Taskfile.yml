@@ -309,6 +309,11 @@ tasks:
     cmds:
       - "sh spec/law-declaration-hir-v1/check.sh"
 
+  law-operation-bodies:
+    desc: "Verify checked Boolean law operation bodies and refusals on the Stage 2 pair"
+    cmds:
+      - "sh spec/law-declaration-hir-v1/check-bodies.sh"
+
   hm-levels:
     desc: "Verify bounded Algorithm J inference for local lambdas"
     cmds:
@@ -581,6 +586,11 @@ tasks:
     desc: "Verify the Fixed[S] carrier, Result boundary, positive ?, and match take"
     cmds:
       - "sh tests/conformance/decimal-fixed/carrier/run.sh"
+
+  decimal-fixed-crossings:
+    desc: "Verify Fixed[S] ownership across calls, records, borrowing match, and fallible clone"
+    cmds:
+      - "sh tests/conformance/decimal-fixed/crossings/run.sh"
 
   decimal-fixed-conversion:
     desc: "Verify explicit Decimal/Fixed conversion, every rounding mode, scale formatting, and refusals"
@@ -1731,6 +1741,7 @@ tasks:
             generic-record-hir \
             generic-adt-hir \
             law-declaration-hir \
+            law-operation-bodies \
             hm-levels \
             effect-inference \
             pure-boundary \
@@ -1781,6 +1792,7 @@ tasks:
             decimal \
             decimal-arithmetic \
             decimal-fixed \
+            decimal-fixed-crossings \
             callable-purity \
             decimal-fixed-identity \
             decimal-fixed-runtime \
