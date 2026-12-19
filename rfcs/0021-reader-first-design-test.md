@@ -1,0 +1,413 @@
+# RFC-0021: A design is judged by what its reader can rely on, what it refuses, and what that frees
+
+- Shepherd: hjosugi
+- Opened: 2026-12-19
+- Status: proposed
+
+Proposal for [#1827](https://github.com/kofun-lang/kofun/issues/1827). It states
+why Kofun is a language at all and turns that reason into a test for later
+proposals. It changes no program's meaning and implements nothing: no gate,
+template section, diagnostic, or capability claim exists because of it.
+
+Measured against `origin/main@c500cf40` and `kofun-lang/kofun-site@6f43776a` on
+2026-12-19 unless a row says otherwise.
+
+## Summary
+
+Kofun's premise becomes one sentence: **a program's consequences can be decided
+before it runs, by someone who did not write it.** That someone may be a
+person, another program, or the compiler.
+
+Every later RFC answers six questions in a new `## Reader and refusal` section:
+
+1. what a reader can now learn from a signature;
+2. which wrong program is now refused, and what the refusal shows;
+3. whether anything is chosen silently;
+4. whether anything that existed before the run can be destroyed or disclosed;
+5. when the check is paid for; and
+6. what the change frees someone to try.
+
+A proposal may fail a question. It may not leave the failure unrecorded.
+
+Nothing changes for someone writing Kofun today. What changes is how a proposal
+is argued, and which open work is treated as the language itself.
+
+## Motivation
+
+### The question nobody had to answer
+
+[`docs/NAMING.md`](../docs/NAMING.md) records where Kofun started: "Start from
+frustration with Rust". The public mission, in `content/docs/LANGUAGE_VISION.md`
+of `kofun-lang/kofun-site`, is "to reduce the everyday friction between systems
+safety and high-level productivity". Both answer *why not Rust or Python*.
+Neither answers *why a language*.
+
+That second question is no longer rhetorical. A person can ask a machine for
+what they want by speaking, by showing an example, or by drawing. Often that is
+enough: the request is made once, the result can be inspected, and a wrong
+result can be thrown away. Kofun has nothing to add there and should not
+pretend otherwise.
+
+It stops being enough in three cases:
+
+- the behaviour repeats when the person who asked is not there;
+- someone who was not in the conversation has to rely on it; or
+- it does something that cannot be taken back.
+
+In those cases the request has to become a record that means the same thing
+tomorrow. An example cannot say "never" or "for every input", because an
+absence cannot be shown. An instruction given to a generator means whatever
+that generator does with it that day. A language with a defined semantics is
+the one medium that carries a negative or universal statement across time and
+lets a party that cannot be persuaded check it.
+
+So the three media are roles, not rivals. A request arrives in any form. The
+language is the record. A demonstration is the reply. The product direction in
+[`README.md`](../README.md), "the language where you state an algebraic law and
+the compiler hands you a counterexample", is exactly the record and the reply.
+It was an instance of the premise before the premise was written down.
+
+### What became cheap, and what did not
+
+Writing a candidate program is now cheap, and more is written than anyone
+reads. Deciding which candidate is acceptable has not become cheap, and neither
+has relying on that decision later. Three things follow.
+
+**The measure moves.** A language used to be judged by how easily a person
+could write it. Kofun should be judged by how cheaply it refuses a wrong
+program, and by how little a reader must read to know what an accepted one can
+do.
+
+**The strictness budget grows.** A refusal used to cost a person an hour. It
+now often costs a machine one retry. Kofun can refuse more than a person
+writing by hand would tolerate, on one condition: every refusal shows enough
+for the retry to converge.
+
+**Only a new language can remove.** No ambient authority, no silent fallback,
+and no implicit conversion are each an absence. A language with users can add a
+feature. It cannot take one away without breaking the programs that use it.
+That is the reason this is a language and not a library or a lint.
+
+### The practice already moved; the stated purpose did not
+
+The decisions below make a program harder to write. Each was accepted anyway.
+
+| Decision | What the writer pays | What the reader gets |
+|---|---|---|
+| RFC-0002, RFC-0014 | an authority must be received and passed; the root arrives only through `fn main(take root: RootAuthority) -> Int` | a function with no authority parameter cannot read the environment, start a process, or list a directory |
+| RFC-0019 | a grant written for each dependency | a `plain` dependency contains no foreign code |
+| DD-012 | the build fails | no backend substitutes different behaviour |
+| DD-017 | a passing sample cannot be called a proof | an assurance label means what it says |
+| DD-025 | a `module` header in every manifest source | moving a file does not rename an API |
+| `DESIGN.md`, Copy elements | a refactor cannot change move semantics | "Ownership must not depend on distant expression shape" |
+| `spec/syntax/call-arguments-v1.md` | a label at every ordinary call site | the role of an argument is visible at the call |
+| DD-042 | `let _ = e` | a discarded pure result is not silently dead code |
+
+The public mission does not mention this trade. `grep -ciE 'authority|capabilit'`
+over `LANGUAGE_VISION.md` returns 1, and that line is about Effekt. Four of the
+five success criteria there measure the writer: a beginner productive in one
+day, ownership errors explained without lifetimes, competitive numeric kernels,
+and standard tools that cover common workloads.
+
+So the reason the best decisions were right is written nowhere, and a proposal
+that helps only the writer has nothing to be tested against.
+
+### What is done, and what is open
+
+`release/claims.json` holds 57 claims: 43 `checkpoint`, 10 `implemented`,
+1 `design`, and 3 `open`.
+
+```sh
+jq -r '.claims[].state' release/claims.json | sort | uniq -c
+jq -r '.claims[] | select(.state=="open") | .id' release/claims.json
+```
+
+The 53 finished claims establish, for a bounded profile, that the compiler does
+not guess and can itself be checked. The fixed point is reached, two unrelated
+host compilers produce byte-identical output, and each claim is bound to a gate
+that fails outside its boundary. Few compilers meet that standard, and it is
+what makes a refusal from this one worth trusting.
+
+The three open claims are `general-parser-type-checker`,
+`general-ownership-checking`, and `general-native-lowering`. The first two are
+the part that refuses a user's wrong program. Kofun today is a judge that can
+be trusted and that can hear few cases.
+
+A refusal already shows a case where the compiler has one to show:
+
+```text
+$ ./bin/kofun check tests/diagnostics/stage2/e2s176_pure_boundary.kofun
+error[E2S176]: `pure fn calc` reaches `print` through `helper` at byte 140
+```
+
+The reader is told the path, not only the verdict. That is the standard
+question 2 below asks every later refusal to meet.
+
+### What a program that writes programs gains
+
+A generator cannot tell from the inside when it is wrong. It produces a wrong
+answer as fluently as a right one. It therefore needs a check that does not
+share its failure modes, and a compiler is not moved by fluency.
+
+A generator is trusted with as much as can be bounded without trusting it.
+Today a generated tool is reviewed by reading all of it, or by policing the
+commands that run it. When reach is in the signature, the review is a few
+lines.
+
+A generator's memory does not outlast its session. A law or a refusal fixture
+does, and it binds whoever edits the program next.
+
+This repository is already the example. The `agent-claim:v1` protocol in
+[`AGENTS.md`](../AGENTS.md) moves `active` to `pr-open` to `merged` or
+`released`. That is an affine handle with a closed transition table, the shape
+RFC-0010 specifies, run by hand in issue comments. "One checkout, one session"
+and "ownership by resource" in
+[`docs/CONCURRENT_AGENTS.md`](../docs/CONCURRENT_AGENTS.md) are `take` and
+`edit` exclusivity written as prose. The gates that hold the repository's own
+invariants are 327 tracked shell files and 188 Node modules, and both languages
+run with ambient authority. The coordination of the agents that build Kofun is
+the first program Kofun should be able to express.
+
+## Detailed design
+
+### 1. The premise
+
+> A program's consequences can be decided before it runs, by someone who did
+> not write it.
+
+On acceptance this becomes the first paragraph of the public mission, with this
+wording:
+
+> Kofun exists so that a program's consequences can be decided before it runs,
+> by someone who did not write it. Ask for what you want in any way you like.
+> Kofun is where the request becomes a record that means the same thing
+> tomorrow, and where a wrong record is answered with a case that shows why.
+
+The existing product-direction sentence stays. It is the first instance of the
+premise, not a rival to it.
+
+### 2. The six questions
+
+`rfcs/TEMPLATE.md` gains one section, `## Reader and refusal`, placed after
+`## Ownership and effects`. A proposal answers each question in a sentence or
+two.
+
+1. **Outside.** What can a reader now learn about a function's reach beyond its
+   arguments from its signature alone? What still requires reading a body?
+2. **Refusal.** Which wrong program is refused that was accepted before? What
+   does the refusal show: a path, a counterexample, a conflicting use, a
+   missing grant? If the change accepts more programs, which refused program is
+   now accepted, and why is it not wrong?
+3. **Guess.** Does any path choose silently: a fallback, a default, a
+   conversion, a truncation, an order? If it does, why can it not refuse?
+4. **Loss.** Can a program use this to destroy or disclose something that
+   existed before it ran? Where is that named before the run?
+5. **Cost.** Is the check paid before the run? If it is paid during the run,
+   what does it cost, and which measurement says so?
+6. **Play.** What can someone now try without fear, because a failure is
+   refused early and cheaply? What does the change save the writer, and what
+   does it cost the reader?
+
+Three rules govern the answers.
+
+- An answer may be "does not apply", with one line that says why. The template
+  already requires that of every section.
+- A failing answer does not reject the proposal. The shepherd may accept it.
+  The failing answer stays in the document, the way a `breaking` compatibility
+  category does.
+- When convenience for the writer conflicts with certainty for the reader, the
+  proposal says which it chose. The default is the reader. The writer is
+  increasingly a machine with unlimited patience, and the reader is not.
+
+Question 6 is not decoration. The purpose of refusing is to make trying free. A
+check that forbids much and frees nothing has failed as surely as one that
+forbids nothing.
+
+### 3. First application: write authority
+
+This section decides nothing. It shows what question 4 asks of a proposal that
+is already owed.
+
+RFC-0014 leaves write authority to "separate versioned profiles"
+(`rfcs/0014-explicit-host-authority-profiles.md:254`). Two profiles exist:
+
+- [`spec/atomic-write-authority-v1/PROFILE.md`](../spec/atomic-write-authority-v1/PROFILE.md)
+  grants "exactly one bounded atomic replacement";
+- [`spec/atomic-publish-if-absent-v1/PROFILE.md`](../spec/atomic-publish-if-absent-v1/PROFILE.md)
+  uses `RENAME_NOREPLACE`, and on `AlreadyExists` the existing entry "is
+  untouched and unopened".
+
+They differ in one fact that neither states as a principle. The first can
+destroy bytes that existed before the program ran. The second cannot. Question
+4 says that this is the difference a reader needs first, so the write-authority
+proposal should say whether grants are named by what they can lose:
+
+| Grant | Can destroy what existed | Can disclose |
+|---|---|---|
+| observe: read, enumerate | no | no |
+| add: create only if absent | no | no |
+| replace, remove | yes, the named entries | no |
+| send: network, child process input | no | yes |
+
+If they are, a program's whole reach fits in a few lines that a person who does
+not program can read: may read `Photos`, may add to `Photos/Sorted`, cannot
+remove, cannot send. No command prints such a list today:
+
+```sh
+./bin/kofun --help | grep -ciE 'authority|grant'   # 0
+```
+
+Whether to add one is a later proposal.
+
+### 4. Order of work
+
+A roadmap item states which `open` claim it moves, or states that it moves
+none.
+
+Questions 1, 2, and 4 can be answered for a user's program only by a general
+type checker and a general ownership checker. Work that moves
+`general-parser-type-checker` or `general-ownership-checking` is therefore the
+critical path. Work that adds a backend, a target, or a library domain to the
+bounded profile is not refused. It is ordered after.
+
+This is the part of the proposal most likely to be struck, and it can be struck
+without touching the rest.
+
+## Semantics
+
+No program's meaning changes. This proposal has no entry for
+`spec/semantics.md`.
+
+## Diagnostics
+
+No refusal is added. Question 2 makes "what the refusal shows" part of every
+later proposal that adds one. The template already says that a proposal owns
+its diagnostic.
+
+## Ownership and effects
+
+No rule changes. Questions 1 and 4 can be answered only in terms of
+`read`/`edit`/`take`, authority values, and the `pure`/`io` summary, so those
+become the vocabulary in which a proposal is argued.
+
+## Reader and refusal
+
+1. **Outside.** No signature changes.
+2. **Refusal.** No program is newly refused. After acceptance, the ledger gate
+   refuses a later RFC document that has no `## Reader and refusal` section and
+   names the document.
+3. **Guess.** Nothing is chosen silently.
+4. **Loss.** No program gains reach.
+5. **Cost.** The cost is paid once, when a proposal is written. Nothing is paid
+   during a run.
+6. **Play.** A proposer can put forward a design that fails a question and say
+   so, without having to argue that it is flawless. The reader of each proposal
+   pays six short answers.
+
+## Alternatives
+
+**Do nothing.** The mission keeps describing the writer while the accepted work
+serves the reader. Each proposal is then argued from taste, and breadth has no
+order.
+
+**Rewrite the mission only.** A sentence on the site that no proposal has to
+answer is prose nothing reads.
+[`docs/REPOSITORY_GUIDE.md`](../docs/REPOSITORY_GUIDE.md) keeps a document
+where something resolves it. A premise with no section in the template has no
+resolver.
+
+**Make the questions a veto.** Rejected. The answers are judgments. A gate can
+check that the section exists, not that it is honest, and a veto would push
+fiction into the answers. `rfcs/README.md` makes the same argument about
+scheduled dates.
+
+**Not a language: a sandbox around a program in an existing language.** This is
+the strongest alternative, and it delivers much of question 4 for far less
+work. It cannot do three things.
+
+- It bounds the process, not the dependency or the function. Inside the box
+  every dependency holds everything the process holds. RFC-0019 exists because
+  of that.
+- Its policy is a second document that can drift from the program. A signature
+  cannot drift from the function it types.
+- It says nothing about questions 1 to 3.
+
+A sandbox stays the right tool for code that is not written in Kofun, which is
+the boundary RFC-0012 draws.
+
+**Retrofit an existing language.** Rejected for the reason given under "Only a
+new language can remove".
+
+## Drawbacks
+
+Every proposal carries six more answers. They can become ritual: six lines of
+"does not apply" satisfy the template and say nothing.
+
+Reader-first makes source longer. A person writing by hand feels every label
+and every authority parameter.
+
+The premise rests on two beliefs that may be wrong. The first is that
+generation stays cheap and fallible. The second is that people will read a
+grant list. No measurement in this repository supports the second.
+
+The order of work delays visible breadth. Fewer targets and libraries appear
+while the general checker is built.
+
+This document argues a purpose. The repository's own rule is evidence, and
+until the experiment under "Unresolved questions" runs, the premise is argued
+and not measured.
+
+## Compatibility and migration
+
+Category: `none`. No program, artifact, schema, diagnostic, or claim changes.
+Accepted RFCs are immutable and are not asked to add the section.
+
+## Implementation plan
+
+Nothing below starts unless this proposal is accepted.
+
+1. Add the section to `rfcs/TEMPLATE.md`. Extend
+   `tests/rfc/validate-registry.mjs` so that a native RFC numbered after this
+   one must contain the heading, and add a mutation fixture that removes it.
+2. Replace the first paragraph of the mission in `kofun-lang/kofun-site`, and
+   add the premise above the product-direction paragraph in `README.md`.
+3. Open the write-authority proposal with question 4 answered.
+4. Rewrite "Current critical-path order" in `docs/ROADMAP.md` so that each item
+   names the `open` claim it moves.
+5. Design the experiment below.
+
+## Validation
+
+Today: `task rfc-registry` accepts this document's ledger row.
+
+After acceptance: the mutation fixture from step 1 proves that the gate refuses
+an RFC without the section.
+
+The premise itself is validated only by the experiment below. Until then it is
+recorded as `proposed` or `accepted`, never as measured.
+
+## Unresolved questions
+
+**Does the premise hold?** A fixed task set is given to a generator in Kofun
+and in a baseline language. Three numbers are recorded: how many wrong programs
+are accepted, how many retries acceptance takes, and how many lines a person
+must read to say what an accepted program can destroy or disclose. If Kofun is
+not better on the first and third, the premise is wrong. This needs a general
+type checker first, so it cannot run today.
+
+**Can a person who does not program read a grant list?** M0 lists "one-day
+tutorial user tests". Those measure the writer. No test measures the reader.
+
+**Is "someone who did not write it" too strong for a ten-line script?** Perhaps
+the three cases in the motivation should be a stated threshold, below which
+Kofun says "do not use me".
+
+**Does question 6 have a number?** One candidate is the time from a wrong edit
+to its refusal.
+
+**Should a law reach beyond algebraic families?**
+[`docs/LAW_SYSTEM.md`](../docs/LAW_SYSTEM.md) defines a law as "narrower than an
+arbitrary property". The invariants people most need refused are not `Monoid`
+associativity. They are closer to "this never removes" and "parse undoes
+print". This proposal does not widen the law system. It asks whether the
+headline feature is named for its smallest case.
