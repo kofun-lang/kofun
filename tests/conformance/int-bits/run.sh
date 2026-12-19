@@ -345,8 +345,19 @@ assert_grep 'R011 remains a registered runtime identity' \
 assert_grep 'R010 registers the Stage2 shl producer and checked runtime trap' \
     -Eq -- '^R010[[:space:]]+integer-runtime[[:space:]]+runtime[[:space:]]+bootstrap/stage2/compiler\.kofun;bootstrap/stage2/compiler\.c;bootstrap/selfhost/c11/trap_division\.c' \
     "$ROOT/tests/diagnostics/registry.tsv"
-assert_grep 'R010 registers both the runtime owner and int-bits observer' \
-    -Eq -- 'runtime,int-bits$' "$ROOT/tests/diagnostics/registry.tsv"
+# The observer list is a set, so membership is the fact this row states: a new
+# observer joining R010 must not have to rewrite an assertion about the two
+# that were already there.
+r010_adapters=$(awk -F '\t' '$1 == "R010" { print $13 }' \
+    "$ROOT/tests/diagnostics/registry.tsv")
+case ",$r010_adapters," in
+    *,runtime,*) ;;
+    *) assert_fail 'R010 does not register the runtime owner as an observer' ;;
+esac
+case ",$r010_adapters," in
+    *,int-bits,*) ;;
+    *) assert_fail 'R010 does not register the int-bits observer' ;;
+esac
 assert_grep 'R010 keeps its canonical runtime diagnostic report' \
     -Eq -- '^R010[[:space:]]+runtime[[:space:]]' \
     "$ROOT/tests/diagnostics/reports/runtime.tsv"
