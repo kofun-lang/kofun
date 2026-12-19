@@ -171,6 +171,7 @@ cc	invoke	4	required-today	required	tests/conformance/decimal/run.sh
 cc	invoke	10	required-today	required	tests/conformance/discovery/run.sh
 cc	invoke	1	required-today	required	tests/conformance/discovery/sanitizer-cc-wrapper.sh
 cc	invoke	2	required-today	required	tests/conformance/discovery/sanitizer-objects.sh
+cc	invoke	3	required-today	required	tests/conformance/effect-plan/run.sh
 cc	invoke	6	required-today	required	tests/conformance/effects/pure-boundary/run.sh
 cc	invoke	1	required-today	required	tests/conformance/effects/pure-io/run.sh
 cc	invoke	1	required-today	required	tests/conformance/generic-records-stage2/check.mjs
@@ -338,6 +339,7 @@ node	invoke	2	required-today	required	tests/conformance/decimal-fixed/carrier/ru
 node	invoke	2	required-today	required	tests/conformance/decimal-fixed/conversion/run.sh
 node	invoke	2	required-today	required	tests/conformance/decimal-fixed/identity/run.sh
 node	invoke	1	required-today	required	tests/conformance/decimal-fixed/product-check.sh
+node	invoke	2	required-today	required	tests/conformance/effect-plan/run.sh
 node	invoke	7	required-today	required	tests/conformance/effects/pure-boundary/run.sh
 node	invoke	5	required-today	required	tests/conformance/effects/pure-io/run.sh
 node	invoke	1	required-today	required	tests/conformance/generic-records-stage2/check.sh
@@ -496,6 +498,7 @@ node	source	1	required-today	required	tests/conformance/concurrency/runtime/chec
 node	source	1	required-today	required	tests/conformance/core-text-io/pair.mjs
 node	source	1	required-today	required	tests/conformance/decimal-fixed/carrier/pair.mjs
 node	source	1	required-today	required	tests/conformance/decimal-fixed/identity/pair.mjs
+node	source	1	required-today	required	tests/conformance/effect-plan/pair.mjs
 node	source	1	required-today	required	tests/conformance/effects/pure-boundary/report.mjs
 node	source	1	required-today	required	tests/conformance/effects/pure-io/report.mjs
 node	source	1	required-today	required	tests/conformance/generic-records-stage2/check-layout.mjs
@@ -742,6 +745,7 @@ shell-build-driver	source	1	required-today	required	tests/conformance/decimal/ru
 shell-build-driver	source	1	required-today	required	tests/conformance/discovery/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/discovery/sanitizer-cc-wrapper.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/discovery/sanitizer-objects.sh
+shell-build-driver	source	1	required-today	required	tests/conformance/effect-plan/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/effects/pure-boundary/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/effects/pure-io/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/generic-records-stage2/check.sh

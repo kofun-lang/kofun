@@ -1,0 +1,26 @@
+# The emission boundary of effect-plan v1 (#1826): the same decision spelled
+# with enough items that the immutable concat chain crosses the Core path's
+# 255-byte Text ceiling mid-plan. The plan is refused at runtime by name --
+# the registered R021 concat refusal -- and nothing is written, so an
+# oversized decision cannot emit a truncated plan that reads as complete.
+fn effect_line(item: Text) -> Text {
+    return "effect archive-item " + item + "\n"
+}
+
+fn inverse_line(item: Text) -> Text {
+    return "inverse restore-item " + item + "\n"
+}
+
+fn main() -> Int {
+    let items = ["photo/0007", "photo/0012", "journal/2026-12-19", "journal/2026-12-20", "photo/0023", "photo/0031"]
+    let plan = "kofun-effect-plan/v1\n" +
+        effect_line(items[0]) + inverse_line(items[0]) +
+        effect_line(items[1]) + inverse_line(items[1]) +
+        effect_line(items[2]) + inverse_line(items[2]) +
+        effect_line(items[3]) + inverse_line(items[3]) +
+        effect_line(items[4]) + inverse_line(items[4]) +
+        effect_line(items[5]) + inverse_line(items[5]) +
+        "end\n"
+    write_text("plan.txt", plan)
+    return 0
+}
