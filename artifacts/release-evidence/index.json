@@ -832,7 +832,7 @@
     }
   ],
   "evidence_digests": {
-    ".github/workflows/native-hosts.yml": "76d3edbe30c1a65f7c9525d78464c14859f094ecc04aec9638ea586284fad9cb",
+    ".github/workflows/native-hosts.yml": "212c15d303c8adb242c6dd67e81b6936a67206c7cec27c817ddf7367d1d39bad",
     "Taskfile.yml": "8fb75cd1aa34b6d460f58850a7887eadb074837b4258df4dc90bb1e2caeb172c",
     "bootstrap/native/README.md": "6dd355588e1505e3ff92bbc319b61a1b2485d0d49147b7e8b7c36f408c475a52",
     "bootstrap/native/check-macho64-signed.sh": "6fc51ddfec599ea85b8b06a5c16d68b6fdc994621cdb8ca4267e20be38141393",
