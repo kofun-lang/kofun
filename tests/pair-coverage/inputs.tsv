@@ -1312,6 +1312,7 @@ tests/conformance/result-propagation/fixed-twins/if_owner_fallthrough.kofun
 tests/conformance/result-propagation/fixed-twins/ok_arm_payload.kofun
 tests/conformance/result-propagation/fixed-twins/ok_arm_return.kofun
 tests/conformance/result-propagation/fixed-twins/ok_transfer.kofun
+tests/conformance/result-propagation/fixed-twins/plain_match.kofun
 tests/conformance/result-propagation/fixed-twins/propagate_call_and_local.kofun
 tests/conformance/result-propagation/fixed-twins/two_owners.kofun
 tests/conformance/result-propagation/fixed-twins/while_owner_fallthrough.kofun

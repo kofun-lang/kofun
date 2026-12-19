@@ -159,7 +159,7 @@ cc	invoke	2	required-today	required	tests/conformance/call-arguments/run.sh
 cc	invoke	2	required-today	required	tests/conformance/callable-purity/run.sh
 cc	invoke	5	required-today	required	tests/conformance/codegen/dense-enum-dispatch/run.sh
 cc	invoke	1	required-today	required	tests/conformance/command-operands/run.sh
-cc	invoke	1	required-today	required	tests/conformance/concurrency/ownership/check.mjs
+cc	invoke	2	required-today	required	tests/conformance/concurrency/ownership/check.mjs
 cc	invoke	1	required-today	required	tests/conformance/concurrency/runtime/run.sh
 cc	invoke	7	required-today	required	tests/conformance/const-generics/run.sh
 cc	invoke	2	required-today	required	tests/conformance/core-text-io/run.sh
