@@ -27003,6 +27003,10 @@ static char *fixed_arith_binary_pack(
  *
  * `annotation_start` is the type's first token; `next_cursor` receives the
  * byte after the whole statement. */
+static bool bytes_local_transfer(
+    const char *source, const char *hir, const char *binding,
+    int64_t open, int64_t value_end
+);
 static bool fixed_ok_move_position(
     const char *source, const char *hir, const char *binding, int64_t payload
 );
@@ -29276,21 +29280,6 @@ static char *lower_body_with_workspace(
                     empty_record_list = true;
                 }
             }
-            /* #1315, first slice. The carrier, its frozen field order, and the
-             * nine status tags are in place, but the cleanup funnel is not:
-             * every `return`, every fallthrough, and every
-             * `if (kofun_failed) return ...` guard is an exit that would have
-             * to reclaim still-live storage in reverse creation order.
-             * Binding one today would emit a `KofunBytesValue` that nothing
-             * ever frees.
-             *
-             * `backend limitation` is one of the nine REASON values this issue
-             * defines, and it is the honest one for a shape the backend cannot
-             * yet lower. It is refused here rather than left to leak, and the
-             * refusal is what the following slice replaces. */
-            /* #1315. A nested block's owner would have to be reclaimed at
-             * the block's end rather than the body's, and the funnel keys on
-             * the function body. Refusing is honest until it does. */
             bool managed_record = record_has_bytes_field(source, binding_type);
             bool managed_list = list_record_has_managed_element(
                 source,
@@ -29362,7 +29351,8 @@ static char *lower_body_with_workspace(
                 return refusal;
                 }
             }
-            if (strcmp(binding_type, "Bytes") == 0 && open != function_open) {
+            if (strcmp(binding_type, "Bytes") == 0 && open != function_open &&
+                !bytes_local_transfer(source, hir, binding_id, open, value_end)) {
                 Buffer message;
                 char *refusal;
                 buffer_init(&message);
@@ -29380,6 +29370,7 @@ static char *lower_body_with_workspace(
                  * the right stderr and an ETS04 capture failure. */
                 refusal = lower_error("E2S170", message.data, value_start);
                 free(message.data);
+                free(value);
                 free(binding_type);
                 free(binding_id);
                 free(name);
@@ -34263,7 +34254,7 @@ static bool move_positional_binding(const char *source, const char *hir, int64_t
     char *binding = hir_use_binding_id(hir, cursor);
     bool admitted = move_positional_owner(source, hir, binding);
     free(binding);
-    return admitted && move_straight_line_position(source, cursor);
+    return admitted;
 }
 
 /* #1737. `stage2_list_append(list, element)` moves the element record into the
@@ -34271,8 +34262,8 @@ static bool move_positional_binding(const char *source, const char *hir, int64_t
  * like a bare binding in a `take` slot. The builtin has no declaration for the
  * slot walk to read a mode from, so the position is recognised here, with the
  * same argument grammar the emitter requires: a bare list binding, a comma,
- * then a bare element binding. The type bound and the straight-line scope are
- * the positional ones, so a loop or branch body is not inferred to move. */
+ * then a bare element binding. Both slots use the same declaration-scope
+ * check in move_call_binding. */
 static bool move_append_element(const char *source, const char *hir, int64_t cursor) {
     char *position = call_argument_parameter_property(source, cursor, "callee");
     if (position[0] == '\0') { free(position); return false; }
@@ -34298,7 +34289,7 @@ static bool move_append_element(const char *source, const char *hir, int64_t cur
     char *binding = hir_use_binding_id(hir, cursor);
     bool owner = move_positional_owner(source, hir, binding);
     free(binding);
-    return owner && move_straight_line_position(source, cursor);
+    return owner;
 }
 
 /* All move spellings invalidate one resolved BindingId, never a display name.
@@ -34654,12 +34645,14 @@ static char *validate_fixed_owner_copies(const char *source, const char *hir) {
     return owned_text("");
 }
 
-static bool move_call_binding(
+/* A call argument can be a move (1), an unrelated use (0), or a refused
+ * transfer (-1). A refused transfer must never look like a borrow. */
+static int64_t move_call_binding(
     const char *source,
     const char *hir,
     int64_t cursor
 ) {
-    if (strcmp(token_kind(source, cursor), "identifier") != 0) return false;
+    if (strcmp(token_kind(source, cursor), "identifier") != 0) return 0;
     char *binding = hir_use_binding_id(hir, cursor);
     bool resolved = binding[0] != '\0';
     int64_t after = fixed_match_next(source, cursor);
@@ -34683,25 +34676,69 @@ static bool move_call_binding(
         free(type);
         if (propagated) {
             free(binding);
-            return true;
+            return 1;
         }
     }
     free(binding);
-    if (!resolved) return false;
+    if (!resolved) return 0;
     /* Existing labelled and pipeline rules retain their type scope. Ordinary
      * positional calls add only the #1540 direct, bare, owning v1 slice, and
      * a list append's element is that same slice (#1737). */
-    if (pipeline_subject_take(source, cursor)) return true;
-    if (move_append_element(source, hir, cursor)) return true;
-    char *mode = call_argument_expected_mode(source, cursor);
-    bool taken = strcmp(mode, "take") == 0;
-    free(mode);
-    if (!taken) return false;
-    char *labelled = call_argument_labelled(source, cursor);
-    bool written_with_label = strcmp(labelled, "yes") == 0;
-    free(labelled);
-    if (expression_end(source, cursor) != token_end(source, cursor)) return false;
-    return written_with_label || move_positional_binding(source, hir, cursor);
+    if (pipeline_subject_take(source, cursor)) return 1;
+    if (!move_append_element(source, hir, cursor)) {
+        char *mode = call_argument_expected_mode(source, cursor);
+        bool taken = strcmp(mode, "take") == 0;
+        free(mode);
+        if (!taken) return 0;
+        if (expression_end(source, cursor) != token_end(source, cursor)) return 0;
+        char *labelled = call_argument_labelled(source, cursor);
+        bool written_with_label = strcmp(labelled, "yes") == 0;
+        free(labelled);
+        if (written_with_label) return 1;
+        if (!move_positional_binding(source, hir, cursor)) return 0;
+    }
+    char *owner = hir_use_binding_id(hir, cursor);
+    bool local = fixed_ok_move_position(source, hir, owner, cursor);
+    free(owner);
+    return local ? 1 : -1;
+}
+
+/* #1830. Earlier exits use the function cleanup. Block fallthrough must
+ * have no storage left to release. Require a positional transfer of this
+ * BindingId and allow only nonescaping setup before it. */
+static bool bytes_local_transfer(
+    const char *source, const char *hir, const char *binding,
+    int64_t open, int64_t value_end
+) {
+    int64_t close = balanced_end(source, open, "{", "}");
+    int64_t cursor = skip_trivia(source, value_end);
+    while (cursor < close) {
+        if (token_equal(source, cursor, "fn") || token_equal(source, cursor, "=>") ||
+            token_equal(source, cursor, "break") || token_equal(source, cursor, "continue")) {
+            return false;
+        }
+        char *use = hir_use_binding_id(hir, cursor);
+        bool same = strcmp(use, binding) == 0;
+        free(use);
+        if (same) {
+            char *position = call_argument_parameter_property(source, cursor, "callee");
+            int64_t call = decimal_value(position);
+            bool setup = position[0] != '\0' &&
+                token_equal(source, call, "stage2_bytes_assign_zeroed") &&
+                function_start_named(source, "stage2_bytes_assign_zeroed") < 0;
+            free(position);
+            if (!setup) {
+                char *label = call_argument_labelled(source, cursor);
+                char *mode = call_argument_expected_mode(source, cursor);
+                bool positional = strcmp(label, "no") == 0 && strcmp(mode, "take") == 0;
+                free(label);
+                free(mode);
+                return positional && move_call_binding(source, hir, cursor) > 0;
+            }
+        }
+        cursor = skip_trivia(source, token_end(source, cursor));
+    }
+    return false;
 }
 
 /* A local can move on the straight-line path through its own body. A
@@ -34795,13 +34832,9 @@ static void move_finding_keep(MoveFinding *best, MoveFinding candidate) {
  * The bounded slice this issue scopes: `take <binding>` or a bare binding in a
  * resolved `take` parameter slot, the move's own span recorded, and any later
  * mention of that binding refused with the use site primary and the move site
- * attached. Loops, branches, and optimization-inferred moves stay out — this
- * walk follows only source-order semantic `take` facts and never guesses
- * control flow.
- *
- * Conservative in the other direction too: a binding moved on one path and used
- * on another is not proved safe here, it is simply not this slice's subject.
- * `compiler.ensure_move` remains the way to demand the guarantee.
+ * attached. A positional transfer must be straight-line from its declaration
+ * body. Refuse a transfer from an enclosing body even without a later use.
+ * This walk does not infer path-sensitive liveness.
  *
  * Three of the standalone record frontend's four ownership refusals are
  * reproduced here, with its exact wording: partial move, second move, and
@@ -34827,7 +34860,34 @@ static char *validate_move_uses(const char *source, const char *hir) {
         int64_t scan = skip_trivia(source, token_end(source, body));
         while (scan < function_close) {
             bool explicit_move = move_statement_head(source, scan);
-            bool call_move = move_call_binding(source, hir, scan);
+            int64_t call_move = move_call_binding(source, hir, scan);
+            if (call_move < 0) {
+                char *binding = hir_use_binding_id(hir, scan);
+                char *start = hir_binding_field(hir, binding, 8);
+                char *end = hir_binding_field(hir, binding, 9);
+                char *name = token_copy(source, scan);
+                int64_t after = token_end(source, scan);
+                Buffer error;
+                buffer_init(&error);
+                buffer_format(
+                    &error,
+                    "error[E2S123]: cannot move enclosing binding `%s` by `take` "
+                    "at bytes %" PRId64 "..%" PRId64 "; declared at bytes %s..%s",
+                    name, scan, after, start, end
+                );
+                move_finding_keep(&best, (MoveFinding){
+                    .present = true, .code = "E2S123",
+                    .primary_start = scan, .primary_end = after,
+                    .related_start = decimal_value(start), .related_end = decimal_value(end),
+                    .related_label = "binding declared here", .message = error.data
+                });
+                free(name);
+                free(end);
+                free(start);
+                free(binding);
+                scan = skip_trivia(source, after);
+                continue;
+            }
             /* #1755. An `Ok(owner)` transfer spans `Ok(...)`, as a `take`
              * statement spans the statement, and is named for what it is. */
             int64_t ok_move = move_fixed_ok_payload(source, hir, scan);
@@ -34874,7 +34934,7 @@ static char *validate_move_uses(const char *source, const char *hir) {
                 int64_t use = skip_trivia(source, move_end);
                 while (use < function_close) {
                     bool explicit_second = move_statement_head(source, use);
-                    bool call_second = move_call_binding(source, hir, use);
+                    bool call_second = move_call_binding(source, hir, use) > 0;
                     int64_t ok_second = move_fixed_ok_payload(source, hir, use);
                     if (explicit_second || call_second || ok_second >= 0) {
                         int64_t again = explicit_second

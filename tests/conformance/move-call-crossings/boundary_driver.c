@@ -35,7 +35,7 @@ static void check_move(const char *label, const char *source, bool expected) {
     const char *call = strstr(source, "consume(point");
     require_boundary(call != NULL, "fixture has no call");
     int64_t argument = (int64_t)(call - source) + 8;
-    bool actual = move_call_binding(source, hir, argument);
+    bool actual = move_call_binding(source, hir, argument) > 0;
     require_boundary(actual == expected, label);
     free(hir);
 }
@@ -56,7 +56,7 @@ static void check_append(
     }
     const char *call = strstr(source, needle);
     require_boundary(call != NULL, "fixture has no append call");
-    bool actual = move_call_binding(source, hir, (int64_t)(call - source) + (int64_t)skip);
+    bool actual = move_call_binding(source, hir, (int64_t)(call - source) + (int64_t)skip) > 0;
     require_boundary(actual == expected, label);
     free(hir);
 }
@@ -83,6 +83,8 @@ int main(void) {
         "fn main() -> Int { return 0 }\n", false);
     check_move("straight-line", POINT CONSUME
         "fn main() -> Int {\n" LOCAL "if true { print(consume(point)) }\nreturn 0\n}\n", false);
+    check_move("local-transfer", POINT CONSUME
+        "fn main() -> Int {\nif true {\n" LOCAL "print(consume(point))\n}\nreturn 0\n}\n", true);
     check_move("loop-condition", POINT
         "fn consume(take p: Point) -> Bool { return true }\n"
         "fn main() -> Int {\n" LOCAL "while consume(point) { return 0 }\nreturn 0\n}\n", false);
@@ -121,6 +123,9 @@ int main(void) {
         APPEND "header.name)\nreturn 0\n}\n", APPEND, sizeof(APPEND) - 1, false);
     check_append("append-straight-line", HEADER "fn main() -> Int {\n" ITEMS ENTRY
         "while true { " APPEND "header) }\nreturn 0\n}\n", APPEND, sizeof(APPEND) - 1, false);
+
+    check_append("append-local-transfer", HEADER "fn main() -> Int {\n" ITEMS
+        "while true {\n" ENTRY APPEND "header)\n}\nreturn 0\n}\n", APPEND, sizeof(APPEND) - 1, true);
 
     const char *shadow = POINT CONSUME "fn main() -> Int {\n" LOCAL
         "print(consume(point))\nif true {\n" LOCAL

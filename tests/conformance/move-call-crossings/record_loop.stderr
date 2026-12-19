@@ -1,0 +1,1 @@
+error[E2S123]: cannot move enclosing binding `holder` by `take` at bytes 356..362; declared at bytes 221..227

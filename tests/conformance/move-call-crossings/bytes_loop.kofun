@@ -1,0 +1,16 @@
+fn transfer(take owned: Bytes) -> Int {
+    return stage2_bytes_len(owned)
+}
+
+fn main() -> Int {
+    let owned = stage2_bytes_empty()
+    stage2_bytes_assign_zeroed(owned, 4)
+    let mut index = 0
+    let mut total = 0
+    while index < 3 {
+        total = total + transfer(owned)
+        index = index + 1
+    }
+    print(total)
+    return 0
+}
