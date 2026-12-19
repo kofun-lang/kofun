@@ -8,9 +8,9 @@
 #
 # shards: 4
 # shard 0: 2374.1 s
-# shard 1: 1834.3 s
-# shard 2: 1834.3 s
-# shard 3: 1834.3 s
+# shard 1: 1834.4 s
+# shard 2: 1834.4 s
+# shard 3: 1834.4 s
 # task	shard
 adt	2
 adt-exhaustiveness	1
@@ -23,10 +23,10 @@ aggregate-layout	2
 alloc-contract	1
 artifact-qualification	1
 assertions	2
-atomic-publish-if-absent-decision	3
+atomic-publish-if-absent-decision	2
 atomic-write-authority-contract	3
 audited-claim	1
-authority-affine-state	2
+authority-affine-state	3
 authority-structural-kind	2
 authority-type-carrier	3
 backlog	2
@@ -72,14 +72,14 @@ documentation-index	2
 effect-inference	2
 else-if-chain	2
 enum-match-value	2
-example-law-evidence	1
+example-law-evidence	3
 examples	2
 extern-c	3
 forbidden-requirements-census	1
 fuzz	1
 gate-reachability	1
 generic-adt-hir	1
-generic-record-hir	2
+generic-record-hir	3
 generic-records-stage2	3
 generics	1
 hm-levels	1
@@ -97,6 +97,7 @@ kif-generics-codec	3
 kif-v1	3
 kofun-digest-model	1
 kotest	3
+law-case-plan	3
 law-declaration-hir	1
 list-int-signatures	2
 list-int-values	1
@@ -109,10 +110,10 @@ module-inventory	2
 module-symbols	2
 move-assertion	3
 move-call-crossings	2
-namespaces	3
+namespaces	2
 native	3
-native-cli-action-binding-decision	2
-native-host-evidence	3
+native-cli-action-binding-decision	3
+native-host-evidence	2
 native-toolchain-contract	1
 optional	2
 optional-coalescing	1
@@ -167,10 +168,10 @@ stage2-pair-bindings	3
 stage2-pair-calls	2
 stage2-pair-decisions	2
 stage2-pair-host-primitives	3
-stage2-pair-host-primitives-decision	2
+stage2-pair-host-primitives-decision	1
 stage2-pair-mirror	2
 stdlib	3
-stdlib-partial-target-support-decision	3
+stdlib-partial-target-support-decision	1
 syntax	3
 task-help	2
 test	2
@@ -195,7 +196,7 @@ verify-shards	3
 visibility-access	1
 visibility-api-leaks	1
 visibility-filtering	3
-visibility-spec	3
+visibility-spec	2
 visibility-syntax	2
 wasi-command-backend-shell	2
 wasi-command-memory	2

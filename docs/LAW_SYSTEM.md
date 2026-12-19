@@ -530,5 +530,9 @@ The accepted design still requires separate implementation work:
 6. normal check/build assurance gates with positive and deliberate-failure
    conformance cases.
 
-The declaration gate verifies the source-to-HIR boundary. Evaluation, search,
-evidence generation, and normal assurance gates remain implementation work.
+The declaration gate verifies the source-to-HIR boundary. The internal
+[case planner](../spec/law-declaration-hir-v1/README.md#planning-finite-cases)
+checks complete Boolean and Optional domains, enumerates their substitutions
+in order, and enforces the standard case limit. Run `task law-case-plan`
+to check this step. Evaluation, search, evidence generation, and normal
+assurance gates remain implementation work.

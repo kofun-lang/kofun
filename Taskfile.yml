@@ -309,6 +309,11 @@ tasks:
     cmds:
       - "sh spec/law-declaration-hir-v1/check.sh"
 
+  law-case-plan:
+    desc: "Verify ordered finite law cases, domain completeness and the standard case budget"
+    cmds:
+      - "node spec/law-declaration-hir-v1/check-case-plan.mjs"
+
   hm-levels:
     desc: "Verify bounded Algorithm J inference for local lambdas"
     cmds:
@@ -1731,6 +1736,7 @@ tasks:
             generic-record-hir \
             generic-adt-hir \
             law-declaration-hir \
+            law-case-plan \
             hm-levels \
             effect-inference \
             pure-boundary \
