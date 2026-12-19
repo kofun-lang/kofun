@@ -215,7 +215,13 @@ while read -r name code byte; do
         "$logic/$name.ir" "$logic/$name.tokens" >"$logic/$name.out" || rc=$?
     assert_num "$name refusal" "$rc" -eq 1
     assert_grep "$name code" -F "error[$code]" "$logic/$name.out"
-    assert_grep "$name byte" -E "at byte $byte$" "$logic/$name.out"
+    location="at byte $byte"
+    if test "$code" = E2S123; then
+        # The ownership pass (#1830) can reject x before condition lowering.
+        # Pin both its one-byte use and the declaration, never a later note.
+        location="($location|at bytes $byte[.][.]$((byte + 1)); declared at bytes 91[.][.]92)"
+    fi
+    assert_grep "$name byte" -E "$location$" "$logic/$name.out"
     assert_absent "$name published C" "$logic/pair/c/$name.c"
 done <<'CASES'
 wrong_left E2S23 26
