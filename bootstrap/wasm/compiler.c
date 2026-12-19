@@ -147,6 +147,8 @@ typedef struct {
     Token token;
     const char *error;
     size_t error_line;
+    bool bare_wasm32;
+    Token scoped_construct;
     Node nodes[MAX_NODES];
     size_t node_count;
     Binding bindings[MAX_BINDINGS];
@@ -317,21 +319,32 @@ static bool peek_is(const Parser *parser, char value) {
            parser->source[parser->cursor] == value;
 }
 
-static void next_token(Parser *parser) {
-    while (parser->cursor < parser->length) {
-        char value = parser->source[parser->cursor];
+/* Look ahead across the same whitespace and comments as the lexer. */
+static size_t skip_trivia(const Parser *parser, size_t at, size_t *line) {
+    while (at < parser->length) {
+        char value = parser->source[at];
         if (value == '#') {
-            while (parser->cursor < parser->length &&
-                   parser->source[parser->cursor] != '\n') {
-                ++parser->cursor;
-            }
+            while (at < parser->length && parser->source[at] != '\n') ++at;
             continue;
         }
         if (!isspace((unsigned char)value)) break;
-        if (value == '\n') ++parser->line;
-        ++parser->cursor;
+        if (value == '\n' && line != NULL) ++*line;
+        ++at;
     }
+    return at;
+}
 
+/* RFC-0003 requires a scheduler and a scope-exit barrier. The bare numeric
+ * host binding supplies neither. Keep the first failing token for EWASM001. */
+static void refuse_scoped(Parser *parser) {
+    if (parser->error != NULL) return;
+    parser->scoped_construct = parser->token;
+    parser->token.kind = TOKEN_EOF;
+    parse_error(parser, "target wasm32 does not support scoped parallelism");
+}
+
+static void next_token(Parser *parser) {
+    parser->cursor = skip_trivia(parser, parser->cursor, &parser->line);
     parser->token.start = parser->source + parser->cursor;
     parser->token.length = 0;
     parser->token.magnitude = 0;
@@ -350,6 +363,16 @@ static void next_token(Parser *parser) {
         parser->token.kind = TOKEN_IDENTIFIER;
         parser->token.length =
             (size_t)((parser->source + parser->cursor) - parser->token.start);
+        /* Keep ordinary identifiers and the existing `par |>` refusal. */
+        if (parser->bare_wasm32 && parser->token.length == 3 &&
+            memcmp(parser->token.start, "par", 3) == 0) {
+            size_t bar = skip_trivia(parser, parser->cursor, NULL);
+            if (bar < parser->length && parser->source[bar] == '|') {
+                size_t name = skip_trivia(parser, bar + 1, NULL);
+                if (name < parser->length && identifier_start(parser->source[name]))
+                    refuse_scoped(parser);
+            }
+        }
         return;
     }
     if (isdigit((unsigned char)value)) {
@@ -490,9 +513,27 @@ static void next_token(Parser *parser) {
             );
             return;
         case '.': {
+            if (parser->bare_wasm32) {
+                size_t line = parser->line;
+                size_t start = skip_trivia(parser, parser->cursor, &line);
+                size_t end = start;
+                while (end < parser->length && identifier_continue(parser->source[end]))
+                    ++end;
+                size_t length = end - start;
+                const char *name = parser->source + start;
+                size_t call = skip_trivia(parser, end, NULL);
+                if (call < parser->length && parser->source[call] == '(' &&
+                    ((length == 5 && memcmp(name, "spawn", 5) == 0) ||
+                     (length == 4 && memcmp(name, "join", 4) == 0))) {
+                    parser->token.start = name;
+                    parser->token.length = length;
+                    parser->token.line = line;
+                    refuse_scoped(parser);
+                    return;
+                }
+            }
             /*
-             * `.` reaches the lexer only as the head of one of RFC-0013's
-             * eight `Int` bit operations, spelled as postfix methods. wasm32
+             * RFC-0013's eight `Int` bit operations are postfix methods. wasm32
              * Core does not lower them (#1383); before this it did not say so,
              * because `.` is not a token here and the generic wording named
              * neither the character nor the operation.
@@ -2540,11 +2581,21 @@ int main(int argc, char **argv) {
     memset(parser, 0, sizeof(*parser));
     parser->source = source;
     parser->length = length;
+    parser->bare_wasm32 = true;
     bool parsed = parse_program(parser, true);
     if (!parsed) {
-        fprintf(stderr, "kofun wasm32: line %zu: %s\n",
-                parser->error_line,
-                parser->error == NULL ? "invalid source" : parser->error);
+        const Token *scoped = &parser->scoped_construct;
+        if (scoped->length != 0) {
+            size_t start = (size_t)(scoped->start - source);
+            fprintf(stderr, "kofun wasm32: error[EWASM001] at line %zu "
+                    "(bytes %zu..%zu): %s `%.*s`\n",
+                    scoped->line, start, start + scoped->length, parser->error,
+                    (int)scoped->length, scoped->start);
+        } else {
+            fprintf(stderr, "kofun wasm32: line %zu: %s\n",
+                    parser->error_line,
+                    parser->error == NULL ? "invalid source" : parser->error);
+        }
         free(parser);
         free(source);
         return 1;

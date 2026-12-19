@@ -1520,6 +1520,7 @@ tests/diagnostics/stage2/e408_fixed_scale.kofun
 tests/diagnostics/stage2/e409_fixed_cross_scale.kofun
 tests/diagnostics/stage2/e410_fixed_result_name.kofun
 tests/diagnostics/stage2/e411_fixed_alias.kofun
+tests/diagnostics/wasm32/scoped.kofun
 tests/enum-match-value/duplicate_arm.kofun
 tests/enum-match-value/empty_arm.kofun
 tests/enum-match-value/enum_valued_arm.kofun

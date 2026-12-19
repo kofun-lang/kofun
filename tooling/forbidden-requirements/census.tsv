@@ -801,6 +801,7 @@ shell-build-driver	source	1	required-today	unknown	tests/diagnostics/stage2/bles
 shell-build-driver	source	1	required-today	unknown	tests/diagnostics/stage2/run.sh
 shell-build-driver	source	1	required-today	unknown	tests/diagnostics/unicode/run.sh
 shell-build-driver	source	1	required-today	required	tests/diagnostics/visibility-api-leaks.sh
+shell-build-driver	source	1	required-today	required	tests/diagnostics/wasm32/scoped.sh
 shell-build-driver	source	1	required-today	required	tests/digest/check.sh
 shell-build-driver	source	1	required-today	required	tests/digest/command.sh
 shell-build-driver	source	1	required-today	required	tests/docs/audited-claim.sh

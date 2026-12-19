@@ -37,3 +37,4 @@ text-results	tests/conformance/text-results/run.sh	verify	tests/diagnostics/repo
 traits	tests/conformance/traits/run.sh	verify	tests/diagnostics/reports/traits.tsv
 unicode	tests/diagnostics/unicode/run.sh	verify	tests/diagnostics/reports/unicode.tsv
 visibility-api-leaks	tests/diagnostics/visibility-api-leaks.sh	verify	tests/diagnostics/reports/visibility-api-leaks.tsv
+wasm32	tests/diagnostics/wasm32/scoped.sh	verify	tests/diagnostics/reports/wasm32.tsv

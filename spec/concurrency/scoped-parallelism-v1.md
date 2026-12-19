@@ -309,11 +309,26 @@ will emit. It compares each fixture with this model and runs all of them under
 ThreadSanitizer. No compiler emits those calls yet
 ([#1166](https://github.com/kofun-lang/kofun/issues/1166)).
 
+### Bare wasm32 target decision
+
+| Target | Constructs | Support | Diagnostic |
+| --- | --- | --- | --- |
+| `wasm32` | `par`, `.spawn(…)`, `.join()` | unsupported | `EWASM001` |
+
+The numeric host binding supplies printing and panic imports. It has no
+scheduler, scope-exit drain or cancellation mechanism. Running closures
+inline would bypass the lifecycle and failure precedence required by §7.
+The backend rejects the construct at its identifier span before emitting a
+module. `task concurrency-runtime` checks this decision through the public
+build command. The separate host ABI and WASI profiles keep their own rules.
+The production conformance corpus and its per-adapter rows belong to
+[#1167](https://github.com/kofun-lang/kofun/issues/1167).
+
 This document is the normative contract of accepted
 [`RFC-0003`](../../rfcs/0003-scoped-parallelism.md), decided 2026-08-09. The
 decision is in force; the feature is not shipped. No compiling parser or
 backend implements it (the ownership checker is analysis-only, and the
 scheduler runtime has no caller),
-and the compiler refuses `par` by name
+and the Stage 2 compiler refuses `par` by name
 with `E2S154` — which is the separation between an accepted decision and an
 implemented capability, not a gap in the decision.
