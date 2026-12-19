@@ -23,7 +23,8 @@ Every later RFC answers six questions in a new `## Reader and refusal` section:
 1. what a reader can now learn from a signature;
 2. which wrong program is now refused, and what the refusal shows;
 3. whether anything is chosen silently;
-4. whether anything that existed before the run can be destroyed or disclosed;
+4. whether anything that existed before the run can be destroyed or disclosed,
+   and what restores it;
 5. when the check is paid for; and
 6. what the change frees someone to try.
 
@@ -100,7 +101,7 @@ The decisions below make a program harder to write. Each was accepted anyway.
 | DD-017 | a passing sample cannot be called a proof | an assurance label means what it says |
 | DD-025 | a `module` header in every manifest source | moving a file does not rename an API |
 | `DESIGN.md`, Copy elements | a refactor cannot change move semantics | "Ownership must not depend on distant expression shape" |
-| `spec/syntax/call-arguments-v1.md` | a label at every ordinary call site | the role of an argument is visible at the call |
+| `spec/syntax/call-arguments-v1.md` | a declared label must be written at every ordinary call site | the role of a labelled argument is visible at the call |
 | DD-042 | `let _ = e` | a discarded pure result is not silently dead code |
 
 The public mission does not mention this trade. `grep -ciE 'authority|capabilit'`
@@ -143,6 +144,13 @@ error[E2S176]: `pure fn calc` reaches `print` through `helper` at byte 140
 The reader is told the path, not only the verdict. That is the standard
 question 2 below asks every later refusal to meet.
 
+Question 3 is not hypothetical either. Measuring for this proposal found a
+program that takes one owning `Bytes` three times in a loop. It compiles, exits
+0, is clean under the sanitizers, and prints a sum computed from a moved-from,
+empty value ([#1830](https://github.com/kofun-lang/kofun/issues/1830)). The
+published boundary says such crossings are outside the checkpoint. Outside, the
+compiler chose silently where it should have refused.
+
 ### What a program that writes programs gains
 
 A generator cannot tell from the inside when it is wrong. It produces a wrong
@@ -167,6 +175,26 @@ and "ownership by resource" in
 invariants are 327 tracked shell files and 188 Node modules, and both languages
 run with ambient authority. The coordination of the agents that build Kofun is
 the first program Kofun should be able to express.
+
+### The half this premise does not cover
+
+A check refuses a program that is wrong against its record. It cannot refuse a
+record that is wrong against the intent: every check passes, and the photos
+deleted are still the wrong ones. Only undo helps there.
+
+[#1825](https://github.com/kofun-lang/kofun/issues/1825) was written the same
+day by another agent that had not seen this proposal. It argues that half:
+"Freedom is downstream of recoverability". The two meet in the middle. This
+proposal covers what happens before the run, where a program is read and
+refused. #1825 covers what happens after it, where a run is journaled and
+undone. Question 4 below asks for both, and
+[#1826](https://github.com/kofun-lang/kofun/issues/1826) is the first
+executable instance of both.
+
+Two similar generators agreeing is weak evidence. Their errors are likely to be
+correlated, which is the argument of the previous section turned on its
+authors. The agreement is recorded here as a coincidence worth testing, not as
+confirmation.
 
 ## Detailed design
 
@@ -201,7 +229,8 @@ two.
 3. **Guess.** Does any path choose silently: a fallback, a default, a
    conversion, a truncation, an order? If it does, why can it not refuse?
 4. **Loss.** Can a program use this to destroy or disclose something that
-   existed before it ran? Where is that named before the run?
+   existed before it ran? Where is that named before the run, and what restores
+   it if the run was the wrong one?
 5. **Cost.** Is the check paid before the run? If it is paid during the run,
    what does it cost, and which measurement says so?
 6. **Play.** What can someone now try without fear, because a failure is
@@ -217,7 +246,10 @@ Three rules govern the answers.
   category does.
 - When convenience for the writer conflicts with certainty for the reader, the
   proposal says which it chose. The default is the reader. The writer is
-  increasingly a machine with unlimited patience, and the reader is not.
+  increasingly a machine that pays in retries, and the reader pays in
+  attention. The writer's cost is smaller, not zero: a machine that meets
+  friction does not run out of patience, it routes around the friction, so a
+  cost charged to the writer still has to buy something for the reader.
 
 Question 6 is not decoration. The purpose of refusing is to make trying free. A
 check that forbids much and frees nothing has failed as surely as one that
@@ -242,12 +274,18 @@ destroy bytes that existed before the program ran. The second cannot. Question
 4 says that this is the difference a reader needs first, so the write-authority
 proposal should say whether grants are named by what they can lose:
 
-| Grant | Can destroy what existed | Can disclose |
-|---|---|---|
-| observe: read, enumerate | no | no |
-| add: create only if absent | no | no |
-| replace, remove | yes, the named entries | no |
-| send: network, child process input | no | yes |
+| Grant | Can destroy what existed | Can disclose | Has an inverse |
+|---|---|---|---|
+| observe: read, enumerate | no | no | not needed |
+| add: create only if absent | no | no | remove what was added |
+| replace, remove, with a journal | yes, the named entries | no | yes, while the journal lives |
+| replace, remove | yes, the named entries | no | no |
+| send: network, child process input | no | yes | never |
+
+The last column is #1825's wrongness class. Naming the loss is the general
+rule, and carrying an inverse is the good special case: disclosure has no
+inverse at all, and an inverse such as a trash folder is a promise by a storage
+adapter that can fail after the program was accepted.
 
 If they are, a program's whole reach fits in a few lines that a person who does
 not program can read: may read `Photos`, may add to `Photos/Sorted`, cannot
@@ -269,6 +307,10 @@ type checker and a general ownership checker. Work that moves
 `general-parser-type-checker` or `general-ownership-checking` is therefore the
 critical path. Work that adds a backend, a target, or a library domain to the
 bounded profile is not refused. It is ordered after.
+
+Work that gives the premise its first executable instance is on the critical
+path as well. #1826 is that work today: it uses only landed substrate and adds
+no breadth.
 
 This is the part of the proposal most likely to be struck, and it can be struck
 without touching the rest.
@@ -297,7 +339,7 @@ become the vocabulary in which a proposal is argued.
    refuses a later RFC document that has no `## Reader and refusal` section and
    names the document.
 3. **Guess.** Nothing is chosen silently.
-4. **Loss.** No program gains reach.
+4. **Loss.** No program gains reach, so nothing needs restoring.
 5. **Cost.** The cost is paid once, when a proposal is written. Nothing is paid
    during a run.
 6. **Play.** A proposer can put forward a design that fails a question and say
@@ -342,6 +384,11 @@ new language can remove".
 
 Every proposal carries six more answers. They can become ritual: six lines of
 "does not apply" satisfy the template and say nothing.
+
+Process has a price that this document itself paid. Placing it took an issue, a
+claim, a ledger row, and three gates, and its author dropped a planned gate
+change to avoid touching shared files. Strictness that costs the writer more
+than it gives the reader gets avoided, by machines as well as by people.
 
 Reader-first makes source longer. A person writing by hand feels every label
 and every authority parameter.
