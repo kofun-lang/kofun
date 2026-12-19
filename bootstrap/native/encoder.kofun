@@ -1363,6 +1363,17 @@ fn elf64_load_segment(
     file_size: Int,
     memory_size: Int,
 ) -> List[Int] {
+    return elf64_aligned_load(flags, file_offset, address, file_size, memory_size, 4096)
+}
+
+fn elf64_aligned_load(
+    flags: Int,
+    file_offset: Int,
+    address: Int,
+    file_size: Int,
+    memory_size: Int,
+    alignment: Int,
+) -> List[Int] {
     return concat(
         u32_le(1), # PT_LOAD
         concat(
@@ -1375,7 +1386,7 @@ fn elf64_load_segment(
                         u64_le(address),
                         concat(
                             u64_le(file_size),
-                            concat(u64_le(memory_size), u64_le(4096)),
+                            concat(u64_le(memory_size), u64_le(alignment)),
                         ),
                     ),
                 ),
@@ -2095,14 +2106,14 @@ fn a64_native_core_text(core: List[Int]) -> List[Int] {
     }
 
     # x0 is the runtime result. Convert 10..99 to two ASCII digits:
-    # quotient=x4, remainder=x5, buffer=x1 at 0x401000.
+    # quotient=x4, remainder=x5, buffer=x1 at 0x411000.
     text = concat(text, a64_movz_x(3, 10))
     text = concat(text, a64_udiv_x(4, 0, 3))
     text = concat(text, a64_msub_x(5, 4, 3, 0))
     text = concat(text, a64_add_x_imm12(4, 4, 48))
     text = concat(text, a64_add_x_imm12(5, 5, 48))
     text = concat(text, a64_movz_x(1, 4096))
-    text = concat(text, a64_movk_x_lsl16(1, 64))
+    text = concat(text, a64_movk_x_lsl16(1, 65))
     text = concat(text, a64_strb_w_imm12(4, 1, 0))
     text = concat(text, a64_strb_w_imm12(5, 1, 1))
 
@@ -2120,10 +2131,15 @@ fn elf64_native_core_image(machine: Int, core: List[Int]) -> List[Int] {
     let base = 4194304
     let text_offset = 176
     let data_offset = 4096
+    let mut alignment = 4096
+    let mut data_address = base + data_offset
     let mut text = []
     if machine == 62 {
         text = x64_native_core_text(core)
     } else if machine == 183 {
+        # Same file bytes, but distinct virtual pages even on 64 KiB hosts.
+        alignment = 65536
+        data_address = data_address + alignment
         text = a64_native_core_text(core)
     } else {
         return []
@@ -2133,8 +2149,8 @@ fn elf64_native_core_image(machine: Int, core: List[Int]) -> List[Int] {
     }
     let rx_size = text_offset + len(text)
     let header = elf64_header_for_machine(base + text_offset, machine)
-    let rx = elf64_load_segment(5, 0, base, rx_size, rx_size)
-    let rw = elf64_load_segment(6, data_offset, base + data_offset, 3, 4096)
+    let rx = elf64_aligned_load(5, 0, base, rx_size, rx_size, alignment)
+    let rw = elf64_aligned_load(6, data_offset, data_address, 3, 4096, alignment)
     let without_data = concat(header, concat(rx, concat(rw, text)))
     return concat(pad_to(without_data, data_offset), [0, 0, 10])
 }

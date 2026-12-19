@@ -100,6 +100,14 @@ authorities, general Core lowering, and the all-Kofun toolchain remain separate.
 
 ## AArch64 Native Core v1
 
+Linux AArch64 ELF images use 64 KiB `PT_LOAD` alignment on every build host.
+The RX mapping starts at `0x400000`. The RW segment at file offset `0x1000`
+loads at `0x411000`, so its address and offset agree modulo 64 KiB. Rounding
+the two mappings to 4, 16 or 64 KiB pages leaves them disjoint. In particular,
+the writable mapping cannot replace the entry point on a 16 KiB Raspberry Pi 5.
+The two payload limits stay at 4096 bytes, and the scalar image still occupies
+4099 bytes on disk. The x86-64 layout is unchanged.
+
 The CLI compiles the same deliberately small, target-independent Core through
 both registered Linux targets:
 

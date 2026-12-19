@@ -511,6 +511,9 @@ cmp \
 
 readelf --wide --sections "$WORK/core_debug_lines_42-aarch64-debug.elf" \
     >"$WORK/core_debug_lines_42-aarch64-debug.sections.txt"
+assert_grep "AArch64 .data address and file offset" -Eq \
+    '[[:space:]]\.data[[:space:]]+PROGBITS[[:space:]]+0000000000411000[[:space:]]+001000[[:space:]]' \
+    "$WORK/core_debug_lines_42-aarch64-debug.sections.txt"
 for section in \
     .text \
     .data \
@@ -1766,7 +1769,11 @@ for trap_target in x86_64-linux aarch64-linux; do
         -o "$trap_image.second" >/dev/null
     cmp "$trap_image" "$trap_image.second"
     LC_ALL=C readelf -lW "$trap_image" >"$trap_image.program-headers"
-    awk '
+    case $trap_target in
+        x86_64-linux) trap_align=0x1000; trap_address=0x0000000000401000 ;;
+        aarch64-linux) trap_align=0x10000; trap_address=0x0000000000411000 ;;
+    esac
+    awk -v align="$trap_align" -v address="$trap_address" '
         $1 == "LOAD" {
             loads += 1
             if (loads == 1 &&
@@ -1776,14 +1783,13 @@ for trap_target in x86_64-linux aarch64-linux; do
                   $5 == $6 &&
                   $7 == "R" &&
                   $8 == "E" &&
-                  $9 == "0x1000")) invalid = 1
+                  $9 == align)) invalid = 1
             if (loads == 2 &&
                 !($2 == "0x001000" &&
-                  $3 == "0x0000000000401000" &&
-                  $4 == "0x0000000000401000" &&
+                  $3 == address && $4 == address &&
                   $6 == "0x001000" &&
                   $7 == "RW" &&
-                  $8 == "0x1000")) invalid = 1
+                  $8 == align)) invalid = 1
         }
         END {
             if (loads != 2 || invalid) exit 1
@@ -1802,6 +1808,16 @@ for trap_target in x86_64-linux aarch64-linux; do
     assert_nonempty "trap rw size" "$trap_rw_size"
     assert_num "$((trap_rx_size))" "$((trap_rx_size))" -le 4096
     assert_num "$((trap_rw_size))" "$((trap_rw_size))" -le 4096
+    if test "$trap_target" = aarch64-linux; then
+        # Simulate the loader's page rounding independently of the build host.
+        # RX ends inclusively at base + filesz - 1 (filesz == memsz above).
+        for page in 4096 16384 65536; do
+            assert_num "RW offset congruence at $page" \
+                "$((trap_address % page))" -eq "$((0x1000 % page))"
+            assert_num "last RX page precedes first RW page at $page" \
+                "$(((0x400000 + trap_rx_size - 1) / page))" -lt "$((trap_address / page))"
+        done
+    fi
 done
 
 printf '42\n42\n42\n42\n42\n42\n' \
