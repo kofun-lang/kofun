@@ -34,6 +34,20 @@ CC=${CC:-cc}
 COMPILER="$work/kofun-stage2"
 kofun_stage2_build "$root" "$COMPILER"
 
+# Compile outside the timeout. Only a nonterminating generated loop needs
+# a backstop. The caller checks rc, out, err and any side effects in its
+# own directory, even when the program is expected to fail.
+run_condition_program() {
+    if test "$2" = -O0 && test -n "${NIX_HARDENING_ENABLE:-}"; then
+        NIX_HARDENING_ENABLE=$(printf ' %s \n' "$NIX_HARDENING_ENABLE" |
+            sed 's/ fortify / /g; s/ fortify3 / /g')
+        export NIX_HARDENING_ENABLE
+    fi
+    "$CC" -std=c11 "$2" -Wall -Wextra -Werror -pedantic "$1" -o program
+    rc=0
+    timeout 10 ./program >out 2>err || rc=$?
+}
+
 run_case() {
     stem=$1
     set +e
@@ -246,15 +260,7 @@ for opt in -O0 -O2; do
         mkdir "$run"
         (
             cd "$run"
-            if test "$opt" = -O0 && test -n "${NIX_HARDENING_ENABLE:-}"; then
-                NIX_HARDENING_ENABLE=$(printf ' %s \n' "$NIX_HARDENING_ENABLE" |
-                    sed 's/ fortify / /g; s/ fortify3 / /g')
-                export NIX_HARDENING_ENABLE
-            fi
-            "$CC" -std=c11 "$opt" -Wall -Wextra -Werror -pedantic \
-                "$logic/pair/c/$name.c" -o program
-            rc=0
-            timeout 10 ./program >out 2>err || rc=$?
+            run_condition_program "$logic/pair/c/$name.c" "$opt"
             if test "$name" = logical; then
                 assert_num "$opt logical exit" "$rc" -eq 0
                 assert_file_empty "$opt logical stderr" err
