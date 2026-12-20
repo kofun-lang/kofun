@@ -62,7 +62,12 @@ and re-export declarations per module (both read out of
 `bootstrap/stage2/re_exports.c`, so a changed limit regenerates the fixtures
 and a deleted one fails the gate), malformed 32-byte identity spellings,
 provenance cycles, and seeded single-byte and truncation mutants of a published
-KIF. Every refusal must exit 1, name its code on stdout with an empty stderr,
+KIF. Fixed controls cover both minor bytes, magic, major, length, an exported
+name, and truncation. Before either reader runs, the gate checks the byte
+offset of each single-byte mutation. A minor-only change must reproduce both
+the JSON dump and the resolved HIR with empty output streams. Seed
+`28640597` exercises this path at mutant 16. Every refusal must exit 1,
+name its code on stdout with an empty stderr,
 publish no HIR/KIF/tooling/dump, disclose neither the checkout path nor a
 private declaration name, and print the same bytes twice. The accepted chain is
 then rebuilt under a different absolute prefix, from differently named sources,

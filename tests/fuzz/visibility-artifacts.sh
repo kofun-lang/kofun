@@ -121,6 +121,7 @@ PRIVATE_SPELLINGS='hidden_detail|SecretPayload|Concealed'
 
 cases_run=0
 refusals_checked=0
+compatible_checked=0
 
 # identity N — a distinct canonical 32-byte identity per generated module.
 identity() {
@@ -416,19 +417,10 @@ assert_refused cycle-3-rotated E2S89 \
 cmp "$cycle_from_m0" "$WORK/cases/cycle-3-rotated.stdout" ||
     assert_fail 'the reported cycle depends on which module resolution started from'
 
-# ------------------------------------- family 5: minor versions, stale and corrupt sidecars
+# ------------------------------------- family 5: stale and corrupt sidecars
 #
-# The accepted chain published a KIF above. The envelope's 16-bit big-endian
-# minor version (bytes 6-7, after the 4-byte magic and the 2-byte major) is
-# the compatibility contract's own input surface: a change confined to it is
-# accepted by both readers — the codec tool, which decodes it, and the
-# source-free consumer, which resolves against it — and must reproduce the
-# control's dump and HIR byte for byte (spec/modules/module-identity.md,
-# "Versioning and compatibility"). Every other mutant is refused by both
-# readers with no dump or HIR left behind. The expectation comes from the
-# input's bytes alone, before any reader runs, so an accepted corruption can
-# never pass as compatible and an accepted compatible case is still fully
-# checked.
+# Both readers must reproduce the control for a minor-only change and
+# refuse corrupt envelopes without publishing a dump or HIR.
 cp "$WORK/cases/chain-at.kif" "$WORK/sidecar.kif"
 sidecar_bytes=$(wc -c <"$WORK/sidecar.kif" | tr -d ' ')
 assert_num "the published sidecar has bytes to mutate" "$sidecar_bytes" -gt 64
@@ -436,121 +428,128 @@ assert_num "the published sidecar has bytes to mutate" "$sidecar_bytes" -gt 64
 run_case sidecar-ok "$KIF_TOOL" read "$WORK/sidecar.kif" \
     "$WORK/cases/sidecar-ok.json"
 assert_num "the unmutated sidecar decodes" "$run_status" -eq 0
+assert_file_empty "sidecar-ok stdout" "$WORK/cases/sidecar-ok.stdout"
+assert_file_empty "sidecar-ok stderr" "$WORK/cases/sidecar-ok.stderr"
 assert_clean_artifact "sidecar-ok dump" "$WORK/cases/sidecar-ok.json"
+
+# The consumer's control: what `Item value` resolves to against the bytes the
+# compiler actually published. A compatible mutant must reproduce this HIR and
+# the dump above byte for byte, not merely decode.
 run_case sidecar-ok-resolve "$RESOLVER" --resolve-kif "$WORK/sidecar.kif" \
     Item value "$WORK/cases/sidecar-ok.hir"
-assert_num "the unmutated sidecar resolves" "$run_status" -eq 0
-assert_file_empty "sidecar-ok resolve stderr" "$WORK/cases/sidecar-ok-resolve.stderr"
+assert_num "the unmutated sidecar resolves for the consumer" "$run_status" -eq 0
+assert_file_empty "sidecar-ok-resolve stdout" "$WORK/cases/sidecar-ok-resolve.stdout"
+assert_file_empty "sidecar-ok-resolve stderr" \
+    "$WORK/cases/sidecar-ok-resolve.stderr"
+assert_clean_artifact "sidecar-ok HIR" "$WORK/cases/sidecar-ok.hir"
 
-# sidecar_mutant SRC DST OFFSET BYTE — copy SRC to DST with one byte replaced.
-sidecar_mutant() {
-    head -c "$3" "$1" >"$2"
-    printf "$4" >>"$2"
-    dd if="$1" bs=1 skip=$(($3 + 1)) >>"$2" 2>/dev/null
+# The codec distinguishes several KIF diagnostics. The resolver reports E2S91.
+assert_sidecar_refused() {
+    refused_mutant=$1
+    refused_mutant_kif=$2
+
+    run_case "sidecar-read-$refused_mutant" "$KIF_TOOL" read "$refused_mutant_kif" \
+        "$WORK/cases/sidecar-read-$refused_mutant.json"
+    assert_num "mutant $refused_mutant exit status" "$run_status" -eq 1
+    assert_grep "mutant $refused_mutant diagnostic" -F 'error[KIF-' \
+        "$WORK/cases/sidecar-read-$refused_mutant.stdout"
+    assert_absent "mutant $refused_mutant left a dump" \
+        "$WORK/cases/sidecar-read-$refused_mutant.json"
+    assert_file_empty "mutant $refused_mutant stderr" \
+        "$WORK/cases/sidecar-read-$refused_mutant.stderr"
+    assert_not_grep "mutant $refused_mutant disclosed the checkout path" \
+        -aF "$ROOT" "$WORK/cases/sidecar-read-$refused_mutant.stdout"
+    assert_not_grep "mutant $refused_mutant disclosed a private spelling" \
+        -aE "$PRIVATE_SPELLINGS" "$WORK/cases/sidecar-read-$refused_mutant.stdout"
+    refusals_checked=$((refusals_checked + 1))
+
+    run_case "sidecar-resolve-$refused_mutant" "$RESOLVER" --resolve-kif \
+        "$refused_mutant_kif" Item value \
+        "$WORK/cases/sidecar-resolve-$refused_mutant.hir"
+    assert_refused "sidecar-resolve-$refused_mutant" E2S91 \
+        "$WORK/cases/sidecar-resolve-$refused_mutant.hir"
 }
 
-# The minor field's two bytes, one control each. The delta is checked from
-# the bytes first: exactly one differing byte, at that offset, or the control
-# is misbuilt and the reader verdicts below mean nothing.
-compatible_checked=0
-for minor_offset in 6 7; do
-    minor_byte=$(dd if="$WORK/sidecar.kif" bs=1 skip="$minor_offset" count=1 \
-        2>/dev/null | od -An -tu1 | tr -d ' \n')
-    if test "$minor_byte" = "1"; then replacement='\002'; else replacement='\001'; fi
-    control="$WORK/cases/sidecar-minor-$minor_offset.kif"
-    sidecar_mutant "$WORK/sidecar.kif" "$control" "$minor_offset" "$replacement"
-    assert_num "minor control $minor_offset changes exactly one byte" \
-        "$(cmp -l "$control" "$WORK/sidecar.kif" | wc -l | tr -d ' ')" -eq 1
-    assert_num "minor control $minor_offset targets the minor field" \
-        "$(cmp -l "$control" "$WORK/sidecar.kif" | awk 'NR == 1 { print $1 }')" \
-        -eq $((minor_offset + 1))
+assert_sidecar_compatible() {
+    compatible_mutant=$1
+    compatible_mutant_kif=$2
 
-    run_case "sidecar-minor-read-$minor_offset" "$KIF_TOOL" read "$control" \
-        "$WORK/cases/sidecar-minor-read-$minor_offset.json"
-    assert_num "minor control $minor_offset decode exit status" "$run_status" -eq 0
-    cmp -s "$WORK/cases/sidecar-minor-read-$minor_offset.json" \
-        "$WORK/cases/sidecar-ok.json" ||
-        assert_fail "minor control $minor_offset dump differs from the accepted control"
-    assert_file_empty "minor control $minor_offset read stderr" \
-        "$WORK/cases/sidecar-minor-read-$minor_offset.stderr"
-    assert_not_grep "minor control $minor_offset read disclosed the checkout path" \
-        -aF "$ROOT" "$WORK/cases/sidecar-minor-read-$minor_offset.stdout"
-    assert_not_grep "minor control $minor_offset read disclosed a private spelling" \
-        -aE "$PRIVATE_SPELLINGS" "$WORK/cases/sidecar-minor-read-$minor_offset.stdout"
+    run_case "sidecar-read-$compatible_mutant" "$KIF_TOOL" read "$compatible_mutant_kif" \
+        "$WORK/cases/sidecar-read-$compatible_mutant.json"
+    assert_num "compatible mutant $compatible_mutant exit status" "$run_status" -eq 0
+    assert_file_empty "compatible mutant $compatible_mutant stderr" \
+        "$WORK/cases/sidecar-read-$compatible_mutant.stderr"
+    assert_file_empty "compatible mutant $compatible_mutant stdout" \
+        "$WORK/cases/sidecar-read-$compatible_mutant.stdout"
+    cmp "$WORK/cases/sidecar-ok.json" \
+        "$WORK/cases/sidecar-read-$compatible_mutant.json" ||
+        assert_fail "compatible mutant $compatible_mutant dump differs from the unmutated sidecar dump"
+    assert_clean_artifact "compatible mutant $compatible_mutant dump" \
+        "$WORK/cases/sidecar-read-$compatible_mutant.json"
 
-    run_case "sidecar-minor-resolve-$minor_offset" "$RESOLVER" --resolve-kif \
-        "$control" Item value "$WORK/cases/sidecar-minor-resolve-$minor_offset.hir"
-    assert_num "minor control $minor_offset consumer exit status" "$run_status" -eq 0
-    cmp -s "$WORK/cases/sidecar-minor-resolve-$minor_offset.hir" \
-        "$WORK/cases/sidecar-ok.hir" ||
-        assert_fail "minor control $minor_offset HIR differs from the accepted control"
-    assert_file_empty "minor control $minor_offset consumer stderr" \
-        "$WORK/cases/sidecar-minor-resolve-$minor_offset.stderr"
-    assert_not_grep "minor control $minor_offset consumer disclosed a private spelling" \
-        -aE "$PRIVATE_SPELLINGS" \
-        "$WORK/cases/sidecar-minor-resolve-$minor_offset.stdout"
+    run_case "sidecar-resolve-$compatible_mutant" "$RESOLVER" --resolve-kif \
+        "$compatible_mutant_kif" Item value \
+        "$WORK/cases/sidecar-resolve-$compatible_mutant.hir"
+    assert_num "compatible mutant $compatible_mutant consumer exit status" "$run_status" -eq 0
+    assert_file_empty "compatible mutant $compatible_mutant consumer stderr" \
+        "$WORK/cases/sidecar-resolve-$compatible_mutant.stderr"
+    assert_file_empty "compatible mutant $compatible_mutant consumer stdout" \
+        "$WORK/cases/sidecar-resolve-$compatible_mutant.stdout"
+    cmp "$WORK/cases/sidecar-ok.hir" \
+        "$WORK/cases/sidecar-resolve-$compatible_mutant.hir" ||
+        assert_fail "compatible mutant $compatible_mutant HIR differs from the unmutated sidecar HIR"
+    assert_clean_artifact "compatible mutant $compatible_mutant HIR" \
+        "$WORK/cases/sidecar-resolve-$compatible_mutant.hir"
     compatible_checked=$((compatible_checked + 1))
-done
-
-# Explicit negative controls, one per refusal class the format defines, so a
-# reader that stopped checking any one of them fails here rather than only
-# under whichever offsets the seeded mutants happen to hit. All are refused
-# by both readers under the shared contract.
-#   bad magic: offset 0 is 'K' of 'KIF\0';
-#   incompatible major: offset 5 is the low byte of the 16-bit major 2;
-#   invalid length: offset 11 is the low byte of the 32-bit payload length;
-#   damaged semantic data: the last payload byte, inside the fact fields the
-#   digests cover.
-sidecar_negative() {
-    negative_name=$1
-    negative_offset=$2
-    negative_byte=$3
-    negative_source=$4
-    negative_mutant="$WORK/cases/sidecar-$negative_name.kif"
-    if test "$negative_offset" = truncate; then
-        head -c 20 "$negative_source" >"$negative_mutant"
-    else
-        sidecar_mutant "$negative_source" "$negative_mutant" \
-            "$negative_offset" "$negative_byte"
-        assert_num "negative control $negative_name changes exactly one byte" \
-            "$(cmp -l "$negative_mutant" "$negative_source" | wc -l | tr -d ' ')" -eq 1
-    fi
-
-    run_case "sidecar-$negative_name-read" "$KIF_TOOL" read "$negative_mutant" \
-        "$WORK/cases/sidecar-$negative_name-read.json"
-    assert_num "negative control $negative_name decode exit status" "$run_status" -eq 1
-    assert_absent "negative control $negative_name left a dump" \
-        "$WORK/cases/sidecar-$negative_name-read.json"
-    assert_file_empty "negative control $negative_name read stderr" \
-        "$WORK/cases/sidecar-$negative_name-read.stderr"
-    assert_not_grep "negative control $negative_name read disclosed the checkout path" \
-        -aF "$ROOT" "$WORK/cases/sidecar-$negative_name-read.stdout"
-    assert_not_grep "negative control $negative_name read disclosed a private spelling" \
-        -aE "$PRIVATE_SPELLINGS" "$WORK/cases/sidecar-$negative_name-read.stdout"
-    refusals_checked=$((refusals_checked + 1))
-
-    run_case "sidecar-$negative_name-resolve" "$RESOLVER" --resolve-kif \
-        "$negative_mutant" Item value \
-        "$WORK/cases/sidecar-$negative_name-resolve.hir"
-    assert_num "negative control $negative_name consumer exit status" "$run_status" -eq 1
-    assert_absent "negative control $negative_name left consumer HIR" \
-        "$WORK/cases/sidecar-$negative_name-resolve.hir"
-    assert_file_empty "negative control $negative_name consumer stderr" \
-        "$WORK/cases/sidecar-$negative_name-resolve.stderr"
-    assert_not_grep "negative control $negative_name consumer disclosed a private spelling" \
-        -aE "$PRIVATE_SPELLINGS" \
-        "$WORK/cases/sidecar-$negative_name-resolve.stdout"
-    refusals_checked=$((refusals_checked + 1))
 }
 
-sidecar_negative bad-magic 0 '\130' "$WORK/sidecar.kif"
-sidecar_negative incompatible-major 5 '\003' "$WORK/sidecar.kif"
-sidecar_negative invalid-length 11 '\001' "$WORK/sidecar.kif"
-sidecar_negative truncation truncate '' "$WORK/sidecar.kif"
-sidecar_negative damaged-semantic $((sidecar_bytes - 1)) \
-    "$(dd if="$WORK/sidecar.kif" bs=1 skip=$((sidecar_bytes - 1)) count=1 \
-        2>/dev/null | od -An -tu1 | tr -d ' \n' | awk '{ printf "\\%03o", ($1 == 1 ? 2 : 1) }')" \
-    "$WORK/sidecar.kif"
+# Flip one byte and check the actual delta before consulting either reader.
+# cmp -l reports one-based positions. Extra differences fail the same check.
+check_sidecar_byte() {
+    mutant="$WORK/cases/sidecar-$1.kif"
+    offset=$2
+    head -c "$offset" "$WORK/sidecar.kif" >"$mutant"
+    # `\001` differs from every byte it can replace only if the original
+    # was not already `\001`; XOR-ing is not available to `dd`, so the
+    # replacement byte is chosen against the original.
+    original=$(
+        dd if="$WORK/sidecar.kif" bs=1 skip="$offset" count=1 \
+            2>/dev/null | od -An -tu1 | tr -d ' \n'
+    )
+    if test "$original" = "1"; then
+        printf '\002' >>"$mutant"
+    else
+        printf '\001' >>"$mutant"
+    fi
+    dd if="$WORK/sidecar.kif" bs=1 skip=$((offset + 1)) \
+        >>"$mutant" 2>/dev/null
+
+    assert_num "mutant $1 size" "$(wc -c <"$mutant")" -eq "$sidecar_bytes"
+    delta_status=0
+    delta=$(cmp -l "$WORK/sidecar.kif" "$mutant") || delta_status=$?
+    assert_num "mutant $1 comparison" "$delta_status" -eq 1
+    changed=$(printf '%s\n' "$delta" | awk '{print $1}')
+    assert_eq "mutant $1 changed byte" "$changed" "$((offset + 1))"
+    case $changed in
+        7|8) assert_sidecar_compatible "$1" "$mutant" ;;
+        *) assert_sidecar_refused "$1" "$mutant" ;;
+    esac
+}
+
+# Seed 28640597 reached the high minor byte at mutant 16 (#1810). Pin both
+# minor bytes and each refusal class without consuming any random numbers.
+sidecar_start=$cases_run
+check_sidecar_byte minor-high 6
+check_sidecar_byte minor-low 7
+assert_num "both minor controls accepted" "$compatible_checked" -eq 2
+check_sidecar_byte magic 0
+check_sidecar_byte major 5
+check_sidecar_byte length 11
+item_offset=$(grep -aboF Item "$WORK/sidecar.kif" | sed -n '1s/:.*//p')
+assert_nonempty "exported name in the sidecar" "$item_offset"
+check_sidecar_byte public-name "$item_offset"
+head -c "$((sidecar_bytes - 1))" "$WORK/sidecar.kif" >"$WORK/cases/sidecar-short.kif"
+assert_sidecar_refused short "$WORK/cases/sidecar-short.kif"
 
 # Stable seed, stable case order: the same mutant set every run, on every
 # machine. The generator is the one from tests/fuzz/grammar.sh.
@@ -578,86 +577,16 @@ while test "$mutant_index" -lt "$SIDECAR_MUTANTS"; do
         # Truncation: the envelope claims more than the file holds.
         keep=$((seed % (sidecar_bytes - 16) + 8))
         head -c "$keep" "$WORK/sidecar.kif" >"$mutant"
+        assert_sidecar_refused "$mutant_index" "$mutant"
     else
-        # Single-byte corruption at a seeded offset.
-        offset=$((seed % sidecar_bytes))
-        head -c "$offset" "$WORK/sidecar.kif" >"$mutant"
-        # `\001` differs from every byte it can replace only if the original
-        # was not already `\001`; XOR-ing is not available to `dd`, so the
-        # replacement byte is chosen against the original.
-        original=$(
-            dd if="$WORK/sidecar.kif" bs=1 skip="$offset" count=1 \
-                2>/dev/null | od -An -tu1 | tr -d ' \n'
-        )
-        if test "$original" = "1"; then
-            printf '\002' >>"$mutant"
-        else
-            printf '\001' >>"$mutant"
-        fi
-        dd if="$WORK/sidecar.kif" bs=1 skip=$((offset + 1)) \
-            >>"$mutant" 2>/dev/null
+        check_sidecar_byte "$mutant_index" "$((seed % sidecar_bytes))"
     fi
-
-    if cmp -s "$mutant" "$WORK/sidecar.kif"; then
-        fail "sidecar mutant $mutant_index is identical to the original"
-    fi
-
-    # Classify from the delta before any reader runs. Exactly one differing
-    # byte inside the 16-bit minor field is a compatible bump the readers
-    # must accept with the control's outputs; every other delta is a refusal
-    # with the shared contract. An accepted case is never skipped: its dump
-    # and HIR are compared byte for byte below.
-    mutant_deltas=$(cmp -l "$mutant" "$WORK/sidecar.kif" 2>/dev/null | wc -l | tr -d ' ')
-    mutant_offset=$(cmp -l "$mutant" "$WORK/sidecar.kif" 2>/dev/null | awk 'NR == 1 { print $1 }')
-    if test "$mutant_deltas" = 1 && test "$mutant_offset" -ge 7 && test "$mutant_offset" -le 8
-    then
-        mutant_compatible=1
-    else
-        mutant_compatible=0
-    fi
-
-    run_case "sidecar-read-$mutant_index" "$KIF_TOOL" read "$mutant" \
-        "$WORK/cases/sidecar-read-$mutant_index.json"
-    if test "$mutant_compatible" -eq 1; then
-        assert_num "mutant $mutant_index exit status" "$run_status" -eq 0
-        cmp -s "$WORK/cases/sidecar-read-$mutant_index.json" \
-            "$WORK/cases/sidecar-ok.json" ||
-            assert_fail "mutant $mutant_index is a minor bump but its dump differs from the accepted control"
-    else
-        assert_num "mutant $mutant_index exit status" "$run_status" -eq 1
-        assert_absent "mutant $mutant_index left a dump" \
-            "$WORK/cases/sidecar-read-$mutant_index.json"
-        refusals_checked=$((refusals_checked + 1))
-    fi
-    assert_file_empty "mutant $mutant_index stderr" \
-        "$WORK/cases/sidecar-read-$mutant_index.stderr"
-    assert_not_grep "mutant $mutant_index disclosed the checkout path" \
-        -aF "$ROOT" "$WORK/cases/sidecar-read-$mutant_index.stdout"
-    assert_not_grep "mutant $mutant_index disclosed a private spelling" \
-        -aE "$PRIVATE_SPELLINGS" "$WORK/cases/sidecar-read-$mutant_index.stdout"
-
-    run_case "sidecar-resolve-$mutant_index" "$RESOLVER" --resolve-kif \
-        "$mutant" Item value "$WORK/cases/sidecar-resolve-$mutant_index.hir"
-    if test "$mutant_compatible" -eq 1; then
-        assert_num "mutant $mutant_index consumer exit status" "$run_status" -eq 0
-        cmp -s "$WORK/cases/sidecar-resolve-$mutant_index.hir" \
-            "$WORK/cases/sidecar-ok.hir" ||
-            assert_fail "mutant $mutant_index is a minor bump but its HIR differs from the accepted control"
-        compatible_checked=$((compatible_checked + 1))
-    else
-        assert_num "mutant $mutant_index consumer exit status" "$run_status" -eq 1
-        assert_absent "mutant $mutant_index left consumer HIR" \
-            "$WORK/cases/sidecar-resolve-$mutant_index.hir"
-        refusals_checked=$((refusals_checked + 1))
-    fi
-    assert_file_empty "mutant $mutant_index consumer stderr" \
-        "$WORK/cases/sidecar-resolve-$mutant_index.stderr"
-    assert_not_grep "mutant $mutant_index consumer disclosed a private spelling" \
-        -aE "$PRIVATE_SPELLINGS" \
-        "$WORK/cases/sidecar-resolve-$mutant_index.stdout"
-
     mutant_index=$((mutant_index + 1))
 done
+
+# Seven fixed controls and each seeded mutation must reach both readers.
+assert_num "sidecar reader invocations" "$((cases_run - sidecar_start))" \
+    -eq "$(((SIDECAR_MUTANTS + 7) * 2))"
 
 # Stale, as distinct from corrupt: an intact sidecar that no longer carries
 # what the consumer asks for. The bytes decode; the answer is still a refusal,
@@ -706,17 +635,16 @@ printf '%s\n' \
     "note: envelope-size and graph-work budgets are out of this gate's runtime budget and remain unbounded here"
 
 assert_num 'generated cases' "$cases_run" -ge 40
-# Seed-independent refusal floor: 24 deterministic refusals outside the
-# seeded loop (inventory identity, cycles, and the five explicit negative
-# controls, both readers) plus the six truncation mutants every seed
-# produces. Seeded corruption mutants may lawfully classify as minor bumps,
-# so the total is a floor, not a fixed count.
-assert_num 'refusals held to the shared contract' "$refusals_checked" -ge 36
-assert_num 'compatible minor bumps checked against the control' "$compatible_checked" -ge 2
+# Fourteen fixed refusals (two budgets, six identities, four cycles and
+# two stale lookups) sit outside the sidecar mutation loop. Each compatible
+# input accounts for two successful readers, whatever the seed selected.
+assert_num 'refused and compatible reader outcomes' \
+    "$((refusals_checked + 2 * compatible_checked))" \
+    -eq "$((14 + 2 * (SIDECAR_MUTANTS + 7)))"
 
 printf '%s\n' \
     "PASS: chain depth and facade width are accepted at their budget and refused one past it, read from the implementation" \
     "PASS: $identity_case malformed identity spellings and 4 provenance cycles are refused" \
-    "PASS: $compatible_checked sidecar cases confined to the 16-bit minor version are accepted by both readers and reproduce the control's dump and HIR byte for byte" \
-    "PASS: $refusals_checked refusals (bad magic, incompatible major, invalid length, truncation, damaged semantic data, and every other seeded mutant) exit 1 on stdout alone, publish nothing, disclose no path or private name, and repeat byte for byte" \
+    "PASS: $refusals_checked refusals exit 1 on stdout alone, publish nothing, disclose no path or private name, and repeat byte for byte" \
+    "PASS: both readers checked $SIDECAR_MUTANTS seeded mutants and 7 controls, including $compatible_checked compatible minor changes with identical JSON and HIR" \
     "PASS: path remapping, source renaming, and inventory reordering leave every published byte unchanged"
