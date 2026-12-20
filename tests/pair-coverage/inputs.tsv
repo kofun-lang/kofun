@@ -813,6 +813,8 @@ tests/conformance/discovery/live_list_text.kofun
 tests/conformance/discovery/live_nominal_type.kofun
 tests/conformance/discovery/live_nominal_type_unrelated_edit.kofun
 tests/conformance/discovery/unidentified_result.kofun
+tests/conformance/effect-plan/emit_over_bound.kofun
+tests/conformance/effect-plan/emit_plan.kofun
 tests/conformance/effects/pure-boundary/accept.kofun
 tests/conformance/effects/pure-boundary/annotated_expression.kofun
 tests/conformance/effects/pure-boundary/annotated_parameter.kofun

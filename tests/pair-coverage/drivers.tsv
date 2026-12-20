@@ -60,6 +60,7 @@ decimal-fixed
 decimal-fixed-crossings
 decimal-fixed-identity
 decimal-fixed-runtime
+effect-plan
 diagnostics
 digest
 digest-command
