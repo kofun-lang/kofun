@@ -56,13 +56,23 @@ set -- "$CASES"/*.kofun "$LOCALS"/*.kofun "$LIST/direct_bool_result.kofun" \
     "$WORK/ranges.kofun" "$WORK/ascii.kofun"
 matches="$ROOT/tests/conformance/syntax/issues_35_47"
 node "$ROOT/tests/conformance/callable-purity/pair.mjs" \
-    "$WORK/stage2" "$WORK/pair" "$@" "$matches/match_bool.kofun" \
+    "$WORK/stage2" "$WORK/pair" "$@" "$LOCALS"/logic/*.kofun "$matches/match_bool.kofun" \
     "$matches/match_guard.kofun" "$matches/match_guard_error.kofun" \
     "$matches/match_guard_non_exhaustive.kofun" "$matches/match_duplicate_true.kofun"
 
-# The right operand of the inner x initializer still reads the outer x.
-grep -E '^(binding|use)\|' "$WORK/pair/c/local_scope.scope-hir" >"$WORK/bindings"
-cmp "$LOCALS/local_scope.bindings" "$WORK/bindings"
+# Scope construction precedes lowering. Even a negated term outside the
+# executable grammar must not change a comparison's type or hide an outer
+# name before the final operand has read it.
+for scoped in "$LOCALS/local_scope.kofun" "$LOCALS"/logic/*.kofun
+do
+    name=$(basename "$scoped" .kofun)
+    grep -E '^(binding|use)\|' "$WORK/pair/c/$name.scope-hir" >"$WORK/bindings"
+    cmp "${scoped%.kofun}.bindings" "$WORK/bindings"
+done
+# With short-circuit lowering (#1845) the same binding check is executable.
+if test -f "$WORK/pair/c/local_logic.c"; then
+    set -- "$@" "$LOCALS/logic/local_logic.kofun"
+fi
 
 # The pair check compares the C bytes, including absence on failure. Give
 # each case an independent oracle so two identical mistakes fail as well.
@@ -74,7 +84,7 @@ do
         minimal|predicates|direct_bool_result|failure|ranges|chain|builtins|same_name)
             assert_grep "$stem declares a Bool result" -Fq 'static bool kofun_fn_' "$c"
             ;;
-        local_values|local_scope|local_failure|ascii)
+        local_values|local_scope|local_failure|local_logic|ascii)
             assert_grep "$stem declares a Bool binding" -Fq 'bool k_b' "$c"
             ;;
         *)

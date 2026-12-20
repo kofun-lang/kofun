@@ -1,0 +1,8 @@
+fn main() -> Int {
+    let field = 1
+    let wildcard = field == 0
+    let named = field < 3 &&
+        field == 1 && !wildcard
+    if named { print(1) }
+    return 0
+}

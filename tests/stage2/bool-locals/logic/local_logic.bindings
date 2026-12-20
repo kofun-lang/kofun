@@ -1,0 +1,11 @@
+binding|0|1|flag|immutable|Bool|copy|initialized|27|31|38
+binding|1|1|other|immutable|Bool|copy|initialized|47|52|60
+binding|2|2|flag|immutable|Bool|copy|initialized|87|91|107
+binding|3|4|flag|immutable|Bool|copy|initialized|169|173|189
+use|68|72|1|0|read
+use|103|107|2|0|read
+use|119|123|2|2|read
+use|150|154|1|0|read
+use|176|181|4|1|read
+use|185|189|4|0|read
+use|201|205|4|3|read

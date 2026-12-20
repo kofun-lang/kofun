@@ -17318,16 +17318,41 @@ static int64_t condition_end(const char *source, int64_t start) {
     return condition_span(source, start, 2, 0);
 }
 
-/* Keep an outer binding visible through the right operand. Stop before
- * comparisons in later statements, including those on the same line. */
+/* Scope resolution needs the extent even when the condition emitter
+ * cannot lower a later term such as the compiler's `&& !wildcard`. */
+static int64_t local_operand_end(const char *source, int64_t start) {
+    int64_t at = start;
+    while (at < source_length(source) && token_equal(source, at, "!")) {
+        at = skip_trivia(source, token_end(source, at));
+    }
+    if (at >= source_length(source)) return -1;
+    if (token_equal(source, at, "true") || token_equal(source, at, "false")) {
+        return token_end(source, at);
+    }
+    int64_t end = expression_end(source, at);
+    if (end < 0 && token_equal(source, at, "(") &&
+        lambda_parameters_end(source, -1, at) < 0) {
+        return balanced_end(source, at, "(", ")");
+    }
+    return end;
+}
+
+/* Only an operator can extend the initializer. Leave the outer name
+ * visible in every operand and stop before the next statement. */
 static int64_t local_initializer_end(
     const char *source, int64_t start, int64_t left_end
 ) {
-    if (left_end >= 0 && comparison_operator(source, skip_trivia(source, left_end))) {
-        int64_t comparison = condition_end(source, start);
-        if (comparison >= 0) return comparison;
+    int64_t end = left_end < 0 ? local_operand_end(source, start) : left_end;
+    while (end >= 0 && end < source_length(source)) {
+        int64_t op = skip_trivia(source, end);
+        if (op >= source_length(source)) return end;
+        if (!token_equal(source, op, "&&") && !token_equal(source, op, "||") &&
+            !comparison_operator(source, op)) return end;
+        int64_t next = local_operand_end(source, skip_trivia(source, token_end(source, op)));
+        if (next <= end) return end;
+        end = next;
     }
-    return left_end;
+    return end;
 }
 
 /*
