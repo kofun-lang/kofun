@@ -7111,6 +7111,27 @@ fn grouped_char_list_index(source: Text, hir: Text, start: Int, end: Int) -> Int
     return -1
 }
 
+# #1858. Only a direct use of an immutable Text parameter is stable for
+# this entire invocation. A loop can recreate a local at the same address
+# with a different length, even when its binding is immutable.
+fn text_parameter_length_slot(
+    source: Text, hir: Text, call: Int, open: Int, callee: Text
+) -> Text {
+    let value = skip_trivia(source, token_end(source, open))
+    if token_kind(source, value) != "identifier" { return "" }
+    let after = skip_trivia(source, token_end(source, value))
+    if callee == "len" {
+        if token_text(source, after) != ")" { return "" }
+    } else if token_text(source, after) != "," { return "" }
+    if !call_resolves_to_builtin(source, hir, call, callee) { return "" }
+    let binding = hir_use_binding_id(hir, value)
+    if len(binding) == 0 || hir_binding_field(hir, binding, 5) != "Text" ||
+       hir_binding_field(hir, binding, 4) != "immutable" { return "" }
+    let scope = hir_binding_field(hir, binding, 2)
+    if hir_scope_field(hir, scope, 3) != "parameters" { return "" }
+    return "kofun_length_b" + binding
+}
+
 fn emit_fixed_slot_call_temporaries(
     source: Text,
     hir: Text,
@@ -7143,6 +7164,13 @@ fn emit_fixed_slot_call_temporaries(
             if open < close && token_text(source, open) == "(" &&
                 fixed_slot_temporary_body(source, cursor) == body_open {
                 let callee = token_text(source, cursor)
+                if callee == "len" || callee == "stage2_unicode_scalar_at" {
+                    let slot = text_parameter_length_slot(source, hir, cursor, open, callee)
+                    if len(slot) > 0 {
+                        let declaration = "    size_t " + slot + " = SIZE_MAX;\n"
+                        if !contains(emitted, declaration) { emitted = emitted + declaration }
+                    }
+                }
                 if callee == "replace" && call_resolves_to_builtin(source, hir, cursor, callee) {
                     emitted = emitted + "    const char *kofun_replace_args_" + to_text(cursor) + "[3];\n"
                 }
@@ -8200,6 +8228,10 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             if starts_with(measured, "error[") {
                 return measured
             }
+            let slot = text_parameter_length_slot(source, hir, cursor, open, name)
+            if len(slot) > 0 {
+                return "((int64_t)kofun_text_length(" + measured + ", &" + slot + "))"
+            }
             return "((int64_t)strlen(" + measured + "))"
         }
         # #1315. The admitted owning origin lowers to the runtime helper
@@ -8396,9 +8428,14 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             if starts_with(right_text, "error[") {
                 return right_text
             }
-            let mut helper = "kofun_unicode_scalar_at"
-            if name == "stage2_same_file" { helper = "kofun_same_file" }
-            return helper + "(" + left_text + ", " + right_text + ")"
+            if name == "stage2_same_file" {
+                return "kofun_same_file(" + left_text + ", " + right_text + ")"
+            }
+            let slot = text_parameter_length_slot(source, hir, cursor, open, name)
+            let mut known = "NULL"
+            if len(slot) > 0 { known = "&" + slot }
+            return "kofun_unicode_scalar_at(" + left_text + ", " + right_text +
+                ", " + known + ")"
         }
         # #1780. The one-argument Text predicates the compiler's own source
         # uses. `is_xid_continue` pulls the pinned Unicode tables only when
@@ -24925,8 +24962,13 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
     "    return strncmp(value, prefix, width) == 0;\n" +
     "}\n" +
     xid_prelude +
-    "static inline int64_t kofun_unicode_scalar_at(const char *text, int64_t offset) {\n" +
-    "    size_t length = strlen(text);\n" +
+    "static inline size_t kofun_text_length(const char *text, size_t *known) {\n" +
+    "    if (known == NULL) return strlen(text);\n" +
+    "    if (*known == SIZE_MAX) *known = strlen(text);\n" +
+    "    return *known;\n" +
+    "}\n" +
+    "static inline int64_t kofun_unicode_scalar_at(const char *text, int64_t offset, size_t *known) {\n" +
+    "    size_t length = kofun_text_length(text, known);\n" +
     "    if (offset < 0 || (uint64_t)offset > length) {\n" +
     "        kofun_error(\"error[E2S35]: stage2_unicode_scalar_at: index\"); return 0;\n" +
     "    }\n" +
