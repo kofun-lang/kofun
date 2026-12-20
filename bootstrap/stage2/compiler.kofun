@@ -13070,6 +13070,19 @@ fn function_result_is_bool(source: Text, name: Text) -> Bool {
     return function_return_type(source, name) == "Bool"
 }
 
+fn hir_binding_is_bool(hir: Text, id: Text) -> Bool {
+    return len(id) > 0 && hir_binding_field(hir, id, 5) == "Bool"
+}
+
+# Parentheses around a name do not change which binding it reads.
+fn bool_binding_at(source: Text, hir: Text, start: Int) -> Bool {
+    let mut cursor = start
+    while token_text(source, cursor) == "(" {
+        cursor = skip_trivia(source, token_end(source, cursor))
+    }
+    return hir_binding_is_bool(hir, hir_use_binding_id(hir, cursor))
+}
+
 fn condition_atom_end(source: Text, start: Int) -> Int {
     let cursor = skip_trivia(source, start)
     let first = token_text(source, cursor)
@@ -13085,6 +13098,11 @@ fn condition_atom_end(source: Text, start: Int) -> Int {
        !comparison_operator(token_text(source, operator_start)) {
         let member = skip_trivia(source, token_end(source, cursor))
         if member < left_end && token_text(source, member) == "." {
+            return left_end
+        }
+        # #1847. The emitter checks the resolved type of a bare name.
+        if left_end == token_end(source, cursor) &&
+           token_kind(source, cursor) == "identifier" {
             return left_end
         }
         # #1834. The call must occupy the entire condition. A predicate
@@ -13291,6 +13309,18 @@ fn emit_condition_int_operand(
     return indent + "int64_t " + target + " = " + value + ";\n" + guard
 }
 
+# Keep an outer binding visible through the right operand. Stop before
+# comparisons in later statements, including those on the same line.
+fn local_initializer_end(source: Text, start: Int, left_end: Int) -> Int {
+    if left_end >= 0 && comparison_operator(
+        token_text(source, skip_trivia(source, left_end))
+    ) {
+        let comparison = condition_end(source, start)
+        if comparison >= 0 { return comparison }
+    }
+    return left_end
+}
+
 fn emit_condition_into(
     source: Text,
     hir: Text,
@@ -13365,6 +13395,9 @@ fn emit_condition_into(
     let operator_start = skip_trivia(source, left_end)
     if operator_start >= end ||
        !comparison_operator(token_text(source, operator_start)) {
+        if left_end == token_end(source, cursor) && !bool_binding_at(source, hir, cursor) {
+            return lower_error("E2S23", "expected a Bool binding", cursor)
+        }
         let bare = emit_expression(source, hir, cursor, left_end)
         # A rejected bare condition became the condition's C text.
         if starts_with(bare, "error[") {
@@ -17682,17 +17715,16 @@ fn build_scope_hir_analysis_mode(
                     token_end(source, after_name)
                 )
                 let mut visible_start = value_end(source, initializer)
+                if !value_control(token_text(source, initializer)) {
+                    visible_start = local_initializer_end(source, initializer, visible_start)
+                    if !annotated {
+                        binding_type = initializer_type_bounded(
+                            source, hir, function_open, initializer, visible_start
+                        )
+                    }
+                }
                 if visible_start < 0 {
                     visible_start = token_end(source, initializer)
-                }
-                if !annotated &&
-                   !value_control(token_text(source, initializer)) {
-                    binding_type = initializer_type(
-                        source,
-                        hir,
-                        function_open,
-                        initializer
-                    )
                 }
                 let scope_open = parent_block_open(
                     source,
@@ -20008,15 +20040,43 @@ fn final_bool_if(source: Text, start: Int) -> Bool {
 # neither an Int expression nor an empty return may silently become false.
 fn bool_result_end(source: Text, hir: Text, function_open: Int, start: Int) -> Int {
     if start >= len(source) || token_text(source, start) == "}" { return -1 }
-    let mut end = condition_end(source, start)
-    if end < 0 && token_kind(source, start) == "identifier" &&
-       expression_end(source, start) == token_end(source, start) {
-        end = token_end(source, start)
-    }
+    let end = condition_end(source, start)
     if end < 0 || initializer_type_bounded(source, hir, function_open, start, end) != "Bool" {
         return -1
     }
     return end
+}
+
+# #1847. Predicate temporaries belong to the store's block. The local
+# survives it and receives a new value only after evaluation succeeds.
+fn emit_bool_store(
+    source: Text, hir: Text, id: Text, start: Int, end: Int,
+    declare: Bool, failure_result: Text
+) -> Text {
+    if end < 0 {
+        if declare { return lower_error("E2S15", "initializer type mismatch", start) }
+        return lower_error("E2S15", "assignment type mismatch", start)
+    }
+    let left_end = expression_end(source, start)
+    if left_end >= 0 && left_end < end && primary_is_text(source, hir, start) {
+        let at = skip_trivia(source, left_end)
+        let op = token_text(source, at)
+        if comparison_operator(op) && op != "==" && op != "!=" {
+            return lower_error("E2S15", "ordered Text comparison", at)
+        }
+    }
+    let value = emit_condition_into(
+        source, hir, start, end, "kofun_value", failure_result, "        "
+    )
+    if starts_with(value, "error[") { return value }
+    let mut output = ""
+    if declare { output = "    bool k_b" + id + ";\n" }
+    output = output + "    {\n" + value +
+    "        if (kofun_failed) return " + failure_result + ";\n" +
+    "        k_b" + id + " = kofun_value;\n" +
+    "    }\n"
+    if declare { output = output + "    (void)k_b" + id + ";\n" }
+    return output
 }
 
 # Keep the Bool match walk separate from the enum and Fixed cases. Each
@@ -20560,6 +20620,7 @@ fn lower_body(
                 # correct -- the author may write the annotation, they may not
                 # write a value for it.
                 if binding_type != "Int" &&
+                   binding_type != "Bool" &&
                    binding_type != "Int?" &&
                    binding_type != "Text" &&
                    binding_type != "List[Int]" &&
@@ -20666,6 +20727,7 @@ fn lower_body(
             # `bootstrap/native/encoder.kofun`. Every one would have been
             # refused by this half.
             } else if binding_type != "Int" &&
+               binding_type != "Bool" &&
                binding_type != "Text" &&
                binding_type != "List[Int]" &&
                !starts_with(binding_type, "List[") &&
@@ -20876,6 +20938,14 @@ fn lower_body(
                 cursor = skip_trivia(source, constructor_end)
                 }
                 }
+            } else if hir_binding_is_bool(hir, binding_id) {
+                let end = bool_result_end(source, hir, function_open, value_start)
+                let store = emit_bool_store(
+                    source, hir, binding_id, value_start, end, true, failure_result
+                )
+                if starts_with(store, "error[") { return store }
+                emitted = emitted + store
+                cursor = skip_trivia(source, end)
             } else if lambda_initializer_open(source, value_start) >= 0 {
                 # A lambda binding names a lifted top-level function rather
                 # than holding an `int64_t`, so this statement emits nothing.
@@ -20912,6 +20982,9 @@ fn lower_body(
             } else {
                 let value_end = expression_end(source, value_start)
                 if value_end < 0 {
+                    if token_text(source, value_start) == "true" || token_text(source, value_start) == "false" {
+                        return lower_error("E2S15", "initializer type mismatch", value_start)
+                    }
                     return "error[E2S12]: invalid Int expression at byte " +
                     to_text(value_start)
                 }
@@ -20996,11 +21069,12 @@ fn lower_body(
                         value_start
                     )
                 }
-                let actual_type = initializer_type(
+                let actual_type = initializer_type_bounded(
                     source,
                     hir,
                     function_open,
-                    value_start
+                    value_start,
+                    local_initializer_end(source, value_start, value_end)
                 )
                 if actual_type != inferred_type && !empty_record_list {
                     return "error[E2S15]: initializer type mismatch at byte " +
@@ -21109,12 +21183,16 @@ fn lower_body(
                 if starts_with(value, "error[") {
                     return value
                 }
-                let value_type = initializer_type(
+                let value_type = initializer_type_bounded(
                     source,
                     hir,
                     function_open,
-                    value_start
+                    value_start,
+                    value_end
                 )
+                if value_type == "Bool" && bool_binding_at(source, hir, value_start) {
+                    return lower_error("E2S15", "cannot print a Bool binding", value_start)
+                }
                 if value_type == "List" || value_type == "List[Text]" {
                     return "error[E2S15]: print requires a scalar, got List[Text] at byte " +
                         to_text(value_start)
@@ -21921,7 +21999,15 @@ fn lower_body(
                     "; declare it with `let mut`"
                 }
                 let value_start = skip_trivia(source, token_end(source, equals))
-                if value_control(token_text(source, value_start)) {
+                if hir_binding_is_bool(hir, binding_id) {
+                    let end = bool_result_end(source, hir, function_open, value_start)
+                    let store = emit_bool_store(
+                        source, hir, binding_id, value_start, end, false, failure_result
+                    )
+                    if starts_with(store, "error[") { return store }
+                    emitted = emitted + store
+                    cursor = skip_trivia(source, end)
+                } else if value_control(token_text(source, value_start)) {
                     let value_check = validate_value_control(source, hir, value_start)
                     if starts_with(value_check, "error[") {
                         return value_check
@@ -21949,6 +22035,9 @@ fn lower_body(
                 } else {
                     let value_end = expression_end(source, value_start)
                     if value_end < 0 {
+                        if token_text(source, value_start) == "true" || token_text(source, value_start) == "false" {
+                            return lower_error("E2S15", "assignment type mismatch", value_start)
+                        }
                         return "error[E2S12]: invalid Int expression at byte " +
                         to_text(value_start)
                     }
@@ -21967,7 +22056,8 @@ fn lower_body(
                     if (binding_type == "List[Int]" &&
                         initializer_type(source, hir, function_open, value_start) != "List[Int]") ||
                        (binding_type == "Int" &&
-                        initializer_type_bounded(source, hir, function_open, value_start, value_end) == "Bool") {
+                        initializer_type_bounded(source, hir, function_open, value_start,
+                            local_initializer_end(source, value_start, value_end)) == "Bool") {
                         return "error[E2S15]: assignment type mismatch at byte " +
                         to_text(value_start)
                     }

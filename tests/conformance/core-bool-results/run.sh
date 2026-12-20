@@ -3,6 +3,7 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 CASES="$ROOT/tests/conformance/core-bool-results"
+LOCALS="$ROOT/tests/stage2/bool-locals"
 LIST="$ROOT/tests/stage2/list-int-signatures"
 ASSERT_CONTEXT='Core Bool results'
 . "$ROOT/tests/assertions/assert.sh"
@@ -35,12 +36,33 @@ fn main() -> Int {
 }
 KOFUN
 printf '1\n4\n5\n' >"$WORK/ranges.stdout"
-set -- "$CASES"/*.kofun "$LIST/direct_bool_result.kofun" "$WORK/ranges.kofun"
+# #1847. Exercise the real ASCII fast path. The encoder that follows it
+# uses mutable Text and is outside this gate.
+sed -n '/^fn unicode_scalar_width(/,/^}/p; /^fn c_identifier_name(/,/^    if ascii { return identifier }/p' \
+    "$ROOT/bootstrap/stage2/compiler.kofun" >"$WORK/ascii.kofun"
+cat >>"$WORK/ascii.kofun" <<'KOFUN'
+    return "escaped"
+}
+
+fn main() -> Int {
+    print(c_identifier_name("abc"))
+    print(c_identifier_name("a古墳"))
+    print(c_identifier_name("古b"))
+    return 0
+}
+KOFUN
+printf 'abc\nescaped\nescaped\n' >"$WORK/ascii.stdout"
+set -- "$CASES"/*.kofun "$LOCALS"/*.kofun "$LIST/direct_bool_result.kofun" \
+    "$WORK/ranges.kofun" "$WORK/ascii.kofun"
 matches="$ROOT/tests/conformance/syntax/issues_35_47"
 node "$ROOT/tests/conformance/callable-purity/pair.mjs" \
     "$WORK/stage2" "$WORK/pair" "$@" "$matches/match_bool.kofun" \
     "$matches/match_guard.kofun" "$matches/match_guard_error.kofun" \
     "$matches/match_guard_non_exhaustive.kofun" "$matches/match_duplicate_true.kofun"
+
+# The right operand of the inner x initializer still reads the outer x.
+grep -E '^(binding|use)\|' "$WORK/pair/c/local_scope.scope-hir" >"$WORK/bindings"
+cmp "$LOCALS/local_scope.bindings" "$WORK/bindings"
 
 # The pair check compares the C bytes, including absence on failure. Give
 # each case an independent oracle so two identical mistakes fail as well.
@@ -49,7 +71,12 @@ do
     stem=$(basename "$source" .kofun)
     c="$WORK/pair/c/$stem.c"
     case $stem in
-        minimal|predicates|direct_bool_result|failure|ranges|chain|builtins|same_name) ;;
+        minimal|predicates|direct_bool_result|failure|ranges|chain|builtins|same_name)
+            assert_grep "$stem declares a Bool result" -Fq 'static bool kofun_fn_' "$c"
+            ;;
+        local_values|local_scope|local_failure|ascii)
+            assert_grep "$stem declares a Bool binding" -Fq 'bool k_b' "$c"
+            ;;
         *)
             rc=0
             "$WORK/stage2" --compile-outcome "$source" "$WORK/$stem.c" \
@@ -57,7 +84,7 @@ do
                 >"$WORK/$stem.out" 2>"$WORK/$stem.err" || rc=$?
             assert_num "$stem status" "$rc" -eq 1
             assert_file_empty "$stem stderr" "$WORK/$stem.err"
-            cmp "$CASES/$stem.stdout" "$WORK/$stem.out"
+            cmp "${source%.kofun}.stdout" "$WORK/$stem.out"
             assert_absent "$stem refused C" "$WORK/$stem.c"
             assert_absent "$stem C seed output" "$c"
             assert_absent "$stem Kofun output" "$WORK/pair/kofun/$stem.c"
@@ -65,7 +92,6 @@ do
             ;;
     esac
 
-    assert_grep "$stem declares a Bool result" -Fq 'static bool kofun_fn_' "$c"
     for opt in -O0 -O2
     do
         (
@@ -80,7 +106,7 @@ do
         )
         rc=0
         (cd "$WORK" && ./program) >"$WORK/out" 2>"$WORK/err" || rc=$?
-        if test "$stem" = failure; then
+        if test "$stem" = failure || test "$stem" = local_failure; then
             # print() checks kofun_failed itself and would hide an entry
             # into the wrong branch. A file records the entry directly.
             assert_num "$stem $opt status" "$rc" -eq 1
@@ -97,4 +123,4 @@ do
         fi
     done
 done
-echo 'PASS: Core Bool results, branch selection, checked failure and typed refusals'
+echo 'PASS: Core Bool results and locals, binding identity, branch selection, checked failure and typed refusals'

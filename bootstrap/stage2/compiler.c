@@ -17189,6 +17189,25 @@ static bool comparison_operator(const char *source, int64_t cursor) {
            token_equal(source, cursor, ">=");
 }
 
+static bool hir_binding_is_bool(const char *hir, const char *id) {
+    if (id[0] == '\0') return false;
+    char *type = hir_binding_field(hir, id, 5);
+    bool predicate = strcmp(type, "Bool") == 0;
+    free(type);
+    return predicate;
+}
+
+/* Parentheses around a name do not change which binding it reads. */
+static bool bool_binding_at(const char *source, const char *hir, int64_t start) {
+    while (token_equal(source, start, "(")) {
+        start = skip_trivia(source, token_end(source, start));
+    }
+    char *id = hir_use_binding_id(hir, start);
+    bool predicate = hir_binding_is_bool(hir, id);
+    free(id);
+    return predicate;
+}
+
 static int64_t condition_atom_end(const char *source, int64_t start) {
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, start);
@@ -17210,6 +17229,12 @@ static int64_t condition_atom_end(const char *source, int64_t start) {
             token_end(source, cursor)
         );
         if (member < left_end && token_equal(source, member, ".")) {
+            return left_end;
+        }
+        /* #1847. The grammar can see a bare name here. The emitter also
+         * checks the resolved binding, before C can coerce it to bool. */
+        if (left_end == token_end(source, cursor) &&
+            strcmp(token_kind(source, cursor), "identifier") == 0) {
             return left_end;
         }
         /* #1834. Only a complete direct predicate call qualifies. */
@@ -17261,6 +17286,18 @@ static int64_t condition_span(
 
 static int64_t condition_end(const char *source, int64_t start) {
     return condition_span(source, start, 2, 0);
+}
+
+/* Keep an outer binding visible through the right operand. Stop before
+ * comparisons in later statements, including those on the same line. */
+static int64_t local_initializer_end(
+    const char *source, int64_t start, int64_t left_end
+) {
+    if (left_end >= 0 && comparison_operator(source, skip_trivia(source, left_end))) {
+        int64_t comparison = condition_end(source, start);
+        if (comparison >= 0) return comparison;
+    }
+    return left_end;
 }
 
 /*
@@ -18396,6 +18433,9 @@ static char *emit_condition_into(
         operator_start >= end ||
         !comparison_operator(source, operator_start)
     ) {
+        if (left_end == token_end(source, cursor) && !bool_binding_at(source, hir, cursor)) {
+            return lower_error("E2S23", "expected a Bool binding", cursor);
+        }
         char *value = emit_expression(source, hir, cursor, left_end);
         /* A rejected bare condition became the condition's C text. */
         if (strncmp(value, "error[", 6) == 0) return value;
@@ -23992,13 +24032,15 @@ static char *build_scope_hir_analysis_mode(
                     free(value_result);
                 } else {
                     visible_start = expression_end(source, initializer);
+                    visible_start = local_initializer_end(source, initializer, visible_start);
                     if (!annotated) {
                         free(binding_type);
-                        binding_type = initializer_type(
+                        binding_type = initializer_type_bounded(
                             source,
                             hir.data,
                             function_open,
-                            initializer
+                            initializer,
+                            visible_start
                         );
                     }
                 }
@@ -25346,12 +25388,44 @@ static int64_t bool_result_end(
 ) {
     if (start >= source_length(source) || token_equal(source, start, "}")) return -1;
     int64_t end = condition_end(source, start);
-    if (end < 0 && strcmp(token_kind(source, start), "identifier") == 0 &&
-        expression_end(source, start) == token_end(source, start)) {
-        end = token_end(source, start);
-    }
     return end >= 0 && bounded_bool_value(source, hir, function_open, start, end)
         ? end : -1;
+}
+
+/* #1847. Compute a checked predicate in a private block. Its temporaries
+ * cannot collide with another initializer, and a failed update never stores
+ * the false sentinel. Keep the destination in its enclosing lexical scope. */
+static char *emit_bool_store(
+    const char *source, const char *hir, const char *id,
+    int64_t start, int64_t end, bool declare, const char *failure_result
+) {
+    if (end < 0) {
+        return lower_error("E2S15", declare ? "initializer type mismatch" :
+                           "assignment type mismatch", start);
+    }
+    int64_t left_end = expression_end(source, start);
+    if (left_end >= 0 && left_end < end && primary_is_text(source, hir, start)) {
+        int64_t at = skip_trivia(source, left_end);
+        if (comparison_operator(source, at) &&
+            !token_equal(source, at, "==") && !token_equal(source, at, "!=")) {
+            return lower_error("E2S15", "ordered Text comparison", at);
+        }
+    }
+    char *value = emit_condition_into(
+        source, hir, start, end, "kofun_value", failure_result, "        "
+    );
+    if (strncmp(value, "error[", 6) == 0) return value;
+    Buffer out;
+    buffer_init(&out);
+    if (declare) buffer_format(&out, "    bool k_b%s;\n", id);
+    buffer_format(&out,
+        "    {\n%s"
+        "        if (kofun_failed) return %s;\n"
+        "        k_b%s = kofun_value;\n"
+        "    }\n", value, failure_result, id);
+    free(value);
+    if (declare) buffer_format(&out, "    (void)k_b%s;\n", id);
+    return out.data;
 }
 
 static char *lower_body_with_workspace(
@@ -29323,6 +29397,7 @@ static char *lower_body_with_workspace(
             bool inferred_fixed = token_equal(source, cursor, "=") &&
                 (strncmp(local_type, "Fixed[", 6) == 0 || strncmp(local_type, "Result[Fixed[", 13) == 0);
             bool error_binding = strcmp(local_type, "DecimalError") == 0;
+            bool bool_local = strcmp(local_type, "Bool") == 0;
             free(local_type);
             if (error_binding) {
                 int64_t equals = token_equal(source, cursor, ":") ?
@@ -29480,7 +29555,8 @@ static char *lower_body_with_workspace(
                 }
                 if (
                     !optional_int && !list_int && !list_record &&
-                    strcmp(declared_type, "Int") != 0
+                    strcmp(declared_type, "Int") != 0 &&
+                    strcmp(declared_type, "Bool") != 0
                 ) {
                     if (
                         strcmp(declared_type, "Text") == 0 ||
@@ -30095,6 +30171,22 @@ static char *lower_body_with_workspace(
                 cursor = skip_trivia(source, constructor_end);
                 continue;
             }
+            if (bool_local) {
+                int64_t end = bool_result_end(source, hir, function_open, value_start);
+                char *store = emit_bool_store(
+                    source, hir, binding_id, value_start, end, true, failure_result
+                );
+                free(binding_id);
+                free(name);
+                if (strncmp(store, "error[", 6) == 0) {
+                    free(emitted.data);
+                    return store;
+                }
+                buffer_append(&emitted, store);
+                free(store);
+                cursor = skip_trivia(source, end);
+                continue;
+            }
             /*
              * A lambda binding names a lifted top-level function rather than
              * holding an `int64_t`, so this statement emits nothing. Without
@@ -30163,6 +30255,9 @@ static char *lower_body_with_workspace(
                 free(binding_id);
                 free(name);
                 free(emitted.data);
+                if (token_equal(source, value_start, "true") || token_equal(source, value_start, "false")) {
+                    return lower_error("E2S15", "initializer type mismatch", value_start);
+                }
                 return lower_error("E2S12", "invalid Int expression", value_start);
             }
             char *value = emit_expression(source, hir, value_start, value_end);
@@ -30303,11 +30398,12 @@ static char *lower_body_with_workspace(
                 free(emitted.data);
                 return refusal;
             }
-            char *actual_type = initializer_type(
+            char *actual_type = initializer_type_bounded(
                 source,
                 hir,
                 function_open,
-                value_start
+                value_start,
+                local_initializer_end(source, value_start, value_end)
             );
             if (
                 strcmp(actual_type, binding_type) != 0 &&
@@ -30499,12 +30595,19 @@ static char *lower_body_with_workspace(
                 free(emitted.data);
                 return value;
             }
-            char *value_type = initializer_type(
+            char *value_type = initializer_type_bounded(
                 source,
                 hir,
                 function_open,
-                value_start
+                value_start,
+                value_end
             );
+            if (strcmp(value_type, "Bool") == 0 && bool_binding_at(source, hir, value_start)) {
+                free(value);
+                free(value_type);
+                free(emitted.data);
+                return lower_error("E2S15", "cannot print a Bool binding", value_start);
+            }
             if (strcmp(value_type, "List") == 0 || strcmp(value_type, "List[Text]") == 0) {
                 free(value);
                 free(value_type);
@@ -32228,6 +32331,23 @@ static char *lower_body_with_workspace(
                     source,
                     token_end(source, equals)
                 );
+                if (hir_binding_is_bool(hir, binding_id)) {
+                    int64_t end = bool_result_end(source, hir, function_open, value_start);
+                    char *store = emit_bool_store(
+                        source, hir, binding_id, value_start, end, false, failure_result
+                    );
+                    free(mutability);
+                    free(binding_id);
+                    free(name);
+                    if (strncmp(store, "error[", 6) == 0) {
+                        free(emitted.data);
+                        return store;
+                    }
+                    buffer_append(&emitted, store);
+                    free(store);
+                    cursor = skip_trivia(source, end);
+                    continue;
+                }
                 if (value_control(source, value_start)) {
                     int64_t value_end = -1;
                     char *result = parse_value_control(
@@ -32284,6 +32404,9 @@ static char *lower_body_with_workspace(
                     free(binding_id);
                     free(name);
                     free(emitted.data);
+                    if (token_equal(source, value_start, "true") || token_equal(source, value_start, "false")) {
+                        return lower_error("E2S15", "assignment type mismatch", value_start);
+                    }
                     return lower_error(
                         "E2S12",
                         "invalid Int expression",
@@ -32312,7 +32435,8 @@ static char *lower_body_with_workspace(
                     mismatch = strcmp(actual_type, "List[Int]") != 0;
                     free(actual_type);
                 } else if (strcmp(binding_type, "Int") == 0) {
-                    mismatch = bounded_bool_value(source, hir, function_open, value_start, value_end);
+                    mismatch = bounded_bool_value(source, hir, function_open, value_start,
+                        local_initializer_end(source, value_start, value_end));
                 }
                 if (mismatch) {
                     free(binding_type);

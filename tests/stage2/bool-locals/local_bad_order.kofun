@@ -1,0 +1,4 @@
+fn main() -> Int {
+    let bad = "one" < "two"
+    return 0
+}

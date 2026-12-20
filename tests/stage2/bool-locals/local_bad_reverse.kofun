@@ -1,0 +1,6 @@
+fn main() -> Int {
+    let mut i = 0
+    let flag = true
+    i = flag
+    return 0
+}
