@@ -15,6 +15,22 @@
       "output": "42\n"
     },
     {
+      "name": "escaped-functions",
+      "covers": [
+        "ascii-escape"
+      ],
+      "source": "fn 古() -> Int { return 7 }\nfn k_u0053E4() -> Int { return 11 }\nfn k_ux0053E4() -> Int { return 13 }\nfn main() -> Int {\n    print(古())\n    print(k_u0053E4())\n    print(k_ux0053E4())\n    return 0\n}\n",
+      "output": "7\n11\n13\n"
+    },
+    {
+      "name": "escaped-fields",
+      "covers": [
+        "ascii-field-escape"
+      ],
+      "source": "type Values = { k_ux0053E4: Int, k_u0053E4: Int, 古: Int, }\nfn main() -> Int {\n    let v: Values = Values(古: 17, k_u0053E4: 19, k_ux0053E4: 23)\n    print(v.k_ux0053E4)\n    print(v.k_u0053E4)\n    print(v.古)\n    return 0\n}\n",
+      "output": "23\n19\n17\n"
+    },
+    {
       "name": "module-constants",
       "covers": [
         "constant-declaration",

@@ -4,7 +4,11 @@
 canonical Kofun compiler against one versioned fixture, `cases.json`. It
 compares complete emitted C, compiles it under strict C11, and checks runtime
 output. Parameters and locals retain their HIR binding IDs; function names,
-module constants, record types and fields use the same `k_uXXXXXX` spelling.
+module constants, record types and fields share the
+[C identifier spelling rule](../../../spec/stage2-pair-host-primitives-v1/PROFILE.md#c-identifier-spelling-1852).
+The gate checks exact bytes with both name encoders and runs emitted programs
+at O0 and O2. The function and field cases each use `古`, `k_u0053E4` and
+`k_ux0053E4` together so that a second collision in the escape also fails.
 
 The Kofun side runs through `bootstrap/stage2/host-driver.mjs`. The driver loads
 the trusted compiler source, parses its closed bootstrap statement/expression

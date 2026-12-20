@@ -93,6 +93,13 @@ fn c_identifier_name(identifier: Text) -> Text {
         if scalar >= 128 { ascii = false }
         cursor = cursor + unicode_scalar_width(scalar)
     }
+    # Unicode escapes start with k_u and a leading hex digit of 0 or 1.
+    # Escape x itself so repeated ASCII escapes stay distinct.
+    if ascii && (starts_with(identifier, "k_u0") ||
+                 starts_with(identifier, "k_u1") ||
+                 starts_with(identifier, "k_ux")) {
+        return "k_ux" + text_slice(identifier, 3, len(identifier))
+    }
     if ascii { return identifier }
     let digits = "0123456789ABCDEF"
     let mut output = "k"

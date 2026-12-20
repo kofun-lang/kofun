@@ -8655,7 +8655,19 @@ static char *c_identifier_name(const char *identifier) {
             break;
         }
     }
-    if (ascii) return owned_text(identifier);
+    /* #1852. Unicode starts with k_u0 or k_u1. Escape the ASCII
+     * marker k_ux too, so inserting x cannot introduce another alias. */
+    if (ascii) {
+        if (strncmp(identifier, "k_u", 3) != 0 ||
+            (identifier[3] != '0' && identifier[3] != '1' && identifier[3] != 'x')) {
+            return owned_text(identifier);
+        }
+        Buffer escaped;
+        buffer_init(&escaped);
+        buffer_append(&escaped, "k_ux");
+        buffer_append(&escaped, identifier + 3);
+        return escaped.data;
+    }
 
     Buffer output;
     buffer_init(&output);
