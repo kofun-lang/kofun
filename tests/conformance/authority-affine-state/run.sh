@@ -27,6 +27,10 @@ read_return
 edit_return
 expression_use
 take_return
+take_reuse_return
+take_reuse_labelled_twice
+take_reuse_after_take
+take_reuse_borrow_crossing
 '
 
 for stem in $refusals; do
@@ -48,4 +52,4 @@ for stem in $refusals; do
 done
 
 printf '%s\n' \
-    'PASS: a direct return of a read/edit authority parameter refuses E355 before carrier lowering, and the expression and take controls are unchanged'
+    'PASS: a direct return of a read/edit authority parameter refuses E355 before carrier lowering, an authority transferred by take reports E354 at the consuming site with the transfer named, and the expression and take controls are unchanged'

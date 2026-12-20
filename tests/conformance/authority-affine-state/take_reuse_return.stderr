@@ -1,0 +1,1 @@
+error[E354]: `root` is an environment authority already transferred by `take` at bytes 105..114; this use at bytes 126..130 has no authority left
