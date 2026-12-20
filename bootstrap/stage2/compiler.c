@@ -4411,7 +4411,8 @@ static int64_t pipeline_call_end(const char *source, int64_t pipe);
 static char *pipeline_refusal(
     const char *source,
     const char *reason,
-    int64_t pipe
+    int64_t site,
+    int64_t affected_call
 );
 
 /*
@@ -4590,6 +4591,7 @@ static char *validate_pipeline_shapes(const char *source) {
                           "not a member call"
                         : "a pipeline target must be a direct call written "
                           "with its parentheses",
+                    cursor,
                     cursor
                 );
             }
@@ -14849,7 +14851,8 @@ static char *validate_record_uses(const char *source) {
 static char *pipeline_refusal(
     const char *source,
     const char *reason,
-    int64_t pipe
+    int64_t site,
+    int64_t affected_call
 ) {
     Buffer error;
     buffer_init(&error);
@@ -14857,19 +14860,19 @@ static char *pipeline_refusal(
         &error,
         "error[E2S158]: %s at byte %" PRId64,
         reason,
-        pipe
+        site
     );
     stage2_diagnostic_set(
         "E2S158",
-        pipe,
-        token_end(source, pipe),
+        site,
+        token_end(source, site),
         true,
         error.data
     );
     stage2_diagnostic_affected(
         STAGE2_DIAGNOSTIC_AFFECTED_CALL,
-        pipe,
-        token_end(source, pipe)
+        affected_call,
+        token_end(source, affected_call)
     );
     return error.data;
 }
@@ -14899,16 +14902,37 @@ static int64_t pipeline_subject_start(
     return -1;
 }
 
-/*
- * Recognize every `|>` and refuse it by name, before the ordinary call
- * validators can report the subject's absence as the author's mistake.
- *
- * Without this the four canonical shapes reach `E2S164 missing argument` or
- * `E2S17 expects N, got N-1` — diagnostics that describe an argument list the
- * author did not get wrong, and that say nothing about the pipeline they did
- * write. Each shape outside the recognized production gets its own wording, so
- * a later slice admitting one leaves the others' evidence intact.
- */
+static int64_t propagation_let_head_end(
+    const char *source, int64_t let_start, int64_t limit
+);
+
+/* #1837. Recognize only the first direct stage of a let initializer.
+ * Reuse the let-head parser so annotations and comments keep their spans. */
+static int64_t direct_let_pipeline_stage(const char *source, int64_t subject) {
+    if (subject < 0) return -1;
+    int64_t pipe = skip_trivia(source, token_end(source, subject));
+    if (!token_equal(source, pipe, "|>") || pipeline_call_end(source, pipe) < 0) return -1;
+    int64_t stage = skip_trivia(source, token_end(source, pipe));
+    char *name = token_copy(source, stage);
+    int64_t declaration = function_start_named(source, name);
+    free(name);
+    if (declaration < 0) return -1;
+    int64_t block = enclosing_function_open(source, subject);
+    if (block < 0) return -1;
+    int64_t at = skip_trivia(source, token_end(source, block));
+    while (at < subject) {
+        if (token_equal(source, at, "let")) {
+            int64_t equals = propagation_let_head_end(source, at, subject);
+            if (equals < subject && token_equal(source, equals, "=") &&
+                skip_trivia(source, token_end(source, equals)) == subject) {
+                return stage;
+            }
+        }
+        at = skip_trivia(source, token_end(source, at));
+    }
+    return -1;
+}
+
 /*
  * Effective arity, slot-checked types, and the bounded take transfer, for a
  * pipeline whose subject has already bound slot 0.
@@ -14967,15 +14991,21 @@ static char *validate_pipeline_checked(
         char *carrier = function_parameter_type(source, callee, 0);
         if (!call_slot_carried(source, carrier)) {
             free(carrier);
-            /* The callee's own offset, not the subject's. This refusal is
-             * about the declaration's carrier rather than the value piped
-             * into it, and it is the one span the frontend checkpoint can
-             * also produce — it resolves no subject, so keying on the subject
-             * here would make the two halves disagree by construction. */
+            /* Keep the callee span except where the copy check handed an
+             * authority initializer to the pipeline checker (#1837). */
+            int64_t site = call_start;
+            if (direct_let_pipeline_stage(source, subject) == call_start) {
+                char *id = hir_use_binding_id(hir, subject);
+                char *type = hir_binding_field(hir, id, 5);
+                if (authority_type_is_owned(type)) site = subject;
+                free(type);
+                free(id);
+            }
             return pipeline_refusal(
                 source,
                 "a pipeline subject whose slot 0 carrier is outside the "
                 "call-arguments v1 matrix is not checked",
+                site,
                 call_start
             );
         }
@@ -37259,8 +37289,12 @@ static char *authority_binding_misuse(
                 strcmp(following, "!=") == 0 ||
                 strcmp(previous, "==") == 0 ||
                 strcmp(previous, "!=") == 0;
+            /* #1837. A pipeline binds the result of the call. Let the
+             * existing slot and arity checks diagnose its subject. */
             bool copied = strcmp(previous, "=") == 0 &&
-                          strcmp(following, ".") != 0;
+                          strcmp(following, ".") != 0 &&
+                          (strcmp(following, "|>") != 0 || !authority_type_is_owned(authority) ||
+                           direct_let_pipeline_stage(source, cursor) < 0);
             free(following);
             if (compared || copied) {
                 Buffer message;
