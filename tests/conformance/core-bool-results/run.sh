@@ -13,6 +13,14 @@ trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 CC=${CC:-cc}
 kofun_stage2_build "$ROOT" "$WORK/stage2"
 
+# The compiler's own lowering path has to fit the same scope budget as any
+# other source. Extract just these two functions to catch drift quickly.
+sed -n '/^fn lower_body(/,/^}/p; /^fn lower_bool_match(/,/^}/p' \
+    "$ROOT/bootstrap/stage2/compiler.kofun" >"$WORK/lowering.kofun"
+"$WORK/stage2" --emit-scope-hir "$WORK/lowering.kofun" "$WORK/lowering.hir"
+assert_num 'both lowering functions passed scope analysis' \
+    "$(grep -c '^hir-function|' "$WORK/lowering.hir")" -eq 2
+
 # Exercise the actual helper that stopped the full-source probe, without
 # compiling the entire compiler or depending on the generated range tables.
 sed -n '/^fn unicode_hex_value(/,/^}/p; /^fn unicode_in_ranges(/,/^}/p' \
@@ -28,8 +36,11 @@ fn main() -> Int {
 KOFUN
 printf '1\n4\n5\n' >"$WORK/ranges.stdout"
 set -- "$CASES"/*.kofun "$LIST/direct_bool_result.kofun" "$WORK/ranges.kofun"
+matches="$ROOT/tests/conformance/syntax/issues_35_47"
 node "$ROOT/tests/conformance/callable-purity/pair.mjs" \
-    "$WORK/stage2" "$WORK/pair" "$@"
+    "$WORK/stage2" "$WORK/pair" "$@" "$matches/match_bool.kofun" \
+    "$matches/match_guard.kofun" "$matches/match_guard_error.kofun" \
+    "$matches/match_guard_non_exhaustive.kofun" "$matches/match_duplicate_true.kofun"
 
 # The pair check compares the C bytes, including absence on failure. Give
 # each case an independent oracle so two identical mistakes fail as well.
