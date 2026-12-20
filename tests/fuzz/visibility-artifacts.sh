@@ -635,7 +635,12 @@ printf '%s\n' \
     "note: envelope-size and graph-work budgets are out of this gate's runtime budget and remain unbounded here"
 
 assert_num 'generated cases' "$cases_run" -ge 40
-assert_num 'refusals held to the shared contract' "$refusals_checked" -ge 40
+# Fourteen fixed refusals (two budgets, six identities, four cycles and
+# two stale lookups) sit outside the sidecar mutation loop. Each compatible
+# input accounts for two successful readers, whatever the seed selected.
+assert_num 'refused and compatible reader outcomes' \
+    "$((refusals_checked + 2 * compatible_checked))" \
+    -eq "$((14 + 2 * (SIDECAR_MUTANTS + 7)))"
 
 printf '%s\n' \
     "PASS: chain depth and facade width are accepted at their budget and refused one past it, read from the implementation" \
