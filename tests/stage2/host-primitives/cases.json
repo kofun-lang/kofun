@@ -15,6 +15,14 @@
       "output": "42\n"
     },
     {
+      "name": "ordered-comparison-call",
+      "covers": [
+        "ordered-comparison-call"
+      ],
+      "source": "fn 記録(値: Int) -> Int { print(値) return 値 }\nfn 結合(左: Int, 右: Int) -> Int { return 左 * 10 + 右 }\nfn main() -> Int {\n    if 結合(記録(4), 記録(2)) == 42 { print(42) }\n    return 0\n}\n",
+      "output": "4\n2\n42\n"
+    },
+    {
       "name": "module-constants",
       "covers": [
         "constant-declaration",

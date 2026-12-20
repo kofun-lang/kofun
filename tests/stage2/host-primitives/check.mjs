@@ -15,7 +15,7 @@ const cSource = fs.readFileSync(cPath,'utf8');
 const fixture = JSON.parse(fs.readFileSync(new URL('./cases.json', import.meta.url),'utf8'));
 assert.equal(fixture.schema, 'kofun.stage2-host-operation-fixture/v1');
 const covered = new Set(fixture.cases.flatMap(test=>test.covers));
-for (const funnel of ['function-prototype','function-body','function-reference','direct-call','parameter','local-binding','constant-declaration','constant-reference','constant-argument','function-value-argument','fixed-slot-call','labelled-parameter','record-type','record-field','record-field-reference','record-parameter','record-return','two-byte-scalar','three-byte-scalar','four-byte-scalar','mixed-ascii-name','combining-continue','ordinary-shadowing','const-record-specialization']) assert(covered.has(funnel), `missing funnel: ${funnel}`);
+for (const funnel of ['function-prototype','function-body','function-reference','direct-call','ordered-comparison-call','parameter','local-binding','constant-declaration','constant-reference','constant-argument','function-value-argument','fixed-slot-call','labelled-parameter','record-type','record-field','record-field-reference','record-parameter','record-return','two-byte-scalar','three-byte-scalar','four-byte-scalar','mixed-ascii-name','combining-continue','ordinary-shadowing','const-record-specialization']) assert(covered.has(funnel), `missing funnel: ${funnel}`);
 function run(command,args,options={}) {
   const result = spawnSync(command,args,{cwd:root,encoding:'utf8',timeout:120000,maxBuffer:16*1024*1024,...options});
   if (result.error) throw result.error;
