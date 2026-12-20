@@ -58,3 +58,64 @@ and both halves stop that parameter lookup before reading a negative offset.
 After a serialized pair edit, `task stage2-pair-refresh` regenerates the XID
 projection, checksums, and manifest seed digest. `task release-evidence` owns
 the separate release evidence pack.
+
+## Writing a complete C identifier from Core (#1851, #1854)
+
+For generated names, keep the original source and byte offsets until emission.
+Append to private output owned by the caller. The executable experiment is
+[`identifier_writer.kofun`](identifier_writer.kofun). It leaves the production
+compiler pair and ordinary Text semantics unchanged.
+
+Consider `古` followed by 30 copies of `a`. Slicing the 33 input bytes hits
+R020. Its escaped form takes 249 bytes, and adding `kofun_fn_` takes the
+result to 258 bytes, past the 255-byte concatenation limit (R021). One more
+scalar takes the escaped part alone to 257 bytes. Replacing the loop with
+recursion still hits that limit. An owned growable Text would need rules
+for copying, returning and reclaiming every value. The output already has
+an owner, so it can keep the bytes directly.
+
+### Lifetime and failure
+
+* The lexer supplies a nonempty span in validated UTF-8 starting on a scalar
+  boundary. A bad scalar lookup still takes the runtime's E2S35 path.
+  The writer checks the end boundary and measures the entire spelling before
+  it appends. An ASCII name starting with `k_u0`, `k_u1` or `k_ux` gets an
+  extra `x` after `k_u` (#1852). For a non-ASCII name, encode every scalar.
+* The caller lends the writer exclusive access via `edit`. It keeps the
+  destination across nested loops. The writer returns a status and retains
+  no source references. Reclaiming temporary Text slots at a loop boundary
+  cannot change the bytes already written. Keep ranges as offsets and lengths
+  with their original owner. Copies of these ranges survive growth, which can
+  move the allocation. They expire when the owner is reset or released.
+  A value needed beyond that point requires a separate owned copy.
+* Check available room before reservation and capacity after reservation.
+  The latter matters because the reservation status is private. On success
+  (0) all remaining appends fit. A rejected span (1), insufficient room (2)
+  or failed allocation (3) leaves the previous bytes, length, capacity and
+  address intact. The caller publishes output only after success.
+
+### Evidence and remaining integration
+
+Run `task stage2-pair-host-primitives` and `task text-results`. The first
+compares both compilers' output and runs the C harness at O0 and O2. It
+checks exact names from a nonzero offset, uses them in function definitions
+and calls, and distinguishes two names with 256 shared encoded bytes.
+The harness checks all 23,895 bytes after 5,001 iterations, then forces
+another growth to fail. It also checks exact fit and overflow by one byte.
+The second gate retains the existing Text bounds and loop reclamation tests,
+including exhaustion of the 4,096 temporary slots (R022).
+
+At `c500cf40`, `git grep -n 'c_identifier_name(' -- bootstrap/stage2/compiler.kofun`
+shows 15 uses. Three pass a value to `constant_c_name`. The other twelve
+compose larger strings for constructors, record types and fields, function
+references, calls, declarations and bodies. Pass the source spans through
+these paths and write prefixes and suffixes into the same destination.
+Converting the result back through `stage2_bytes_text` would reintroduce
+the 255-byte limit. The bootstrap driver must also support the writer's
+parameter mode and Bytes operations before the compiler can use it.
+
+One Bytes value holds at most 65,536 bytes. This is the experiment's capacity.
+Production output needs private segments or another growable destination
+that can reserve a whole spelling across segments. Abort the whole output on
+failure, including previously written prefixes. Check file publication
+separately. This gate proves neither file atomicity nor self-compilation.

@@ -95,6 +95,47 @@ for(const test of fixture.cases) {
 }
 console.log(`PASS: ${covered.size} identifier funnels, byte-identical C and strict C11 execution in both halves`);
 
+// #1854. Compile the writer as ordinary Core, then consume its bytes as C.
+// The expected names are independent of either compiler's implementation.
+const writerPair = path.join(work, 'writer');
+const pairCheck = run(process.execPath, [
+  'tests/conformance/callable-purity/pair.mjs', production, writerPair,
+  'tests/stage2/host-primitives/identifier_writer.kofun',
+]);
+assert.equal(pairCheck.status, 0, pairCheck.stdout + pairCheck.stderr);
+const writerTest = fs.readFileSync(new URL('./identifier_writer_test.c', import.meta.url), 'utf8');
+const names = [
+  ['abc', 'abc'], ['k_user', 'k_user'], ['k_u0053E4', 'k_ux0053E4'],
+  ['k_ux0053E4', 'k_uxx0053E4'], ['k_u1', 'k_ux1'],
+  ['k_u0古', 'k_u00006B_u00005F_u000075_u000030_u0053E4'],
+  ['古', 'k_u0053E4'], ['a古𐐀', 'k_u000061_u0053E4_u010400'],
+  ['古' + 'a'.repeat(30), 'k_u0053E4' + '_u000061'.repeat(30)],
+  ['古' + 'a'.repeat(30) + 'b', 'k_u0053E4' + '_u000061'.repeat(30) + '_u000062'],
+  ['古' + 'a'.repeat(30) + 'c', 'k_u0053E4' + '_u000061'.repeat(30) + '_u000063'],
+  ['k_u0' + 'a'.repeat(251), 'k_ux0' + 'a'.repeat(251)],
+];
+for (const level of ['-O0', '-O2']) {
+  const writer = buildProgram('test-writer', writerTest, [level, '-I', path.join(writerPair, 'c')]);
+  const retained = run(writer, []);
+  assert.equal(retained.status, 0, retained.stderr);
+  assert.equal(retained.stderr, '');
+  assert.equal(retained.stdout, '', 'refusal and retention checks must not publish output');
+  const functions = names.map(([name, encoded]) => {
+    const result = run(writer, [`fn ${name}()`]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    assert.equal(result.stdout, 'kofun_fn_' + encoded, name);
+    return result.stdout;
+  });
+  const definitions = functions.map((name,i) => `static int ${name}(void) { return ${i}; }\n`);
+  const calls = functions.map((name,i) => `    if (${name}() != ${i}) return 1;\n`);
+  const program = definitions.join('') + 'int main(void) {\n' + calls.join('') + '    return 0;\n}\n';
+  const consumer = buildProgram('consume-names', program, [level]);
+  const result = run(consumer, []);
+  assert.equal(result.status, 0, result.stderr);
+}
+console.log('PASS: Core identifier spans, distinct C calls, retained bytes and failed growth at O0 and O2');
+
 // Scalars are checked at UTF-8 boundaries, including values that identifiers
 // cannot contain. Each typed failure has its own observable status.
 const kinds=['ok','index','end','continuation','malformed','overlong','surrogate','range'];
