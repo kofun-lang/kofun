@@ -1,0 +1,6 @@
+fn is_digit(text: Text) -> Bool { return text == "a" }
+fn main() -> Int {
+    if is_digit("5") { print(99) } else { print(1) }
+    if is_digit("a") { print(2) }
+    return 0
+}

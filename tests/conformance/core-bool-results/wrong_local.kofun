@@ -1,0 +1,5 @@
+fn main() -> Int {
+    let is_digit = 1
+    if is_digit("5") { print(1) }
+    return 0
+}

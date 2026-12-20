@@ -49,7 +49,7 @@ do
     stem=$(basename "$source" .kofun)
     c="$WORK/pair/c/$stem.c"
     case $stem in
-        minimal|predicates|direct_bool_result|failure|ranges|chain) ;;
+        minimal|predicates|direct_bool_result|failure|ranges|chain|builtins|same_name) ;;
         *)
             rc=0
             "$WORK/stage2" --compile-outcome "$source" "$WORK/$stem.c" \
@@ -76,7 +76,7 @@ do
                     sed 's/ fortify / /g; s/ fortify3 / /g')
                 export NIX_HARDENING_ENABLE
             fi
-            "$CC" -std=c11 "$opt" -Wall -Wextra -Werror -pedantic "$c" -o "$WORK/program"
+            "$CC" -std=c11 "$opt" -I"$ROOT/unicode" -Wall -Wextra -Werror -pedantic "$c" -o "$WORK/program"
         )
         rc=0
         (cd "$WORK" && ./program) >"$WORK/out" 2>"$WORK/err" || rc=$?
