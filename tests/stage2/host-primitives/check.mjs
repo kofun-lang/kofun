@@ -81,6 +81,23 @@ function buildProgram(name, source, flags = []) {
   assert.equal(build.status, 0, name + ': ' + build.stderr);
   return binary;
 }
+// #1852. Both emitters used to agree on the same duplicate C symbol.
+// Pin spellings independently, including the escape of an escape.
+const spellings = [
+  ['k_u', 'k_u'], ['k_user', 'k_user'], ['k_u2', 'k_u2'], ['k_U0', 'k_U0'],
+  ['古', 'k_u0053E4'], ['k_u0053E4', 'k_ux0053E4'],
+  ['k_ux0053E4', 'k_uxx0053E4'], ['k_uxx0053E4', 'k_uxxx0053E4'],
+  ['k_u1', 'k_ux1'], ['k_ux', 'k_uxx'], ['𐐀', 'k_u010400'],
+  ['k_u0古', 'k_u00006B_u00005F_u000075_u000030_u0053E4'],
+];
+assert.equal(new Set(spellings.map(([,name])=>name)).size, spellings.length);
+for (const [input, name] of spellings) {
+  const actual = run(native, ['--pair-name', input]);
+  assert.equal(actual.status, 0, actual.stderr);
+  assert.equal(actual.stdout, name + '\n', `C spelling of ${input}`);
+  assert.equal(text(compiler.c_identifier_name(bytes(input))), name, `Kofun spelling of ${input}`);
+}
+for (const funnel of ['ascii-escape', 'ascii-field-escape']) assert(covered.has(funnel), funnel);
 const expected = new Map();
 for(const test of fixture.cases) {
   const output=nativeLower(native,test);
@@ -90,8 +107,12 @@ for(const test of fixture.cases) {
   const input=path.join(work,`${test.name}.kofun`);
   const validation=run(native,['--pair-validate',input]);
   assert.equal(validation.status,0);assert.equal(validation.stdout,'',`valid Unicode fixture: ${test.name}`);
-  const binary = buildProgram(test.name, output);
-  const execution=run(binary,[]);assert.equal(execution.status,0);assert.equal(execution.stdout,test.output);
+  for (const level of ['-O0', '-O2']) {
+    const binary = buildProgram(test.name, output, [level]);
+    const execution = run(binary, []);
+    assert.equal(execution.status, 0, `${test.name} ${level}: ${execution.stderr}`);
+    assert.equal(execution.stdout, test.output, `${test.name} ${level}`);
+  }
 }
 console.log(`PASS: ${covered.size} identifier funnels, byte-identical C and strict C11 execution in both halves`);
 
