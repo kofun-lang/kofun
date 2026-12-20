@@ -309,6 +309,11 @@ tasks:
     cmds:
       - "sh spec/law-declaration-hir-v1/check.sh"
 
+  law-case-plan:
+    desc: "Verify ordered finite law cases, domain completeness and the standard case budget"
+    cmds:
+      - "node spec/law-declaration-hir-v1/check-case-plan.mjs"
+
   law-operation-bodies:
     desc: "Verify checked Boolean law operation bodies and refusals on the Stage 2 pair"
     cmds:
@@ -1741,6 +1746,7 @@ tasks:
             generic-record-hir \
             generic-adt-hir \
             law-declaration-hir \
+            law-case-plan \
             law-operation-bodies \
             hm-levels \
             effect-inference \

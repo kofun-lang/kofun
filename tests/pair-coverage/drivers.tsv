@@ -93,6 +93,7 @@ kif-generics-codec
 kif-v1
 kofun-digest-model
 kotest
+law-case-plan
 law-declaration-hir
 law-operation-bodies
 list-int-signatures

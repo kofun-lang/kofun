@@ -8,9 +8,9 @@
 #
 # shards: 4
 # shard 0: 2374.1 s
-# shard 1: 1864.1 s
+# shard 1: 1864.2 s
 # shard 2: 1864.1 s
-# shard 3: 1864.1 s
+# shard 3: 1864.2 s
 # task	shard
 adt	1
 adt-exhaustiveness	1
@@ -26,7 +26,7 @@ assertions	3
 atomic-publish-if-absent-decision	1
 atomic-write-authority-contract	3
 audited-claim	2
-authority-affine-state	1
+authority-affine-state	3
 authority-structural-kind	3
 authority-type-carrier	1
 backlog	3
@@ -67,20 +67,20 @@ decimal-fixed-runtime	2
 diagnostics	2
 digest	3
 digest-command	2
-directory-enumeration-carrier-decision	3
+directory-enumeration-carrier-decision	2
 discovery	1
 documentation-index	2
 effect-inference	1
 else-if-chain	3
 enum-match-value	2
-example-law-evidence	3
+example-law-evidence	2
 examples	3
 extern-c	1
 forbidden-requirements-census	2
 fuzz	1
 gate-reachability	1
 generic-adt-hir	1
-generic-record-hir	2
+generic-record-hir	3
 generic-records-stage2	1
 generics	3
 hm-levels	2
@@ -98,6 +98,7 @@ kif-generics-codec	2
 kif-v1	1
 kofun-digest-model	1
 kotest	3
+law-case-plan	2
 law-declaration-hir	3
 law-operation-bodies	2
 list-int-signatures	2
@@ -113,8 +114,8 @@ move-assertion	1
 move-call-crossings	2
 namespaces	1
 native	2
-native-cli-action-binding-decision	2
-native-host-evidence	2
+native-cli-action-binding-decision	3
+native-host-evidence	1
 native-toolchain-contract	2
 optional	2
 optional-coalescing	3
@@ -123,7 +124,7 @@ optional-narrowing	1
 optional-pair	2
 optional-tool-skips	1
 ownership-view	1
-package-roots	3
+package-roots	1
 packages	3
 patterns	2
 process-capture-carrier-decision	3
@@ -169,7 +170,7 @@ stage2-pair-bindings	3
 stage2-pair-calls	1
 stage2-pair-decisions	1
 stage2-pair-host-primitives	3
-stage2-pair-host-primitives-decision	1
+stage2-pair-host-primitives-decision	3
 stage2-pair-mirror	3
 stdlib	3
 stdlib-partial-target-support-decision	2

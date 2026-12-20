@@ -833,7 +833,7 @@
   ],
   "evidence_digests": {
     ".github/workflows/native-hosts.yml": "212c15d303c8adb242c6dd67e81b6936a67206c7cec27c817ddf7367d1d39bad",
-    "Taskfile.yml": "cfad74813ee51a14bd88470189e999bcf66862166f8058ae5602f9e037fb2d46",
+    "Taskfile.yml": "769563c1a3d1e465f4697b017a9cf4bea6b4de2dee7201f5b108a79be9a7db61",
     "bootstrap/native/README.md": "6dfaafe46612b9119af0859e891efc619b52e48b51266f2f1134a5e9edd97957",
     "bootstrap/native/check-macho64-signed.sh": "6fc51ddfec599ea85b8b06a5c16d68b6fdc994621cdb8ca4267e20be38141393",
     "bootstrap/native/check-macho64.sh": "d6bd52e3f6756aa607a2dc44a0117defeaaa55e64fa3f4221986da6406251e15",
@@ -855,7 +855,7 @@
     "docs/DECIMAL.md": "3b8f18057bcba37af71d818ad97280d3e9e5b0641d676c6c5f4ae049793b3204",
     "docs/DOCUMENTATION_INDEX.md": "f0e22ded32b0dfebd4e628e0c57036574c197b12889d07771539f6e29640b4d9",
     "docs/GETTING_STARTED.md": "cbbe5d0df1a008c9ca2194792e5619527d8701bedf7fd6b6b777e27169008f0c",
-    "docs/LAW_SYSTEM.md": "b3b06c6efa3d580720545292d80372e6220fc83f3d57a62a9f84021c2fc2acf0",
+    "docs/LAW_SYSTEM.md": "724daa48ce663bc06b5b54b21aa3d8328c8d517275a8287fd539353fa373f791",
     "docs/LINGUIST_RECOGNITION.md": "279f9afa7157c90e41d656974c2f5020f8b6d25acbbd389ee760efbb2d6d6166",
     "docs/MEMORY_MODEL.md": "ddc67d55f669f0ff689f2a2b8daacd2213032bececbe2b8f84b1b3531d4d1b0f",
     "docs/MVP_IMPLEMENTED.md": "9b815e92a4a0ae5ec38acf212f5444865a92f07eb1b26780050f12ca65c2118e",
