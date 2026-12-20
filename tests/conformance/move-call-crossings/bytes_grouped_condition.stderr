@@ -1,0 +1,1 @@
+error[E2S123]: cannot move enclosing binding `x` by `take` at bytes 169..170; declared at bytes 91..92

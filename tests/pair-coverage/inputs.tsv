@@ -1176,6 +1176,8 @@ tests/conformance/move-call-crossings/bytes_branch.kofun
 tests/conformance/move-call-crossings/bytes_double.kofun
 tests/conformance/move-call-crossings/bytes_edit_after.kofun
 tests/conformance/move-call-crossings/bytes_else.kofun
+tests/conformance/move-call-crossings/bytes_grouped_condition.kofun
+tests/conformance/move-call-crossings/bytes_grouped_edit.kofun
 tests/conformance/move-call-crossings/bytes_local_alias.kofun
 tests/conformance/move-call-crossings/bytes_local_double.kofun
 tests/conformance/move-call-crossings/bytes_local_shadow.kofun

@@ -11942,7 +11942,21 @@ fn call_argument_parameter_property(
                                 )
                             }
                         }
-                        if argument == target || value == target {
+                        # Bytes emission moves the same owner through any
+                        # whole-argument grouping. Keep the name's own span.
+                        let mut grouped = false
+                        if label < 0 && value < target && token_text(source, value) == "(" &&
+                           property != "type" && token_kind(source, target) == "identifier" {
+                            let bound = argument_end(source, value)
+                            if bound > target &&
+                               optional_int_coalescing_transparent_bound(source, value, bound, true) == target &&
+                               optional_int_coalescing_transparent_bound(source, value, bound, false) == token_end(source, target) {
+                                grouped = function_parameter_type(
+                                    source, token_text(source, cursor), positional_index
+                                ) == "Bytes"
+                            }
+                        }
+                        if argument == target || value == target || grouped {
                             if property == "callee" {
                                 if previous >= 0 && token_text(source, previous) == "." {
                                     return ""

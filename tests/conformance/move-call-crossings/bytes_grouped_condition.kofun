@@ -1,0 +1,8 @@
+fn consume(take x: Bytes) -> Int { return stage2_bytes_len(x) }
+fn main() -> Int {
+    let x = stage2_bytes_empty()
+    stage2_bytes_assign_zeroed(x, 4)
+    if consume((x)) == 4 { print(1) }
+    print(stage2_bytes_len(x))
+    return 0
+}
