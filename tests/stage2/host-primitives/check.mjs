@@ -164,6 +164,173 @@ console.log(`PASS: ${covered.size} identifier funnels, byte-identical C and stri
   console.log('PASS: function-end cache isolation, fallback, scan bound and identical public outcomes');
 }
 
+// #1854. Compile the writer as ordinary Core, then consume its bytes as C.
+// The expected names are independent of either compiler's implementation.
+const writerPair = path.join(work, 'writer');
+const pairCheck = run(process.execPath, [
+  'tests/conformance/callable-purity/pair.mjs', production, writerPair,
+  'tests/stage2/host-primitives/identifier_writer.kofun',
+]);
+assert.equal(pairCheck.status, 0, pairCheck.stdout + pairCheck.stderr);
+const writerTest = fs.readFileSync(new URL('./identifier_writer_test.c', import.meta.url), 'utf8');
+const names = [
+  ['abc', 'abc'], ['k_user', 'k_user'], ['k_u0053E4', 'k_ux0053E4'],
+  ['k_ux0053E4', 'k_uxx0053E4'], ['k_u1', 'k_ux1'],
+  ['k_u0古', 'k_u00006B_u00005F_u000075_u000030_u0053E4'],
+  ['古', 'k_u0053E4'], ['a古𐐀', 'k_u000061_u0053E4_u010400'],
+  ['古' + 'a'.repeat(30), 'k_u0053E4' + '_u000061'.repeat(30)],
+  ['古' + 'a'.repeat(30) + 'b', 'k_u0053E4' + '_u000061'.repeat(30) + '_u000062'],
+  ['古' + 'a'.repeat(30) + 'c', 'k_u0053E4' + '_u000061'.repeat(30) + '_u000063'],
+  ['k_u0' + 'a'.repeat(251), 'k_ux0' + 'a'.repeat(251)],
+];
+// #1856. Execute that same file as trusted code, in addition to compiling it
+// as input data above. Do not reproduce identifier encoding in the driver.
+const writerSource = fs.readFileSync(new URL('./identifier_writer.kofun', import.meta.url), 'utf8');
+const direct = loadCompiler({source: writerSource});
+const defaultPrint = run(process.execPath, ['--input-type=module', '-e', `
+  import fs from 'node:fs';
+  import {loadCompiler} from './bootstrap/stage2/host-driver.mjs';
+  const source = fs.readFileSync('tests/stage2/host-primitives/identifier_writer.kofun', 'utf8');
+  process.exitCode = Number(loadCompiler({source}).main());
+`]);
+assert.equal(defaultPrint.status, 0, defaultPrint.stderr);
+assert.equal(defaultPrint.stdout, '23895\nn0\n');
+assert.equal(defaultPrint.stderr, '');
+
+// Independent probes for the six operations. Only the trusted fixture has
+// access to raw storage. Programs compiled by the driver still go through
+// the ordinary resolver, type checks and ownership checks.
+const probe = loadCompiler({source: `
+  fn empty() -> Bytes { return stage2_bytes_empty() }
+  fn add(edit b: Bytes, n: Int) -> Int {
+      stage2_bytes_append(b, n)
+      return stage2_bytes_len(b)
+  }
+  fn reserve(edit b: Bytes, n: Int) -> Int {
+      stage2_bytes_reserve(b, n)
+      return stage2_bytes_capacity(b)
+  }
+  fn view(edit b: Bytes, offset: Int, count: Int) -> Text {
+      return stage2_bytes_text(b, offset, count)
+  }
+  fn ordinary(edit: Int) -> Int { return edit }
+`});
+assert.equal(probe.ordinary(42n), 42n);
+for (const parameter of ['edit b: Int', 'read b: Bytes', 'take b: Bytes', 'b: Bytes']) {
+  assert.throws(() => loadCompiler({source: `fn bad(${parameter}) -> Int { return 0 }`}), /trusted compiler/);
+}
+function contents(owner) {
+  return owner.data.subarray(0, owner.length).toString('latin1');
+}
+function ownerWith(values) {
+  const owner = probe.empty();
+  for (const value of values) probe.add(owner, BigInt(value));
+  return owner;
+}
+const sample = ownerWith(Buffer.from('x古𐐀y'));
+assert.equal(probe.view(sample, 1n, 7n), bytes('古𐐀'));
+assert.equal(probe.view(sample, 9n, 0n), '');
+for (const invalid of [-1n, 256n, 1n << 60n]) assert.equal(probe.add(sample, invalid), 9n);
+for (const invalid of [-1n, 65537n, 1n << 60n]) assert.equal(probe.reserve(sample, invalid), 16n);
+assert.equal(contents(sample), bytes('x古𐐀y'));
+assert.equal(probe.reserve(sample, 17n), 32n);
+assert.equal(probe.reserve(sample, 300n), 512n);
+assert.equal(contents(sample), bytes('x古𐐀y'));
+for (const [values, offset, count, code] of [
+  [[], -1, 0, 'R029'], [[65], 0, -1, 'R029'], [[0], 0, 256, 'R029'],
+  [Array(256).fill(0), 0, 256, 'R030'], [[0, 255], 0, 2, 'R031'],
+  [[255, 0], 0, 2, 'R032'], [[0xe5, 0], 0, 2, 'R032'], [[0xe5, 0x8f, 0xa4], 1, 2, 'R032'],
+]) {
+  const owner = ownerWith(values);
+  assert.throws(() => probe.view(owner, BigInt(offset), BigInt(count)),
+    error => error.message.startsWith(`error[${code}]:`), code);
+}
+
+function checkTextPair(i) {
+  const pair = [i >> 8, i & 255];
+  try {
+    assert.equal(probe.view(ownerWith(pair), 0n, 2n), String.fromCharCode(...pair));
+    return 'V';
+  } catch (error) {
+    if (error.message.startsWith('error[R031]:')) return 'N';
+    if (error.message.startsWith('error[R032]:')) return 'U';
+    throw error;
+  }
+}
+const textPairs = Array.from({length: 65536}, (_, i) => checkTextPair(i)).join('');
+const retainedOwner = probe.empty();
+assert.equal(direct.fill_names(retainedOwner), 0n);
+const expectedNames = Array.from({length: 5001}, (_, i) => 'n' + i).join('');
+assert.equal(contents(retainedOwner), expectedNames);
+let budget = 0;
+const gated = loadCompiler({source: writerSource, allowBytesGrowth: () => {
+  if (!budget) return false;
+  budget--;
+  return true;
+}});
+function refused(owner, source, start, stop, status) {
+  const before = owner.data, length = owner.length, previous = contents(owner);
+  assert.equal(gated.append_identifier(owner, source, start, stop), status);
+  assert.equal(owner.data, before);
+  assert.equal(owner.length, length);
+  assert.equal(contents(owner), previous);
+}
+refused(retainedOwner, 'a'.repeat(10000), 0n, 10000n, 3n);
+const prefix = '0123456789abcde';
+const retry = ownerWith(Buffer.from(prefix));
+assert.equal(retry.data.length, 16);
+refused(retry, bytes('古'), 0n, 2n, 1n);
+assert.throws(() => gated.append_identifier(retry, bytes('古'), 1n, 3n),
+  error => error instanceof HostOperationError && error.kind === 'continuation');
+refused(retry, bytes('古'), 0n, 3n, 3n);
+budget = 1;
+assert.equal(gated.append_identifier(retry, bytes('古'), 0n, 3n), 0n);
+assert.equal(budget, 0);
+assert.equal(gated.append_identifier(retry, 'x', 0n, 1n), 0n);
+assert.equal(contents(retry), prefix + 'k_u0053E4x');
+const full = probe.empty();
+assert.equal(direct.append_identifier(full, 'a'.repeat(65536), 0n, 65536n), 0n);
+refused(full, 'a', 0n, 1n, 2n);
+assert.equal(probe.add(full, 65n), 65536n);
+assert.equal(contents(full), 'a'.repeat(65536));
+
+const trustedNames = names.map(([name, expected]) => {
+  const out = probe.empty(), input = bytes(`fn ${name}()`);
+  assert.equal(direct.append_identifier(out, 'kofun_fn_', 0n, 9n), 0n);
+  assert.equal(direct.append_identifier(out, input, 3n, BigInt(input.length - 2)), 0n);
+  assert.equal(contents(out), 'kofun_fn_' + expected);
+  return contents(out);
+});
+for (const level of ['-O0', '-O2']) {
+  const writer = buildProgram('test-writer', writerTest, [level, '-I', path.join(writerPair, 'c')]);
+  const pairs = run(writer, ['--text-pairs']);
+  assert.equal(pairs.status, 0, pairs.stderr);
+  assert.equal(pairs.stderr, '');
+  assert.equal(pairs.stdout.length, textPairs.length);
+  for (let i = 0; i < textPairs.length; i++) {
+    assert.equal(pairs.stdout[i], textPairs[i], `Bytes text pair 0x${i.toString(16)}`);
+  }
+  const retained = run(writer, []);
+  assert.equal(retained.status, 0, retained.stderr);
+  assert.equal(retained.stderr, '');
+  assert.equal(retained.stdout, '', 'refusal and retention checks must not publish output');
+  const functions = names.map(([name, encoded]) => {
+    const result = run(writer, [`fn ${name}()`]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    assert.equal(result.stdout, 'kofun_fn_' + encoded, name);
+    return result.stdout;
+  });
+  assert.deepEqual(functions, trustedNames);
+  const definitions = functions.map((name,i) => `static int ${name}(void) { return ${i}; }\n`);
+  const calls = functions.map((name,i) => `    if (${name}() != ${i}) return 1;\n`);
+  const program = definitions.join('') + 'int main(void) {\n' + calls.join('') + '    return 0;\n}\n';
+  const consumer = buildProgram('consume-names', program, [level]);
+  const result = run(consumer, []);
+  assert.equal(result.status, 0, result.stderr);
+}
+console.log('PASS: trusted Core writer agrees with C at O0 and O2 on names, retention and failed growth');
+
 // Scalars are checked at UTF-8 boundaries, including values that identifiers
 // cannot contain. Each typed failure has its own observable status.
 const kinds=['ok','index','end','continuation','malformed','overlong','surrogate','range'];
