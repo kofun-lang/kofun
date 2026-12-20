@@ -251,7 +251,7 @@ cc	invoke	8	required-today	required	tests/stage2/list-int-signatures/run.sh
 cc	invoke	8	required-today	required	tests/stage2/list-int-values/run.sh
 cc	invoke	4	required-today	required	tests/stage2/record-values/run.sh
 cc	invoke	1	required-today	required	tests/stage2/sha256-pair/check.sh
-cc	invoke	4	required-today	required	tests/stage2/text-escapes/run.sh
+cc	invoke	5	required-today	required	tests/stage2/text-escapes/run.sh
 cc	invoke	5	required-today	required	tests/stage2/unused-function/run.sh
 cc	invoke	2	required-today	required	tests/stdlib/benchmark-report-codec/check.sh
 cc	invoke	5	required-today	required	tests/stdlib/benchmark-report-model/check.sh
@@ -380,6 +380,7 @@ node	invoke	2	required-today	required	tests/stage2/list-int-signatures/run.sh
 node	invoke	4	required-today	required	tests/stage2/list-int-values/run.sh
 node	invoke	2	required-today	required	tests/stage2/optional-pair/run.sh
 node	invoke	1	required-today	required	tests/stage2/sha256-pair/check.sh
+node	invoke	2	required-today	required	tests/stage2/text-escapes/run.sh
 node	invoke	4	required-today	required	tests/stdlib/benchmark-report-codec/check.sh
 node	invoke	8	required-today	required	tests/stdlib/benchmark-report-model/check.sh
 node	invoke	6	required-today	required	tests/stdlib/benchmark-report-model/compare.sh

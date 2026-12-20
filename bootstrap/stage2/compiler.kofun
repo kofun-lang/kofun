@@ -262,7 +262,9 @@ fn text_literal_c_form(source: Text, start: Int) -> Text {
     }
     let mut cursor = start + 1
     let mut emitted = "\""
+    let mut decoded_length = 0
     while cursor < finish - 1 {
+        decoded_length = decoded_length + 1
         let symbol = symbols[cursor]
         if symbol == "\\" {
             if cursor + 1 >= finish - 1 {
@@ -287,7 +289,77 @@ fn text_literal_c_form(source: Text, start: Int) -> Text {
             cursor = cursor + 1
         }
     }
+    if decoded_length > 4095 { return long_text_reference(start) }
     return emitted + "\""
+}
+
+# C11 only guarantees 4095 bytes after adjacent literal concatenation.
+# A helper can return this pointer, so the array needs static storage.
+fn long_text_prefix() -> Text {
+    # A physical newline cannot occur inside an escaped user string.
+    return "((const char *)\n        kofun_long_text_"
+}
+
+fn long_text_reference(start: Int) -> Text {
+    return long_text_prefix() + to_text(start) + ")"
+}
+
+fn long_text_byte(value: Int, index: Int) -> Text {
+    if index % 16 == 0 { return "\n    " + to_text(value) + "," }
+    return " " + to_text(value) + ","
+}
+
+# The input is validated UTF-8, and text_literal_c_form checked every escape.
+# Use the existing scalar operation to write its bytes as unsigned decimals.
+fn long_text_array(source: Text, start: Int, finish: Int) -> Text {
+    let symbols = chars(source)
+    let mut emitted = "static const unsigned char kofun_long_text_" + to_text(start) + "[] = {"
+    let mut cursor = start + 1
+    let mut count = 0
+    while cursor < finish - 1 {
+        let mut scalar = stage2_unicode_scalar_at(source, cursor)
+        if symbols[cursor] == "\\" {
+            scalar = stage2_unicode_scalar_at(text_escape_byte(symbols[cursor + 1]), 0)
+            cursor = cursor + 1
+        }
+        let width = unicode_scalar_width(scalar)
+        let mut prefix = 0
+        if width == 2 { prefix = 192 }
+        if width == 3 { prefix = 224 }
+        if width == 4 { prefix = 240 }
+        let mut tail = ""
+        let mut index = width - 1
+        while index > 0 {
+            tail = long_text_byte(128 + scalar % 64, count + index) + tail
+            scalar = scalar // 64
+            index = index - 1
+        }
+        emitted = emitted + long_text_byte(prefix + scalar, count) + tail
+        count = count + width
+        cursor = cursor + width
+    }
+    return emitted + " 0\n};\n"
+}
+
+fn emit_long_text_declarations(source: Text, prototypes: Text, bodies: Text) -> Text {
+    let prefix = long_text_prefix()
+    if len(source) < 4098 || (!contains(prototypes, prefix) && !contains(bodies, prefix)) {
+        return ""
+    }
+    let mut emitted = ""
+    let mut at = skip_trivia(source, 0)
+    while at < len(source) {
+        let finish = token_end(source, at)
+        if finish <= at { return emitted }
+        if text_slice(source, at, at + 1) == "\"" && finish - at > 4097 {
+            let reference = long_text_reference(at)
+            if contains(prototypes, reference) || contains(bodies, reference) {
+                emitted = emitted + long_text_array(source, at, finish)
+            }
+        }
+        at = skip_trivia(source, finish)
+    }
+    return emitted
 }
 
 fn pair_token(token: Text) -> Bool {
@@ -25667,6 +25739,7 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
     "\n" + optional_declarations + fixed_declarations +
     emit_record_c_declarations(source) +
     enum_widened_typedef(source) +
+    emit_long_text_declarations(source, prototypes, bodies) +
     prototypes + "\n" + bodies
 }
 
