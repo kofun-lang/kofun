@@ -16853,15 +16853,21 @@ static bool comparison_operator(const char *source, int64_t cursor) {
            token_equal(source, cursor, ">=");
 }
 
+static bool hir_binding_is_bool(const char *hir, const char *id) {
+    if (id[0] == '\0') return false;
+    char *type = hir_binding_field(hir, id, 5);
+    bool predicate = strcmp(type, "Bool") == 0;
+    free(type);
+    return predicate;
+}
+
 /* Parentheses around a name do not change which binding it reads. */
 static bool bool_binding_at(const char *source, const char *hir, int64_t start) {
     while (token_equal(source, start, "(")) {
         start = skip_trivia(source, token_end(source, start));
     }
     char *id = hir_use_binding_id(hir, start);
-    char *type = hir_binding_field(hir, id, 5);
-    bool predicate = id[0] != '\0' && strcmp(type, "Bool") == 0;
-    free(type);
+    bool predicate = hir_binding_is_bool(hir, id);
     free(id);
     return predicate;
 }
@@ -31509,10 +31515,7 @@ static char *lower_body_with_workspace(
                     source,
                     token_end(source, equals)
                 );
-                char *target_type = hir_binding_field(hir, binding_id, 5);
-                bool bool_target = strcmp(target_type, "Bool") == 0;
-                free(target_type);
-                if (bool_target) {
+                if (hir_binding_is_bool(hir, binding_id)) {
                     int64_t end = bool_result_end(source, hir, function_open, value_start);
                     char *store = emit_bool_store(
                         source, hir, binding_id, value_start, end, false, failure_result

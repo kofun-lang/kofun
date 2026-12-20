@@ -12790,14 +12790,17 @@ fn function_result_is_bool(source: Text, name: Text) -> Bool {
     return function_return_type(source, name) == "Bool"
 }
 
+fn hir_binding_is_bool(hir: Text, id: Text) -> Bool {
+    return len(id) > 0 && hir_binding_field(hir, id, 5) == "Bool"
+}
+
 # Parentheses around a name do not change which binding it reads.
 fn bool_binding_at(source: Text, hir: Text, start: Int) -> Bool {
     let mut cursor = start
     while token_text(source, cursor) == "(" {
         cursor = skip_trivia(source, token_end(source, cursor))
     }
-    let id = hir_use_binding_id(hir, cursor)
-    return len(id) > 0 && hir_binding_field(hir, id, 5) == "Bool"
+    return hir_binding_is_bool(hir, hir_use_binding_id(hir, cursor))
 }
 
 fn condition_end(source: Text, start: Int) -> Int {
@@ -20330,7 +20333,7 @@ fn lower_body(
                 cursor = skip_trivia(source, constructor_end)
                 }
                 }
-            } else if hir_binding_field(hir, binding_id, 5) == "Bool" {
+            } else if hir_binding_is_bool(hir, binding_id) {
                 let end = bool_result_end(source, hir, function_open, value_start)
                 let store = emit_bool_store(
                     source, hir, binding_id, value_start, end, true, failure_result
@@ -21383,7 +21386,7 @@ fn lower_body(
                     "; declare it with `let mut`"
                 }
                 let value_start = skip_trivia(source, token_end(source, equals))
-                if hir_binding_field(hir, binding_id, 5) == "Bool" {
+                if hir_binding_is_bool(hir, binding_id) {
                     let end = bool_result_end(source, hir, function_open, value_start)
                     let store = emit_bool_store(
                         source, hir, binding_id, value_start, end, false, failure_result
