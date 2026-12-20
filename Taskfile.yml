@@ -1299,6 +1299,14 @@ tasks:
     cmds:
       - "sh tests/conformance/core-text-io/run.sh"
 
+  # #1826. The first governed-delegation artifact: a Core program emits an
+  # effect plan in the byte format spec/effects/effect-plan-v1.md pins, and a
+  # committing program accepts only the digest of the approved bytes.
+  effect-plan:
+    desc: "Verify a program emits a digest-gated effect plan, and byte identity, shape, commit, and refusals hold"
+    cmds:
+      - "sh tests/conformance/effect-plan/run.sh"
+
   # #1694. A `Bytes` field in a nominal record: the AggregateLayout kind and
   # drop class #1258's Q4 fixed, with the borrowed `read` view the owner chose.
   record-bytes-fields:
@@ -1753,6 +1761,7 @@ tasks:
             http-client-carriers \
             command-operands \
             core-text-io \
+            effect-plan \
             record-bytes-fields \
             record-list \
             while-list-int \

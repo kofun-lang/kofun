@@ -58,6 +58,7 @@ decimal-arithmetic
 decimal-fixed
 decimal-fixed-identity
 decimal-fixed-runtime
+effect-plan
 diagnostics
 digest
 digest-command
