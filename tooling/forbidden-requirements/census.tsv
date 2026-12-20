@@ -83,7 +83,9 @@
 # it, so the reach rules cannot place it. The bound moved 31 -> 32 with that
 # row.
 #
-# unknown-ceiling: 32
+# #1816 exercises arithmetic-model.sh directly in the semantic protocol test,
+# making the adapter reachable from the fuzz task.
+# unknown-ceiling: 31
 #
 # The bound on `unknown`, checked in BOTH directions like
 # tests/assertions/budget.tsv: over it is a use the rules could not classify
@@ -820,7 +822,7 @@ shell-build-driver	source	1	required-today	required	tests/emission/check.sh
 shell-build-driver	source	1	required-today	required	tests/enum-match-value/check.sh
 shell-build-driver	source	1	required-today	required	tests/fixtures/stage2_unsupported_compiler.sh
 shell-build-driver	source	1	required-today	unknown	tests/fuzz/adapters/arithmetic-c11.sh
-shell-build-driver	source	1	required-today	unknown	tests/fuzz/adapters/arithmetic-model.sh
+shell-build-driver	source	1	required-today	required	tests/fuzz/adapters/arithmetic-model.sh
 shell-build-driver	source	1	required-today	unknown	tests/fuzz/adapters/arithmetic-native-x86_64.sh
 shell-build-driver	source	1	required-today	unknown	tests/fuzz/adapters/arithmetic-wasm32-node.sh
 shell-build-driver	source	1	required-today	required	tests/fuzz/enum_match.sh

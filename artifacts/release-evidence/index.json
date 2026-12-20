@@ -903,7 +903,7 @@
     "tests/diagnostics/stage2/e2s10_unsupported_statement.kofun": "664c4d3b0d4bcd9265fee34b3ae60d8bf0eb58c9ce5c2b504579c1249aa16f2d",
     "tests/diagnostics/visibility-api-leaks.sh": "5c65b941bec961bc7b814e3979170af630df34fa8812d0fa650639e159ea755a",
     "tests/docs/documentation_index_test.mjs": "1195ff0fb6486bd046e1b70a8d364838a51ae06b47749206f851de54ac8d4c44",
-    "tests/fuzz/SEMANTIC_PROTOCOL.md": "02fe25753ce2419b323e3848c53681a4d15172a98fdf8d12010a267df1163442",
+    "tests/fuzz/SEMANTIC_PROTOCOL.md": "50787feb8012d348eb06813685aada149c458da43925d14e4415546007494d61",
     "tests/fuzz/semantic_differential.sh": "f49e5cc7331e51b1e4a22c7194a0b22f1464604daa8fadc00d8bd43cb2a04268",
     "tests/http/check.sh": "f2db6a18f3e879e9dec665b4bffa51a273c8dc7dd77fbc9f77853462f13ffb4c",
     "tests/interop/bindgen-c/fuzz/corpus/partial-declaration.h": "c5dce5c70ff456a593e7fa33db772a3c2430905340c4b44e9a79f0be681e50e2",

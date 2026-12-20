@@ -174,7 +174,14 @@ do
         >>"$resolved_manifest"
     semantic_record_tool "$case_work/tools.tsv" "$identity" "$adapter" ||
         record_failure "cannot hash adapter: $identity"
+done <"$participants"
 
+# Save a complete replay manifest even if the oracle
+# refuses the input. Run it first regardless of the declaration order.
+awk -F '\t' 'NR > 4 && $2 == "oracle"' "$resolved_manifest" >"$participants"
+awk -F '\t' 'NR > 4 && $2 == "backend"' "$resolved_manifest" >>"$participants"
+while IFS="$tab" read -r participant role identity support reason adapter
+do
     invocation="$runs/$identity"
     mkdir -p "$invocation"
     set +e
@@ -216,6 +223,9 @@ do
     run_status=$?
     set -e
     printf '%s\n' "$run_status" >"$invocation/run.status"
+    if test "$role:$run_status" = oracle:65; then
+        record_failure "invalid test input: source and case metadata disagree ($identity)"
+    fi
     case $run_status in
         0) ;;
         124|137) record_failure "adapter timed out: $identity" ;;
