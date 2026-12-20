@@ -25088,6 +25088,17 @@ fn move_fixed_ok_end(source: Text, payload: Int) -> Int {
     return token_end(source, skip_trivia(source, token_end(source, payload)))
 }
 
+# A local binding can hide an authority parameter with the same name.
+# Only the resolved parameter can give a transfer the E354 diagnostic.
+fn moved_authority_parameter(hir: Text, target: Int) -> Bool {
+    let id = hir_use_binding_id(hir, target)
+    if len(id) == 0 || !authority_type_is_owned(hir_binding_field(hir, id, 5)) {
+        return false
+    }
+    let scope = hir_binding_field(hir, id, 2)
+    return hir_scope_field(hir, scope, 3) == "parameters"
+}
+
 # Whole-binding move analysis for the compiler a user actually runs (#946).
 #
 # The bounded slice this issue scopes: `take <binding>` or a bare binding in a
@@ -25222,12 +25233,32 @@ fn validate_move_uses(source: Text, hir: Text) -> Text {
                                 break
                             }
                             if move_same_binding(hir, target, again) {
-                                let second = "error[E2S123]: `" + moved +
-                                "` was already moved " + again_how +
-                                " at bytes " +
-                                to_text(use_at) + ".." + to_text(again_end) +
-                                "; first moved " + moved_how + " at bytes " +
-                                to_text(move_start) + ".." + to_text(move_end)
+                                let mut second = ""
+                                if moved_how == "by `take`" &&
+                                   again_how == "by `take`" &&
+                                   moved_authority_parameter(hir, target) {
+                                    # #1836. An authority a `take` already
+                                    # transferred cannot be transferred again:
+                                    # the later take is the consuming site, and
+                                    # the first transfer is the line to read.
+                                    # RFC-0002 gives this refusal its own code
+                                    # so a downstream gate can ask for it by
+                                    # name.
+                                    second = "error[E354]: `" + moved +
+                                    "` is an environment authority already " +
+                                    "transferred by `take` at bytes " +
+                                    to_text(use_at) + ".." + to_text(again_end) +
+                                    "; first transferred by `take` at bytes " +
+                                    to_text(move_start) + ".." +
+                                    to_text(move_end)
+                                } else {
+                                    second = "error[E2S123]: `" + moved +
+                                    "` was already moved " + again_how +
+                                    " at bytes " +
+                                    to_text(use_at) + ".." + to_text(again_end) +
+                                    "; first moved " + moved_how + " at bytes " +
+                                    to_text(move_start) + ".." + to_text(move_end)
+                                }
                                 if len(best_message) == 0 ||
                                    use_at < best_start {
                                     best_message = second
@@ -25243,13 +25274,28 @@ fn validate_move_uses(source: Text, hir: Text) -> Text {
                         } else if move_use_position(source, previous, use_at) &&
                                   move_same_binding(hir, target, use_at) {
                             let use_end = token_end(source, use_at)
-                            let after_move = "error[E2S123]: `" + moved +
-                            "` was moved " + moved_how +
-                            " and cannot be used again " +
-                            "at bytes " + to_text(use_at) + ".." +
-                            to_text(use_end) + "; moved " + moved_how +
-                            " at bytes " +
-                            to_text(move_start) + ".." + to_text(move_end)
+                            let mut after_move = ""
+                            if moved_how == "by `take`" &&
+                               moved_authority_parameter(hir, target) {
+                                # #1836. The later use is the site that needed
+                                # an authority that a `take` already
+                                # transferred.
+                                after_move = "error[E354]: `" + moved +
+                                "` is an environment authority already " +
+                                "transferred by `take` at bytes " +
+                                to_text(move_start) + ".." + to_text(move_end) +
+                                "; this use at bytes " +
+                                to_text(use_at) + ".." + to_text(use_end) +
+                                " has no authority left"
+                            } else {
+                                after_move = "error[E2S123]: `" + moved +
+                                "` was moved " + moved_how +
+                                " and cannot be used again " +
+                                "at bytes " + to_text(use_at) + ".." +
+                                to_text(use_end) + "; moved " + moved_how +
+                                " at bytes " +
+                                to_text(move_start) + ".." + to_text(move_end)
+                            }
                             if len(best_message) == 0 || use_at < best_start {
                                 best_message = after_move
                                 best_start = use_at
