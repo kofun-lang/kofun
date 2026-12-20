@@ -93,6 +93,13 @@ fn c_identifier_name(identifier: Text) -> Text {
         if scalar >= 128 { ascii = false }
         cursor = cursor + unicode_scalar_width(scalar)
     }
+    # Unicode escapes start with k_u and a leading hex digit of 0 or 1.
+    # Escape x itself so repeated ASCII escapes stay distinct.
+    if ascii && (starts_with(identifier, "k_u0") ||
+                 starts_with(identifier, "k_u1") ||
+                 starts_with(identifier, "k_ux")) {
+        return "k_ux" + text_slice(identifier, 3, len(identifier))
+    }
     if ascii { return identifier }
     let digits = "0123456789ABCDEF"
     let mut output = "k"
@@ -7320,6 +7327,27 @@ fn grouped_char_list_index(source: Text, hir: Text, start: Int, end: Int) -> Int
     return -1
 }
 
+# #1858. Only a direct use of an immutable Text parameter is stable for
+# this entire invocation. A loop can recreate a local at the same address
+# with a different length, even when its binding is immutable.
+fn text_parameter_length_slot(
+    source: Text, hir: Text, call: Int, open: Int, callee: Text
+) -> Text {
+    let value = skip_trivia(source, token_end(source, open))
+    if token_kind(source, value) != "identifier" { return "" }
+    let after = skip_trivia(source, token_end(source, value))
+    if callee == "len" {
+        if token_text(source, after) != ")" { return "" }
+    } else if token_text(source, after) != "," { return "" }
+    if !call_resolves_to_builtin(source, hir, call, callee) { return "" }
+    let binding = hir_use_binding_id(hir, value)
+    if len(binding) == 0 || hir_binding_field(hir, binding, 5) != "Text" ||
+       hir_binding_field(hir, binding, 4) != "immutable" { return "" }
+    let scope = hir_binding_field(hir, binding, 2)
+    if hir_scope_field(hir, scope, 3) != "parameters" { return "" }
+    return "kofun_length_b" + binding
+}
+
 fn emit_fixed_slot_call_temporaries(
     source: Text,
     hir: Text,
@@ -7352,6 +7380,13 @@ fn emit_fixed_slot_call_temporaries(
             if open < close && token_text(source, open) == "(" &&
                 fixed_slot_temporary_body(source, cursor) == body_open {
                 let callee = token_text(source, cursor)
+                if callee == "len" || callee == "stage2_unicode_scalar_at" {
+                    let slot = text_parameter_length_slot(source, hir, cursor, open, callee)
+                    if len(slot) > 0 {
+                        let declaration = "    size_t " + slot + " = SIZE_MAX;\n"
+                        if !contains(emitted, declaration) { emitted = emitted + declaration }
+                    }
+                }
                 if callee == "replace" && call_resolves_to_builtin(source, hir, cursor, callee) {
                     emitted = emitted + "    const char *kofun_replace_args_" + to_text(cursor) + "[3];\n"
                 }
@@ -8426,6 +8461,10 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             if starts_with(measured, "error[") {
                 return measured
             }
+            let slot = text_parameter_length_slot(source, hir, cursor, open, name)
+            if len(slot) > 0 {
+                return "((int64_t)kofun_text_length(" + measured + ", &" + slot + "))"
+            }
             return "((int64_t)strlen(" + measured + "))"
         }
         # #1315. The admitted owning origin lowers to the runtime helper
@@ -8626,9 +8665,14 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             if starts_with(right_text, "error[") {
                 return right_text
             }
-            let mut helper = "kofun_unicode_scalar_at"
-            if name == "stage2_same_file" { helper = "kofun_same_file" }
-            return helper + "(" + left_text + ", " + right_text + ")"
+            if name == "stage2_same_file" {
+                return "kofun_same_file(" + left_text + ", " + right_text + ")"
+            }
+            let slot = text_parameter_length_slot(source, hir, cursor, open, name)
+            let mut known = "NULL"
+            if len(slot) > 0 { known = "&" + slot }
+            return "kofun_unicode_scalar_at(" + left_text + ", " + right_text +
+                ", " + known + ")"
         }
         # #1780. The one-argument Text predicates the compiler's own source
         # uses. `is_xid_continue` pulls the pinned Unicode tables only when
@@ -10523,13 +10567,30 @@ fn validate_record_uses(source: Text) -> Text {
     return "ok"
 }
 
-# Recognize the pipeline production and refuse it by name, before the ordinary
-# call validators can report the subject's absence as the author's mistake.
-#
-# Without this the four canonical shapes reach `E2S164 missing argument` or
-# `E2S17 expects N, got N-1` — diagnostics that describe an argument list the
-# author did not get wrong, and that say nothing about the pipeline they did
-# write.
+# #1837. Recognize only the first direct stage of a let initializer.
+# Reuse the let-head parser so annotations and comments keep their spans.
+fn direct_let_pipeline_stage(source: Text, subject: Int) -> Int {
+    if subject < 0 { return -1 }
+    let pipe = skip_trivia(source, token_end(source, subject))
+    if token_text(source, pipe) != "|>" || pipeline_call_end(source, pipe) < 0 { return -1 }
+    let stage = skip_trivia(source, token_end(source, pipe))
+    if function_start_named(source, token_text(source, stage)) < 0 { return -1 }
+    let block = enclosing_function_open(source, subject)
+    if block < 0 { return -1 }
+    let mut at = skip_trivia(source, token_end(source, block))
+    while at < subject {
+        if token_text(source, at) == "let" {
+            let equals = propagation_let_head_end(source, at, subject)
+            if equals < subject && token_text(source, equals) == "=" &&
+               skip_trivia(source, token_end(source, equals)) == subject {
+                return stage
+            }
+        }
+        at = skip_trivia(source, token_end(source, at))
+    }
+    return -1
+}
+
 # Effective arity and the slot-0 carrier check for a pipeline whose subject has
 # already bound slot 0.
 #
@@ -10538,12 +10599,13 @@ fn validate_record_uses(source: Text) -> Text {
 # pre-#1226 code did, and it is why the four canonical shapes used to report a
 # missing or miscounted argument.
 #
-# The C authority also type-checks the subject's value against slot 0's carrier
-# and reports E2S15 at the subject's span. This frontend checkpoint has no
-# `initializer_type` reaching pipeline subjects, so it carries the arity and
-# carrier-matrix halves and leaves the value typing to the authority.
+# The C authority checks the type of a general slot-0 expression. A direct
+# binding already has a resolved HIR type, even if a local shadows an
+# authority parameter. Use it for the same E2S15 at the subject (#1837).
 fn validate_pipeline_checked(
     source: Text,
+    hir: Text,
+    before_pipe: Int,
     callee: Text,
     call_start: Int,
     open: Int
@@ -10568,18 +10630,31 @@ fn validate_pipeline_checked(
     }
     if expected > 0 {
         let carrier = function_parameter_type(source, callee, 0)
+        let mut site = call_start
+        let mut actual = ""
+        if before_pipe >= 0 && token_kind(source, before_pipe) == "identifier" {
+            let id = hir_use_binding_id(hir, before_pipe)
+            if len(id) > 0 && direct_let_pipeline_stage(source, before_pipe) == call_start {
+                actual = hir_binding_field(hir, id, 5)
+                if authority_type_is_owned(actual) { site = before_pipe }
+            }
+        }
         if !call_slot_carried(source, carrier) {
             return pipeline_refusal(
                 "a pipeline subject whose slot 0 carrier is outside the " +
                 "call-arguments v1 matrix is not checked",
-                call_start
+                site
             )
+        }
+        if actual != "" && actual != carrier {
+            return lower_error("E2S15", "Core function `" + callee + "` expects " +
+                carrier + " for argument 1, got " + actual, before_pipe)
         }
     }
     return "ok"
 }
 
-fn validate_pipeline_calls(source: Text) -> Text {
+fn validate_pipeline_calls(source: Text, hir: Text) -> Text {
     if !contains(source, "|>") {
         return "ok"
     }
@@ -10593,6 +10668,7 @@ fn validate_pipeline_calls(source: Text) -> Text {
         }
         if body_open >= 0 {
             let mut cursor = skip_trivia(source, body_open)
+            let mut previous = -1
             while cursor < function_close {
                 if token_text(source, cursor) == "|>" {
                     let call_end = pipeline_call_end(source, cursor)
@@ -10603,14 +10679,9 @@ fn validate_pipeline_calls(source: Text) -> Text {
                     if call_end < 0 {
                         return "ok"
                     }
-                    # The C authority publishes the `pipeline|...` span
-                    # observation here, which is why it also carries
-                    # `pipeline_subject_start`. This frontend checkpoint emits
-                    # no semantic observations at all — it has no
-                    # `stage2_semantic_observe` and no `call-argument|` line
-                    # either — so the two halves agree on the refusal and on
-                    # what the production is, and the checkpoint carries no
-                    # span helper it would never use.
+                    # The C authority also publishes a pipeline span here.
+                    # This checkpoint resolves the subject on demand when
+                    # the carrier diagnostic needs its location.
                     #
                     # #1226 binds before the boundary holds. The binder runs
                     # from here rather than from `validate_core_calls`, because
@@ -10635,6 +10706,8 @@ fn validate_pipeline_calls(source: Text) -> Text {
                     }
                     let checked = validate_pipeline_checked(
                         source,
+                        hir,
+                        previous,
                         token_text(source, callee_at),
                         callee_at,
                         open_at
@@ -10653,6 +10726,7 @@ fn validate_pipeline_calls(source: Text) -> Text {
                     # same thing; a chain makes them different, and returning
                     # here left every stage after the first unchecked.
                 }
+                previous = cursor
                 cursor = skip_trivia(source, token_end(source, cursor))
             }
         }
@@ -13070,6 +13144,19 @@ fn function_result_is_bool(source: Text, name: Text) -> Bool {
     return function_return_type(source, name) == "Bool"
 }
 
+fn hir_binding_is_bool(hir: Text, id: Text) -> Bool {
+    return len(id) > 0 && hir_binding_field(hir, id, 5) == "Bool"
+}
+
+# Parentheses around a name do not change which binding it reads.
+fn bool_binding_at(source: Text, hir: Text, start: Int) -> Bool {
+    let mut cursor = start
+    while token_text(source, cursor) == "(" {
+        cursor = skip_trivia(source, token_end(source, cursor))
+    }
+    return hir_binding_is_bool(hir, hir_use_binding_id(hir, cursor))
+}
+
 fn condition_atom_end(source: Text, start: Int) -> Int {
     let cursor = skip_trivia(source, start)
     let first = token_text(source, cursor)
@@ -13085,6 +13172,11 @@ fn condition_atom_end(source: Text, start: Int) -> Int {
        !comparison_operator(token_text(source, operator_start)) {
         let member = skip_trivia(source, token_end(source, cursor))
         if member < left_end && token_text(source, member) == "." {
+            return left_end
+        }
+        # #1847. The emitter checks the resolved type of a bare name.
+        if left_end == token_end(source, cursor) &&
+           token_kind(source, cursor) == "identifier" {
             return left_end
         }
         # #1834. The call must occupy the entire condition. A predicate
@@ -13291,6 +13383,40 @@ fn emit_condition_int_operand(
     return indent + "int64_t " + target + " = " + value + ";\n" + guard
 }
 
+# Scope resolution needs the extent even when the condition emitter
+# cannot lower a later term such as the compiler's `&& !wildcard`.
+fn local_operand_end(source: Text, start: Int) -> Int {
+    let mut at = start
+    while at < len(source) && token_text(source, at) == "!" {
+        at = skip_trivia(source, token_end(source, at))
+    }
+    if at >= len(source) { return -1 }
+    let first = token_text(source, at)
+    if first == "true" || first == "false" { return token_end(source, at) }
+    let end = expression_end(source, at)
+    if end < 0 && first == "(" && lambda_parameters_end(source, -1, at) < 0 {
+        return balanced_end(source, at, "(", ")")
+    }
+    return end
+}
+
+# Only an operator can extend the initializer. Leave the outer name
+# visible in every operand and stop before the next statement.
+fn local_initializer_end(source: Text, start: Int, left_end: Int) -> Int {
+    let mut end = left_end
+    if end < 0 { end = local_operand_end(source, start) }
+    while end >= 0 && end < len(source) {
+        let op = skip_trivia(source, end)
+        if op >= len(source) { return end }
+        let token = token_text(source, op)
+        if token != "&&" && token != "||" && !comparison_operator(token) { return end }
+        let next = local_operand_end(source, skip_trivia(source, token_end(source, op)))
+        if next <= end { return end }
+        end = next
+    }
+    return end
+}
+
 fn emit_condition_into(
     source: Text,
     hir: Text,
@@ -13365,6 +13491,9 @@ fn emit_condition_into(
     let operator_start = skip_trivia(source, left_end)
     if operator_start >= end ||
        !comparison_operator(token_text(source, operator_start)) {
+        if left_end == token_end(source, cursor) && !bool_binding_at(source, hir, cursor) {
+            return lower_error("E2S23", "expected a Bool binding", cursor)
+        }
         let bare = emit_expression(source, hir, cursor, left_end)
         # A rejected bare condition became the condition's C text.
         if starts_with(bare, "error[") {
@@ -17682,17 +17811,16 @@ fn build_scope_hir_analysis_mode(
                     token_end(source, after_name)
                 )
                 let mut visible_start = value_end(source, initializer)
+                if !value_control(token_text(source, initializer)) {
+                    visible_start = local_initializer_end(source, initializer, visible_start)
+                    if !annotated {
+                        binding_type = initializer_type_bounded(
+                            source, hir, function_open, initializer, visible_start
+                        )
+                    }
+                }
                 if visible_start < 0 {
                     visible_start = token_end(source, initializer)
-                }
-                if !annotated &&
-                   !value_control(token_text(source, initializer)) {
-                    binding_type = initializer_type(
-                        source,
-                        hir,
-                        function_open,
-                        initializer
-                    )
                 }
                 let scope_open = parent_block_open(
                     source,
@@ -20008,15 +20136,43 @@ fn final_bool_if(source: Text, start: Int) -> Bool {
 # neither an Int expression nor an empty return may silently become false.
 fn bool_result_end(source: Text, hir: Text, function_open: Int, start: Int) -> Int {
     if start >= len(source) || token_text(source, start) == "}" { return -1 }
-    let mut end = condition_end(source, start)
-    if end < 0 && token_kind(source, start) == "identifier" &&
-       expression_end(source, start) == token_end(source, start) {
-        end = token_end(source, start)
-    }
+    let end = condition_end(source, start)
     if end < 0 || initializer_type_bounded(source, hir, function_open, start, end) != "Bool" {
         return -1
     }
     return end
+}
+
+# #1847. Predicate temporaries belong to the store's block. The local
+# survives it and receives a new value only after evaluation succeeds.
+fn emit_bool_store(
+    source: Text, hir: Text, id: Text, start: Int, end: Int,
+    declare: Bool, failure_result: Text
+) -> Text {
+    if end < 0 {
+        if declare { return lower_error("E2S15", "initializer type mismatch", start) }
+        return lower_error("E2S15", "assignment type mismatch", start)
+    }
+    let left_end = expression_end(source, start)
+    if left_end >= 0 && left_end < end && primary_is_text(source, hir, start) {
+        let at = skip_trivia(source, left_end)
+        let op = token_text(source, at)
+        if comparison_operator(op) && op != "==" && op != "!=" {
+            return lower_error("E2S15", "ordered Text comparison", at)
+        }
+    }
+    let value = emit_condition_into(
+        source, hir, start, end, "kofun_value", failure_result, "        "
+    )
+    if starts_with(value, "error[") { return value }
+    let mut output = ""
+    if declare { output = "    bool k_b" + id + ";\n" }
+    output = output + "    {\n" + value +
+    "        if (kofun_failed) return " + failure_result + ";\n" +
+    "        k_b" + id + " = kofun_value;\n" +
+    "    }\n"
+    if declare { output = output + "    (void)k_b" + id + ";\n" }
+    return output
 }
 
 # Keep the Bool match walk separate from the enum and Fixed cases. Each
@@ -20560,6 +20716,7 @@ fn lower_body(
                 # correct -- the author may write the annotation, they may not
                 # write a value for it.
                 if binding_type != "Int" &&
+                   binding_type != "Bool" &&
                    binding_type != "Int?" &&
                    binding_type != "Text" &&
                    binding_type != "List[Int]" &&
@@ -20666,6 +20823,7 @@ fn lower_body(
             # `bootstrap/native/encoder.kofun`. Every one would have been
             # refused by this half.
             } else if binding_type != "Int" &&
+               binding_type != "Bool" &&
                binding_type != "Text" &&
                binding_type != "List[Int]" &&
                !starts_with(binding_type, "List[") &&
@@ -20876,6 +21034,14 @@ fn lower_body(
                 cursor = skip_trivia(source, constructor_end)
                 }
                 }
+            } else if hir_binding_is_bool(hir, binding_id) {
+                let end = bool_result_end(source, hir, function_open, value_start)
+                let store = emit_bool_store(
+                    source, hir, binding_id, value_start, end, true, failure_result
+                )
+                if starts_with(store, "error[") { return store }
+                emitted = emitted + store
+                cursor = skip_trivia(source, end)
             } else if lambda_initializer_open(source, value_start) >= 0 {
                 # A lambda binding names a lifted top-level function rather
                 # than holding an `int64_t`, so this statement emits nothing.
@@ -20912,6 +21078,9 @@ fn lower_body(
             } else {
                 let value_end = expression_end(source, value_start)
                 if value_end < 0 {
+                    if token_text(source, value_start) == "true" || token_text(source, value_start) == "false" {
+                        return lower_error("E2S15", "initializer type mismatch", value_start)
+                    }
                     return "error[E2S12]: invalid Int expression at byte " +
                     to_text(value_start)
                 }
@@ -20996,11 +21165,12 @@ fn lower_body(
                         value_start
                     )
                 }
-                let actual_type = initializer_type(
+                let actual_type = initializer_type_bounded(
                     source,
                     hir,
                     function_open,
-                    value_start
+                    value_start,
+                    local_initializer_end(source, value_start, value_end)
                 )
                 if actual_type != inferred_type && !empty_record_list {
                     return "error[E2S15]: initializer type mismatch at byte " +
@@ -21109,12 +21279,16 @@ fn lower_body(
                 if starts_with(value, "error[") {
                     return value
                 }
-                let value_type = initializer_type(
+                let value_type = initializer_type_bounded(
                     source,
                     hir,
                     function_open,
-                    value_start
+                    value_start,
+                    value_end
                 )
+                if value_type == "Bool" && bool_binding_at(source, hir, value_start) {
+                    return lower_error("E2S15", "cannot print a Bool binding", value_start)
+                }
                 if value_type == "List" || value_type == "List[Text]" {
                     return "error[E2S15]: print requires a scalar, got List[Text] at byte " +
                         to_text(value_start)
@@ -21921,7 +22095,15 @@ fn lower_body(
                     "; declare it with `let mut`"
                 }
                 let value_start = skip_trivia(source, token_end(source, equals))
-                if value_control(token_text(source, value_start)) {
+                if hir_binding_is_bool(hir, binding_id) {
+                    let end = bool_result_end(source, hir, function_open, value_start)
+                    let store = emit_bool_store(
+                        source, hir, binding_id, value_start, end, false, failure_result
+                    )
+                    if starts_with(store, "error[") { return store }
+                    emitted = emitted + store
+                    cursor = skip_trivia(source, end)
+                } else if value_control(token_text(source, value_start)) {
                     let value_check = validate_value_control(source, hir, value_start)
                     if starts_with(value_check, "error[") {
                         return value_check
@@ -21949,6 +22131,9 @@ fn lower_body(
                 } else {
                     let value_end = expression_end(source, value_start)
                     if value_end < 0 {
+                        if token_text(source, value_start) == "true" || token_text(source, value_start) == "false" {
+                            return lower_error("E2S15", "assignment type mismatch", value_start)
+                        }
                         return "error[E2S12]: invalid Int expression at byte " +
                         to_text(value_start)
                     }
@@ -21967,7 +22152,8 @@ fn lower_body(
                     if (binding_type == "List[Int]" &&
                         initializer_type(source, hir, function_open, value_start) != "List[Int]") ||
                        (binding_type == "Int" &&
-                        initializer_type_bounded(source, hir, function_open, value_start, value_end) == "Bool") {
+                        initializer_type_bounded(source, hir, function_open, value_start,
+                            local_initializer_end(source, value_start, value_end)) == "Bool") {
                         return "error[E2S15]: assignment type mismatch at byte " +
                         to_text(value_start)
                     }
@@ -25433,7 +25619,7 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
     # also trips an earlier rule should still hear that rule first; what this
     # must beat is only the argument binding and arity checks, which would
     # otherwise describe the pipeline as a missing or miscounted argument.
-    let pipeline_check = validate_pipeline_calls(source)
+    let pipeline_check = validate_pipeline_calls(source, hir)
     if starts_with(pipeline_check, "error[") {
         return pipeline_check
     }
@@ -25866,8 +26052,13 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
     "    return strncmp(value, prefix, width) == 0;\n" +
     "}\n" +
     xid_prelude +
-    "static inline int64_t kofun_unicode_scalar_at(const char *text, int64_t offset) {\n" +
-    "    size_t length = strlen(text);\n" +
+    "static inline size_t kofun_text_length(const char *text, size_t *known) {\n" +
+    "    if (known == NULL) return strlen(text);\n" +
+    "    if (*known == SIZE_MAX) *known = strlen(text);\n" +
+    "    return *known;\n" +
+    "}\n" +
+    "static inline int64_t kofun_unicode_scalar_at(const char *text, int64_t offset, size_t *known) {\n" +
+    "    size_t length = kofun_text_length(text, known);\n" +
     "    if (offset < 0 || (uint64_t)offset > length) {\n" +
     "        kofun_error(\"error[E2S35]: stage2_unicode_scalar_at: index\"); return 0;\n" +
     "    }\n" +
@@ -26138,7 +26329,10 @@ fn authority_binding_misuse(
                 " and has no equality; compare the capability you derived" +
                 " from it instead at byte " + to_text(cursor)
             }
-            if previous == "=" && following != "." {
+            # #1837. A pipeline binds the result of the call. Let the
+            # existing slot and arity checks diagnose its subject.
+            if previous == "=" && following != "." &&
+               (following != "|>" || !authority_type_is_owned(authority) || direct_let_pipeline_stage(source, cursor) < 0) {
                 if is_composite {
                     return "error[E353]: " + owned_path +
                     " is owned and cannot be copied; pass it with `take` or" +

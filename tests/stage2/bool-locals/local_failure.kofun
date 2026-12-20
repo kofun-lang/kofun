@@ -1,0 +1,10 @@
+fn check_divisor(n: Int) -> Bool {
+    return 10 // n == 2
+}
+
+fn main() -> Int {
+    let mut flag = true
+    flag = check_divisor(0)
+    write_text("entered", "continued after failure")
+    return 0
+}

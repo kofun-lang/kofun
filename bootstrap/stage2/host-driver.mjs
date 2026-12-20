@@ -2,6 +2,7 @@
 // self-compilation (#1483). Program text is data passed to compiler functions;
 // it is never loaded as driver code. Only this driver binds private operations.
 import fs from 'node:fs';
+import { isUtf8 } from 'node:buffer';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -172,7 +173,14 @@ function translate(source) {
   while (at < tokens.length) {
     take('fn'); const fn = name(); names.push(fn); take('('); const parameters = [];
     while (peek() !== ')') {
-      parameters.push(name()); take(':'); skipType([',',')']);
+      // The trusted writer lends one owner by reference. Keep other modes
+      // outside this subset. A parameter named "edit" still has a colon.
+      const edit = peek() === 'edit' && tokens[at + 1] !== ':';
+      if (edit) at++;
+      parameters.push(name()); take(':');
+      if (edit) take('Bytes');
+      else if (peek() === 'Bytes') throw new Error('trusted compiler: Bytes parameter needs edit');
+      else skipType([',',')']);
       if (peek() !== ',') break; at++;
     }
     take(')'); if (peek() === '->') { at++; skipType(['{']); }
@@ -195,7 +203,57 @@ const bits = {
   wrapping_add:(a,b,w)=>(a+b)&bitMask(w),
 };
 
-export function loadCompiler({ source = fs.readFileSync(`${root}bootstrap/stage2/compiler.kofun`, 'utf8'), argv = [], print = value => console.log(text(value)), stat, validate = () => { throw new Error('Unicode source validator is required for this driver command'); }, read = path => fs.readFileSync(text(path)).toString('latin1'), write = (path,value) => fs.writeFileSync(text(path), Buffer.from(value,'latin1')) } = {}) {
+// The trusted driver runs already checked code. Only the six operations used
+// by the identifier writer are needed here. Mutation statuses stay private.
+function writerBytes(allowGrowth) {
+  function grow(owner, requested) {
+    if (requested < 0n || requested > 65536n) return false;
+    if (requested <= BigInt(owner.data.length)) return true;
+    let capacity = Math.max(16, owner.data.length);
+    while (capacity < Number(requested)) capacity = Math.min(65536, capacity * 2);
+    if (!allowGrowth(capacity)) return false;
+    const data = Buffer.alloc(capacity);
+    owner.data.copy(data, 0, 0, owner.length);
+    owner.data = data;
+    return true;
+  }
+  return {
+    stage2_bytes_empty: () => ({ data: Buffer.alloc(0), length: 0 }),
+    stage2_bytes_len: owner => BigInt(owner.length),
+    stage2_bytes_capacity: owner => BigInt(owner.data.length),
+    stage2_bytes_reserve(owner, capacity) {
+      grow(owner, capacity);
+    },
+    stage2_bytes_append(owner, item) {
+      if (item < 0n || item > 255n || !grow(owner, BigInt(owner.length + 1))) return;
+      owner.data[owner.length++] = Number(item);
+    },
+    stage2_bytes_text(owner, offset, count) {
+      if (offset < 0n || count < 0n || offset + count > BigInt(owner.length))
+        throw new Error('error[R029]: bounded Bytes text range out of range');
+      if (count > 255n) throw new Error('error[R030]: bounded Bytes text exceeds 255 bytes');
+      const part = owner.data.subarray(Number(offset), Number(offset + count));
+      // Report whichever failure the C decoder encounters first. A NUL
+      // interrupting a multi-byte scalar leaves a malformed prefix.
+      const nul = part.indexOf(0);
+      if (!isUtf8(nul < 0 ? part : part.subarray(0, nul)))
+        throw new Error('error[R032]: bounded Bytes text is not UTF-8');
+      if (nul >= 0) throw new Error('error[R031]: bounded Bytes text contains NUL');
+      return part.toString('latin1');
+    },
+  };
+}
+
+export function loadCompiler({
+  source = fs.readFileSync(`${root}bootstrap/stage2/compiler.kofun`, 'utf8'),
+  argv = [],
+  print = value => console.log(typeof value === 'bigint' ? String(value) : text(value)),
+  stat,
+  validate = () => { throw new Error('Unicode source validator is required for this driver command'); },
+  read = path => fs.readFileSync(text(path)).toString('latin1'),
+  write = (path,value) => fs.writeFileSync(text(path), Buffer.from(value,'latin1')),
+  allowBytesGrowth = () => true,
+} = {}) {
   const helpers = {
     $int:int, $add:(a,b)=>typeof a === 'string' && typeof b === 'string' ? a+b : int(a+b),
     $sub:(a,b)=>int(a-b), $mul:(a,b)=>int(a*b), $div:div, $mod:(a,b)=>a-div(a,b)*b,
@@ -203,6 +261,7 @@ export function loadCompiler({ source = fs.readFileSync(`${root}bootstrap/stage2
   };
   let compiler;
   const builtins = {
+    ...writerBytes(allowBytesGrowth),
     len:value=>BigInt(value.length), chars:value=>value,
     text_slice:(value,start,end)=>{ start = start < 0n ? 0n : start; end = end < start ? start : end; return value.slice(Number(start),Number(end)); },
     contains:(value,part)=>value.includes(part), starts_with:(value,part)=>value.startsWith(part),

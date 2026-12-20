@@ -1,0 +1,14 @@
+fn main() -> Int {
+    let x = 1 if 2 < 3 {
+        let x = 1 == x
+        if x { print(7) }
+    }
+    print(x)
+    let flag = true
+    if flag {
+        let flag = false
+        if flag { print(99) } else { print(8) }
+    }
+    if flag { print(9) }
+    return 0
+}
