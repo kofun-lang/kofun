@@ -15,6 +15,11 @@ or the Text-only module bytes.
 `spec/wasm-host-profile-v1.md` decides that split and
 `sh spec/wasm-host-profile-v1/check.sh` holds this target to it.
 
+Bare `wasm32` rejects [RFC-0003 scoped parallelism](../../spec/concurrency/scoped-parallelism-v1.md#bare-wasm32-target-decision)
+with `EWASM001` on stderr and exit status 1. The diagnostic names the first
+unsupported `par`, `.spawn(…)` or `.join()` and its half-open byte range.
+The compiler leaves any existing output untouched.
+
 ## Aggregate arena profile
 
 The first executable aggregate slice builds an empty entry point:

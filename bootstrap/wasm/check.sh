@@ -322,6 +322,13 @@ do
     printf '%s\n' "$WORK/function-$stem.wasm" >>"$WORK/function-modules.list"
 done
 
+# Compare against the bare modules produced before EWASM001 (#1808).
+# Comparing the new CLI and seed alone would miss a change shared by both.
+(
+    cd "$WORK"
+    "$ROOT/bin/kofun" digest -c "$ROOT/bootstrap/wasm/fixtures/core.sha256"
+)
+
 # `run.mjs` already refuses to instantiate a module the engine rejects, but the
 # claim "WebAssembly.validate accepts every emitted module" deserves its own
 # gate rather than riding on a runtime that could stop checking.

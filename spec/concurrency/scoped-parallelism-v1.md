@@ -300,6 +300,21 @@ concurrency-runtime` drives it with fixtures written as the calls a lowering
 emits. It also checks compiled programs, compares the scheduler fixtures
 with this model and runs the scheduler under ThreadSanitizer.
 
+### Bare wasm32 target decision
+
+| Target | Constructs | Support | Diagnostic |
+| --- | --- | --- | --- |
+| `wasm32` | `par`, `.spawn(…)`, `.join()` | unsupported | `EWASM001` |
+
+The numeric host binding supplies printing and panic imports. It has no
+scheduler, scope-exit drain or cancellation mechanism. Running closures
+inline would bypass the lifecycle and failure precedence required by §7.
+The backend rejects the construct at its identifier span before emitting a
+module. `task concurrency-runtime` checks this decision through the public
+build command. The separate host ABI and WASI profiles keep their own rules.
+The production conformance corpus and its per-adapter rows belong to
+[#1167](https://github.com/kofun-lang/kofun/issues/1167).
+
 This document is the normative contract of accepted
 [`RFC-0003`](../../rfcs/0003-scoped-parallelism.md), decided 2026-08-09.
 The executable profile implements a bounded subset of this decision.

@@ -36,6 +36,10 @@ command -v node >/dev/null 2>&1 ||
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/kofun-concurrency-runtime.XXXXXX")
 trap 'rm -rf "$WORK"' 0 1 2 15
 
+# Bare wasm32 cannot call this host scheduler. Exercise its target refusal
+# through the same owner the diagnostic registry dispatches.
+sh "$ROOT/tests/diagnostics/wasm32/scoped.sh"
+
 # --- The trace vocabulary -------------------------------------------------
 
 anchors=$(awk '
