@@ -36196,6 +36196,28 @@ static void move_finding_keep(MoveFinding *best, MoveFinding candidate) {
     *best = candidate;
 }
 
+/* E354 applies to a resolved authority parameter. A local value with
+ * the same spelling still uses the ordinary move diagnostic. */
+static bool moved_authority_parameter(const char *hir, int64_t target) {
+    char *id = hir_use_binding_id(hir, target);
+    if (!*id) {
+        free(id);
+        return false;
+    }
+    char *type = hir_binding_field(hir, id, 5);
+    bool authority = authority_type_is_owned(type);
+    if (authority) {
+        char *scope = hir_binding_field(hir, id, 2);
+        char *kind = hir_scope_field(hir, scope, 3);
+        authority = strcmp(kind, "parameters") == 0;
+        free(kind);
+        free(scope);
+    }
+    free(type);
+    free(id);
+    return authority;
+}
+
 /*
  * Whole-binding move analysis for the compiler a user actually runs (#946).
  *
@@ -36331,24 +36353,48 @@ static char *validate_move_uses(const char *source, const char *hir) {
                             Buffer error;
                             memset(&candidate, 0, sizeof(candidate));
                             buffer_init(&error);
-                            buffer_format(
-                                &error,
-                                "error[E2S123]: `%s` was already moved %s "
-                                "at bytes %" PRId64 "..%" PRId64
-                                "; first moved %s at bytes %" PRId64
-                                "..%" PRId64,
-                                moved, again_how, use, again_end,
-                                moved_how, move_start, move_end
-                            );
+                            if (strcmp(moved_how, "by `take`") == 0 &&
+                                strcmp(again_how, "by `take`") == 0 &&
+                                moved_authority_parameter(hir, target)) {
+                                /* #1836. An authority a `take` already
+                                 * transferred cannot be transferred again: the
+                                 * later take is the consuming site, and the
+                                 * first transfer is the line to read. RFC-0002
+                                 * gives this refusal its own code so a
+                                 * downstream gate can ask for it by name. */
+                                buffer_format(
+                                    &error,
+                                    "error[E354]: `%s` is an environment "
+                                    "authority already transferred by "
+                                    "`take` at bytes %" PRId64 "..%" PRId64
+                                    "; first transferred by `take` at bytes %"
+                                    PRId64 "..%" PRId64,
+                                    moved, use, again_end,
+                                    move_start, move_end
+                                );
+                                candidate.code = "E354";
+                                candidate.related_label =
+                                    "first transferred by `take`";
+                            } else {
+                                buffer_format(
+                                    &error,
+                                    "error[E2S123]: `%s` was already moved %s "
+                                    "at bytes %" PRId64 "..%" PRId64
+                                    "; first moved %s at bytes %" PRId64
+                                    "..%" PRId64,
+                                    moved, again_how, use, again_end,
+                                    moved_how, move_start, move_end
+                                );
+                                candidate.code = "E2S123";
+                                candidate.related_label = ok_move >= 0 ?
+                                    "first moved into `Ok`" :
+                                    "first moved by `take`";
+                            }
                             candidate.present = true;
-                            candidate.code = "E2S123";
                             candidate.primary_start = use;
                             candidate.primary_end = again_end;
                             candidate.related_start = move_start;
                             candidate.related_end = move_end;
-                            candidate.related_label = ok_move >= 0 ?
-                                "first moved into `Ok`" :
-                                "first moved by `take`";
                             candidate.message = error.data;
                             move_finding_keep(&best, candidate);
                             break;
@@ -36363,23 +36409,41 @@ static char *validate_move_uses(const char *source, const char *hir) {
                         Buffer error;
                         memset(&candidate, 0, sizeof(candidate));
                         buffer_init(&error);
-                        buffer_format(
-                            &error,
-                            "error[E2S123]: `%s` was moved %s and "
-                            "cannot be used again at bytes %" PRId64
-                            "..%" PRId64 "; moved %s at bytes %"
-                            PRId64 "..%" PRId64,
-                            moved, moved_how, use, token_end(source, use),
-                            moved_how, move_start, move_end
-                        );
+                        if (strcmp(moved_how, "by `take`") == 0 &&
+                            moved_authority_parameter(hir, target)) {
+                            /* #1836. The later use is the site that needed an
+                             * authority that a `take` already transferred. */
+                            buffer_format(
+                                &error,
+                                "error[E354]: `%s` is an environment "
+                                "authority already transferred by `take` at "
+                                "bytes %" PRId64 "..%" PRId64 "; this use at "
+                                "bytes %" PRId64 "..%" PRId64 " has no "
+                                "authority left",
+                                moved, move_start, move_end,
+                                use, token_end(source, use)
+                            );
+                            candidate.code = "E354";
+                            candidate.related_label = "transferred by `take`";
+                        } else {
+                            buffer_format(
+                                &error,
+                                "error[E2S123]: `%s` was moved %s and "
+                                "cannot be used again at bytes %" PRId64
+                                "..%" PRId64 "; moved %s at bytes %"
+                                PRId64 "..%" PRId64,
+                                moved, moved_how, use, token_end(source, use),
+                                moved_how, move_start, move_end
+                            );
+                            candidate.code = "E2S123";
+                            candidate.related_label = ok_move >= 0 ?
+                                "moved into `Ok`" : "moved by `take`";
+                        }
                         candidate.present = true;
-                        candidate.code = "E2S123";
                         candidate.primary_start = use;
                         candidate.primary_end = token_end(source, use);
                         candidate.related_start = move_start;
                         candidate.related_end = move_end;
-                        candidate.related_label = ok_move >= 0 ?
-                            "moved into `Ok`" : "moved by `take`";
                         candidate.message = error.data;
                         move_finding_keep(&best, candidate);
                         break;

@@ -1,0 +1,11 @@
+# diagnostic-mode: compile
+# expect-code: E354
+# expect-span: bytes 203..207
+fn consume(take root: RootAuthority) -> Int { return 0 }
+
+fn once(take root: RootAuthority) -> Int {
+    take root
+    return root
+}
+
+fn main() -> Int { return 0 }

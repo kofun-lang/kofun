@@ -22,9 +22,11 @@ ASSERT_CONTEXT='authority affine state'
 
 KOFUN="$root/bin/kofun"
 
-# #1837. Resolve the direct pipeline before diagnosing an authority copy.
-# Compare the existing plain-copy golden too, so losing E353 fails here.
-set -- "$cases"/pipeline_*.kofun "$root/tests/diagnostics/stage2/e353_authority_copy.kofun"
+# #1836 and #1837. Compare both compilers on transfers, pipelines and
+# ordinary moves of a local that shadows an authority parameter.
+set -- "$cases"/pipeline_*.kofun "$cases"/take_reuse_*.kofun \
+    "$root/tests/diagnostics/stage2/e353_authority_copy.kofun" \
+    "$root/tests/diagnostics/stage2/e354_authority_reuse.kofun"
 . "$root/bootstrap/stage2/build.sh"
 kofun_stage2_build "$root" "$work/stage2"
 node "$root/tests/conformance/callable-purity/pair.mjs" "$work/stage2" "$work/pair" "$@"
@@ -50,4 +52,4 @@ for source in "$cases/read_return.kofun" "$cases/edit_return.kofun" \
 done
 
 printf '%s\n' \
-    'PASS: authority borrows, copies, pipeline subjects and call errors keep their distinct diagnostics'
+    'PASS: authority borrows, copies, transfers, pipeline subjects and call errors keep their distinct diagnostics'

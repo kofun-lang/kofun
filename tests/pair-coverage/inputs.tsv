@@ -419,6 +419,12 @@ tests/conformance/authority-affine-state/pipeline_shadow.kofun
 tests/conformance/authority-affine-state/pipeline_shadow_text.kofun
 tests/conformance/authority-affine-state/pipeline_typed.kofun
 tests/conformance/authority-affine-state/read_return.kofun
+tests/conformance/authority-affine-state/take_reuse_after_take.kofun
+tests/conformance/authority-affine-state/take_reuse_borrow_crossing.kofun
+tests/conformance/authority-affine-state/take_reuse_labelled_twice.kofun
+tests/conformance/authority-affine-state/take_reuse_return.kofun
+tests/conformance/authority-affine-state/take_reuse_shadow.kofun
+tests/conformance/authority-affine-state/take_reuse_shadow_use.kofun
 tests/conformance/authority-affine-state/take_return.kofun
 tests/conformance/authority-carrier/control.kofun
 tests/conformance/authority-carrier/copy.kofun
@@ -1630,6 +1636,7 @@ tests/diagnostics/stage2/e352_authority_creation.kofun
 tests/diagnostics/stage2/e353_authority_copy.kofun
 tests/diagnostics/stage2/e353_authority_equality.kofun
 tests/diagnostics/stage2/e353_authority_field_copy.kofun
+tests/diagnostics/stage2/e354_authority_reuse.kofun
 tests/diagnostics/stage2/e355_authority_return.kofun
 tests/diagnostics/stage2/e407_fixed_no_context.kofun
 tests/diagnostics/stage2/e408_fixed_scale.kofun
