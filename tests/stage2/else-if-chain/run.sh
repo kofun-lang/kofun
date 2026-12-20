@@ -135,5 +135,136 @@ assert_num "bare else exit status" "$bare_else_status" -eq 1
 assert_grep 'an else with neither if nor a block is refused' \
     -Fq "error[E2S18]" "$work/bare_else.stderr"
 
+# #1840. All leaves are checked, including those skipped at run time. A
+# failure on either side of a comparison must precede *every* later effect.
+logic="$work/logic"
+mkdir -p "$logic"
+while read -r name condition; do
+    cat >"$logic/$name.kofun" <<EOF
+fn left() -> Text { return to_text(1 // 0) }
+fn right() -> Text { write_text("rhs", "hit") return "0" }
+fn main() -> Int {
+    if $condition { write_text("then", "hit") } else { write_text("else", "hit") }
+    return 0
+}
+EOF
+done <<'CASES'
+and_reached true && 1 // 0 == 0
+or_reached false || 1 // 0 == 0
+left_failed left() == right() || right() == "0"
+right_failed "x" == left() && right() == ""
+plain_failed left() == right()
+CASES
+
+while read -r name condition; do
+    cat >"$logic/$name.kofun" <<EOF
+fn main() -> Int {
+    if $condition { print(1) }
+    return 0
+}
+EOF
+done <<'CASES'
+wrong_left 0 && true
+wrong_right true || 1
+wrong_group (true || 1) && true
+missing true ||
+empty false || ()
+unclosed (1 < 2 || true
+mixed false && 1 < "x"
+CASES
+cat >"$logic/integer.kofun" <<'EOF'
+fn number() -> Int { return 1 }
+fn main() -> Int {
+    if false && number() { print(1) }
+    return 0
+}
+EOF
+cat >"$logic/field.kofun" <<'EOF'
+type Packet = { count: Int, enabled: Bool, }
+fn test(p: Packet) -> Int {
+    if false && p.count { return 1 }
+    return 0
+}
+fn main() -> Int { return 0 }
+EOF
+sed 's/false && p.count/true || p.enabled < 1/' "$logic/field.kofun" >"$logic/mixed_field.kofun"
+sed 's/false && p.count/true || -p.enabled == p.enabled/' "$logic/field.kofun" >"$logic/signed_field.kofun"
+cat >"$logic/optional.kofun" <<'EOF'
+fn observe(x: Int?) -> Int {
+    if x != null || true { return x + 1 }
+    return 0
+}
+fn main() -> Int { return 0 }
+EOF
+cat >"$logic/transfer.kofun" <<'EOF'
+fn consume(take x: Bytes) -> Int { return stage2_bytes_len(x) }
+fn main() -> Int {
+    let x = stage2_bytes_empty()
+    if true || 0 == consume(x) { print(1) }
+    return 0
+}
+EOF
+sed 's/consume(x)/consume((x))/' "$logic/transfer.kofun" >"$logic/grouped_transfer.kofun"
+node "$root/tests/conformance/callable-purity/pair.mjs" "$COMPILER" \
+    "$logic/pair" "$fixtures/logical.kofun" "$logic"/*.kofun
+
+# Compare the source byte and the refusal category independently of parity.
+while read -r name code byte; do
+    rc=0
+    "$COMPILER" --compile-outcome "$logic/$name.kofun" "$logic/$name.c" \
+        "$logic/$name.ir" "$logic/$name.tokens" >"$logic/$name.out" || rc=$?
+    assert_num "$name refusal" "$rc" -eq 1
+    assert_grep "$name code" -F "error[$code]" "$logic/$name.out"
+    assert_grep "$name byte" -E "at byte $byte$" "$logic/$name.out"
+    assert_absent "$name published C" "$logic/pair/c/$name.c"
+done <<'CASES'
+wrong_left E2S23 26
+wrong_right E2S23 26
+wrong_group E2S23 26
+missing E2S23 26
+empty E2S23 26
+unclosed E2S23 26
+mixed E2S15 37
+integer E2S23 58
+field E2S23 89
+mixed_field E2S15 98
+signed_field E2S15 88
+optional E2S147 63
+transfer E2S123 144
+grouped_transfer E2S123 145
+CASES
+
+for opt in -O0 -O2; do
+    for name in logical and_reached or_reached left_failed right_failed plain_failed; do
+        run="$logic/$name.$opt"
+        mkdir "$run"
+        (
+            cd "$run"
+            if test "$opt" = -O0 && test -n "${NIX_HARDENING_ENABLE:-}"; then
+                NIX_HARDENING_ENABLE=$(printf ' %s \n' "$NIX_HARDENING_ENABLE" |
+                    sed 's/ fortify / /g; s/ fortify3 / /g')
+                export NIX_HARDENING_ENABLE
+            fi
+            "$CC" -std=c11 "$opt" -Wall -Wextra -Werror -pedantic \
+                "$logic/pair/c/$name.c" -o program
+            rc=0
+            timeout 10 ./program >out 2>err || rc=$?
+            if test "$name" = logical; then
+                assert_num "$opt logical exit" "$rc" -eq 0
+                assert_file_empty "$opt logical stderr" err
+                cmp "$fixtures/logical.stdout" out
+            else
+                assert_num "$opt $name exit" "$rc" -eq 1
+                assert_file_empty "$opt $name stdout" out
+                assert_grep "$opt $name trap" -F 'error[R010]' err
+            fi
+            for marker in rhs then else; do
+                assert_absent "$opt $name wrote $marker" "$marker"
+            done
+        )
+    done
+done
+echo 'PASS: grouped logical conditions check both sides and stop at the first failure'
+
 printf '%s\n' \
     "PASS: else-if chains lower, and a later condition runs only when every earlier one was false"
