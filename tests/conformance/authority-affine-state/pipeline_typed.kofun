@@ -1,0 +1,13 @@
+fn consume(take root: RootAuthority) -> Int {
+    return 0
+}
+
+fn once(take root: RootAuthority) -> Int {
+    let mut first: Int = root # preserve the subject span
+        |> consume()
+    return first
+}
+
+fn main() -> Int {
+    return 0
+}

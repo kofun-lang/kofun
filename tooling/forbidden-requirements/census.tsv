@@ -331,6 +331,7 @@ node	invoke	1	required-today	required	tests/backlog/check-stamps.sh
 node	invoke	1	required-today	required	tests/backlog/check.sh
 node	invoke	3	required-today	required	tests/backlog/self-test.sh
 node	invoke	7	required-today	required	tests/conformance/aggregate-bridge/run.sh
+node	invoke	1	required-today	required	tests/conformance/authority-affine-state/run.sh
 node	invoke	1	required-today	required	tests/conformance/authority-carrier/run.sh
 node	invoke	1	required-today	unknown	tests/conformance/backends/wasm32-node.sh
 node	invoke	2	required-today	required	tests/conformance/bytes-read-stream/run.sh

@@ -10523,13 +10523,30 @@ fn validate_record_uses(source: Text) -> Text {
     return "ok"
 }
 
-# Recognize the pipeline production and refuse it by name, before the ordinary
-# call validators can report the subject's absence as the author's mistake.
-#
-# Without this the four canonical shapes reach `E2S164 missing argument` or
-# `E2S17 expects N, got N-1` — diagnostics that describe an argument list the
-# author did not get wrong, and that say nothing about the pipeline they did
-# write.
+# #1837. Recognize only the first direct stage of a let initializer.
+# Reuse the let-head parser so annotations and comments keep their spans.
+fn direct_let_pipeline_stage(source: Text, subject: Int) -> Int {
+    if subject < 0 { return -1 }
+    let pipe = skip_trivia(source, token_end(source, subject))
+    if token_text(source, pipe) != "|>" || pipeline_call_end(source, pipe) < 0 { return -1 }
+    let stage = skip_trivia(source, token_end(source, pipe))
+    if function_start_named(source, token_text(source, stage)) < 0 { return -1 }
+    let block = enclosing_function_open(source, subject)
+    if block < 0 { return -1 }
+    let mut at = skip_trivia(source, token_end(source, block))
+    while at < subject {
+        if token_text(source, at) == "let" {
+            let equals = propagation_let_head_end(source, at, subject)
+            if equals < subject && token_text(source, equals) == "=" &&
+               skip_trivia(source, token_end(source, equals)) == subject {
+                return stage
+            }
+        }
+        at = skip_trivia(source, token_end(source, at))
+    }
+    return -1
+}
+
 # Effective arity and the slot-0 carrier check for a pipeline whose subject has
 # already bound slot 0.
 #
@@ -10538,12 +10555,13 @@ fn validate_record_uses(source: Text) -> Text {
 # pre-#1226 code did, and it is why the four canonical shapes used to report a
 # missing or miscounted argument.
 #
-# The C authority also type-checks the subject's value against slot 0's carrier
-# and reports E2S15 at the subject's span. This frontend checkpoint has no
-# `initializer_type` reaching pipeline subjects, so it carries the arity and
-# carrier-matrix halves and leaves the value typing to the authority.
+# The C authority checks the type of a general slot-0 expression. A direct
+# binding already has a resolved HIR type, even if a local shadows an
+# authority parameter. Use it for the same E2S15 at the subject (#1837).
 fn validate_pipeline_checked(
     source: Text,
+    hir: Text,
+    before_pipe: Int,
     callee: Text,
     call_start: Int,
     open: Int
@@ -10568,18 +10586,31 @@ fn validate_pipeline_checked(
     }
     if expected > 0 {
         let carrier = function_parameter_type(source, callee, 0)
+        let mut site = call_start
+        let mut actual = ""
+        if before_pipe >= 0 && token_kind(source, before_pipe) == "identifier" {
+            let id = hir_use_binding_id(hir, before_pipe)
+            if len(id) > 0 && direct_let_pipeline_stage(source, before_pipe) == call_start {
+                actual = hir_binding_field(hir, id, 5)
+                if authority_type_is_owned(actual) { site = before_pipe }
+            }
+        }
         if !call_slot_carried(source, carrier) {
             return pipeline_refusal(
                 "a pipeline subject whose slot 0 carrier is outside the " +
                 "call-arguments v1 matrix is not checked",
-                call_start
+                site
             )
+        }
+        if actual != "" && actual != carrier {
+            return lower_error("E2S15", "Core function `" + callee + "` expects " +
+                carrier + " for argument 1, got " + actual, before_pipe)
         }
     }
     return "ok"
 }
 
-fn validate_pipeline_calls(source: Text) -> Text {
+fn validate_pipeline_calls(source: Text, hir: Text) -> Text {
     if !contains(source, "|>") {
         return "ok"
     }
@@ -10593,6 +10624,7 @@ fn validate_pipeline_calls(source: Text) -> Text {
         }
         if body_open >= 0 {
             let mut cursor = skip_trivia(source, body_open)
+            let mut previous = -1
             while cursor < function_close {
                 if token_text(source, cursor) == "|>" {
                     let call_end = pipeline_call_end(source, cursor)
@@ -10603,14 +10635,9 @@ fn validate_pipeline_calls(source: Text) -> Text {
                     if call_end < 0 {
                         return "ok"
                     }
-                    # The C authority publishes the `pipeline|...` span
-                    # observation here, which is why it also carries
-                    # `pipeline_subject_start`. This frontend checkpoint emits
-                    # no semantic observations at all — it has no
-                    # `stage2_semantic_observe` and no `call-argument|` line
-                    # either — so the two halves agree on the refusal and on
-                    # what the production is, and the checkpoint carries no
-                    # span helper it would never use.
+                    # The C authority also publishes a pipeline span here.
+                    # This checkpoint resolves the subject on demand when
+                    # the carrier diagnostic needs its location.
                     #
                     # #1226 binds before the boundary holds. The binder runs
                     # from here rather than from `validate_core_calls`, because
@@ -10635,6 +10662,8 @@ fn validate_pipeline_calls(source: Text) -> Text {
                     }
                     let checked = validate_pipeline_checked(
                         source,
+                        hir,
+                        previous,
                         token_text(source, callee_at),
                         callee_at,
                         open_at
@@ -10653,6 +10682,7 @@ fn validate_pipeline_calls(source: Text) -> Text {
                     # same thing; a chain makes them different, and returning
                     # here left every stage after the first unchecked.
                 }
+                previous = cursor
                 cursor = skip_trivia(source, token_end(source, cursor))
             }
         }
@@ -25523,7 +25553,7 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
     # also trips an earlier rule should still hear that rule first; what this
     # must beat is only the argument binding and arity checks, which would
     # otherwise describe the pipeline as a missing or miscounted argument.
-    let pipeline_check = validate_pipeline_calls(source)
+    let pipeline_check = validate_pipeline_calls(source, hir)
     if starts_with(pipeline_check, "error[") {
         return pipeline_check
     }
@@ -26228,7 +26258,10 @@ fn authority_binding_misuse(
                 " and has no equality; compare the capability you derived" +
                 " from it instead at byte " + to_text(cursor)
             }
-            if previous == "=" && following != "." {
+            # #1837. A pipeline binds the result of the call. Let the
+            # existing slot and arity checks diagnose its subject.
+            if previous == "=" && following != "." &&
+               (following != "|>" || !authority_type_is_owned(authority) || direct_let_pipeline_stage(source, cursor) < 0) {
                 if is_composite {
                     return "error[E353]: " + owned_path +
                     " is owned and cannot be copied; pass it with `take` or" +
