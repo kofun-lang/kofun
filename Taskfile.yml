@@ -1306,6 +1306,11 @@ tasks:
     cmds:
       - "sh tests/conformance/command-operands/run.sh"
 
+  core-bool-results:
+    desc: "Verify direct Bool results, checked calls in conditions, and type errors in both Stage 2 compilers"
+    cmds:
+      - "sh tests/conformance/core-bool-results/run.sh"
+
   # #1801. The Core path's `read_text`: a program the C11 Stage 2 backend
   # compiles reads a file into the bounded Text carrier, and both halves of
   # the pair lower it identically.
@@ -1769,6 +1774,7 @@ tasks:
             bounded-bytes \
             http-client-carriers \
             command-operands \
+            core-bool-results \
             core-text-io \
             record-bytes-fields \
             record-list \

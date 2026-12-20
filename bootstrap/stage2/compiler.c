@@ -9781,6 +9781,13 @@ static char *emit_enum_value(
     );
 }
 
+static bool function_result_is_bool(const char *source, const char *name) {
+    char *type = function_return_type(source, name);
+    bool result = strcmp(type, "Bool") == 0;
+    free(type);
+    return result;
+}
+
 /*
  * One argument's C expression.
  *
@@ -9955,13 +9962,18 @@ static char *emit_argument(
         free(value);
         return crossing.data;
     }
-    char *actual_type = initializer_type(
+    char *actual_type = initializer_type_bounded(
         source,
         hir,
         enclosing_function_open(source, start),
-        start
+        start,
+        end
     );
     if (
+        /* A standalone literal outside the Int grammar keeps E2S12. */
+        (strcmp(actual_type, "Bool") == 0 && expected_type[0] != '\0' &&
+         strcmp(expected_type, "Bool") != 0 &&
+         expression_end(source, start) >= 0) ||
         strcmp(actual_type, "List") == 0 || (strcmp(actual_type, "List[Int]") == 0 &&
         strcmp(expected_type, "List[Int]") != 0)
     ) {
@@ -9972,7 +9984,7 @@ static char *emit_argument(
             "Core function `%s` expects %s for argument %" PRId64
             ", got %s",
             callee,
-            expected_type,
+            strcmp(expected_type, "(") == 0 ? "Fn" : expected_type,
             argument_index + 1,
             strcmp(actual_type, "List") == 0 ? "List[Text]" : actual_type
         );
@@ -10045,6 +10057,11 @@ static char *emit_argument(
                 function_arity(source, name) >= 0 &&
                 call_argument_position(source, cursor)
             ) {
+                if (function_result_is_bool(source, name)) {
+                    free(name);
+                    free(value_binding);
+                    return lower_error("E2S15", "Bool helpers require a direct call", cursor);
+                }
                 char *c_name = c_identifier_name(name);
                 Buffer output;
                 buffer_init(&output);
@@ -12954,6 +12971,12 @@ static char *emit_primary(
                 free(output.data);
                 return lowered;
             }
+            if (binding_id[0] == '\0' && function_result_is_bool(source, name)) {
+                free(binding_id);
+                free(name);
+                free(output.data);
+                return lower_error("E2S15", "Bool helpers require a direct call", cursor);
+            }
             /* #924: a bare `Optional(Int)` name is its payload wherever it is
              * read as `Int`. `validate_optional_uses` has already proved the
              * tag was tested on a dominating edge, so this is the projection
@@ -13186,6 +13209,15 @@ static char *emit_primary(
     return empty;
 }
 
+static bool bounded_bool_value(
+    const char *source, const char *hir, int64_t function_open, int64_t start, int64_t end
+) {
+    char *type = initializer_type_bounded(source, hir, function_open, start, end);
+    bool predicate = strcmp(type, "Bool") == 0;
+    free(type);
+    return predicate;
+}
+
 static char *emit_unary(
     const char *source,
     const char *hir,
@@ -13193,6 +13225,12 @@ static char *emit_unary(
     int64_t end
 ) {
     int64_t cursor = skip_trivia(source, start);
+    if (token_equal(source, cursor, "+") || token_equal(source, cursor, "-")) {
+        if (bounded_bool_value(source, hir, enclosing_function_open(source, cursor),
+                               skip_trivia(source, token_end(source, cursor)), end)) {
+            return lower_error("E2S15", "unary operator requires a number, got Bool", cursor);
+        }
+    }
     if (token_equal(source, cursor, "+")) {
         int64_t value_start = skip_trivia(source, token_end(source, cursor));
         return emit_unary(source, hir, value_start, end);
@@ -13346,8 +13384,8 @@ static char *operator_operand_type(
  *
  * Only what is known is refused, and only known types are named. An
  * aggregate is one the classification names, never its `Int` fallback, and
- * Text arithmetic stays with `E2S155`, which the callers ask first. Bool and
- * mixed-numeric pairs are outside this rule.
+ * Text arithmetic stays with `E2S155`, which the callers ask first. Bool
+ * supports equality with another Bool. Mixed-numeric pairs are outside this rule.
  */
 static char *operator_operands_error(
     const char *source,
@@ -13378,6 +13416,10 @@ static char *operator_operands_error(
     bool right_text = strcmp(right_type, "Text") == 0;
     bool refused = operator_operand_aggregate(source, left_type) ||
         operator_operand_aggregate(source, right_type);
+    if (strcmp(left_type, "Bool") == 0 || strcmp(right_type, "Bool") == 0) {
+        refused = strcmp(left_type, right_type) != 0 ||
+            (strcmp(operator_text, "==") != 0 && strcmp(operator_text, "!=") != 0);
+    }
     if (
         !refused && comparison_operator(source, operator_start) &&
         ((left_text && !right_text) || (!left_text && right_text))
@@ -14245,9 +14287,9 @@ static char *validate_core_types(const char *source, const char *hir) {
                     }
                 }
             }
+            /* A return can follow another statement on the same line. */
             if (
                 token_equal(source, cursor, "return") &&
-                statement_context &&
                 declared[0] != '\0' &&
                 strcmp(declared, "Void") != 0
             ) {
@@ -17062,9 +17104,18 @@ static int64_t condition_end(const char *source, int64_t start) {
             source,
             token_end(source, cursor)
         );
-        return member < left_end && token_equal(source, member, ".")
-            ? left_end
-            : -1;
+        if (member < left_end && token_equal(source, member, ".")) {
+            return left_end;
+        }
+        /* #1834. Only a complete direct predicate call qualifies. */
+        if (member < left_end && token_equal(source, member, "(") &&
+            balanced_end(source, member, "(", ")") == left_end) {
+            char *name = token_copy(source, cursor);
+            bool predicate = function_result_is_bool(source, name);
+            free(name);
+            if (predicate) return left_end;
+        }
+        return -1;
     }
     int64_t right_start = skip_trivia(
         source,
@@ -17963,6 +18014,21 @@ static char *emit_condition_into(
             value
         );
         free(value);
+        int64_t member = skip_trivia(source, token_end(source, cursor));
+        if (member < left_end && token_equal(source, member, "(")) {
+            char *binding = hir_use_binding_id(hir, cursor);
+            bool shadowed = binding[0] != '\0';
+            free(binding);
+            if (shadowed) {
+                free(output.data);
+                return lower_error(
+                    "E2S23", "expected a direct Bool call", cursor
+                );
+            }
+            /* A failed call may have returned false as its sentinel. */
+            buffer_format(&output, "%sif (kofun_failed) return %s;\n",
+                          indent, failure_result);
+        }
         return output.data;
     }
     int64_t right_start = skip_trivia(
@@ -18705,6 +18771,10 @@ static char *emit_value_into(
     if (!token_equal(source, cursor, "if")) {
         char *value = emit_expression(source, hir, cursor, end);
         if (strncmp(value, "error[", 6) == 0) return value;
+        if (bounded_bool_value(source, hir, enclosing_function_open(source, cursor), cursor, end)) {
+            free(value);
+            return lower_error("E2S15", "expected an Int result, got Bool", cursor);
+        }
         Buffer emitted;
         buffer_init(&emitted);
         buffer_format(
@@ -19018,6 +19088,7 @@ static int64_t core_body_open(
          * that is decided at the `return` itself under its own reason. */
         bool supported_result =
             strcmp(result_type, "Int") == 0 ||
+            (!is_main && strcmp(result_type, "Bool") == 0) ||
             strcmp(result_type, "Text") == 0 ||
             strcmp(result_type, "Bytes") == 0 ||
             (strcmp(result_type, "Fixed") == 0 && annotation_type_end(source, cursor) > token_end(source, cursor)) ||
@@ -24861,6 +24932,36 @@ typedef struct {
     Buffer fixed_release;
 } LowerBodyWorkspace;
 
+/* A terminal chain owes a Bool result on every arm, including a final else. */
+static bool final_bool_if(const char *source, int64_t start) {
+    int64_t link = start;
+    while (token_equal(source, link, "if")) {
+        int64_t close = if_then_branch_end(source, link);
+        if (close < 0) return false;
+        int64_t otherwise = skip_trivia(source, close);
+        if (!token_equal(source, otherwise, "else")) return false;
+        link = skip_trivia(source, token_end(source, otherwise));
+    }
+    if (!token_equal(source, link, "{")) return false;
+    int64_t end = balanced_end(source, link, "{", "}");
+    return end >= 0 && token_equal(source, skip_trivia(source, end), "}");
+}
+
+/* #1834. Include the comparison, then check the bounded type. Neither an
+ * Int expression nor an empty return may silently become false. */
+static int64_t bool_result_end(
+    const char *source, const char *hir, int64_t function_open, int64_t start
+) {
+    if (start >= source_length(source) || token_equal(source, start, "}")) return -1;
+    int64_t end = condition_end(source, start);
+    if (end < 0 && strcmp(token_kind(source, start), "identifier") == 0 &&
+        expression_end(source, start) == token_end(source, start)) {
+        end = token_end(source, start);
+    }
+    return end >= 0 && bounded_bool_value(source, hir, function_open, start, end)
+        ? end : -1;
+}
+
 static char *lower_body_with_workspace(
     const char *source,
     const char *hir,
@@ -28570,6 +28671,7 @@ static char *lower_body_with_workspace(
     bool returns_optional_int =
         optional_int_result_containing(source, function_open);
     bool returns_text = strcmp(body_result_type, "Text") == 0;
+    bool returns_bool = strcmp(body_result_type, "Bool") == 0;
     bool returns_list_int = strcmp(body_result_type, "List[Int]") == 0;
     bool returns_bytes = strcmp(body_result_type, "Bytes") == 0;
     bool returns_fixed_result =
@@ -28655,6 +28757,42 @@ static char *lower_body_with_workspace(
         if (returned) {
             free(emitted.data);
             return lower_error("E2S14", "statement follows `return`", cursor);
+        }
+        if (returns_bool && (token_equal(source, cursor, "return") ||
+            (append_default && (token_equal(source, cursor, "true") ||
+             token_equal(source, cursor, "false") ||
+             strcmp(token_kind(source, cursor), "identifier") == 0 ||
+             token_equal(source, cursor, "("))))) {
+            bool explicit_return = token_equal(source, cursor, "return");
+            int64_t start = cursor;
+            if (explicit_return) {
+                start = skip_trivia(source, token_end(source, cursor));
+                if (newline_between(source, token_end(source, cursor), start)) {
+                    free(emitted.data);
+                    return lower_error("E2S15", "expected a Bool result", cursor);
+                }
+            }
+            int64_t end = bool_result_end(source, hir, function_open, start);
+            if (explicit_return && end < 0) {
+                free(emitted.data);
+                return lower_error("E2S15", "expected a Bool result", start);
+            }
+            if (end >= 0 && (explicit_return ||
+                token_equal(source, skip_trivia(source, end), "}"))) {
+                char *value = emit_condition_into(
+                    source, hir, start, end, "kofun_result", failure_result, "        "
+                );
+                if (strncmp(value, "error[", 6) == 0) {
+                    free(emitted.data);
+                    return value;
+                }
+                buffer_format(&emitted, "    {\n%s        %sreturn kofun_result;\n    }\n",
+                              value, bytes_cleanup);
+                free(value);
+                cursor = skip_trivia(source, end);
+                returned = true;
+                continue;
+            }
         }
         /* See sh_parse_primary: refuse `par` before the dispatch below can
          * read the scope token as an ordinary binding and blame it instead. */
@@ -29985,7 +30123,7 @@ static char *lower_body_with_workspace(
             free(value_type);
             free(value);
             cursor = skip_trivia(source, token_end(source, call_close));
-        } else if (token_equal(source, cursor, "if") &&
+        } else if (token_equal(source, cursor, "if") && !returns_bool &&
                    final_result_if(
                        source,
                        cursor,
@@ -30062,6 +30200,8 @@ static char *lower_body_with_workspace(
              * `else {` that stays open until the chain ends, and the opened
              * braces are closed together afterwards. chain_depth counts them.
              */
+            /* A final Bool conditional owes a typed result on both paths. */
+            bool bool_branches = returns_bool && append_default && final_bool_if(source, cursor);
             int64_t chain_depth = 0;
             int64_t chain_open = cursor;
             bool chaining = true;
@@ -30115,7 +30255,7 @@ static char *lower_body_with_workspace(
                     hir,
                     branch_open,
                     is_main,
-                    false,
+                    bool_branches,
                     function_open,
                     bytes_cleanup,
                     bytes_comma
@@ -30203,7 +30343,7 @@ static char *lower_body_with_workspace(
                             hir,
                             else_open,
                             is_main,
-                            false,
+                            bool_branches,
                             function_open,
                             bytes_cleanup,
                             bytes_comma
@@ -30244,6 +30384,7 @@ static char *lower_body_with_workspace(
                 }
             }
             buffer_append(&emitted, "\n    }\n");
+            if (bool_branches) returned = true;
         } else if (token_equal(source, cursor, "while")) {
             /*
              * #1128. Structurally `if` without the else, but the condition
@@ -31409,6 +31550,12 @@ static char *lower_body_with_workspace(
                     free(emitted.data);
                     return value;
                 }
+                if (is_main && bounded_bool_value(
+                        source, hir, function_open, value_start, value_end)) {
+                    free(value);
+                    free(emitted.data);
+                    return lower_error("E2S15", "expected an Int result, got Bool", value_start);
+                }
                 buffer_format(
                     &emitted,
                     "    {\n"
@@ -31762,34 +31909,26 @@ static char *lower_body_with_workspace(
                  */
                 char *binding_type = hir_binding_field(hir, binding_id, 5);
                 /*
-                 * Scoped to `List[Int]` on purpose. The carrier below is a
-                 * struct, so a value of another type cannot go in it, and that
-                 * is the whole question this change raises. Checking every
+                 * Check list identity and keep Bool out of Int. Checking every
                  * assignment instead would restate rules that other slices
                  * own — narrowing makes `seen = x + 1` legal for `seen: Int`
                  * and `x: Int?`, and a general check refused it.
                  */
+                bool mismatch = false;
                 if (strcmp(binding_type, "List[Int]") == 0) {
-                    char *actual_type = initializer_type(
-                        source,
-                        hir,
-                        function_open,
-                        value_start
-                    );
-                    bool matches = strcmp(actual_type, "List[Int]") == 0;
+                    char *actual_type = initializer_type(source, hir, function_open, value_start);
+                    mismatch = strcmp(actual_type, "List[Int]") != 0;
                     free(actual_type);
-                    if (!matches) {
-                        free(binding_type);
-                        free(mutability);
-                        free(binding_id);
-                        free(name);
-                        free(emitted.data);
-                        return lower_error(
-                            "E2S15",
-                            "assignment type mismatch",
-                            value_start
-                        );
-                    }
+                } else if (strcmp(binding_type, "Int") == 0) {
+                    mismatch = bounded_bool_value(source, hir, function_open, value_start, value_end);
+                }
+                if (mismatch) {
+                    free(binding_type);
+                    free(mutability);
+                    free(binding_id);
+                    free(name);
+                    free(emitted.data);
+                    return lower_error("E2S15", "assignment type mismatch", value_start);
                 }
                 const char *replacement_type = "int64_t";
                 char *value = NULL;
@@ -31875,6 +32014,18 @@ static char *lower_body_with_workspace(
                 if (!is_main && append_default && !returns_enum &&
                     !returns_record && !returns_list_int &&
                     after < length && token_equal(source, after, "}")) {
+                    if (returns_bool) {
+                        free(value);
+                        free(name);
+                        free(emitted.data);
+                        return lower_error("E2S15", "expected a Bool result", cursor);
+                    }
+                    if (bounded_bool_value(source, hir, function_open, cursor, value_end)) {
+                        free(value);
+                        free(name);
+                        free(emitted.data);
+                        return lower_error("E2S15", "Bool result requires a Bool function", cursor);
+                    }
                     buffer_format(
                         &emitted,
                         "    {\n"
@@ -31926,6 +32077,11 @@ static char *lower_body_with_workspace(
     }
     if (!returned && append_default && !is_main) {
         free(emitted.data);
+        if (returns_bool) {
+            return lower_error(
+                "E2S19", "Core function may complete without returning Bool", open
+            );
+        }
         return lower_error(
             "E2S19",
             returns_enum ?
@@ -31954,17 +32110,18 @@ static char *lower_body_with_workspace(
     return emitted.data;
 }
 
-/*
- * Lifts every lambda binding to a top-level `kofun_lambda_<binding>` and
- * appends its prototype and body to the module being built.
- *
- * Lifting rather than a function value is what keeps this inside the frozen
- * profile: Stage 2 lowers every value to `int64_t` and has no function type,
- * no function pointer and no indirect call, so a lambda that stayed a value
- * would need all three. A lifted lambda is an ordinary Core function, and its
- * body lowers through the same expression emitter as any other, because the
- * scope HIR already binds the parameters.
- */
+/* Both lifted expression forms still have an Int result ABI. */
+static char *emit_lambda_result(
+    const char *source, const char *hir, int64_t start, int64_t end
+) {
+    if (bounded_bool_value(source, hir, enclosing_function_open(source, start), start, end)) {
+        return lower_error("E2S15", "expected an Int result, got Bool", start);
+    }
+    return emit_expression(source, hir, start, end);
+}
+
+/* Lift each lambda binding to a top-level function. The scope HIR
+ * already binds its parameters, so the ordinary expression emitter applies. */
 static char *emit_lifted_lambdas(
     const char *source,
     const char *hir,
@@ -32056,7 +32213,7 @@ static char *emit_lifted_lambdas(
         int64_t arrow = skip_trivia(source, close);
         int64_t body_start = skip_trivia(source, token_end(source, arrow));
         int64_t body_end = lambda_parameters_end(source, -1, open);
-        char *value = emit_expression(source, hir, body_start, body_end);
+        char *value = emit_lambda_result(source, hir, body_start, body_end);
         if (strncmp(value, "error[", 6) == 0) {
             free(signature.data);
             free(binding_id);
@@ -32216,7 +32373,7 @@ static char *emit_lifted_argument_lambdas(
                     "",
                     ""
                 )
-                : emit_expression(
+                : emit_lambda_result(
                     source,
                     hir,
                     skip_trivia(source, token_end(source, body_token)),
@@ -36557,7 +36714,9 @@ static char *lower_c_body(
         bool is_main = strcmp(name, "main") == 0;
         char *c_result_record = NULL;
         const char *c_result = "int64_t";
-        if (optional_int_result(source, name)) {
+        if (function_result_is_bool(source, name)) {
+            c_result = "bool";
+        } else if (optional_int_result(source, name)) {
             c_result = OPTIONAL_INT_C_TYPE;
         } else if (function_result_is_enum(source, name)) {
             c_result = "KofunEnumValue";

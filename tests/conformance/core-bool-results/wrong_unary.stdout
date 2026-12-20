@@ -1,0 +1,1 @@
+error[E2S15]: unary operator requires a number, got Bool at byte 64

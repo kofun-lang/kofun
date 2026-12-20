@@ -51,6 +51,7 @@ concurrency-ownership
 concurrency-places
 concurrency-runtime
 const-generics
+core-bool-results
 core-text-io
 date-time
 decimal

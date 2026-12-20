@@ -1,0 +1,10 @@
+fn flag(x: Int) -> Bool {
+    if x < 0 { return false }
+    else if x == 0 { return true }
+    else { return false }
+}
+fn main() -> Int {
+    if flag(0) { print(1) }
+    if flag(1) { print(2) } else { print(3) }
+    return 0
+}

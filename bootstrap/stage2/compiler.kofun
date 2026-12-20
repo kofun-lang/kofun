@@ -5785,18 +5785,24 @@ fn emit_argument(
         }
         return value
     }
-    let actual_type = initializer_type(
+    let actual_type = initializer_type_bounded(
         source,
         hir,
         enclosing_function_open(source, start),
-        start
+        start,
+        end
     )
-    if actual_type == "List" || actual_type == "List[Int]" && expected_type != "List[Int]" {
-        let mut actual_list = actual_type
-        if actual_type == "List" { actual_list = "List[Text]" }
+    # A standalone literal outside the Int expression grammar keeps E2S12.
+    if (actual_type == "Bool" && len(expected_type) > 0 && expected_type != "Bool" &&
+        expression_end(source, start) >= 0) ||
+       actual_type == "List" || actual_type == "List[Int]" && expected_type != "List[Int]" {
+        let mut actual = actual_type
+        if actual_type == "List" { actual = "List[Text]" }
+        let mut expected = expected_type
+        if expected_type == "(" { expected = "Fn" }
         return "error[E2S15]: Core function `" + callee + "` expects " +
-        expected_type + " for argument " + to_text(argument_index + 1) +
-        ", got " + actual_list + " at byte " + to_text(start)
+        expected + " for argument " + to_text(argument_index + 1) +
+        ", got " + actual + " at byte " + to_text(start)
     }
     if expected_type == "List[Int]" {
         if actual_type != "List[Int]" {
@@ -5832,6 +5838,11 @@ fn emit_argument(
             if len(enum_constructor_owner(source, name)) == 0 &&
                function_arity(source, name) >= 0 &&
                call_argument_position(source, cursor) {
+                # The indirect-call ABI expects an Int result.
+                if function_result_is_bool(source, name) {
+                    return "error[E2S15]: Bool helpers require a direct call at byte " +
+                    to_text(cursor)
+                }
                 return "kofun_fn_" + c_identifier_name(name)
             }
             # A module constant lowers to its own file-scope C constant.
@@ -8737,6 +8748,10 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             if len(binding_id) == 0 && constant_is_declared(source, name) {
                 return constant_c_name(c_identifier_name(name))
             }
+            if len(binding_id) == 0 && function_result_is_bool(source, name) {
+                return "error[E2S15]: Bool helpers require a direct call at byte " +
+                to_text(cursor)
+            }
             # #1628. Lifting declares a function, never a k_b local.
             if lambda_binding_open(source, hir, binding_id) >= 0 {
                 return "kofun_lambda_" + binding_id
@@ -8920,6 +8935,12 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
 fn emit_unary(source: Text, hir: Text, start: Int, end: Int) -> Text {
     let cursor = skip_trivia(source, start)
     let token = token_text(source, cursor)
+    if (token == "+" || token == "-") &&
+       initializer_type_bounded(source, hir, enclosing_function_open(source, cursor),
+           skip_trivia(source, token_end(source, cursor)), end) == "Bool" {
+        return "error[E2S15]: unary operator requires a number, got Bool at byte " +
+        to_text(cursor)
+    }
     if token == "+" {
         let value_start = skip_trivia(source, token_end(source, cursor))
         return emit_unary(source, hir, value_start, end)
@@ -9046,8 +9067,8 @@ fn operator_operand_type(
 #
 # Only what is known is refused, and only known types are named. An aggregate
 # is one the classification names, never its `Int` fallback, and Text
-# arithmetic stays with `E2S155`, which the callers ask first. Bool and
-# mixed-numeric pairs are outside this rule.
+# arithmetic stays with `E2S155`, which the callers ask first. Bool supports
+# equality with another Bool. Mixed-numeric pairs are outside this rule.
 fn operator_operands_error(
     source: Text,
     hir: Text,
@@ -9077,6 +9098,9 @@ fn operator_operands_error(
     let right_text = right_type == "Text"
     let mut refused = operator_operand_aggregate(source, left_type) ||
         operator_operand_aggregate(source, right_type)
+    if left_type == "Bool" || right_type == "Bool" {
+        refused = left_type != right_type || (operator != "==" && operator != "!=")
+    }
     if !refused && comparison_operator(operator) &&
        ((left_text && !right_text) || (!left_text && right_text)) {
         refused = len(numeric_name(left_type)) > 0 ||
@@ -9775,7 +9799,8 @@ fn validate_core_types(source: Text, hir: Text) -> Text {
                         }
                     }
                 }
-                if keyword == "return" && statement_context &&
+                # A return can follow another statement on the same line.
+                if keyword == "return" &&
                    len(declared) > 0 && declared != "Void" {
                     let value = skip_trivia(
                         source,
@@ -12945,6 +12970,10 @@ fn comparison_operator(token: Text) -> Bool {
     token == "<=" || token == ">" || token == ">="
 }
 
+fn function_result_is_bool(source: Text, name: Text) -> Bool {
+    return function_return_type(source, name) == "Bool"
+}
+
 fn condition_end(source: Text, start: Int) -> Int {
     let cursor = skip_trivia(source, start)
     let first = token_text(source, cursor)
@@ -12960,6 +12989,13 @@ fn condition_end(source: Text, start: Int) -> Int {
        !comparison_operator(token_text(source, operator_start)) {
         let member = skip_trivia(source, token_end(source, cursor))
         if member < left_end && token_text(source, member) == "." {
+            return left_end
+        }
+        # #1834. The call must occupy the entire condition. A predicate
+        # followed by arithmetic is not itself a predicate.
+        if member < left_end && token_text(source, member) == "(" &&
+           balanced_end(source, member, "(", ")") == left_end &&
+           function_result_is_bool(source, first) {
             return left_end
         }
         return -1
@@ -13005,7 +13041,19 @@ fn emit_condition_into(
         if starts_with(bare, "error[") {
             return bare
         }
-        return indent + "bool " + target + " = " + bare + ";\n"
+        let assignment = indent + "bool " + target + " = " + bare + ";\n"
+        let member = skip_trivia(source, token_end(source, cursor))
+        if member < left_end && token_text(source, member) == "(" {
+            if len(hir_use_binding_id(hir, cursor)) > 0 {
+                return "error[E2S23]: expected a direct Bool call at byte " +
+                to_text(cursor)
+            }
+            # A failure can return the zero sentinel. Check it before
+            # control reaches either branch.
+            return assignment + indent + "if (kofun_failed) return " +
+            failure_result + ";\n"
+        }
+        return assignment
     }
     let right_start = skip_trivia(
         source,
@@ -13756,6 +13804,10 @@ fn emit_value_into(
         if starts_with(value, "error[") {
             return value
         }
+        if initializer_type_bounded(source, hir, enclosing_function_open(source, cursor),
+                                    cursor, end) == "Bool" {
+            return "error[E2S15]: expected an Int result, got Bool at byte " + to_text(cursor)
+        }
         return "    " + target + " = " + value + ";\n" +
         "    if (kofun_failed) return " + failure_result + ";\n"
     }
@@ -14136,6 +14188,7 @@ fn core_body_open(
         # returned, and that is decided at the `return` under its own reason.
         if cursor >= len(source) ||
            (token_text(source, cursor) != "Int" &&
+            (is_main || token_text(source, cursor) != "Bool") &&
             token_text(source, cursor) != "Text" &&
             token_text(source, cursor) != "Bytes" &&
             (token_text(source, cursor) != "Fixed" || annotation_type_end(source, cursor) == token_end(source, cursor)) &&
@@ -19615,6 +19668,38 @@ fn emit_print_value(value_type: Text, value: Text, failure_result: Text) -> Text
     "    }\n"
 }
 
+# A terminal chain must have a final else. Pass the result obligation down
+# every arm so each exit is checked as a Bool, including early returns.
+fn final_bool_if(source: Text, start: Int) -> Bool {
+    let mut link = start
+    while token_text(source, link) == "if" {
+        let close = if_then_branch_end(source, link)
+        if close < 0 { return false }
+        let otherwise = skip_trivia(source, close)
+        if token_text(source, otherwise) != "else" { return false }
+        link = skip_trivia(source, token_end(source, otherwise))
+    }
+    if token_text(source, link) != "{" { return false }
+    let end = balanced_end(source, link, "{", "}")
+    return end >= 0 && token_text(source, skip_trivia(source, end)) == "}"
+}
+
+# A Bool result uses the condition grammar, including the comparison that
+# expression_end would leave behind. Check the bounded value at the exit:
+# neither an Int expression nor an empty return may silently become false.
+fn bool_result_end(source: Text, hir: Text, function_open: Int, start: Int) -> Int {
+    if start >= len(source) || token_text(source, start) == "}" { return -1 }
+    let mut end = condition_end(source, start)
+    if end < 0 && token_kind(source, start) == "identifier" &&
+       expression_end(source, start) == token_end(source, start) {
+        end = token_end(source, start)
+    }
+    if end < 0 || initializer_type_bounded(source, hir, function_open, start, end) != "Bool" {
+        return -1
+    }
+    return end
+}
+
 fn lower_body(
     source: Text,
     hir: Text,
@@ -19653,6 +19738,7 @@ fn lower_body(
         function_open
     )
     let returns_text = result_type == "Text"
+    let returns_bool = result_type == "Bool"
     let returns_list_int = result_type == "List[Int]"
     let returns_bytes = result_type == "Bytes"
     let returns_fixed_result = starts_with(
@@ -19717,6 +19803,33 @@ fn lower_body(
             to_text(cursor)
         }
         let statement = token_text(source, cursor)
+        if returns_bool && (statement == "return" ||
+           (append_default && (statement == "true" || statement == "false" ||
+            token_kind(source, cursor) == "identifier" || statement == "("))) {
+            let mut start = cursor
+            if statement == "return" {
+                start = skip_trivia(source, token_end(source, cursor))
+                if newline_between(source, token_end(source, cursor), start) {
+                    return "error[E2S15]: expected a Bool result at byte " + to_text(cursor)
+                }
+            }
+            let end = bool_result_end(source, hir, function_open, start)
+            if statement == "return" && end < 0 {
+                return "error[E2S15]: expected a Bool result at byte " + to_text(start)
+            }
+            if end >= 0 && (statement == "return" ||
+               token_text(source, skip_trivia(source, end)) == "}") {
+                let value = emit_condition_into(
+                    source, hir, start, end, "kofun_result", failure_result, "        "
+                )
+                if starts_with(value, "error[") { return value }
+                emitted = emitted + "    {\n" + value +
+                    "        " + bytes_cleanup + "return kofun_result;\n    }\n"
+                cursor = skip_trivia(source, end)
+                returned = true
+                continue
+            }
+        }
         # See selfhost_parse_primary: refuse `par` before the dispatch below can
         # read the scope token as an ordinary binding and blame it instead.
         if statement == "par" {
@@ -20478,7 +20591,7 @@ fn lower_body(
                 emitted = emitted + emit_print_value(value_type, value, failure_result)
                 cursor = skip_trivia(source, token_end(source, call_close))
             }
-        } else if statement == "if" &&
+        } else if statement == "if" && !returns_bool &&
                   final_result_if(
                       source,
                       cursor,
@@ -20537,6 +20650,8 @@ fn lower_body(
             # So the chain is emitted iteratively: each `else if` opens one
             # `else {` that stays open until the chain ends, and the opened
             # braces are closed together afterwards. `chain_depth` counts them.
+            # A final Bool conditional owes a typed result on both paths.
+            let bool_branches = returns_bool && append_default && final_bool_if(source, cursor)
             let mut chain_depth = 0
             let mut chain_open = cursor
             let mut chaining = true
@@ -20567,7 +20682,7 @@ fn lower_body(
                     hir,
                     branch_open,
                     is_main,
-                    false,
+                    bool_branches,
                     function_open,
                     bytes_cleanup,
                     bytes_comma
@@ -20631,7 +20746,7 @@ fn lower_body(
                             hir,
                             else_open,
                             is_main,
-                            false,
+                            bool_branches,
                             function_open,
                             bytes_cleanup,
                             bytes_comma
@@ -20651,6 +20766,7 @@ fn lower_body(
                 chain_closed = chain_closed + 1
             }
             emitted = emitted + "\n    }\n"
+            if bool_branches { returned = true }
         } else if statement == "while" {
             # #1128. Structurally `if` without the else, but the condition
             # belongs *inside* the emitted loop: `emit_condition_into` returns
@@ -21330,6 +21446,10 @@ fn lower_body(
                 if starts_with(returned_value, "error[") {
                     return returned_value
                 }
+                if is_main &&
+                   initializer_type_bounded(source, hir, function_open, value_start, value_end) == "Bool" {
+                    return "error[E2S15]: expected an Int result, got Bool at byte " + to_text(value_start)
+                }
                 emitted = emitted +
                 "    {\n" +
                 "        int64_t kofun_result = " +
@@ -21500,19 +21620,14 @@ fn lower_body(
                     # emitter from the binding's type; this derives them the
                     # same way rather than a second way (#1353).
                     let binding_type = hir_binding_field(hir, binding_id, 5)
-                    # Scoped to `List[Int]` on purpose. The carrier below is a
-                    # struct, so a value of another type cannot go in it, and
-                    # that is the whole question this change raises. Checking
+                    # Check list identity and keep Bool out of Int. Checking
                     # every assignment instead would restate rules that other
                     # slices own — narrowing makes `seen = x + 1` legal for
                     # `seen: Int` and `x: Int?`, and a general check refused it.
-                    if binding_type == "List[Int]" &&
-                       initializer_type(
-                           source,
-                           hir,
-                           function_open,
-                           value_start
-                       ) != "List[Int]" {
+                    if (binding_type == "List[Int]" &&
+                        initializer_type(source, hir, function_open, value_start) != "List[Int]") ||
+                       (binding_type == "Int" &&
+                        initializer_type_bounded(source, hir, function_open, value_start, value_end) == "Bool") {
                         return "error[E2S15]: assignment type mismatch at byte " +
                         to_text(value_start)
                     }
@@ -21580,6 +21695,12 @@ fn lower_body(
                 if !is_main && append_default && !returns_enum &&
                    !returns_record && !returns_list_int &&
                    after < len(source) && token_text(source, after) == "}" {
+                    if returns_bool {
+                        return "error[E2S15]: expected a Bool result at byte " + to_text(cursor)
+                    }
+                    if initializer_type_bounded(source, hir, function_open, cursor, value_end) == "Bool" {
+                        return "error[E2S15]: Bool result requires a Bool function at byte " + to_text(cursor)
+                    }
                     emitted = emitted +
                     "    {\n" +
                     "        int64_t kofun_result = " +
@@ -21614,6 +21735,10 @@ fn lower_body(
     }
     if !returned && append_default {
         if !is_main {
+            if returns_bool {
+                return "error[E2S19]: Core function may complete without returning Bool at byte " +
+                to_text(open)
+            }
             if returns_enum {
                 return "error[E2S19]: Core function may complete without returning its enum at byte " +
                 to_text(open)
@@ -21678,15 +21803,17 @@ fn lifted_lambda_signature(source: Text, hir: Text, open: Int) -> Text {
     return signature
 }
 
-# Lifts every lambda binding to a top-level `kofun_lambda_<binding>`, emitting
-# its prototype when `bodies` is false and its definition when true.
-#
-# Lifting rather than a function value is what keeps this inside the frozen
-# profile: Stage 2 lowers every value to `int64_t` and has no function type, no
-# function pointer and no indirect call, so a lambda that stayed a value would
-# need all three. A lifted lambda is an ordinary Core function, and its body
-# lowers through the same expression emitter as any other, because the scope
-# HIR already binds the parameters.
+# Both lifted expression forms still have an Int result ABI.
+fn emit_lambda_result(source: Text, hir: Text, start: Int, end: Int) -> Text {
+    if initializer_type_bounded(source, hir, enclosing_function_open(source, start),
+                                start, end) == "Bool" {
+        return "error[E2S15]: expected an Int result, got Bool at byte " + to_text(start)
+    }
+    return emit_expression(source, hir, start, end)
+}
+
+# Lift each lambda binding to a top-level function. The scope HIR
+# already binds its parameters, so the ordinary expression emitter applies.
 fn emit_lifted_lambdas(source: Text, hir: Text, bodies: Bool) -> Text {
     let mut emitted = ""
     let mut cursor = skip_trivia(source, 0)
@@ -21725,6 +21852,8 @@ fn emit_lifted_lambdas(source: Text, hir: Text, bodies: Bool) -> Text {
                 let body_start = skip_trivia(source, token_end(source, arrow))
                 let body_end = lambda_parameters_end(source, -1, open)
                 if bodies {
+                    let value = emit_lambda_result(source, hir, body_start, body_end)
+                    if starts_with(value, "error[") { return value }
                     # The lifted body is its own C function, so the fixed-slot
                     # carriers a call inside it reads have to be declared here
                     # rather than in the prologue of whatever function the
@@ -21736,7 +21865,7 @@ fn emit_lifted_lambdas(source: Text, hir: Text, bodies: Bool) -> Text {
                     emit_fixed_slot_call_temporaries(source, hir, open) +
                     "    {\n" +
                     "        int64_t kofun_result = " +
-                    emit_expression(source, hir, body_start, body_end) + ";\n" +
+                    value + ";\n" +
                     "        if (kofun_failed) return 0;\n" +
                     "        return kofun_result;\n" +
                     "    }\n" +
@@ -21819,9 +21948,7 @@ fn emit_lifted_argument_lambdas(
                 # second statement lowerer for lambdas is how the two would
                 # drift.
                 if token_text(source, body_token) == "{" {
-                    emitted = emitted +
-                    "static int64_t " + name + "(" + signature + ") {\n" +
-                    lower_body(
+                    let block = lower_body(
                         source,
                         hir,
                         body_token,
@@ -21830,13 +21957,18 @@ fn emit_lifted_argument_lambdas(
                         body_token,
                         "",
                         ""
-                    ) +
-                    "}\n"
+                    )
+                    if starts_with(block, "error[") { return block }
+                    emitted = emitted +
+                    "static int64_t " + name + "(" + signature + ") {\n" +
+                    block + "}\n"
                 } else {
                     let body_start = skip_trivia(
                         source,
                         token_end(source, body_token)
                     )
+                    let value = emit_lambda_result(source, hir, body_start, close)
+                    if starts_with(value, "error[") { return value }
                     # The expression form gets the same prologue the block
                     # form receives from `lower_body`: this is a separate C
                     # function, so a call inside it reads carriers that
@@ -21846,7 +21978,7 @@ fn emit_lifted_argument_lambdas(
                     emit_fixed_slot_call_temporaries(source, hir, cursor) +
                     "    {\n" +
                     "        int64_t kofun_result = " +
-                    emit_expression(source, hir, body_start, close) + ";\n" +
+                    value + ";\n" +
                     "        if (kofun_failed) return 0;\n" +
                     "        return kofun_result;\n" +
                     "    }\n" +
@@ -24997,8 +25129,11 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
     let mut prototypes = constant_declarations +
     emit_lifted_lambdas(source, hir, false) +
     emit_lifted_argument_lambdas(source, hir, false)
-    let mut bodies = emit_lifted_lambdas(source, hir, true) +
-    emit_lifted_argument_lambdas(source, hir, true)
+    let lifted = emit_lifted_lambdas(source, hir, true)
+    if starts_with(lifted, "error[") { return lifted }
+    let arguments = emit_lifted_argument_lambdas(source, hir, true)
+    if starts_with(arguments, "error[") { return arguments }
+    let mut bodies = lifted + arguments
     let mut cursor = next_function_start(source, 0)
     let mut main_count = 0
     while cursor < len(source) {
@@ -25009,7 +25144,9 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
         }
         let is_main = name == "main"
         let mut c_result = "int64_t"
-        if optional_int_result(source, name) {
+        if function_result_is_bool(source, name) {
+            c_result = "bool"
+        } else if optional_int_result(source, name) {
             c_result = "KofunOptionalInt"
         } else if function_result_is_enum(source, name) {
             c_result = "KofunEnumValue"
