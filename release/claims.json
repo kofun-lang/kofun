@@ -1553,10 +1553,10 @@
     {
       "id": "positional-move-crossings",
       "public_wording": "bounded positional take and record-edit checking",
-      "public_status": "checkpoint for direct bare owning Bytes, Int/Bool and Bytes-field records, including a list append's element; BindingId-based E2S123 and by-value record-edit E2S181; no general CFG ownership",
+      "public_status": "direct positional take and list append of bare owning Bytes, Int/Bool and Bytes-field records; E2S123 for reuse or a conditional or loop transfer of an enclosing owner, E2S181 for by-value record edit; no general CFG ownership",
       "state": "checkpoint",
       "area": "frontend",
-      "bounded_capability": "A bare owning Bytes, Int/Bool-only or Bytes-field nominal record passed to a resolved direct current-file positional take parameter, or appended as the element of a direct stage2_list_append, is a source-order move. Later use and second transfer of that BindingId are E2S123 with exact primary and related spans; a fresh shadowing BindingId remains distinct. Trivial-record read keeps its by-value ABI and edit is refused as E2S181 at the mode token before C publication. The gate runs real complete-source positive/refusal fixtures at O0/O2, sanitizer-checks accepted ownership paths, preserves standalone/labelled/pipeline wording, and mutation-tests mode, direct-resolution, bare-binding, type/owner, straight-line and identity decisions, and the list-append element slot, with production-built HIR. Component exclusion witnesses do not imply full backend admission. Authorities, resource-bearing composite records, Text-field and nested records, indirect/member calls, borrowed-to-owning escalation, conditional/loop crossings and general CFG/lifetime/cleanup analysis remain outside the checkpoint.",
+      "bounded_capability": "A bare owning Bytes, Int/Bool-only or Bytes-field nominal record passed to a resolved direct current-file positional take parameter, or appended as the element of a direct stage2_list_append, moves the binding on a straight-line path through its declaring body. A branch or loop moving an enclosing owner is refused with E2S123 at the argument and its declaration, even without a later use. Later use and second transfer of that BindingId are E2S123 with exact primary and related spans; a fresh shadowing BindingId remains distinct. Trivial-record read keeps its by-value ABI and edit is refused as E2S181 at the mode token before C publication. The gate runs real complete-source positive/refusal fixtures at O0/O2, sanitizer-checks accepted ownership paths, preserves standalone/labelled/pipeline wording, and mutation-tests mode, direct-resolution, bare-binding, type/owner, straight-line and identity decisions, and the list-append element slot, with production-built HIR. Component exclusion witnesses do not imply full backend admission. Authorities, resource-bearing composite records, Text-field and nested records, indirect/member calls, borrowed-to-owning escalation and general CFG/lifetime/cleanup analysis remain outside the checkpoint.",
       "targets": [
         "c11",
         "stage2"
@@ -1569,7 +1569,7 @@
       "compatibility": "Only the named single-file C11 checkpoint and diagnostics at this release commit are evidenced. No general ownership pass, new source syntax, record reference ABI, authority guarantee or cross-release compatibility is promised.",
       "positive_gate": {
         "command": "task move-call-crossings",
-        "observation": "Bytes borrowing and one-time transfer, trivial-record read and one-time transfer, and fresh record shadowing execute with exact stdout at O0/O2 under ASan/UBSan. Component boundaries and missing-rule mutations fail by name."
+        "observation": "Bytes borrowing, one-time transfer (including a fresh local on each iteration), trivial-record read and transfer, and fresh shadowing execute with exact stdout at O0/O2 under ASan/UBSan. Component boundaries and missing-rule mutations fail by name."
       },
       "negative_boundary": {
         "kind": "rejection",

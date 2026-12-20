@@ -26,7 +26,23 @@ function compile(tool, file, name, expected) {
   if (expected === 1) assert.equal(existsSync(output), false, `${name}: rejected C committed`)
   return { ...result, output }
 }
-const refusals = ['bytes_edit_after', 'bytes_double', 'record_use_after', 'record_double', 'record_edit', 'bytes_record_use_after', 'append_use_after']
+const refusals = [
+  'append_local_double',
+  'append_loop',
+  'bytes_branch',
+  'bytes_else',
+  'bytes_local_alias',
+  'bytes_local_double',
+  'bytes_local_shadow',
+  'bytes_loop',
+  'bytes_match',
+  'bytes_nested',
+  'record_branch',
+  'record_local_double',
+  'record_loop',
+  'bytes_edit_after', 'bytes_double', 'record_use_after', 'record_double', 'record_edit', 'bytes_record_use_after', 'append_use_after'
+]
+const positives = ['accepted', 'local']
 for (const level of [0, 2]) {
   const tool = join(work, `stage2.O${level}`)
   run(cc, [...flags, `-O${level}`, implementation, '-o', tool], `compiler O${level}`)
@@ -34,13 +50,15 @@ for (const level of [0, 2]) {
     const result = compile(tool, join(cases, `${stem}.kofun`), `${stem}.O${level}`, 1)
     assert.equal(result.stdout, readFileSync(join(cases, `${stem}.stderr`), 'utf8'), `${stem}: exact diagnostic/spans`)
   }
-  const accepted = compile(tool, join(cases, 'accepted.kofun'), `accepted.O${level}`, 0)
-  const binary = join(work, `accepted.O${level}`)
-  run(cc, [...flags, `-O${level}`, '-g', '-fsanitize=address,undefined', accepted.output, '-o', binary], `accepted C O${level}`)
-  const execution = spawnSync(binary, [], { encoding: 'utf8', env: { ...process.env, ASAN_OPTIONS: 'detect_leaks=1', UBSAN_OPTIONS: 'halt_on_error=1' } })
-  assert.equal(execution.status, 0, `accepted O${level}: ${execution.stderr}`)
-  assert.equal(execution.stderr, '', `accepted O${level}: sanitizer output`)
-  assert.equal(execution.stdout, readFileSync(join(cases, 'accepted.stdout'), 'utf8'))
+  for (const stem of positives) {
+    const accepted = compile(tool, join(cases, `${stem}.kofun`), `${stem}.O${level}`, 0)
+    const binary = join(work, `${stem}.O${level}`)
+    run(cc, [...flags, `-O${level}`, '-g', '-fsanitize=address,undefined', accepted.output, '-o', binary], `${stem} C O${level}`)
+    const execution = spawnSync(binary, [], { encoding: 'utf8', env: { ...process.env, ASAN_OPTIONS: 'detect_leaks=1', UBSAN_OPTIONS: 'halt_on_error=1' } })
+    assert.equal(execution.status, 0, `${stem} O${level}: ${execution.stderr}`)
+    assert.equal(execution.stderr, '', `${stem} O${level}: sanitizer output`)
+    assert.equal(execution.stdout, readFileSync(join(cases, `${stem}.stdout`), 'utf8'))
+  }
   const driver = join(work, `boundaries.O${level}`)
   run(cc, [...flags, `-O${level}`, join(cases, 'boundary_driver.c'), '-o', driver], `boundary driver O${level}`)
   run(driver, [], `boundary driver O${level}`)
@@ -86,6 +104,14 @@ for (const level of [0, 2]) {
   }
 }
 
+// Compare both implementations independently of the ordinary CLI fallback.
+const pair = run(process.execPath, [
+  join(root, 'tests/conformance/callable-purity/pair.mjs'),
+  join(work, 'stage2.O2'), join(work, 'pair'),
+  ...[...positives, ...refusals].map(stem => join(cases, `${stem}.kofun`))
+], 'Stage 2 pair')
+process.stdout.write(pair.stdout)
+
 // The public build path must also refuse before publishing either artifact.
 // The direct compiler checks above alone cannot prove executable publication.
 for (const stem of refusals) {
@@ -99,22 +125,22 @@ for (const stem of refusals) {
 }
 
 const mutations = [
-  ['mode-check', 'if (!taken) return false;', 'if (false && !taken) return false;'],
+  ['mode-check', 'if (!taken) return 0;', 'if (false && !taken) return 0;'],
   ['direct-resolution', 'if (!direct) { free(name); return false; }', 'if (false && !direct) { free(name); return false; }'],
-  ['bare-binding', 'if (expression_end(source, cursor) != token_end(source, cursor)) return false;', 'if (false && expression_end(source, cursor) != token_end(source, cursor)) return false;'],
+  ['bare-binding', 'if (expression_end(source, cursor) != token_end(source, cursor)) return 0;', 'if (false && expression_end(source, cursor) != token_end(source, cursor)) return 0;'],
   ['type-bound', 'bool admitted = strcmp(type, "Bytes") == 0 || move_nominal_type(source, type) || record_has_bytes_field(source, type);', 'bool admitted = true || strcmp(type, "Bytes") == 0 || move_nominal_type(source, type) || record_has_bytes_field(source, type);'],
   ['borrowed-owner', 'if (borrowed) return false;', 'if (false && borrowed) return false;'],
-  ['straight-line', 'return admitted && move_straight_line_position(source, cursor);', 'return admitted && (true || move_straight_line_position(source, cursor));'],
+  ['straight-line', 'return local ? 1 : -1;', 'return (true || local) ? 1 : -1;'],
   ['binding-id', "bool same = left[0] != '\\0' && strcmp(left, right) == 0;", "bool same = left[0] != '\\0' && (true || strcmp(left, right) == 0);"],
   ['structured-record-edit', 'stage2_diagnostic_set("E2S181", cursor, token_end(source, cursor), true, error.data);', '/* missing structured record-edit diagnostic */'],
   // #1737. The list append's element slot has its own six bounds, each with a
   // boundary-driver witness of the same label.
-  ['append-element', 'if (move_append_element(source, hir, cursor)) return true;', 'if (false && move_append_element(source, hir, cursor)) return true;'],
+  ['append-element', 'if (!move_append_element(source, hir, cursor)) {', 'if (true || !move_append_element(source, hir, cursor)) {'],
   ['append-callee', 'if (!direct || !token_equal(source, call, "stage2_list_append")) return false;', 'if (!direct) return false;'],
   ['append-direct-resolution', "bool direct = lexical[0] == '\\0';", 'bool direct = true;'],
   ['append-slot', 'if (skip_trivia(source, token_end(source, separator)) != cursor) return false;', 'if (false && skip_trivia(source, token_end(source, separator)) != cursor) return false;'],
   ['append-bare-element', 'if (expression_end(source, cursor) != element_end) return false;', 'if (false && expression_end(source, cursor) != element_end) return false;'],
-  ['append-straight-line', 'return owner && move_straight_line_position(source, cursor);', 'return owner && (true || move_straight_line_position(source, cursor));']
+  ['append-straight-line', 'return local ? 1 : -1;', 'return (move_append_element(source, hir, cursor) || local) ? 1 : -1;']
 ]
 for (const [label, before, after] of mutations) {
   assert.equal(source.split(before).length, 2, `${label}: mutation anchor must occur once`)
@@ -126,10 +152,13 @@ for (const [label, before, after] of mutations) {
   assert.match(failure.stderr, new RegExp(`FAIL: move-call boundary: ${label}\\n`))
 }
 
-// Reintroduce the two externally visible defects independently. A mutant that
+// Reintroduce each externally visible defect independently. A mutant that
 // fails to build is never counted as a successful regression witness.
 for (const [label, before, after, fixture] of [
-  ['missing-positional-move', 'return written_with_label || move_positional_binding(source, hir, cursor);', 'return written_with_label && move_positional_binding(source, hir, cursor);', 'bytes_edit_after'],
+  ['unrecorded-loop-take', 'return local ? 1 : -1;', 'return local ? 1 : 0;', 'bytes_loop'],
+  ['unrecorded-append', 'return local ? 1 : -1;', 'return local ? 1 : 0;', 'append_loop'],
+  ['unrecorded-local-take', 'return local ? 1 : -1;', 'return local ? move_straight_line_position(source, cursor) : -1;', 'record_local_double'],
+  ['missing-positional-move', 'if (!move_positional_binding(source, hir, cursor)) return 0;', 'if (true || !move_positional_binding(source, hir, cursor)) return 0;', 'bytes_edit_after'],
   ['missing-record-edit-refusal', "if (record_mode_check[0] != '\\0') return record_mode_check;", "if (false && record_mode_check[0] != '\\0') return record_mode_check;", 'record_edit']
 ]) {
   assert.equal(source.split(before).length, 2, `${label}: mutation anchor`)
@@ -139,7 +168,11 @@ for (const [label, before, after, fixture] of [
   run(cc, [...flags, '-O0', file, '-o', tool], `${label} compiler`)
   const result = compile(tool, join(cases, `${fixture}.kofun`), label, 0)
   run(cc, [...flags, '-O0', result.output, '-o', join(work, `${label}.bin`)], `${label} wrongly accepted C`)
+  if (fixture === 'bytes_loop') {
+    const observed = run(join(work, `${label}.bin`), [], 'the mutant must reproduce the empty second and third transfers')
+    assert.equal(observed.stdout, '4\n')
+  }
 }
-console.log('PASS: move-call-crossings exact Bytes/record diagnostics and spans, CLI no-C/no-binary refusals, accepted borrowing/shadowing, O0/O2 sanitizer execution, three existing move spellings, seven semantic-boundary mutations, six list-append element mutations, a structured-diagnostic mutation and two missing-rule mutations')
+console.log('PASS: move-call-crossings exact Bytes/record diagnostics and spans, CLI no-C/no-binary refusals, accepted borrowing/shadowing, O0/O2 sanitizer execution, three existing move spellings, seven semantic-boundary mutations, six list-append element mutations, a structured-diagnostic mutation and five missing-rule witnesses including repeated takes')
 if (process.env.KOFUN_MOVE_KEEP_WORK) console.log(`Evidence directory: ${work}`)
 else rmSync(work, { recursive: true })

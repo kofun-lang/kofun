@@ -20301,23 +20301,6 @@ fn lower_body(
                     ) + "){0})"
                     empty_record_list = true
                 }
-                # #1315, first slice. The carrier, its frozen field order, and
-                # the nine status tags are in place, but the cleanup funnel is
-                # not: every `return`, every fallthrough, and every
-                # `if (kofun_failed) return ...` guard is an exit that would
-                # have to reclaim still-live storage in reverse creation
-                # order. Binding one today would emit a `KofunBytesValue` that
-                # nothing ever frees.
-                #
-                # `backend limitation` is one of the nine REASON values this
-                # issue defines, and it is the honest one for a shape the
-                # backend cannot yet lower. It is refused here rather than
-                # left to leak, and the refusal is what the following slice
-                # replaces.
-                # #1315. A nested block's owner would have to be reclaimed
-                # at the block's end rather than the body's, and the funnel
-                # below keys on the function body. Refusing is honest until
-                # it does.
                 # #1315. `stage2_bytes_empty()` is the only admitted owning
                 # origin besides a proven-fresh producer, so a Bytes binding
                 # initialized by anything else is a second name for storage
@@ -20357,7 +20340,8 @@ fn lower_body(
                         return bytes_alias_error(name, reason, value_start)
                     }
                 }
-                if inferred_type == "Bytes" && open != function_open {
+                if inferred_type == "Bytes" && open != function_open &&
+                   !bytes_local_transfer(source, hir, binding_id, open, value_end) {
                     # Through `bytes_alias_error`, not string concatenation:
                     # it registers the structured diagnostic the semantic
                     # events producer reads, and the two halves stay one
@@ -23913,8 +23897,7 @@ fn move_positional_binding(source: Text, hir: Text, cursor: Int) -> Bool {
         return false
     }
     let binding = hir_use_binding_id(hir, cursor)
-    return move_positional_owner(source, hir, binding) &&
-        move_straight_line_position(source, cursor)
+    return move_positional_owner(source, hir, binding)
 }
 
 # #1737. `stage2_list_append(list, element)` moves the element record into the
@@ -23922,8 +23905,8 @@ fn move_positional_binding(source: Text, hir: Text, cursor: Int) -> Bool {
 # like a bare binding in a `take` slot. The builtin has no declaration for the
 # slot walk to read a mode from, so the position is recognised here, with the
 # same argument grammar the emitter requires: a bare list binding, a comma,
-# then a bare element binding. The type bound and the straight-line scope are
-# the positional ones, so a loop or branch body is not inferred to move.
+# then a bare element binding. Both slots use the same declaration-scope
+# check in move_call_binding.
 fn move_append_element(source: Text, hir: Text, cursor: Int) -> Bool {
     let position = call_argument_parameter_property(source, cursor, "callee")
     if len(position) == 0 {
@@ -23954,8 +23937,7 @@ fn move_append_element(source: Text, hir: Text, cursor: Int) -> Bool {
         return false
     }
     let binding = hir_use_binding_id(hir, cursor)
-    let owner = move_positional_owner(source, hir, binding)
-    return owner && move_straight_line_position(source, cursor)
+    return move_positional_owner(source, hir, binding)
 }
 
 # All move spellings invalidate one resolved BindingId, never a display name.
@@ -24317,16 +24299,18 @@ fn fixed_transfer_at(source: Text, hir: Text, at: Int) -> Bool {
     return len(position) > 0 && record_has_fixed_field(source, token_text(source, decimal_value(position)))
 }
 
+# A call argument can be a move (1), an unrelated use (0), or a refused
+# transfer (-1). A refused transfer must never look like a borrow.
 fn move_call_binding(
     source: Text,
     hir: Text,
     cursor: Int
-) -> Bool {
+) -> Int {
     if token_kind(source, cursor) != "identifier" ||
        len(hir_use_binding_id(hir, cursor)) == 0 {
-        return false
+        return 0
     }
-    if fixed_transfer_at(source, hir, cursor) { return true }
+    if fixed_transfer_at(source, hir, cursor) { return 1 }
     # Existing labelled and pipeline rules retain their type scope. Ordinary
     # positional calls add only the #1540 direct, bare, owning v1 slice, and
     # a list append's element is that same slice (#1737).
@@ -24344,22 +24328,58 @@ fn move_call_binding(
     }
     if propagates &&
        starts_with(hir_binding_field(hir, hir_use_binding_id(hir, cursor), 5), "Result[Fixed[") {
-        return true
+        return 1
     }
     if pipeline_subject_take(source, cursor) {
-        return true
+        return 1
     }
-    if move_append_element(source, hir, cursor) {
-        return true
+    if !move_append_element(source, hir, cursor) {
+        if call_argument_expected_mode(source, cursor) != "take" ||
+           expression_end(source, cursor) != token_end(source, cursor) {
+            return 0
+        }
+        if call_argument_labelled(source, cursor) == "yes" {
+            return 1
+        }
+        if !move_positional_binding(source, hir, cursor) {
+            return 0
+        }
     }
-    if call_argument_expected_mode(source, cursor) != "take" {
-        return false
+    let owner = hir_use_binding_id(hir, cursor)
+    if fixed_ok_move_position(source, hir, owner, cursor) {
+        return 1
     }
-    if expression_end(source, cursor) != token_end(source, cursor) {
-        return false
+    return -1
+}
+
+# #1830. Earlier exits use the function cleanup. Block fallthrough must
+# have no storage left to release. Require a positional transfer of this
+# BindingId and allow only nonescaping setup before it.
+fn bytes_local_transfer(
+    source: Text, hir: Text, binding: Text, open: Int, value_end: Int
+) -> Bool {
+    let close = balanced_end(source, open, "{", "}")
+    let mut cursor = skip_trivia(source, value_end)
+    while cursor < close {
+        let word = token_text(source, cursor)
+        if word == "fn" || word == "=>" || word == "break" || word == "continue" {
+            return false
+        }
+        if hir_use_binding_id(hir, cursor) == binding {
+            let position = call_argument_parameter_property(source, cursor, "callee")
+            let call = decimal_value(position)
+            let setup = len(position) > 0 &&
+                token_text(source, call) == "stage2_bytes_assign_zeroed" &&
+                function_start_named(source, "stage2_bytes_assign_zeroed") < 0
+            if !setup {
+                return call_argument_labelled(source, cursor) == "no" &&
+                    call_argument_expected_mode(source, cursor) == "take" &&
+                    move_call_binding(source, hir, cursor) > 0
+            }
+        }
+        cursor = skip_trivia(source, token_end(source, cursor))
     }
-    return call_argument_labelled(source, cursor) == "yes" ||
-        move_positional_binding(source, hir, cursor)
+    return false
 }
 
 # A local can move on the straight-line path through its own body. A
@@ -24414,14 +24434,9 @@ fn move_fixed_ok_end(source: Text, payload: Int) -> Int {
 # The bounded slice this issue scopes: `take <binding>` or a bare binding in a
 # resolved `take` parameter slot, the move's own span recorded, and any later
 # mention of that binding refused with the use site primary and the move site
-# named. Loops, branches, and optimization-inferred moves stay out — this walk
-# follows only source-order semantic `take` facts and never guesses control
-# flow.
-#
-# Conservative in the other direction too: a binding moved on one path and used
-# on another is not proved safe here, it is simply not this slice's subject.
-# `compiler.ensure_move` remains the way to demand the guarantee, and lives in
-# the C seed only.
+# named. A positional transfer must be straight-line from its declaration
+# body. Refuse a transfer from an enclosing body even without a later use.
+# This walk does not infer path-sensitive liveness.
 #
 # Three of the standalone record frontend's four ownership refusals are
 # reproduced, with its exact wording: partial move, second move, and
@@ -24459,7 +24474,19 @@ fn validate_move_uses(source: Text, hir: Text) -> Text {
             # #1755. An `Ok(owner)` transfer spans `Ok(...)`, as a `take`
             # statement spans the statement, and is named for what it is.
             let ok_move = move_fixed_ok_payload(source, hir, scan)
-            if explicit_move || call_move || ok_move >= 0 {
+            if call_move < 0 {
+                let binding = hir_use_binding_id(hir, scan)
+                let after = token_end(source, scan)
+                if len(best_message) == 0 || scan < best_start {
+                    best_message = "error[E2S123]: cannot move enclosing binding `" +
+                        token_text(source, scan) + "` by `take` at bytes " +
+                        to_text(scan) + ".." + to_text(after) + "; declared at bytes " +
+                        hir_binding_field(hir, binding, 8) + ".." +
+                        hir_binding_field(hir, binding, 9)
+                    best_start = scan
+                }
+                scan = skip_trivia(source, after)
+            } else if explicit_move || call_move > 0 || ok_move >= 0 {
                 let mut target = scan
                 let mut move_start = scan
                 let mut move_end = token_end(source, scan)
@@ -24505,7 +24532,7 @@ fn validate_move_uses(source: Text, hir: Text) -> Text {
                             hir,
                             use_at
                         )
-                        if explicit_second || call_second || ok_second >= 0 {
+                        if explicit_second || call_second > 0 || ok_second >= 0 {
                             let mut again = use_at
                             let mut again_end = token_end(source, use_at)
                             let mut again_how = "by `take`"

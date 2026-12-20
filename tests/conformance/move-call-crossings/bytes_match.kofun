@@ -1,0 +1,15 @@
+fn transfer(take owned: Bytes) -> Int {
+    return stage2_bytes_len(owned)
+}
+
+fn main() -> Int {
+    let owned = stage2_bytes_empty()
+    stage2_bytes_assign_zeroed(owned, 4)
+    let mut total = 0
+    match true {
+        true => { total = transfer(owned) },
+        false => { print(0) },
+    }
+    print(total)
+    return 0
+}

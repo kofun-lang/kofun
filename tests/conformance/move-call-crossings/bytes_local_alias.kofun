@@ -1,0 +1,16 @@
+type Holder = { data: Bytes }
+
+fn transfer(take owned: Bytes) -> Int {
+    return stage2_bytes_len(owned)
+}
+
+fn main() -> Int {
+    if true {
+        let owned = stage2_bytes_empty()
+        stage2_bytes_assign_zeroed(owned, 4)
+        let holder: Holder = Holder(data: owned)
+        print(transfer(owned))
+        print(stage2_bytes_len(holder.data))
+    }
+    return 0
+}

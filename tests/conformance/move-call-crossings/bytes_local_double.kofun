@@ -1,0 +1,12 @@
+fn transfer(take owned: Bytes) -> Int {
+    return stage2_bytes_len(owned)
+}
+
+fn main() -> Int {
+    if true {
+        let owned = stage2_bytes_empty()
+        print(transfer(owned))
+        print(transfer(owned))
+    }
+    return 0
+}
