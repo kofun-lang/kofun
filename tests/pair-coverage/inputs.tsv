@@ -1640,6 +1640,8 @@ tests/stage2/bool-locals/local_bad_set_literal.kofun
 tests/stage2/bool-locals/local_failure.kofun
 tests/stage2/bool-locals/local_scope.kofun
 tests/stage2/bool-locals/local_values.kofun
+tests/stage2/bool-locals/logic/local_logic.kofun
+tests/stage2/bool-locals/logic/local_negation.kofun
 tests/stage2/else-if-chain/chain.kofun
 tests/stage2/else-if-chain/short_circuit_reached.kofun
 tests/stage2/else-if-chain/short_circuit_taken.kofun

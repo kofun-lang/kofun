@@ -12843,16 +12843,38 @@ fn condition_end(source: Text, start: Int) -> Int {
     return expression_end(source, right_start)
 }
 
-# Keep an outer binding visible through the right operand. Stop before
-# comparisons in later statements, including those on the same line.
-fn local_initializer_end(source: Text, start: Int, left_end: Int) -> Int {
-    if left_end >= 0 && comparison_operator(
-        token_text(source, skip_trivia(source, left_end))
-    ) {
-        let comparison = condition_end(source, start)
-        if comparison >= 0 { return comparison }
+# Scope resolution needs the extent even when the condition emitter
+# cannot lower a later term such as the compiler's `&& !wildcard`.
+fn local_operand_end(source: Text, start: Int) -> Int {
+    let mut at = start
+    while at < len(source) && token_text(source, at) == "!" {
+        at = skip_trivia(source, token_end(source, at))
     }
-    return left_end
+    if at >= len(source) { return -1 }
+    let first = token_text(source, at)
+    if first == "true" || first == "false" { return token_end(source, at) }
+    let end = expression_end(source, at)
+    if end < 0 && first == "(" && lambda_parameters_end(source, -1, at) < 0 {
+        return balanced_end(source, at, "(", ")")
+    }
+    return end
+}
+
+# Only an operator can extend the initializer. Leave the outer name
+# visible in every operand and stop before the next statement.
+fn local_initializer_end(source: Text, start: Int, left_end: Int) -> Int {
+    let mut end = left_end
+    if end < 0 { end = local_operand_end(source, start) }
+    while end >= 0 && end < len(source) {
+        let op = skip_trivia(source, end)
+        if op >= len(source) { return end }
+        let token = token_text(source, op)
+        if token != "&&" && token != "||" && !comparison_operator(token) { return end }
+        let next = local_operand_end(source, skip_trivia(source, token_end(source, op)))
+        if next <= end { return end }
+        end = next
+    }
+    return end
 }
 
 fn emit_condition_into(
