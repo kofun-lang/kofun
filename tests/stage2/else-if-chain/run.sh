@@ -340,15 +340,7 @@ for opt in -O0 -O2; do
         mkdir "$run"
         (
             cd "$run"
-            if test "$opt" = -O0 && test -n "${NIX_HARDENING_ENABLE:-}"; then
-                NIX_HARDENING_ENABLE=$(printf ' %s \n' "$NIX_HARDENING_ENABLE" |
-                    sed 's/ fortify / /g; s/ fortify3 / /g')
-                export NIX_HARDENING_ENABLE
-            fi
-            "$CC" -std=c11 "$opt" -Wall -Wextra -Werror -pedantic \
-                "$logic/pair/c/$name.c" -o program
-            rc=0
-            timeout 10 ./program >out 2>err || rc=$?
+            run_condition_program "$logic/pair/c/$name.c" "$opt"
             if test "$name" = logical; then
                 assert_num "$opt logical exit" "$rc" -eq 0
                 assert_file_empty "$opt logical stderr" err
