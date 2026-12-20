@@ -77,7 +77,26 @@ static void check_retained(void) {
     kofun_bytes_release(&out);
 }
 
+/* Compare the first failure on every two-byte input, including a NUL
+ * before, during or after an invalid scalar. Do not expose numeric tags. */
+static void text_pairs(void) {
+    unsigned char input[2];
+    KofunBytesValue view = {2, 2, input};
+    for (unsigned i = 0; i < 65536; ++i) {
+        input[0] = (unsigned char)(i / 256);
+        input[1] = (unsigned char)(i % 256);
+        KofunBytesStatus s = stage2_bytes_text_check(&view, 0, 2);
+        if (s.tag == KOFUN_BYTES_SUCCEEDED) putchar('V');
+        else if (s.tag == KOFUN_BYTES_TEXT_CONTAINS_NUL) putchar('N');
+        else { CHECK(s.tag == KOFUN_BYTES_INVALID_UTF8); putchar('U'); }
+    }
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--text-pairs") == 0) {
+        text_pairs();
+        return 0;
+    }
     if (argc == 1) {
         check_limits();
         check_retained();

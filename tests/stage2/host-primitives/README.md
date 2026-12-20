@@ -105,14 +105,39 @@ another growth to fail. It also checks exact fit and overflow by one byte.
 The second gate retains the existing Text bounds and loop reclamation tests,
 including exhaustion of the 4,096 temporary slots (R022).
 
+### Direct execution in the bootstrap driver (#1856)
+
+The gate also runs the identical trusted writer as driver code. This exercises
+the path the Kofun side would use after integrating the writer into the
+compiler. It compares each spelling with the independent expected bytes and
+both generated programs. It checks the entire sequence `n0` through `n5000`,
+the default output (`23895`, then `n0`), failure with one spare byte and
+successful retry on the same owner.
+
+The driver's closed subset now accepts `edit name: Bytes` and passes the
+owner by reference. It binds six existing `stage2_bytes_` operations for
+the writer, namely `empty`, `len`, `capacity`, `reserve`, `append` and `text`.
+Growth starts at 16 bytes and doubles up to 65,536. A per-load test callback
+can refuse growth before replacing the buffer. A refused mutation publishes
+no numeric status. Text conversion checks range (R029) and width (R030)
+before reporting the first NUL (R031) or invalid UTF-8 (R032). The gate
+compares all 65,536 two-byte inputs against the emitted C validator at both
+optimization levels, including NUL inside an incomplete scalar.
+
+The driver executes trusted, previously checked code. It provides no general
+ownership analysis or `read` and `take` parameter support. Input programs
+remain data for the compiler. Their resolution, type checks and ownership
+checks are unchanged.
+
+### Production integration
+
 At `c500cf40`, `git grep -n 'c_identifier_name(' -- bootstrap/stage2/compiler.kofun`
 shows 15 uses. Three pass a value to `constant_c_name`. The other twelve
 compose larger strings for constructors, record types and fields, function
 references, calls, declarations and bodies. Pass the source spans through
 these paths and write prefixes and suffixes into the same destination.
 Converting the result back through `stage2_bytes_text` would reintroduce
-the 255-byte limit. The bootstrap driver must also support the writer's
-parameter mode and Bytes operations before the compiler can use it.
+the 255-byte limit.
 
 One Bytes value holds at most 65,536 bytes. This is the experiment's capacity.
 Production output needs private segments or another growable destination
