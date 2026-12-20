@@ -17647,10 +17647,10 @@ static bool optional_int_coalescing_null_context(
 /* Recognize the two operands of one tag test inside a compound condition.
  * A branch refinement still requires a single direct test of the whole
  * condition in optional_int_refined. */
-static int64_t optional_int_test_at(
+static bool optional_int_test_at(
     const char *source, int64_t start, int64_t end, int64_t at
 ) {
-    if (at < start || at >= end) return -1;
+    if (at < start || at >= end) return false;
     int64_t part = start;
     while (part <= at) {
         if (token_equal(source, part, ")") ||
@@ -17662,16 +17662,15 @@ static int64_t optional_int_test_at(
                 part = skip_trivia(source, token_end(source, part));
                 continue;
             }
-            if (stop <= part || stop > end) return -1;
+            if (stop <= part || stop > end) return false;
             if (at < stop) {
-                int64_t binding = -1;
-                optional_int_condition(source, part, stop, &binding);
-                return binding;
+                return (at == part || token_end(source, at) == stop) &&
+                    optional_int_condition(source, part, stop, NULL) != OPTIONAL_CONDITION_NONE;
             }
             part = skip_trivia(source, stop);
         }
     }
-    return -1;
+    return false;
 }
 
 static bool optional_int_null_context(const char *source, int64_t at) {
@@ -17722,7 +17721,7 @@ static bool optional_int_null_context(const char *source, int64_t at) {
                 token_end(source, cursor)
             );
             int64_t condition_close = condition_end(source, condition_start);
-            if (optional_int_test_at(source, condition_start, condition_close, at) >= 0) {
+            if (optional_int_test_at(source, condition_start, condition_close, at)) {
                 return true;
             }
         } else if (optional_result && token_equal(source, cursor, "return")) {
@@ -18039,7 +18038,7 @@ static char *validate_optional_uses(const char *source) {
                         );
                     } else if (
                         cursor != carrier &&
-                        optional_int_test_at(source, test_start, test_end, cursor) != cursor &&
+                        !optional_int_test_at(source, test_start, test_end, cursor) &&
                         !optional_int_coalescing_left_site(source, cursor) &&
                         !optional_int_carrier_position(source, cursor) &&
                         !optional_int_refined(source, name, cursor)
