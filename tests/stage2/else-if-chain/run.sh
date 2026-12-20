@@ -114,6 +114,93 @@ grep '^binding|' "$work/value_chain.scope-hir" \
 cmp "$fixtures/value_chain.bindings" "$work/value_chain.bindings" ||
     fail 'value chain binding extents differ from their golden'
 
+# #1844. Failure within *one* comparison operand stops later arguments
+# and the callee as well as the other operand and the selected branch.
+order="$work/ordered"
+mkdir -p "$order"
+while read -r case_name expression; do
+    for side in left right; do
+        if test "$side" = left; then
+            predicate="$expression == 0"
+        else
+            predicate="0 == $expression"
+        fi
+        cat >"$order/${case_name}_$side.kofun" <<EOF
+fn trap() -> Int { write_text("first", "hit") return 1 // 0 }
+fn earlier() -> Int { write_text("earlier", "hit") return 1 }
+fn later() -> Int { write_text("later", "hit") return 2 }
+fn plus(a: Int, b: Int) -> Int { write_text("callee", "hit") return a + b }
+fn main() -> Int {
+    if $predicate { write_text("then", "hit") } else { write_text("else", "hit") }
+    return 0
+}
+EOF
+    done
+done <<'CASES'
+first_arg plus(trap(), later())
+second_arg plus(earlier(), trap())
+nested -plus(1, plus(trap(), later()))
+product (1 // 0 + later())
+overflow 9223372036854775807 + 1 + later()
+CASES
+cat >"$order/ordered.kofun" <<'EOF'
+fn mark(x: Int) -> Int { print(x) return x }
+fn join(a: Int, b: Int) -> Int { print(3) return a * 10 + b }
+fn main() -> Int {
+    if join(mark(1), mark(2)) == mark(4) * 3 { print(5) }
+    if -join(mark(6), mark(7)) + 70 == 3 { print(8) }
+    if 10 - 6 // 2 * 3 + 2 % 2 == 1 { print(9) }
+    let mut i = 0
+    while mark(10 + i) - 10 < 1 { i = i + 1 }
+    return 0
+}
+EOF
+printf '%s\n' 1 2 3 4 5 6 7 3 8 9 10 11 >"$order/trace"
+node "$root/tests/conformance/callable-purity/pair.mjs" "$COMPILER" \
+    "$order/pair" "$order"/*.kofun
+# Delete only the first argument's guard in a private copy. It must build,
+# fail with the same status and now write the second argument's marker.
+sed '/int64_t kofun_argument_[0-9]* = kofun_fn_trap();/ {
+    n
+    /if (kofun_failed) return /d
+}' "$order/pair/c/first_arg_left.c" >"$order/mutant.c"
+for opt in -O0 -O2; do
+    for source in "$order/pair/c"/*.c "$order/mutant.c"; do
+        case_name=$(basename "$source" .c)
+        run="$order/$case_name.$opt"
+        mkdir "$run"
+        (
+            cd "$run"
+            if test "$opt" = -O0 && test -n "${NIX_HARDENING_ENABLE:-}"; then
+                NIX_HARDENING_ENABLE=$(printf ' %s \n' "$NIX_HARDENING_ENABLE" |
+                    sed 's/ fortify / /g; s/ fortify3 / /g')
+                export NIX_HARDENING_ENABLE
+            fi
+            "$CC" -std=c11 -Wall -Wextra -Werror -pedantic "$opt" "$source" -o program
+            rc=0
+            timeout 10 ./program >out 2>err || rc=$?
+            if test "$case_name" = ordered; then
+                assert_num "$opt ordered exit" "$rc" -eq 0
+                assert_file_empty "$opt ordered stderr" err
+                cmp "$order/trace" out
+                exit 0
+            fi
+            assert_num "$case_name exit" "$rc" -eq 1
+            assert_file_empty "$case_name stdout" out
+            assert_num "$case_name diagnostic count" "$(wc -l <err)" -eq 1
+            assert_grep "$case_name diagnostic" -F 'error[R010]' err
+            for marker in first earlier later callee then else; do
+                case "$case_name:$marker" in
+                    first_arg_*:first|nested_*:first|second_arg_*:first|second_arg_*:earlier|mutant:first|mutant:later)
+                        test -s "$marker" || fail "$case_name lost $marker" ;;
+                    *) assert_absent "$case_name wrote $marker" "$marker" ;;
+                esac
+            done
+        )
+    done
+done
+echo 'PASS: Int comparison operands run once in source order and stop on failure'
+
 # `else` with no `if` and no block stays a refusal; the chain admitted one
 # specific token after `else`, not anything.
 cat >"$work/bare_else.kofun" <<'FIXTURE'

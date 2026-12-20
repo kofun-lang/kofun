@@ -13151,6 +13151,141 @@ fn condition_take_at(source: Text, hir: Text, start: Int, end: Int) -> Int {
     return -1
 }
 
+# #1844. A statement after a comparison operand is too late to stop
+# another argument or a call nested inside it. Sequence an Int expression
+# when there are at least two operations that can fail or have effects.
+fn condition_needs_steps(source: Text, start: Int, end: Int) -> Bool {
+    let mut at = start
+    let mut seen = false
+    while at < end {
+        let next = skip_trivia(source, token_end(source, at))
+        let op = token_text(source, at)
+        if arithmetic_operator(op) || op == "[" ||
+           (token_kind(source, at) == "identifier" && next < end && token_text(source, next) == "(") {
+            if seen { return true }
+            seen = true
+        }
+        at = next
+    }
+    return false
+}
+
+# The fixed-slot, borrowed, indirect and aggregate call ABIs retain their
+# own lowering. Only a direct, all-Int positional call has the shape below.
+fn condition_int_call(source: Text, hir: Text, start: Int, end: Int) -> Bool {
+    if token_kind(source, start) != "identifier" { return false }
+    let open = skip_trivia(source, token_end(source, start))
+    if open >= end || token_text(source, open) != "(" ||
+       balanced_end(source, open, "(", ")") != end ||
+       call_has_labelled_argument(source, open) ||
+       len(hir_use_binding_id(hir, start)) > 0 { return false }
+    let name = token_text(source, start)
+    let declaration = function_start_named(source, name)
+    if declaration < 0 || function_return_type(source, name) != "Int" { return false }
+    let count = parameter_count(source, declaration)
+    let mut slot = 0
+    while slot < count {
+        if function_parameter_type(source, name, slot) != "Int" { return false }
+        slot = slot + 1
+    }
+    return count > 0
+}
+
+fn condition_int_operation(op: Text) -> Text {
+    if op == "+" { return "kofun_add" }
+    if op == "-" { return "kofun_sub" }
+    if op == "*" { return "kofun_mul" }
+    if op == "//" { return "kofun_floor_div" }
+    if op == "%" { return "kofun_floor_mod" }
+    return ""
+}
+
+# The usual expression emitter has already checked the full operand. Keep
+# a flat sum or product iterative. Each call takes only completed values.
+fn emit_condition_int_steps(
+    source: Text, hir: Text, start: Int, end: Int, target: Text,
+    indent: Text, guard: Text, level: Int
+) -> Text {
+    if level < 2 && (level == 1 || arithmetic_expression_end(source, start) == end) {
+        let mut stop = unary_end(source, start)
+        if level == 0 { stop = product_end(source, start) }
+        if stop <= start || stop > end { return lower_error("E2S12", "invalid Int expression", start) }
+        let mut out = emit_condition_int_steps(source, hir, start, stop, target, indent, guard, level + 1)
+        if starts_with(out, "error[") { return out }
+        while stop < end {
+            let op = skip_trivia(source, stop)
+            let operation = condition_int_operation(token_text(source, op))
+            let right = skip_trivia(source, token_end(source, op))
+            stop = unary_end(source, right)
+            if level == 0 { stop = product_end(source, right) }
+            if operation == "" || stop <= right || stop > end {
+                return lower_error("E2S12", "invalid Int expression", op)
+            }
+            let operand = "kofun_operand_" + to_text(op)
+            let steps = emit_condition_int_steps(source, hir, right, stop, operand, indent, guard, level + 1)
+            if starts_with(steps, "error[") { return steps }
+            out = out + steps + indent + target + " = " + operation + "(" + target + ", " + operand + ");\n" + guard
+        }
+        return out
+    }
+    let first = token_text(source, start)
+    let next = skip_trivia(source, token_end(source, start))
+    if first == "(" && balanced_end(source, start, "(", ")") == end {
+        let inner = expression_end(source, next)
+        if inner > next && inner < end {
+            return emit_condition_int_steps(source, hir, next, inner, target, indent, guard, 0)
+        }
+    }
+    if level == 2 && (first == "-" || first == "+") {
+        let value = emit_condition_int_steps(source, hir, next, end, target, indent, guard, 2)
+        if starts_with(value, "error[") || first == "+" { return value }
+        return value + indent + target + " = kofun_neg(" + target + ");\n" + guard
+    }
+    if condition_int_call(source, hir, start, end) {
+        let mut argument = skip_trivia(source, token_end(source, next))
+        let mut arguments = ""
+        let mut prefix = ""
+        while argument < end && token_text(source, argument) != ")" {
+            let bound = argument_end(source, argument)
+            if bound <= argument || bound >= end {
+                return lower_error("E2S12", "invalid Int expression", argument)
+            }
+            let local = "kofun_argument_" + to_text(argument)
+            let steps = emit_condition_int_steps(source, hir, argument, bound, local, indent, guard, 0)
+            if starts_with(steps, "error[") { return steps }
+            prefix = prefix + steps
+            if arguments != "" { arguments = arguments + ", " }
+            arguments = arguments + local
+            argument = skip_trivia(source, bound)
+            if token_text(source, argument) == "," {
+                argument = skip_trivia(source, token_end(source, argument))
+            }
+        }
+        return prefix + indent + "int64_t " + target + " = kofun_fn_" +
+            c_identifier_name(first) + "(" + arguments + ");\n" + guard
+    }
+    # The expression reader scans a whole product. A factor has already
+    # been bounded, so it must use the unary reader instead.
+    let mut leaf = ""
+    if level == 2 {
+        leaf = emit_unary(source, hir, start, end)
+    } else {
+        leaf = emit_expression(source, hir, start, end)
+    }
+    if starts_with(leaf, "error[") { return leaf }
+    return indent + "int64_t " + target + " = " + leaf + ";\n" + guard
+}
+
+fn emit_condition_int_operand(
+    source: Text, hir: Text, start: Int, end: Int, value: Text,
+    target: Text, indent: Text, guard: Text
+) -> Text {
+    if condition_needs_steps(source, start, end) {
+        return emit_condition_int_steps(source, hir, start, end, target, indent, guard, 0)
+    }
+    return indent + "int64_t " + target + " = " + value + ";\n" + guard
+}
+
 fn emit_condition_into(
     source: Text,
     hir: Text,
@@ -13304,6 +13439,16 @@ fn emit_condition_into(
         scalar = "double "
     }
     let guard = indent + "if (kofun_failed) return " + failure_result + ";\n"
+    if scalar == "int64_t " {
+        let lhs = emit_condition_int_operand(source, hir, cursor, left_end, left,
+            "kofun_condition_left", indent, guard)
+        if starts_with(lhs, "error[") { return lhs }
+        let rhs = emit_condition_int_operand(source, hir, right_start, end, right,
+            "kofun_condition_right", indent, guard)
+        if starts_with(rhs, "error[") { return rhs }
+        return lhs + rhs + indent + "bool " + target + " = kofun_condition_left " +
+            operator + " kofun_condition_right;\n"
+    }
     let prelude = indent + scalar + "kofun_condition_left = " + left + ";\n" +
     guard + indent + scalar + "kofun_condition_right = " + right + ";\n" +
     guard + indent + "bool " + target + " = "

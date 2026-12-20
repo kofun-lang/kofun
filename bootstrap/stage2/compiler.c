@@ -18109,6 +18109,170 @@ static int64_t condition_take_at(
     return -1;
 }
 
+/* #1844. A check after the entire operand cannot suppress a later
+ * argument or call inside it. A single operation already has a guard. */
+static bool condition_needs_steps(const char *source, int64_t start, int64_t end) {
+    bool seen = false;
+    for (int64_t at = start; at < end; ) {
+        int64_t next = skip_trivia(source, token_end(source, at));
+        if (arithmetic_operator_at(source, at) || token_equal(source, at, "[") ||
+            (strcmp(token_kind(source, at), "identifier") == 0 && next < end &&
+             token_equal(source, next, "("))) {
+            if (seen) return true;
+            seen = true;
+        }
+        at = next;
+    }
+    return false;
+}
+
+/* Preserve the existing emitters for indirect, labelled and non-Int ABIs. */
+static bool condition_int_call(
+    const char *source, const char *hir, int64_t start, int64_t end
+) {
+    if (strcmp(token_kind(source, start), "identifier") != 0) return false;
+    int64_t open = skip_trivia(source, token_end(source, start));
+    if (open >= end || !token_equal(source, open, "(") ||
+        balanced_end(source, open, "(", ")") != end ||
+        call_has_labelled_argument(source, open)) return false;
+    char *id = hir_use_binding_id(hir, start);
+    bool indirect = id[0] != '\0';
+    free(id);
+    if (indirect) return false;
+    char *name = token_copy(source, start);
+    int64_t declaration = function_start_named(source, name);
+    if (declaration < 0) { free(name); return false; }
+    char *result = function_return_type(source, name);
+    int64_t count = parameter_count(source, declaration);
+    bool direct = count > 0 && strcmp(result, "Int") == 0;
+    free(result);
+    for (int64_t slot = 0; direct && slot < count; ++slot) {
+        char *type = function_parameter_type(source, name, slot);
+        direct = strcmp(type, "Int") == 0;
+        free(type);
+    }
+    free(name);
+    return direct;
+}
+
+static const char *condition_int_operation(const char *source, int64_t at) {
+    if (token_equal(source, at, "+")) return "kofun_add";
+    if (token_equal(source, at, "-")) return "kofun_sub";
+    if (token_equal(source, at, "*")) return "kofun_mul";
+    if (token_equal(source, at, "//")) return "kofun_floor_div";
+    if (token_equal(source, at, "%")) return "kofun_floor_mod";
+    return NULL;
+}
+
+/* The original emitter already checked the operand. Fold flat arithmetic
+ * chains iteratively. Calls receive only completed argument values. */
+static char *emit_condition_int_steps(
+    const char *source, const char *hir, int64_t start, int64_t end,
+    const char *target, const char *indent, const char *guard, int64_t level
+) {
+    Buffer out;
+    if (level < 2 && (level == 1 || arithmetic_expression_end(source, start) == end)) {
+        int64_t stop = level == 0 ? product_end(source, start) : unary_end(source, start);
+        if (stop <= start || stop > end) return lower_error("E2S12", "invalid Int expression", start);
+        char *first = emit_condition_int_steps(source, hir, start, stop, target, indent, guard, level + 1);
+        if (stop == end || strncmp(first, "error[", 6) == 0) return first;
+        buffer_init(&out);
+        buffer_append(&out, first);
+        free(first);
+        while (stop < end) {
+            int64_t op = skip_trivia(source, stop);
+            const char *operation = condition_int_operation(source, op);
+            int64_t right = skip_trivia(source, token_end(source, op));
+            stop = level == 0 ? product_end(source, right) : unary_end(source, right);
+            if (operation == NULL || stop <= right || stop > end) {
+                free(out.data);
+                return lower_error("E2S12", "invalid Int expression", op);
+            }
+            char operand[48];
+            (void)snprintf(operand, sizeof(operand), "kofun_operand_%" PRId64, op);
+            char *steps = emit_condition_int_steps(source, hir, right, stop, operand, indent, guard, level + 1);
+            if (strncmp(steps, "error[", 6) == 0) { free(out.data); return steps; }
+            buffer_format(&out, "%s%s%s = %s(%s, %s);\n%s", steps, indent, target, operation, target, operand, guard);
+            free(steps);
+        }
+        return out.data;
+    }
+    int64_t next = skip_trivia(source, token_end(source, start));
+    if (token_equal(source, start, "(") && balanced_end(source, start, "(", ")") == end) {
+        int64_t inner = expression_end(source, next);
+        if (inner > next && inner < end) {
+            return emit_condition_int_steps(source, hir, next, inner, target, indent, guard, 0);
+        }
+    }
+    if (level == 2 && (token_equal(source, start, "-") || token_equal(source, start, "+"))) {
+        char *value = emit_condition_int_steps(source, hir, next, end, target, indent, guard, 2);
+        if (strncmp(value, "error[", 6) == 0 || token_equal(source, start, "+")) return value;
+        buffer_init(&out);
+        buffer_format(&out, "%s%s%s = kofun_neg(%s);\n%s", value, indent, target, target, guard);
+        free(value);
+        return out.data;
+    }
+    if (condition_int_call(source, hir, start, end)) {
+        int64_t argument = skip_trivia(source, token_end(source, next));
+        Buffer arguments;
+        buffer_init(&arguments);
+        buffer_init(&out);
+        while (argument < end && !token_equal(source, argument, ")")) {
+            int64_t bound = argument_end(source, argument);
+            if (bound <= argument || bound >= end) {
+                free(arguments.data);
+                free(out.data);
+                return lower_error("E2S12", "invalid Int expression", argument);
+            }
+            char local[48];
+            (void)snprintf(local, sizeof(local), "kofun_argument_%" PRId64, argument);
+            char *steps = emit_condition_int_steps(source, hir, argument, bound, local, indent, guard, 0);
+            if (strncmp(steps, "error[", 6) == 0) {
+                free(out.data);
+                free(arguments.data);
+                return steps;
+            }
+            buffer_append(&out, steps);
+            free(steps);
+            if (arguments.length > 0) buffer_append(&arguments, ", ");
+            buffer_append(&arguments, local);
+            argument = skip_trivia(source, bound);
+            if (token_equal(source, argument, ",")) {
+                argument = skip_trivia(source, token_end(source, argument));
+            }
+        }
+        char *name = token_copy(source, start);
+        char *c_name = c_identifier_name(name);
+        buffer_format(&out, "%sint64_t %s = kofun_fn_%s(%s);\n%s", indent, target, c_name, arguments.data, guard);
+        free(name);
+        free(c_name);
+        free(arguments.data);
+        return out.data;
+    }
+    /* A factor has a tighter end than the containing product. Re-entering
+     * emit_expression here would consume the remaining factors twice. */
+    char *leaf = level == 2 ? emit_unary(source, hir, start, end)
+                            : emit_expression(source, hir, start, end);
+    if (strncmp(leaf, "error[", 6) == 0) return leaf;
+    buffer_init(&out);
+    buffer_format(&out, "%sint64_t %s = %s;\n%s", indent, target, leaf, guard);
+    free(leaf);
+    return out.data;
+}
+
+static char *emit_condition_int_operand(
+    const char *source, const char *hir, int64_t start, int64_t end,
+    const char *value, const char *target, const char *indent, const char *guard
+) {
+    if (condition_needs_steps(source, start, end)) {
+        return emit_condition_int_steps(source, hir, start, end, target, indent, guard, 0);
+    }
+    Buffer out;
+    buffer_init(&out);
+    buffer_format(&out, "%sint64_t %s = %s;\n%s", indent, target, value, guard);
+    return out.data;
+}
+
 static char *emit_condition_into(
     const char *source,
     const char *hir,
@@ -18336,21 +18500,47 @@ static char *emit_condition_into(
     } else if (strcmp(type, "Float") == 0) {
         scalar = "double ";
     }
-    buffer_format(
-        &output,
-        "%s%skofun_condition_left = %s;\n"
-        "%sif (kofun_failed) return %s;\n"
-        "%s%skofun_condition_right = %s;\n"
-        "%sif (kofun_failed) return %s;\n"
-        "%sbool %s = ",
-        indent, scalar, left, indent, failure_result,
-        indent, scalar, right, indent, failure_result, indent, target
-    );
-    if (compare != NULL) {
-        buffer_format(&output, "%s(kofun_condition_left, kofun_condition_right) %s 0;\n",
-                      compare, operator_text);
+    if (strcmp(scalar, "int64_t ") == 0) {
+        Buffer guard;
+        buffer_init(&guard);
+        buffer_format(&guard, "%sif (kofun_failed) return %s;\n", indent, failure_result);
+        char *lhs = emit_condition_int_operand(
+            source, hir, cursor, left_end, left, "kofun_condition_left", indent, guard.data
+        );
+        char *rhs = emit_condition_int_operand(
+            source, hir, right_start, end, right, "kofun_condition_right", indent, guard.data
+        );
+        free(guard.data);
+        if (strncmp(lhs, "error[", 6) == 0 || strncmp(rhs, "error[", 6) == 0) {
+            free(output.data);
+            free(left);
+            free(right);
+            free(operator_text);
+            if (strncmp(lhs, "error[", 6) == 0) { free(rhs); return lhs; }
+            free(lhs);
+            return rhs;
+        }
+        buffer_format(&output, "%s%s%sbool %s = kofun_condition_left %s kofun_condition_right;\n",
+                      lhs, rhs, indent, target, operator_text);
+        free(lhs);
+        free(rhs);
     } else {
-        buffer_format(&output, "kofun_condition_left %s kofun_condition_right;\n", operator_text);
+        buffer_format(
+            &output,
+            "%s%skofun_condition_left = %s;\n"
+            "%sif (kofun_failed) return %s;\n"
+            "%s%skofun_condition_right = %s;\n"
+            "%sif (kofun_failed) return %s;\n"
+            "%sbool %s = ",
+            indent, scalar, left, indent, failure_result,
+            indent, scalar, right, indent, failure_result, indent, target
+        );
+        if (compare != NULL) {
+            buffer_format(&output, "%s(kofun_condition_left, kofun_condition_right) %s 0;\n",
+                          compare, operator_text);
+        } else {
+            buffer_format(&output, "kofun_condition_left %s kofun_condition_right;\n", operator_text);
+        }
     }
     free(left);
     free(operator_text);
