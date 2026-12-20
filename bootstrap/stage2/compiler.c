@@ -10720,6 +10720,41 @@ static int64_t grouped_char_list_index(
     const char *source, const char *hir, int64_t start, int64_t end
 );
 
+static char *hir_scope_field(const char *hir, const char *scope_id, int field);
+
+/* #1858. Only a bare, immutable Text parameter has a stable byte length
+ * for the whole invocation. A loop can rebuild an immutable local in place. */
+static char *text_parameter_length_slot(
+    const char *source, const char *hir, int64_t call, int64_t open,
+    const char *callee
+) {
+    int64_t value = skip_trivia(source, token_end(source, open));
+    if (strcmp(token_kind(source, value), "identifier") != 0) return NULL;
+    int64_t after = skip_trivia(source, token_end(source, value));
+    if (!token_equal(source, after, strcmp(callee, "len") == 0 ? ")" : ",") ||
+        !call_resolves_to_builtin(source, hir, call, callee)) return NULL;
+    char *binding = hir_use_binding_id(hir, value);
+    if (!binding[0]) { free(binding); return NULL; }
+    char *type = hir_binding_field(hir, binding, 5);
+    char *mode = hir_binding_field(hir, binding, 4);
+    char *scope = hir_binding_field(hir, binding, 2);
+    char *kind = hir_scope_field(hir, scope, 3);
+    char *result = NULL;
+    if (strcmp(type, "Text") == 0 && strcmp(mode, "immutable") == 0 &&
+        strcmp(kind, "parameters") == 0) {
+        Buffer slot;
+        buffer_init(&slot);
+        buffer_format(&slot, "kofun_length_b%s", binding);
+        result = slot.data;
+    }
+    free(kind);
+    free(scope);
+    free(mode);
+    free(type);
+    free(binding);
+    return result;
+}
+
 static char *emit_fixed_slot_call_temporaries(
     const char *source,
     const char *hir,
@@ -10752,6 +10787,17 @@ static char *emit_fixed_slot_call_temporaries(
                 fixed_slot_temporary_body(source, cursor) == body_open
             ) {
                 char *callee = token_copy(source, cursor);
+                if (strcmp(callee, "len") == 0 || strcmp(callee, "stage2_unicode_scalar_at") == 0) {
+                    char *slot = text_parameter_length_slot(source, hir, cursor, open, callee);
+                    if (slot) {
+                        Buffer declaration;
+                        buffer_init(&declaration);
+                        buffer_format(&declaration, "    size_t %s = SIZE_MAX;\n", slot);
+                        if (!strstr(output.data, declaration.data)) buffer_append(&output, declaration.data);
+                        free(declaration.data);
+                        free(slot);
+                    }
+                }
                 if (strcmp(callee, "replace") == 0 && call_resolves_to_builtin(source, hir, cursor, callee)) {
                     buffer_format(&output, "    const char *kofun_replace_args_%" PRId64 "[3];\n", cursor);
                 }
@@ -12326,7 +12372,13 @@ static char *emit_primary(
                 free(length.data);
                 return emitted;
             } else {
-                buffer_format(&length, "((int64_t)strlen(%s))", emitted);
+                char *slot = text_parameter_length_slot(source, hir, cursor, open, name);
+                if (slot) {
+                    buffer_format(&length, "((int64_t)kofun_text_length(%s, &%s))", emitted, slot);
+                    free(slot);
+                } else {
+                    buffer_format(&length, "((int64_t)strlen(%s))", emitted);
+                }
             }
             free(actual);
             free(emitted);
@@ -12680,11 +12732,16 @@ static char *emit_primary(
                 free(name);
                 return right_text;
             }
-            const char *helper = strcmp(name, "stage2_same_file") == 0
-                ? "kofun_same_file" : "kofun_unicode_scalar_at";
             Buffer call;
             buffer_init(&call);
-            buffer_format(&call, "%s(%s, %s)", helper, left_text, right_text);
+            if (strcmp(name, "stage2_same_file") == 0) {
+                buffer_format(&call, "kofun_same_file(%s, %s)", left_text, right_text);
+            } else {
+                char *slot = text_parameter_length_slot(source, hir, cursor, open, name);
+                buffer_format(&call, "kofun_unicode_scalar_at(%s, %s, %s%s)",
+                    left_text, right_text, slot ? "&" : "", slot ? slot : "NULL");
+                free(slot);
+            }
             free(right_text);
             free(left_text);
             free(name);
@@ -38013,8 +38070,13 @@ static char *lower_c_body(
     }
     buffer_append(
         &output,
-        "static inline int64_t kofun_unicode_scalar_at(const char *text, int64_t offset) {\n"
-        "    size_t length = strlen(text);\n"
+        "static inline size_t kofun_text_length(const char *text, size_t *known) {\n"
+        "    if (known == NULL) return strlen(text);\n"
+        "    if (*known == SIZE_MAX) *known = strlen(text);\n"
+        "    return *known;\n"
+        "}\n"
+        "static inline int64_t kofun_unicode_scalar_at(const char *text, int64_t offset, size_t *known) {\n"
+        "    size_t length = kofun_text_length(text, known);\n"
         "    if (offset < 0 || (uint64_t)offset > length) {\n"
         "        kofun_error(\"error[E2S35]: stage2_unicode_scalar_at: index\"); return 0;\n"
         "    }\n"

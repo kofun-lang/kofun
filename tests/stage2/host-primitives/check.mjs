@@ -357,6 +357,66 @@ for(const kind of ['start','continue']) {
 }
 console.log('PASS: scalar boundaries and distinct typed failures; pinned XID range boundaries and holes');
 
+// #1858. Use a counter over the actual generated program, independent of
+// wall time and of how the compiler spells its C temporaries.
+const lengthTest = {name: 'parameter-length', source: `
+fn scan(source: Text, start: Int, stop: Int) -> Int {
+    if start < 0 { return -1 }
+    if stop > len(source) { return -2 }
+    let mut pass = 0
+    let mut total = 0
+    while pass < 2 {
+        let mut i = start
+        while i < stop {
+            total = total + stage2_unicode_scalar_at(source, i)
+            i = i + 1
+        }
+        pass = pass + 1
+    }
+    return total
+}
+fn last(source: Text) -> Int {
+    return stage2_unicode_scalar_at(source, len(source) - 1)
+}
+fn sizes(left: Text, right: Text) -> Int {
+    return len(left) + len(right) + len(left) + len(right)
+}
+fn shadow(source: Text) -> Int {
+    let mut result = len(source)
+    let mut i = 0
+    while i < 105 {
+        let source = "n" + to_text(i)
+        result = result + len(source)
+        i = i + 1
+    }
+    return result + len(source)
+}
+fn provide(source: Text) -> Text {
+    print(77)
+    return source
+}
+fn effect(source: Text) -> Int {
+    return stage2_unicode_scalar_at(provide(source), 0)
+}
+fn at(source: Text, offset: Int) -> Int {
+    return stage2_unicode_scalar_at(source, offset)
+}
+fn main() -> Int { return 0 }
+`};
+const lengthC = nativeLower(native, lengthTest);
+assert(!lengthC.startsWith('error['), lengthC);
+assert.equal(kofunLower(compiler, lengthTest), lengthC);
+const lengthHarness = fs.readFileSync(new URL('./parameter_length_test.c', import.meta.url), 'utf8');
+for (const level of ['-O0', '-O2']) {
+  const binary = buildProgram('test-parameter-length', lengthHarness, [level]);
+  const result = run(binary, []);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '77\n', 'a non-parameter expression must run exactly once');
+  assert.equal(result.stderr, ['index', 'index', 'end', 'continuation']
+    .map(kind => 'error[E2S35]: stage2_unicode_scalar_at: ' + kind + '\n').join(''));
+}
+console.log('PASS: one lazy byte length per immutable Text parameter and invocation at O0 and O2');
+
 // #1782/#1784. The scalar operation is admitted to the Core path with bounded
 // authority, but it is still absent from the self-host serialization profile.
 assert.equal(compiler.builtin_arity('stage2_unicode_scalar_at'),2n);
