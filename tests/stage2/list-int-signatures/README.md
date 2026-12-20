@@ -44,11 +44,11 @@ use the current call-slot carrier vocabulary (`Int`, `Text`, `List[Int]`,
 `Int?`, concrete enums, and nominal records); direct calls remain restricted
 to `Int`/`List[Int]` parameters with at least one list. Accordingly,
 `positional_text_list.kofun` remains on the ordinary positional call path and
-this refactor does not widen it into fixed-slot sequencing. The predicate also
-keeps no direct return-carrier guard, while the complete compiler still rejects
-the `List[Int] -> Bool` shape earlier as `E2S15`, pinned by
-`direct_bool_result.kofun`. That structural distinction is not a shipped
-Bool-result capability.
+this refactor does not widen it into fixed-slot sequencing. The predicate
+places no guard on the direct return carrier. With #1834,
+`direct_bool_result.kofun` passes a list by value, returns a Bool from the
+length comparison, and selects the true branch. `task core-bool-results`
+also compares both compilers on this fixture.
 
 Lambda-contained `List[Int]` annotations, literals, binding reads, carrier
 calls, and direct results (including transparent parentheses) fail closed with

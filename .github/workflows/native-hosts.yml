@@ -30,6 +30,16 @@ jobs:
         env:
           KOFUN_GATE_WORK_NAMESPACE: native-hosts
         run: task native
+      - name: Emit the portable Kofun digest command for matching hosts
+        shell: bash
+        run: |
+          set -eu
+          . bootstrap/stage2/build.sh
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          KOFUN_STAGE2_COMPILER="$PWD/build/native-hosts/native-check/kofun-stage2" \
+            kofun_digest_emit_c "$PWD" "$work"
+          cp "$work/digest.c" build/native-hosts/native-check/digest.c
       - name: Upload exact emitted bytes
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
@@ -38,6 +48,7 @@ jobs:
           retention-days: 7
           compression-level: 0
           path: |
+            build/native-hosts/native-check/digest.c
             build/native-hosts/native-check/core_return_42-x86_64.elf
             build/native-hosts/native-check/core_return_42-aarch64.elf
             build/native-hosts/native-check/pe32plus/x86_64-windows.pe
@@ -146,11 +157,10 @@ jobs:
           expected=$(awk -v path="$CHECKSUM_PATH" '$2 == path { print $1 }' \
             bootstrap/native/SHA256SUMS)
           test -n "$expected"
-          # Git for Windows supplies this bash, and both matching runner images
-          # supply the C11 compiler the bootstrap already requires. Keep this
-          # comparison under the repository's tested SHA-256 implementation,
-          # exactly like the Linux and macOS lanes (#1213, #1606).
-          actual=$(CC=gcc ./bin/kofun digest "$IMAGE" | awk '{ print $1 }')
+          # Keep the Kofun digest command on Windows without rebuilding
+          # the POSIX bootstrap and its include reader under MinGW.
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic native-images/digest.c -o digest.exe
+          actual=$(KOFUN_DIGEST_TOOL="$PWD/digest.exe" ./bin/kofun digest "$IMAGE" | awk '{ print $1 }')
           test "$actual" = "$expected"
           printf 'KOFUN_IMAGE_DIGEST=%s\n' "$actual" >>"$GITHUB_ENV"
       - name: Verify architecture and execution
@@ -234,10 +244,10 @@ jobs:
           expected=$(awk -v path="$CHECKSUM_PATH" '$2 == path { print $1 }' \
             bootstrap/native/SHA256SUMS)
           test -n "$expected"
-          # Same reason as the Linux lane above, reached by the other
-          # spelling: this host has no GNU `sha256sum`, so it used BSD `shasum
-          # -a 256` instead of the repository's own SHA-256 (#1213).
-          actual=$(./bin/kofun digest "$IMAGE" | awk '{ print $1 }')
+          # The generated C11 prelude includes helpers unused by this command.
+          cc -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-function -pedantic \
+            native-images/digest.c -o digest
+          actual=$(KOFUN_DIGEST_TOOL="$PWD/digest" ./bin/kofun digest "$IMAGE" | awk '{ print $1 }')
           test "$actual" = "$expected"
           chmod +x "$IMAGE"
           codesign --verify --strict --verbose=4 "$IMAGE"

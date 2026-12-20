@@ -342,7 +342,16 @@ do
     # `--check-scoped-ownership` (#1163), which task concurrency-ownership
     # compares with the accepted model. Ordinary compilation of the same
     # source must still refuse, identically in both producers, above.
-    test "$mode" != scoped-ownership || continue
+    if test "$mode" = scoped-ownership; then
+        # Executable lowering can refuse earlier than scoped analysis.
+        # Its own diagnostic must also survive in the structured stream.
+        actual_code=$(sed -n 's/^error\[\(E2S[0-9]*\)\].*/\1/p' "$WORK/plain/$case_name.authority")
+        test -n "$actual_code" || fail "missing compiler code for $case_name"
+        "$WORK/plain/validate-events" "$WORK/plain/$case_name.kse"
+        assert_grep "plain/$case_name.kse" \
+            -a -q "$actual_code" "$WORK/plain/$case_name.kse"
+        continue
+    fi
     cmp "${source%.kofun}.stderr" "$WORK/plain/$case_name.producer"
     assert_grep "plain/$case_name.producer" \
         -q "error\\[$code\\]" "$WORK/plain/$case_name.producer"
@@ -463,8 +472,8 @@ done <"$WORK/plain/repository-error-companions"
 # that makes a refusal executable lowers it. Both are expected edits — what
 # this number refuses is a companion silently gaining or losing its stream,
 # code, or exit status without anyone noticing.
-test "$repository_error_cases" -eq 552 ||
-    fail "expected all 552 repository error companions, saw $repository_error_cases"
+test "$repository_error_cases" -eq 617 ||
+    fail "expected all 617 repository error companions, saw $repository_error_cases"
 
 # Project-owned valid Stage 2 profiles cover functions, value control, concrete
 # enums, nested lexical scopes, and shadowing.  Producer and compiler must both

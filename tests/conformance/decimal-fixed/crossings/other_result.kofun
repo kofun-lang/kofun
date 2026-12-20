@@ -1,0 +1,2 @@
+fn f() -> Result[Fixed[2], Int] { return 0 }
+fn main() -> Int { return 0 }

@@ -17,9 +17,9 @@ This is **not** `kofun.selfhost-hir/v2`. It neither revises the frozen
 backend consumes these records. The schema and reference model do not parse
 source, decide capture conflicts, start a task, lower a backend operation or
 publish a release capability. The analysis-only production interfaces in
-§§11–13 separately derive the documented records from source. Ordinary
-compilation continues to refuse scoped parallelism with `E2S154`; runtime,
-backend and release acceptance remain outside #1220–#1225.
+§§11–13 separately derive the documented records from source. The separate
+[executable integer profile](../../bootstrap/stage2/README.md#scoped-integer-programs)
+has its own runtime and backend checks outside #1220–#1225.
 
 The executable model takes already resolved synthetic observations. It is a
 pure reference for identity, normalization, merging, ordering, KSE2 capture
@@ -860,8 +860,8 @@ is preserved.
 logical path and generation. It carries no display text, host path, address,
 thread identity, time or schedule. Its only free text is the logical path, the
 fixed source strings and a failure's bounded fallback. The sidecar projection
-adds none. Ordinary compilation of the same source is unchanged and still
-refuses scoped parallelism (`E2S154`) or an earlier unsupported form.
+adds none. The capture-event fixtures outside the executable profile still
+refuse with `E2S154` or an earlier unsupported form.
 
 `task concurrency-capture-events` is the lasting gate. For every §14 positive
 fixture it builds the producer at O0, at O2 and with ASan/UBSan, and requires

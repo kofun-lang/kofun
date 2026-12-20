@@ -97,15 +97,12 @@ kofun_stage2_include_bundle() (
     fi
 )
 
-# Build the public digest command from its manifest-pinned source. A private
-# directory beside the destination keeps a concurrent cold build atomic.
-kofun_digest_build() (
+# Emit the public digest command into a caller-owned private directory.
+# Matching-host runners can compile the same portable C11 output without
+# porting the bootstrap compiler and include catalog reader to every host.
+kofun_digest_emit_c() (
     root=$1
-    output=$2
-    directory=$(dirname -- "$output")
-    mkdir -p "$directory" || exit 1
-    work=$(mktemp -d "$directory/kofun-digest.XXXXXX") || exit 1
-    trap 'rm -rf "$work"' 0 1 2 15
+    work=$2
     kofun_stage2_build "$root" "$work/kofun-stage2" || exit 1
     kofun_stage2_include_bundle "$root" "$work" || exit 1
     "$work/kofun-stage2" --include-bundle "$work/includes-v1.bundle" --compile-outcome \
@@ -114,6 +111,17 @@ kofun_digest_build() (
         cat "$work/out" >&2
         exit 1
     }
+)
+
+# A private directory beside the destination keeps a concurrent cold build atomic.
+kofun_digest_build() (
+    root=$1
+    output=$2
+    directory=$(dirname -- "$output")
+    mkdir -p "$directory" || exit 1
+    work=$(mktemp -d "$directory/kofun-digest.XXXXXX") || exit 1
+    trap 'rm -rf "$work"' 0 1 2 15
+    kofun_digest_emit_c "$root" "$work" || exit 1
     "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
         "$work/digest.c" -o "$work/digest" || exit 1
     mv -f "$work/digest" "$output"

@@ -309,6 +309,16 @@ tasks:
     cmds:
       - "sh spec/law-declaration-hir-v1/check.sh"
 
+  law-case-plan:
+    desc: "Verify ordered finite law cases, domain completeness and the standard case budget"
+    cmds:
+      - "node spec/law-declaration-hir-v1/check-case-plan.mjs"
+
+  law-operation-bodies:
+    desc: "Verify checked Boolean law operation bodies and refusals on the Stage 2 pair"
+    cmds:
+      - "sh spec/law-declaration-hir-v1/check-bodies.sh"
+
   hm-levels:
     desc: "Verify bounded Algorithm J inference for local lambdas"
     cmds:
@@ -581,6 +591,11 @@ tasks:
     desc: "Verify the Fixed[S] carrier, Result boundary, positive ?, and match take"
     cmds:
       - "sh tests/conformance/decimal-fixed/carrier/run.sh"
+
+  decimal-fixed-crossings:
+    desc: "Verify Fixed[S] ownership across calls, records, borrowing match, and fallible clone"
+    cmds:
+      - "sh tests/conformance/decimal-fixed/crossings/run.sh"
 
   decimal-fixed-conversion:
     desc: "Verify explicit Decimal/Fixed conversion, every rounding mode, scale formatting, and refusals"
@@ -1291,6 +1306,11 @@ tasks:
     cmds:
       - "sh tests/conformance/command-operands/run.sh"
 
+  core-bool-results:
+    desc: "Verify direct Bool results, checked calls in conditions, and type errors in both Stage 2 compilers"
+    cmds:
+      - "sh tests/conformance/core-bool-results/run.sh"
+
   # #1801. The Core path's `read_text`: a program the C11 Stage 2 backend
   # compiles reads a file into the bounded Text carrier, and both halves of
   # the pair lower it identically.
@@ -1739,6 +1759,8 @@ tasks:
             generic-record-hir \
             generic-adt-hir \
             law-declaration-hir \
+            law-case-plan \
+            law-operation-bodies \
             hm-levels \
             effect-inference \
             pure-boundary \
@@ -1760,6 +1782,7 @@ tasks:
             bounded-bytes \
             http-client-carriers \
             command-operands \
+            core-bool-results \
             core-text-io \
             effect-plan \
             record-bytes-fields \
@@ -1790,6 +1813,7 @@ tasks:
             decimal \
             decimal-arithmetic \
             decimal-fixed \
+            decimal-fixed-crossings \
             callable-purity \
             decimal-fixed-identity \
             decimal-fixed-runtime \

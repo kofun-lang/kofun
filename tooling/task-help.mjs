@@ -56,7 +56,7 @@ export const GROUPS = Object.freeze([
             'concurrency-captures-direct', 'concurrency-captures', 'concurrency-capture-events', 'concurrency-ownership',
             'concurrency-runtime',
             'schedule-trace', 'type-reduction-trace',
-            'generics', 'const-generics', 'generic-record-hir', 'generic-records-stage2', 'generic-adt-hir', 'law-declaration-hir', 'hm-levels', 'effect-inference',
+            'generics', 'const-generics', 'generic-record-hir', 'generic-records-stage2', 'generic-adt-hir', 'law-declaration-hir', 'law-operation-bodies', 'law-case-plan', 'hm-levels', 'effect-inference',
             'pure-boundary', 'traits',
             'trait-dictionary-c11',
             'fixed-decimal-profile', 'decimal-backend-profiles',
@@ -64,11 +64,11 @@ export const GROUPS = Object.freeze([
             'optional', 'optional-narrowing',
             'optional-construction', 'optional-coalescing', 'optional-pair',
             'result-propagation',
-            'text-results', 'int-bits', 'int-bits-lowering', 'list-int-values', 'record-values', 'text-escapes', 'unused-function', 'bounded-bytes', 'bytes-carrier', 'bytes-mutation', 'bytes-read-file', 'bytes-read-stream', 'bytes-text', 'command-operands', 'core-text-io', 'effect-plan', 'record-bytes-fields', 'record-list', 'http-client-carriers', 'http-client-headers', 'http-client-origin', 'http-client-errors', 'http-client-request', 'http-client-response-head', 'authority-type-carrier', 'while-list-int', 'else-if-chain',
+            'text-results', 'int-bits', 'int-bits-lowering', 'list-int-values', 'record-values', 'text-escapes', 'unused-function', 'bounded-bytes', 'bytes-carrier', 'bytes-mutation', 'bytes-read-file', 'bytes-read-stream', 'bytes-text', 'command-operands', 'core-bool-results', 'core-text-io', 'effect-plan', 'record-bytes-fields', 'record-list', 'http-client-carriers', 'http-client-headers', 'http-client-origin', 'http-client-errors', 'http-client-request', 'http-client-response-head', 'authority-type-carrier', 'while-list-int', 'else-if-chain',
             'list-int-signatures',
             'adt-exhaustiveness', 'adt-usefulness-v2',
             'enum-match-value', 'module-constants',
-            'decimal', 'decimal-arithmetic', 'decimal-fixed', 'decimal-fixed-carrier', 'decimal-fixed-conversion', 'decimal-fixed-arithmetic', 'callable-purity', 'decimal-fixed-identity', 'decimal-fixed-runtime',
+            'decimal', 'decimal-arithmetic', 'decimal-fixed', 'decimal-fixed-carrier', 'decimal-fixed-crossings', 'decimal-fixed-conversion', 'decimal-fixed-arithmetic', 'callable-purity', 'decimal-fixed-identity', 'decimal-fixed-runtime',
             'date-time', 'syntax'
         ]
     },

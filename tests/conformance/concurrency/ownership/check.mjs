@@ -312,12 +312,17 @@ console.log('PASS: an inaccessible binding name is reported as <hidden>');
         assert(!fs.existsSync(path.join(work,'entry.json')));
     }
     const ordinary=run(optimized,['--compile-outcome',input,path.join(work,'entry.c'),path.join(work,'entry.ir'),path.join(work,'entry.tokens')]);
-    assert.notEqual(ordinary.status,0);assert.match(ordinary.stdout,/E2S154/,'ordinary compilation still refuses scoped parallelism');
+    assert.equal(ordinary.status,0,ordinary.stdout+ordinary.stderr);
+    const binary=path.join(work,'entry');
+    const built=run(process.env.CC||'cc',['-std=c11','-O2','-Ibootstrap/stage2','-pthread',path.join(work,'entry.c'),'-o',binary]);
+    assert.equal(built.status,0,built.stderr);
+    const execution=run(binary,[]);
+    assert.deepEqual([execution.status,execution.stdout,execution.stderr],[0,'','']);
 }
-console.log('PASS: entry refusals, and ordinary compilation still refuses par with E2S154');
+console.log('PASS: entry refusals and execution of an accepted two-task scope with implicit joins');
 
 // `kofun check` reports each registered fixture's class, byte for byte, with
-// empty stdout; a par the checker accepts keeps the unimplemented refusal.
+// empty stdout; the executable subset additionally requires an Int entry point.
 for(const code of compilerCodes.values()){
     const row=registry.split('\n').find(line=>line.startsWith(`${code}\t`)).split('\t');
     const fixture=row[10].replace(/^file:/,''),golden=row[11].replace(/^file:/,'');
@@ -328,7 +333,8 @@ for(const code of compilerCodes.values()){
 }
 {
     const accepted=run('sh',['bin/kofun','check','tests/diagnostics/stage2/e2s154_scoped_parallelism.kofun']);
-    assert.equal(accepted.status,1);assert.match(accepted.stderr,/^error\[E2S154\]/);
+    assert.deepEqual([accepted.status,accepted.stdout,accepted.stderr],
+        [1,'',fs.readFileSync(path.join(root,'tests/diagnostics/stage2/e2s154_scoped_parallelism.stderr'),'utf8')]);
 }
-console.log('PASS: kofun check reports each registered E2S183-E2S188 golden; an accepted par still refuses with E2S154');
+console.log('PASS: kofun check reports each registered E2S183-E2S188 golden; a Unit entry point refuses with E2S154');
 fs.rmSync(work,{recursive:true,force:true});

@@ -578,7 +578,10 @@ Five bounded mechanisms exist. They do not form one general ownership pass.
 The first is an opt-in subcommand of the Stage 2 binary. The second reaches the
 ordinary Stage 2 C11 path for explicit, source-order whole-record moves and for
 a bare binding placed in a direct top-level labelled `take` slot, while the
-standalone evaluator keeps the same messages. The third is a clock library
+standalone evaluator keeps the same messages. For the positional owners and
+append elements in [the Bytes profile](../spec/bytes-bounded-v1.md), a move
+must be straight-line from the binding's own body. A conditional or loop
+transfer from an enclosing body is E2S123 (`task move-call-crossings`). The third is a clock library
 type, the fourth is one RFC-0010 per-type table plus a host-boundary generation
 check, and the fifth is limited to the named carrier, transfer, mutation, and
 refusal fixtures in `spec/bytes-bounded-v1.md`. `bin/kofun build` therefore has

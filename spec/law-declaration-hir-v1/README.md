@@ -45,6 +45,29 @@ or equation. All spans are half-open UTF-8 byte offsets in the same file.
   These are inputs for future evaluation. The HIR contains no computed
   assurance, evidence identity, case counts, or executable proof.
 
+## Private operation bodies
+
+`kofun-stage2 --emit-law-operation-bodies INPUT.kofun OUTPUT.json LOGICAL-PATH`
+validates the same declarations, then checks the functions selected by the
+implementation. The compiler reads each definition from the same source using
+its resolved name offset. Its signature must match the substituted operation
+and take zero, one, or two `Bool` parameters with a `Bool` result. A single
+`return` may read a parameter, give a Boolean literal, or join these operands
+with `&&`. This closed expression grammar guarantees an empty effect set.
+Unused function bodies remain opaque.
+
+The private output carries the file and implementation identities and one
+body per binding in source order. Each includes the binding's declaration
+targets, typed parameters, empty effects, brace span and typed return tree.
+A reference points to the byte offset of its own parameter. Conjunctions
+preserve operand order. `E2S232` identifies the unsupported signature or
+body token with a half-open byte range. A refusal preserves the destination.
+
+`task law-operation-bodies` exercises both halves on the contextual identity
+and the [Boolean conjunction example](fixtures/bool-and.kofun). Both `true`
+and `false` type-check as possible identity elements. This step neither
+evaluates equations nor issues evidence. The public v1 artifact is unchanged.
+
 ## Refusals and acceptance
 
 | Code | Trigger |
@@ -60,3 +83,30 @@ dispatchers and verifies the source spans, targets, expression types and
 tree shape of the [canonical Boolean/Optional example](../../tests/usability/06_monad_laws.kofun).
 It also exercises a second family, forward resolution, contextual identifiers,
 refusal bytes, output preservation and ordinary non-law compilation.
+
+## Planning finite cases
+
+[`case-plan.mjs`](case-plan.mjs) consumes the domain and binder projection of
+a typed v1 document. `planCases(hir, {signal})` returns the ordered domain
+sizes, equation counts, total, and a repeatable `cases()` iterator. The
+signal is optional. Declaration IDs are the identifier start offsets in
+this file. Neither names nor the order of references in a map selects a case.
+
+- `Bool` visits `false`, then `true`. `Bool?` visits absence (`null`),
+  then presence of `false` and of `true`.
+- A total unary function is its vector of outputs in canonical input order.
+  For `Bool -> Bool?`, the first table is `[null, null]`, the second is
+  `[null, false]`, and the ninth is `[true, true]`.
+- Equations follow declaration order and bindings follow parameter order.
+  The last coordinate varies fastest in both truth tables and parameter
+  products. Two parameters using the same domain vary independently.
+
+The planner checks earlier carrier references and types, then counts the
+entire check against the [standard budget](../../docs/LAW_SYSTEM.md) before
+returning an iterator. It allocates each substitution and table on demand.
+Invalid declarations, incomplete domains, excess cases, and cancellation
+raise distinct internal errors. An aborted traversal cannot return a success
+record. No operation runs and no assurance or evidence is produced.
+
+Run `task law-case-plan` to check all 264 substitutions of the canonical
+Optional fixture, the 12 Bool monoid substitutions, and the refusal boundaries.

@@ -97,6 +97,8 @@ mkdir -p "$work"
     # declared rather than only its entry file.
     declare_file seed-unit bootstrap/stage2/decimal_v1.c
     declare_file seed-unit bootstrap/stage2/decimal_v1.h
+    declare_file seed-unit bootstrap/stage2/scoped_c11.h
+    declare_file seed-unit bootstrap/stage2/scoped_program.h
     for script in bootstrap/selfhost/generations-lib.sh \
         bootstrap/selfhost/build-a1-a2.sh \
         bootstrap/selfhost/check-a1-a2.sh \

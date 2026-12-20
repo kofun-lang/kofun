@@ -1,0 +1,1 @@
+error[E2S123]: `owned` was moved by `take` and cannot be used again at bytes 235..240; moved by `take` at bytes 194..199

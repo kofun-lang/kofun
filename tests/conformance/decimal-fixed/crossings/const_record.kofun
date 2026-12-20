@@ -1,0 +1,2 @@
+type Box[const S: Int] = { price: Fixed[2] }
+fn main() -> Int { return 0 }

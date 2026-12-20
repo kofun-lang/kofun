@@ -1,0 +1,2 @@
+fn probe() -> Int { return true }
+fn main() -> Int { return 0 }

@@ -7,6 +7,9 @@ This document is the accepted target design for issue
 entry `--emit-law-hir` resolves the concrete Boolean/Optional family, named
 implementation and check, and publishes
 [typed declarations](../spec/law-declaration-hir-v1/README.md).
+The [private operation body check](../spec/law-declaration-hir-v1/README.md#private-operation-bodies)
+accepts pure Boolean returns in the identity and conjunction examples. It
+records the selected function bodies without evaluating the laws.
 `./bin/kofun check` currently rejects the checked-in `law monad` examples with
 `E2S02`; no counterexample is computed and no law result participates in a
 normal build.
@@ -530,5 +533,9 @@ The accepted design still requires separate implementation work:
 6. normal check/build assurance gates with positive and deliberate-failure
    conformance cases.
 
-The declaration gate verifies the source-to-HIR boundary. Evaluation, search,
-evidence generation, and normal assurance gates remain implementation work.
+The declaration gate verifies the source-to-HIR boundary. The internal
+[case planner](../spec/law-declaration-hir-v1/README.md#planning-finite-cases)
+checks complete Boolean and Optional domains, enumerates their substitutions
+in order, and enforces the standard case limit. Run `task law-case-plan`
+to check this step. Evaluation, search, evidence generation, and normal
+assurance gates remain implementation work.

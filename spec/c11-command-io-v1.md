@@ -29,8 +29,16 @@ so the specification and the pair cannot drift into different spellings:
   status, `0` on success.
 
 Their runtime refusals are R034 (count over 256), R035 (index out of range),
-R036 (operand over 255 bytes), and R037 (line over 255 bytes). `args()` keeps
-its own `List[Text]` disposition and is not an operand alias.
+R036 (operand over 255 bytes), and R037 (line over 255 bytes).
+
+## Process arguments (#1804, gate `task core-text-io`)
+
+`args() -> List[Text]` returns the user arguments in order, excluding
+the program name. With no user arguments the list is empty. Each argument
+is one complete string, including spaces and empty strings. The C11 backend
+borrows the process argument vector for its lifetime. This list has neither
+the 64-element literal limit nor the bounded command API's count and width
+limits. Indexing outside it reports R010, like a literal text list.
 
 ## Source surface (#1667, gate `task bytes-read-stream`)
 

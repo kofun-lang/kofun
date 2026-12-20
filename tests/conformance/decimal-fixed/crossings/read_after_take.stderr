@@ -1,0 +1,1 @@
+error[E2S123]: `amount` was moved by `take` and cannot be used again at bytes 303..309; moved by `take` at bytes 279..285

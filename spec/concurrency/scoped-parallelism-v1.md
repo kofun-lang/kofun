@@ -268,20 +268,12 @@ This contract is additive target semantics. No released parser accepts `par`,
 so this slice changes no accepted program, runtime artifact, compiler interface,
 or release capability claim.
 
-The first production slice is landed and is a refusal, not an acceptance: the
-Stage 2 lexer owns `par` as a keyword, `spec/grammar.ebnf` carries the
-`par_expr` production, and every entry point — structural lowering, the
-scope-HIR walk, and the typed frontend — refuses the construct by name with
-`E2S154` plus an `unsupported|START|END|scoped-parallelism` record, as
-`bootstrap/selfhost/hir-v1.md` requires when a syntactic construct has no
-frozen v1 node representation. Naming the construct replaces an incidental
-`E2S35 unknown lexical binding` blamed on the scope token. Representing `par`
-in the typed HIR would
-require `kofun.selfhost-hir/v2` and a profile revision, so the typed frontend
-still refuses it. Capture derivation and ownership checking have since landed
-as analysis-only entries, and so have the §8 diagnostics and a scheduler
-runtime (below). Backend lowering remains unimplemented, so nothing calls the
-scheduler yet.
+The Stage 2 lexer owns `par` as a keyword and `spec/grammar.ebnf` carries the
+`par_expr` production. The frozen typed frontend still reports `E2S154` and
+`unsupported|START|END|scoped-parallelism` for a construct without a v1 node.
+The [executable integer profile](../../bootstrap/stage2/README.md#scoped-integer-programs)
+uses a separate checked plan for C11 and Linux ELF. This leaves the frozen
+`kofun.selfhost-hir/v1` representation unchanged.
 
 A production implementation must be split into separately gated parser/HIR,
 ownership/place analysis, runtime/scheduler, diagnostics, and backend work. It
@@ -295,8 +287,8 @@ checked lifecycle, capture and parent-access facts. It then decides that input
 with the rules above and reports the §8 identifiers. `task
 concurrency-ownership` compares every decision with this model. Each rejection
 also carries its registered compiler code from the §8 table, which `kofun
-check` reports (#1163). The entry does not schedule or lower anything, and
-ordinary compilation still refuses `par` with `E2S154`.
+check` reports (#1163). The entry itself does not schedule or lower anything.
+Passing ownership checks alone does not guarantee executable lowering.
 
 The runtime slice is in the tree as a library
 ([#1164](https://github.com/kofun-lang/kofun/issues/1164)).
@@ -305,15 +297,24 @@ Stage 2 host target. It has a fixed worker set and a fixed task array, the §7
 scope-exit join barrier, panic-over-cancellation precedence decided after that
 barrier, a cancellation token, and exactly the five logical anchors. `task
 concurrency-runtime` drives it with fixtures written as the calls a lowering
-will emit. It compares each fixture with this model and runs all of them under
-ThreadSanitizer. No compiler emits those calls yet
-([#1166](https://github.com/kofun-lang/kofun/issues/1166)).
+emits. It also checks compiled programs, compares the scheduler fixtures
+with this model and runs the scheduler under ThreadSanitizer.
+
+### Bare wasm32 target decision
+
+| Target | Constructs | Support | Diagnostic |
+| --- | --- | --- | --- |
+| `wasm32` | `par`, `.spawn(…)`, `.join()` | unsupported | `EWASM001` |
+
+The numeric host binding supplies printing and panic imports. It has no
+scheduler, scope-exit drain or cancellation mechanism. Running closures
+inline would bypass the lifecycle and failure precedence required by §7.
+The backend rejects the construct at its identifier span before emitting a
+module. `task concurrency-runtime` checks this decision through the public
+build command. The separate host ABI and WASI profiles keep their own rules.
+The production conformance corpus and its per-adapter rows belong to
+[#1167](https://github.com/kofun-lang/kofun/issues/1167).
 
 This document is the normative contract of accepted
-[`RFC-0003`](../../rfcs/0003-scoped-parallelism.md), decided 2026-08-09. The
-decision is in force; the feature is not shipped. No compiling parser or
-backend implements it (the ownership checker is analysis-only, and the
-scheduler runtime has no caller),
-and the compiler refuses `par` by name
-with `E2S154` — which is the separation between an accepted decision and an
-implemented capability, not a gap in the decision.
+[`RFC-0003`](../../rfcs/0003-scoped-parallelism.md), decided 2026-08-09.
+The executable profile implements a bounded subset of this decision.

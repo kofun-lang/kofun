@@ -1,0 +1,1 @@
+error[E2S123]: `bill` was moved by `take` and cannot be used again at bytes 496..500; moved by `take` at bytes 472..476

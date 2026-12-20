@@ -1251,6 +1251,26 @@
         "result": "0 callable requirements and 0 trait method declarations at b8b31171, and again at 85126c27 on acceptance. The `pure fn` matches that exist (27 at both commits, none indented) are top-level function boundaries, whose meaning this RFC does not change.",
         "evidence": "docs/research/callable-effects.md"
       }
+    },
+    {
+      "id": "RFC-0021",
+      "title": "A design is judged by what its reader can rely on, what it refuses, and what that frees",
+      "provenance": "rfc",
+      "state": "proposed",
+      "shepherd": "hjosugi",
+      "source": "rfcs/0021-reader-first-design-test.md",
+      "document": "rfcs/0021-reader-first-design-test.md",
+      "proposal": "https://github.com/kofun-lang/kofun/issues/1827",
+      "dates": {
+        "opened_on": "2026-12-19"
+      },
+      "normative_spec": [
+        "rfcs/0021-reader-first-design-test.md"
+      ],
+      "compatibility": {
+        "category": "none",
+        "statement": "No program, artifact, schema, diagnostic, or capability claim changes. The proposal states a premise and six questions that later RFC documents answer in one section. Accepted RFCs are immutable and are not asked to add that section, and the template and ledger gate change only if this proposal is accepted."
+      }
     }
   ]
 }

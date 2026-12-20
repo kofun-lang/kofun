@@ -139,6 +139,8 @@ ensure_native_compiler() {
     mkdir -p "$NATIVE_BUILD_DIR"
     if [ ! -x "$NATIVE_COMPILER" ] ||
        [ "$NATIVE_SEED_C" -nt "$NATIVE_COMPILER" ] ||
+       [ "$ROOT/bootstrap/native/scoped_parallel.h" -nt "$NATIVE_COMPILER" ] ||
+       [ "$ROOT/bootstrap/stage2/scoped_program.h" -nt "$NATIVE_COMPILER" ] ||
        [ "$UNICODE_C" -nt "$NATIVE_COMPILER" ] ||
        [ "$UNICODE_H" -nt "$NATIVE_COMPILER" ] ||
        [ "$UNICODE_TABLES" -nt "$NATIVE_COMPILER" ] ||
@@ -200,6 +202,8 @@ ensure_stage2_compiler() (
         fi
     elif [ ! -x "$STAGE2_COMPILER" ] ||
        [ "$STAGE2_SEED_C" -nt "$STAGE2_COMPILER" ] ||
+       [ "$ROOT/bootstrap/stage2/scoped_program.h" -nt "$STAGE2_COMPILER" ] ||
+       [ "$ROOT/bootstrap/stage2/scoped_c11.h" -nt "$STAGE2_COMPILER" ] ||
        [ "$STAGE2_DECIMAL_C" -nt "$STAGE2_COMPILER" ] ||
        [ "$STAGE2_DECIMAL_H" -nt "$STAGE2_COMPILER" ] ||
        [ "$UNICODE_C" -nt "$STAGE2_COMPILER" ] ||
@@ -967,6 +971,9 @@ build_file() (
         exit 2
     fi
     rm -f "$3.needs-library"
+    # Only scoped translation units need the pthread flag.
+    threads=
+    if grep -qxF '#include "scoped_execution.h"' "$3"; then threads=-pthread; fi
     if test -n "${4:-}"; then
         # Word splitting is the point: each line is one already-validated path.
         old_ifs=$IFS
@@ -978,11 +985,11 @@ build_file() (
         emitted=$3
         shift 3
         "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
-            -I"$ROOT/bootstrap/stage2" -I"$ROOT/unicode" "$emitted" "$@" -o "$output"
+            -I"$ROOT/bootstrap/stage2" -I"$ROOT/unicode" "$emitted" ${threads:+"$threads"} "$@" -o "$output"
         return
     fi
     "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
-        -I"$ROOT/bootstrap/stage2" -I"$ROOT/unicode" "$3" -o "$2"
+        -I"$ROOT/bootstrap/stage2" -I"$ROOT/unicode" "$3" ${threads:+"$threads"} -o "$2"
 )
 
 canonical_link_library() (
@@ -1622,8 +1629,10 @@ $2"
                 skipped=$((skipped + 1))
                 continue
             fi
+            threads=
+            if grep -qxF '#include "scoped_execution.h"' "$c_file"; then threads=-pthread; fi
             if ! "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
-                -I"$ROOT/bootstrap/stage2" -I"$ROOT/unicode" "$c_file" -o "$binary"; then
+                -I"$ROOT/bootstrap/stage2" -I"$ROOT/unicode" "$c_file" ${threads:+"$threads"} -o "$binary"; then
                 printf '%s\n' "FAIL $source"
                 failed=$((failed + 1))
                 continue

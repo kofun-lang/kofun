@@ -1,0 +1,12 @@
+fn allowed(symbol: Text) -> Bool { return is_xid_continue(symbol) }
+fn has(s: Text, part: Text) -> Bool { return contains(s, part) }
+fn prefix(s: Text) -> Bool { return starts_with(s, "古") }
+fn main() -> Int {
+    if allowed("墳") { print(1) }
+    if allowed("!") { print(99) } else { print(2) }
+    if is_digit("7") { print(3) }
+    if is_space("x") { print(99) } else { print(4) }
+    if has("古墳", "墳") { print(5) }
+    if prefix("墳古") { print(99) } else { print(6) }
+    return 0
+}

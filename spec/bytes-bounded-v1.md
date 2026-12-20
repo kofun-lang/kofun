@@ -55,7 +55,13 @@ moved-from binding. This checkpoint therefore does not publish an exact
 moved-from-bit-pattern guarantee. Compile-time use-after-move is proved only
 for the forms named by the fixture set. A bare owning Bytes argument to a
 resolved current-file positional `take` parameter is recorded in straight-line
-source order; later use and second transfer are E2S123, keyed by BindingId.
+source order from the body that declares the owner. Later use and second
+transfer are E2S123, keyed by BindingId. A conditional or loop transfer from
+an enclosing body is itself E2S123, with the declaration as the related span.
+A fresh block-local Bytes owner may reach fallthrough only after a definite
+positional transfer. The supported setup before that transfer is
+`stage2_bytes_assign_zeroed`. A prior alias, a move of a shadow binding or
+a path without a transfer does not establish this condition (#1830).
 The same holds for a nominal record with a `Bytes` field, whether passed to a
 `take` parameter or appended with `stage2_list_append`, because the record
 owns the carrier it holds (#1737). A record with only `Text` fields is not

@@ -862,3 +862,40 @@ boundaries, strict C11, and deterministic emission executable. The companion
 `tests/stage2/optional-pair/run.sh` gate derives the Optional semantic family
 from both canonical files, pins its load-bearing dispatch points, and mutates a
 member and validation call to prove that source/seed drift cannot pass silently.
+
+## Scoped integer programs
+
+The production C11 path and [Linux ELF path](../native/README.md) share the
+checked straight-line profile in `scoped_program.h`. The Kofun implementation
+constructs its own postfix plan in `scoped_executable_plan`. The two emitters
+are compared on the same source, including refusals, checkpoints and C bytes.
+Only the parent may consume a handle. An unused handle and an anonymous
+spawn are both joined at scope exit. Joining a task with no value is a
+statement. Failed joins skip later parent work and drain all started tasks
+before reporting the primary and related panics in lexical order.
+
+The executable subset accepts `fn main() -> Int`, sequential `par` blocks,
+integer bindings, addition, subtraction, multiplication, explicit joins,
+integer printing, short literal panics, cancellation and unary integer helpers
+with checked access modes. Each scope allows up to 256 parent accesses.
+The profile bounds a program at 64 tasks, 256 slots, 512
+statements and 2048 expression nodes. Nested scopes, projected captures,
+loops and general helper bodies need further lowering. The separate
+analysis commands cover a different surface. Cancellation cannot retract a
+line a worker has already printed.
+
+The semantic event producer counts up to 64 `fn` tokens, including `main`,
+helpers and anonymous task bodies. A program with 64 tasks can therefore
+compile while its event stream reports a tooling limit (ETS04). Within
+that limit, scoped compilation errors carry the diagnostic code and byte
+span into the stream. Run `task stage2-events` to compare those errors.
+
+`bin/kofun build` selects the runtime only for scoped C. To compile such an
+emitted translation unit separately, use
+`cc -std=c11 -O2 -Ibootstrap/stage2 -pthread program.c -o program`.
+Run `task concurrency-runtime` for the scheduler, fault injection, sanitizer,
+compiler pair, C11 and direct ELF checks. Native execution needs a matching
+Linux CPU or QEMU. The test reports skipped execution separately from builds.
+
+See [When two programs look the same](../../docs/research/what-we-observe.md)
+for the distinction between checking a result and checking a barrier.

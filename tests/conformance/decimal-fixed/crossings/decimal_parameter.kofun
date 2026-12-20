@@ -1,0 +1,2 @@
+fn show(read amount: Decimal) -> Int { return 0 }
+fn main() -> Int { return 0 }

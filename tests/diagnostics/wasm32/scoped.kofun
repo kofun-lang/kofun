@@ -1,0 +1,8 @@
+fn main() -> Int {
+    par | scope | {
+        let task = scope.spawn(fn() => 1)
+        let value = task.join()
+        print(value)
+    }
+    return 0
+}

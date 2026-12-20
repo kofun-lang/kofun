@@ -44,29 +44,33 @@ function run(half, command) {
 // primitive's input. Snapshot the actual directory at each successful
 // invocation to detect accidental publication of an extra document.
 fs.writeFileSync(file('unicode-input'), '');
-function compare(input) {
+function emitPair(input, mode) {
     const artifacts = [];
     for (const half of ['C11', 'Kofun']) {
         const output = file('analysis-' + half + '.json');
         fs.rmSync(output, {force: true});
         const before = fs.readdirSync(work);
-        assert.deepEqual(run(half, ['--emit-law-hir', input, output, logical]), {status: 0, stdout: ''}, half);
+        assert.deepEqual(run(half, [mode, input, output, logical]), {status: 0, stdout: ''}, half);
         assert.deepEqual(fs.readdirSync(work).sort(), [...before, path.basename(output)].sort());
         artifacts.push(read(output));
     }
     assert.equal(artifacts[0], artifacts[1], 'encoded HIR bytes');
-    const hir = JSON.parse(artifacts[0]);
+    return artifacts[0];
+}
+
+function compare(input) {
+    const hir = JSON.parse(emitPair(input, '--emit-law-hir'));
     assert.deepEqual(Object.keys(hir).sort(), ['check', 'family', 'file_id', 'functions', 'implementation', 'schema']);
     assert.equal(hir.schema, 'kofun.law-declaration-hir/v1');
     assert.equal(hir.file_id, fileId(logical));
     return hir;
 }
 
-function refuse(input, expected, logicalPath = logical) {
+function refuse(input, expected, logicalPath = logical, mode = '--emit-law-hir') {
     for (const half of ['C11', 'Kofun']) {
         const output = file('refusal-' + half + '.json');
         fs.rmSync(output, {force: true});
-        const command = ['--emit-law-hir', input, output, logicalPath];
+        const command = [mode, input, output, logicalPath];
         assert.deepEqual(run(half, command), {status: 1, stdout: expected}, half + ' ' + input);
         assert.equal(fs.existsSync(output), false, 'no partial output');
         fs.writeFileSync(output, 'previous contents');
@@ -76,6 +80,11 @@ function refuse(input, expected, logicalPath = logical) {
 }
 
 const canonical = path.join(root, 'tests/usability/06_monad_laws.kofun');
+if (process.argv[5] === '--bodies') {
+    const {checkBodies} = await import('./check-bodies.mjs');
+    checkBodies({canonical, emitPair, file, fixtures, logical, read, refuse});
+    process.exit(0);
+}
 const source = fs.readFileSync(canonical);
 const hir = compare(canonical);
 assert.equal(read(file('analysis-C11.json')), read(path.join(fixtures, 'canonical.golden.json')),

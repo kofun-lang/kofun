@@ -51,11 +51,13 @@ concurrency-ownership
 concurrency-places
 concurrency-runtime
 const-generics
+core-bool-results
 core-text-io
 date-time
 decimal
 decimal-arithmetic
 decimal-fixed
+decimal-fixed-crossings
 decimal-fixed-identity
 decimal-fixed-runtime
 effect-plan
@@ -93,7 +95,9 @@ kif-generics-codec
 kif-v1
 kofun-digest-model
 kotest
+law-case-plan
 law-declaration-hir
+law-operation-bodies
 list-int-signatures
 list-int-values
 live-https-get-adapter-decision

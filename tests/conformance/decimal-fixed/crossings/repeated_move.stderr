@@ -1,0 +1,1 @@
+error[E2S123]: cannot move an enclosing Fixed owner from a conditional or repeated scope at byte 302

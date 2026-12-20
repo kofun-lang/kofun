@@ -54,6 +54,64 @@ assert_not_grep 'the emitted C carries no hex or universal escape' \
 assert_grep 'the emitted C carries the canonical tab escape' \
     -Fq -- '\t' "$work/accepted.c"
 
+# #1839. Include the actual table bodies and independent byte expectations.
+# The 4095-byte case has a longer source spelling because of its escapes.
+node --input-type=module - "$root/bootstrap/stage2/compiler.kofun" "$work" <<'JS'
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+const [file, dir] = process.argv.slice(2);
+const source = fs.readFileSync(file, 'utf8');
+const cases = [...source.matchAll(/^fn (unicode_xid_(?:start|continue)_ranges)\(\) -> Text \{\n    return "([0-9A-F]+)"\n\}/gm)];
+assert.equal(cases.length, 2);
+const declarations = cases.map(match => match[0]);
+const values = new Map(cases.map(([,name,value]) => [name, value]));
+const suffix = 'é古🌱\n\t\r\b\f\\"';
+for (const size of [4095, 4096]) {
+  const name = 'boundary' + size;
+  const value = 'x'.repeat(size - Buffer.byteLength(suffix)) + suffix;
+  declarations.push('fn ' + name + '() -> Text { return ' + JSON.stringify(value) + ' }');
+  values.set(name, value);
+}
+let main = 'fn main() -> Int {\n';
+let stdout = '';
+for (const [name, value] of values) {
+  main += '    print(len(' + name + '()))\n    print(' + name + '())\n';
+  stdout += Buffer.byteLength(value) + '\n' + value + '\n';
+}
+fs.writeFileSync(dir + '/long.kofun', declarations.join('\n') + '\n' + main + '    return 0\n}\n');
+fs.writeFileSync(dir + '/long.stdout', stdout);
+const bad = 'fn main() -> Int { print("' + 'a'.repeat(4096);
+fs.writeFileSync(dir + '/bad.kofun', bad + '\\q") return 0 }\n');
+fs.writeFileSync(dir + '/bad.offset', String(bad.length));
+JS
+node "$root/tests/conformance/callable-purity/pair.mjs" "$work/kofun-stage2" \
+    "$work/pair" "$work/long.kofun" "$work/bad.kofun"
+long_c="$work/pair/c/long.c"
+assert_num 'only the two XID tables and 4096-byte literal need storage' \
+    "$(grep -c '^static const unsigned char kofun_long_text_' "$long_c")" -eq 3
+assert_absent 'bad escape after 4096 bytes published C' "$work/pair/c/bad.c"
+rc=0
+"$work/kofun-stage2" --compile-outcome "$work/bad.kofun" "$work/bad.c" \
+    "$work/bad.ir" "$work/bad.tokens" >"$work/bad.out" || rc=$?
+assert_num 'late escape refusal' "$rc" -eq 1
+assert_grep 'late escape diagnostic' -F 'error[E2S12]' "$work/bad.out"
+assert_grep 'late escape offset' -F "at byte $(cat "$work/bad.offset")" "$work/bad.out"
+assert_absent 'late escape published C' "$work/bad.c"
+for opt in -O0 -O2; do
+    (
+        if test "$opt" = -O0 && test -n "${NIX_HARDENING_ENABLE:-}"; then
+            NIX_HARDENING_ENABLE=$(printf ' %s \n' "$NIX_HARDENING_ENABLE" |
+                sed 's/ fortify / /g; s/ fortify3 / /g')
+            export NIX_HARDENING_ENABLE
+        fi
+        "$compiler" -std=c11 "$opt" -Wall -Wextra -Werror -pedantic "$long_c" -o "$work/long"
+    )
+    "$work/long" >"$work/long.out" 2>"$work/long.err"
+    assert_file_empty "$opt long literal stderr" "$work/long.err"
+    cmp "$work/long.stdout" "$work/long.out"
+done
+echo 'PASS: strict C11 long Text storage, byte boundaries and late escape refusal'
+
 # Each refusal names the escape, at the escape's own byte, and leaves nothing
 # behind. They are separate fixtures because they are separate wordings: the
 # NUL is refused on the carrier's ground, the others on the set's.

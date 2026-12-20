@@ -1,0 +1,4 @@
+fn main() -> Int {
+    let items: List[Fixed[2]] = []
+    return 0
+}

@@ -244,6 +244,8 @@ kofun_stage2_semantic_role_input_paths() {
                 bootstrap/stage2/decimal_v1.c \
                 bootstrap/stage2/decimal_v1.h \
                 bootstrap/stage2/effect_inference.h \
+                bootstrap/stage2/scoped_c11.h \
+                bootstrap/stage2/scoped_program.h \
                 bootstrap/stage2/semantic_events.h \
                 bootstrap/stage2/semantic_events_v3.h \
                 bootstrap/stage2/semantic_producer.c \

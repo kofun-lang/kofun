@@ -398,6 +398,18 @@ use `match take` to take ownership of the value or the error.
 `task decimal-fixed-carrier` exercises these forms on the C11 backend and
 injects allocation failures to verify cleanup.
 
+A plain `Fixed[S]` is owned. A `read` parameter borrows it, `edit` requires
+exclusive access to a mutable binding, and `take` moves it. A plain return
+also transfers ownership. Replacing a mutable value releases its previous
+payload. A nongeneric record can own a direct `Fixed[S]` field. Read the
+field through a borrow and transfer the record as a whole.
+
+`match result` borrows the `Ok` payload until the arm ends. The same result
+can then be matched again. `Fixed.clone(value)` makes an independent owner
+and returns `Result[Fixed[S], DecimalError]`. If allocation fails, it returns
+`D004` and leaves the original intact. `task decimal-fixed-crossings` checks
+these transfers, failure paths and rejections.
+
 `Decimal.from_fixed(value)` is the exact back conversion: the canonical Decimal
 identity drops the trailing zeroes `Fixed[S]` carries, so `Fixed[2] 2.00`
 converts to Decimal `2`. `Decimal.format(value, S)` observes a `Fixed[S]`

@@ -83,7 +83,9 @@
 # it, so the reach rules cannot place it. The bound moved 31 -> 32 with that
 # row.
 #
-# unknown-ceiling: 32
+# #1816 exercises arithmetic-model.sh directly in the semantic protocol test,
+# making the adapter reachable from the fuzz task.
+# unknown-ceiling: 31
 #
 # The bound on `unknown`, checked in BOTH directions like
 # tests/assertions/budget.tsv: over it is a use the rules could not classify
@@ -98,6 +100,7 @@
 # a new row is the ordinary flow (#1474).
 #
 # requirement	kind	count	class	need	path
+cc	invoke	2	required-today	required	.github/workflows/native-hosts.yml
 cc	invoke	11	required-today	required	bin/kofun
 cc	invoke	3	required-today	required	bootstrap/c_abi/check.sh
 cc	invoke	4	required-today	required	bootstrap/native/check.sh
@@ -159,13 +162,15 @@ cc	invoke	2	required-today	required	tests/conformance/call-arguments/run.sh
 cc	invoke	2	required-today	required	tests/conformance/callable-purity/run.sh
 cc	invoke	5	required-today	required	tests/conformance/codegen/dense-enum-dispatch/run.sh
 cc	invoke	1	required-today	required	tests/conformance/command-operands/run.sh
-cc	invoke	1	required-today	required	tests/conformance/concurrency/ownership/check.mjs
+cc	invoke	2	required-today	required	tests/conformance/concurrency/ownership/check.mjs
 cc	invoke	1	required-today	required	tests/conformance/concurrency/runtime/run.sh
 cc	invoke	7	required-today	required	tests/conformance/const-generics/run.sh
-cc	invoke	1	required-today	required	tests/conformance/core-text-io/run.sh
+cc	invoke	1	required-today	required	tests/conformance/core-bool-results/run.sh
+cc	invoke	2	required-today	required	tests/conformance/core-text-io/run.sh
 cc	invoke	2	required-today	required	tests/conformance/decimal-fixed/arithmetic/run.sh
 cc	invoke	4	required-today	required	tests/conformance/decimal-fixed/carrier/run.sh
 cc	invoke	2	required-today	required	tests/conformance/decimal-fixed/conversion/run.sh
+cc	invoke	3	required-today	required	tests/conformance/decimal-fixed/crossings/run.sh
 cc	invoke	1	required-today	required	tests/conformance/decimal-fixed/runtime/check.sh
 cc	invoke	4	required-today	required	tests/conformance/decimal/run.sh
 cc	invoke	10	required-today	required	tests/conformance/discovery/run.sh
@@ -198,7 +203,7 @@ cc	invoke	2	required-today	required	tests/conformance/modules/stage2-kif-produce
 cc	invoke	2	required-today	required	tests/conformance/modules/top-level-declarations/run.sh
 cc	invoke	1	required-today	required	tests/conformance/modules/visibility-access/run.sh
 cc	invoke	1	required-today	required	tests/conformance/modules/visibility-syntax/run.sh
-cc	invoke	1	required-today	required	tests/conformance/move-call-crossings/check.mjs
+cc	invoke	2	required-today	required	tests/conformance/move-call-crossings/check.mjs
 cc	invoke	3	required-today	required	tests/conformance/optional-coalescing/run.sh
 cc	invoke	2	required-today	required	tests/conformance/optional-construction/run.sh
 cc	invoke	3	required-today	required	tests/conformance/optional-narrowing/run.sh
@@ -242,12 +247,13 @@ cc	invoke	3	required-today	unknown	tests/package_manager.sh
 cc	invoke	1	required-today	required	tests/pair-coverage/measure.sh
 cc	invoke	1	required-today	required	tests/security/module-interface-artifact.sh
 cc	invoke	1	required-today	required	tests/selfhost-hir-identifiers/check.sh
+cc	invoke	1	required-today	required	tests/stage2/else-if-chain/run.sh
 cc	invoke	2	required-today	required	tests/stage2/host-primitives/check.mjs
 cc	invoke	8	required-today	required	tests/stage2/list-int-signatures/run.sh
 cc	invoke	8	required-today	required	tests/stage2/list-int-values/run.sh
 cc	invoke	4	required-today	required	tests/stage2/record-values/run.sh
 cc	invoke	1	required-today	required	tests/stage2/sha256-pair/check.sh
-cc	invoke	4	required-today	required	tests/stage2/text-escapes/run.sh
+cc	invoke	5	required-today	required	tests/stage2/text-escapes/run.sh
 cc	invoke	5	required-today	required	tests/stage2/unused-function/run.sh
 cc	invoke	2	required-today	required	tests/stdlib/benchmark-report-codec/check.sh
 cc	invoke	5	required-today	required	tests/stdlib/benchmark-report-model/check.sh
@@ -283,7 +289,7 @@ cargo	invoke	4	required-today	required	examples/rust-shim/check.sh
 cargo	invoke	2	required-today	required	tests/build_system.sh
 zig	-	0	-	-	-
 node	invoke	4	required-today	required	.github/workflows/pages.yml
-node	invoke	26	required-today	required	Taskfile.yml
+node	invoke	27	required-today	required	Taskfile.yml
 node	invoke	6	required-today	required	bin/kofun
 node	invoke	1	required-today	required	bootstrap/native/check-macho64-signed.sh
 node	invoke	1	required-today	required	bootstrap/native/check-macho64.sh
@@ -332,11 +338,14 @@ node	invoke	1	required-today	required	tests/conformance/call-arguments/run.sh
 node	invoke	2	required-today	required	tests/conformance/callable-purity/run.sh
 node	invoke	2	required-today	required	tests/conformance/command-operands/run.sh
 node	invoke	1	required-today	required	tests/conformance/concurrency/ownership/run.sh
-node	invoke	2	required-today	required	tests/conformance/concurrency/runtime/run.sh
+node	invoke	1	required-today	required	tests/conformance/concurrency/runtime/native.sh
+node	invoke	3	required-today	required	tests/conformance/concurrency/runtime/run.sh
+node	invoke	1	required-today	required	tests/conformance/core-bool-results/run.sh
 node	invoke	2	required-today	required	tests/conformance/core-text-io/run.sh
 node	invoke	2	required-today	required	tests/conformance/decimal-fixed/arithmetic/run.sh
 node	invoke	2	required-today	required	tests/conformance/decimal-fixed/carrier/run.sh
 node	invoke	2	required-today	required	tests/conformance/decimal-fixed/conversion/run.sh
+node	invoke	2	required-today	required	tests/conformance/decimal-fixed/crossings/run.sh
 node	invoke	2	required-today	required	tests/conformance/decimal-fixed/identity/run.sh
 node	invoke	1	required-today	required	tests/conformance/decimal-fixed/product-check.sh
 node	invoke	2	required-today	required	tests/conformance/effect-plan/run.sh
@@ -369,11 +378,12 @@ node	invoke	16	required-today	required	tests/lsp/check.sh
 node	invoke	5	required-today	required	tests/lsp/visibility.sh
 node	invoke	11	required-today	required	tests/release/check-claims.sh
 node	invoke	11	required-today	required	tests/rfc/check-registry.sh
-node	invoke	1	required-today	required	tests/stage2/else-if-chain/run.sh
+node	invoke	3	required-today	required	tests/stage2/else-if-chain/run.sh
 node	invoke	2	required-today	required	tests/stage2/list-int-signatures/run.sh
 node	invoke	4	required-today	required	tests/stage2/list-int-values/run.sh
 node	invoke	2	required-today	required	tests/stage2/optional-pair/run.sh
 node	invoke	1	required-today	required	tests/stage2/sha256-pair/check.sh
+node	invoke	2	required-today	required	tests/stage2/text-escapes/run.sh
 node	invoke	4	required-today	required	tests/stdlib/benchmark-report-codec/check.sh
 node	invoke	8	required-today	required	tests/stdlib/benchmark-report-model/check.sh
 node	invoke	6	required-today	required	tests/stdlib/benchmark-report-model/compare.sh
@@ -436,6 +446,9 @@ node	source	1	required-today	required	spec/generic-record-hir-v1/model.mjs
 node	source	1	required-today	required	spec/kif-generics-v1/check.mjs
 node	source	1	required-today	required	spec/kif-generics-v1/fixture.mjs
 node	source	1	required-today	required	spec/kif-generics-v1/model.mjs
+node	source	1	required-today	required	spec/law-declaration-hir-v1/case-plan.mjs
+node	source	1	required-today	required	spec/law-declaration-hir-v1/check-bodies.mjs
+node	source	1	required-today	required	spec/law-declaration-hir-v1/check-case-plan.mjs
 node	source	1	required-today	required	spec/law-declaration-hir-v1/check.mjs
 node	source	1	required-today	required	spec/native-toolchain-v1/check.mjs
 node	source	1	required-today	required	spec/native-toolchain-v1/model.mjs
@@ -494,7 +507,10 @@ node	source	1	required-today	required	tests/conformance/callable-purity/pair.mjs
 node	source	1	required-today	required	tests/conformance/command-operands/pair.mjs
 node	source	1	required-today	required	tests/conformance/concurrency/ownership/check.mjs
 node	source	1	required-today	required	tests/conformance/concurrency/ownership/normalize.mjs
+node	source	1	required-today	required	tests/conformance/concurrency/runtime/c11.mjs
 node	source	1	required-today	required	tests/conformance/concurrency/runtime/check-model.mjs
+node	source	1	required-today	required	tests/conformance/concurrency/runtime/native/run.mjs
+node	source	1	required-today	required	tests/conformance/concurrency/runtime/programs.mjs
 node	source	1	required-today	required	tests/conformance/core-text-io/pair.mjs
 node	source	1	required-today	required	tests/conformance/decimal-fixed/carrier/pair.mjs
 node	source	1	required-today	required	tests/conformance/decimal-fixed/identity/pair.mjs
@@ -657,6 +673,7 @@ shell-build-driver	source	1	required-today	required	spec/effects/affine-resumpti
 shell-build-driver	source	1	required-today	required	spec/generic-adt-hir-v1/check.sh
 shell-build-driver	source	1	required-today	required	spec/generic-record-hir-v1/check.sh
 shell-build-driver	source	1	required-today	required	spec/kif-generics-v1/check.sh
+shell-build-driver	source	1	required-today	required	spec/law-declaration-hir-v1/check-bodies.sh
 shell-build-driver	source	1	required-today	required	spec/law-declaration-hir-v1/check.sh
 shell-build-driver	source	1	required-today	required	spec/module-identity/check.sh
 shell-build-driver	source	1	required-today	required	spec/namespaces/check.sh
@@ -732,12 +749,15 @@ shell-build-driver	source	1	required-today	required	tests/conformance/check-capa
 shell-build-driver	source	1	required-today	required	tests/conformance/codegen/dense-enum-dispatch/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/command-operands/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/concurrency/ownership/run.sh
+shell-build-driver	source	1	required-today	required	tests/conformance/concurrency/runtime/native.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/concurrency/runtime/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/const-generics/run.sh
+shell-build-driver	source	1	required-today	required	tests/conformance/core-bool-results/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/core-text-io/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/decimal-fixed/arithmetic/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/decimal-fixed/carrier/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/decimal-fixed/conversion/run.sh
+shell-build-driver	source	1	required-today	required	tests/conformance/decimal-fixed/crossings/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/decimal-fixed/identity/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/decimal-fixed/product-check.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/decimal-fixed/runtime/check.sh
@@ -805,6 +825,7 @@ shell-build-driver	source	1	required-today	unknown	tests/diagnostics/stage2/bles
 shell-build-driver	source	1	required-today	unknown	tests/diagnostics/stage2/run.sh
 shell-build-driver	source	1	required-today	unknown	tests/diagnostics/unicode/run.sh
 shell-build-driver	source	1	required-today	required	tests/diagnostics/visibility-api-leaks.sh
+shell-build-driver	source	1	required-today	required	tests/diagnostics/wasm32/scoped.sh
 shell-build-driver	source	1	required-today	required	tests/digest/check.sh
 shell-build-driver	source	1	required-today	required	tests/digest/command.sh
 shell-build-driver	source	1	required-today	required	tests/docs/audited-claim.sh
@@ -813,7 +834,7 @@ shell-build-driver	source	1	required-today	required	tests/emission/check.sh
 shell-build-driver	source	1	required-today	required	tests/enum-match-value/check.sh
 shell-build-driver	source	1	required-today	required	tests/fixtures/stage2_unsupported_compiler.sh
 shell-build-driver	source	1	required-today	unknown	tests/fuzz/adapters/arithmetic-c11.sh
-shell-build-driver	source	1	required-today	unknown	tests/fuzz/adapters/arithmetic-model.sh
+shell-build-driver	source	1	required-today	required	tests/fuzz/adapters/arithmetic-model.sh
 shell-build-driver	source	1	required-today	unknown	tests/fuzz/adapters/arithmetic-native-x86_64.sh
 shell-build-driver	source	1	required-today	unknown	tests/fuzz/adapters/arithmetic-wasm32-node.sh
 shell-build-driver	source	1	required-today	required	tests/fuzz/enum_match.sh

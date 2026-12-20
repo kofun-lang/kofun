@@ -1,0 +1,20 @@
+fn show(read price: Fixed[2]) -> Int {
+    print(Decimal.format(price, 2))
+    return 7
+}
+fn cents() -> Result[Fixed[2], DecimalError] {
+    let mut amount: Fixed[2] = Fixed.from_decimal(1.25, HalfUp)?
+    let other: Fixed[2] = Fixed.from_decimal(3.75, HalfUp)?
+    amount = other
+    print(show(other))
+    return Ok(amount)
+}
+
+fn main() -> Int {
+    let result: Result[Fixed[2], DecimalError] = cents()
+    match take result {
+        Ok(value) => { print(Decimal.format(value, 2)) },
+        Err(error) => { print(DecimalError.code(error)) },
+    }
+    return 0
+}
