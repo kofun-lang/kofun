@@ -34,7 +34,7 @@ to_text	local	a function of its argument
 trim	local	a function of its argument
 validate_unicode_source	local	a function of its argument
 stage2_unicode_scalar_at	local	a function of its arguments
-stage2_http_origin	local	validates a record the caller passed; an invalid one ends the process like fail
+stage2_http_origin	local	validates a record the caller passed; an invalid one writes one line (R039) to standard error and exits 1
 stage2_list_append	local	changes the list the caller passed
 stage2_bytes_empty	local	builds a carrier
 stage2_bytes_assign_zeroed	local	changes the carrier the caller passed

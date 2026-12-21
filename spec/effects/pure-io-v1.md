@@ -45,21 +45,35 @@ promise. The representation can be widened by a later version, but `pure` and
 A root is a builtin whose lowering reads or changes something outside the
 program's own memory: a file, a process argument or stream, standard output or
 error, or the file system's identity of a path. `host-roots-v1.tsv` in this
-directory classifies every builtin the Stage 2 emitter can lower as `host` or
-`local`, with a one-line basis, and the twelve `host` rows are the roots, in
+directory classifies every builtin that has a call form, meaning the builtins in
+the arity tables of both halves of the pair and `print`, as `host` or `local`,
+with a one-line basis, and the twelve `host` rows are the roots, in
 the order a diagnostic prefers: `print`, `write_text`, `read_text`, `args`,
 `stage2_bytes_read_file`, `stage2_bytes_stream_open`,
 `stage2_bytes_stream_stdin`, `stage2_bytes_stream_read`,
 `stage2_command_operand_count`, `stage2_command_operand_text`,
 `stage2_command_stderr` and `stage2_same_file`.
 
+Member builtins are outside the table and outside its gate: `Decimal.parse`,
+`Decimal.divide`, `Decimal.round`, `Decimal.format`, `Decimal.from_*`,
+`Float.from_decimal`, `DecimalError.code`, and the Int members `shl`, `shr`,
+`rotr` and `wrapping_add`. They are arithmetic today. The first accepted
+spelling of a host read is a member, `Environment.get` (RFC-0002), so when it
+lands it needs a row, a gate that sees members, and a decision about the
+name-after-a-dot rule below (#1871). Nothing here will notice it until then:
+`host_member` trips only if `read_text` itself becomes a member call.
+
 A `local` builtin is a function of its arguments, or a change to a carrier the
 caller passed. A write through an `edit` parameter is therefore not a root:
 that stays the separate work *Resolved conflicts* records. `fail` ends the
 process and writes nothing. Divergence and panic remain `pure` as above. A
-panic does write `error[R010]: …` to standard error and exits 1, and the
-function stays `pure`: the runtime reports that the program stopped, and no
-builtin of the program wrote the line.
+panic writes one line to standard error and exits 1, and the function stays
+`pure`: `error[R010]` for an arithmetic failure, and the same shape for the
+failures a builtin's own lowering reports, such as `error[R020]` from a
+`text_slice` out of range. A `local` builtin can therefore write one diagnostic
+line when it is given a bad argument. The line reports that the program
+stopped. It is not output the program chose to write, and no root is charged
+for it.
 
 `stage2_bytes_stream_stdin` reads nothing itself. It selects the one open
 stream that a later `stage2_bytes_stream_read` consumes, which is state no value
@@ -91,11 +105,12 @@ boundary reads the source and runs before scopes exist, so a program that has
 both a root call and such a name reports `E2S176` first; either way nothing is
 lowered or published. No root needs a value edge but `print`, which the front
 end accepts as a value and no later stage lowers: `kofun check` accepts
-`apply(x, print)` and `kofun run` then fails in the C compiler (#1869). `print` named as
-a value is charged as it was before #1831, and also when a local has that
-name.
+`apply(x, print)` and `kofun run` then fails in the C compiler (#1869). `print`
+named as a value is charged as it was before #1831, and also when a local has
+that name.
 
-A call is the one place the spelling alone decides. A callable parameter or a
+For the eleven roots other than `print`, a call is the one place the spelling
+alone decides. A callable parameter or a
 local function value that is spelled like a root and then called is charged as
 the root, so the function that declares it is `io` and a `pure fn` that calls
 that function is refused through it (`host_called_binding`). It was already so
@@ -103,10 +118,13 @@ for a parameter named `print`. Telling the binding from the builtin takes scope
 that the scan does not have, and reading a record field `args:` as a binding
 would let a real call through, so the scan refuses: this adds charges and never
 removes one. A name after a dot is not charged: `x.read_text()` is not a call of
-the builtin, and today no member call lowers to one. The front end drops the
-call and the program reads nothing (`host_member` pins that, without
-endorsing it; #1868 tracks the defect). When a member call can reach a root, that fixture stops printing
-10 and the scan has to charge it.
+the builtin, and today no member call lowers to a root. On a bare variable the
+call is refused (`E2S32`, or `E2S168` on an Int). On any other receiver it is
+dropped and the program reads nothing: a Text literal, a parenthesised
+variable, a call result, a concatenation, `to_text(x)`, `"…".trim()`.
+`host_member` pins one such case without endorsing it, and #1868 tracks the
+defect. The fixture does not watch other members; see the member builtins
+above.
 
 The typed sidecar's v1 reason vocabulary holds one root reason, and it is true
 only for `print`. A function that reaches another host root directly and not
@@ -125,13 +143,24 @@ Naming host roots in the sidecar needs a new version and is a separate decision.
 
 What #1831 did not close: `write_text` still takes a bare path and no
 authority, and `io` does not separate printing from reading or from overwriting
-a file. Both stay with RFC-0014 and the #1244 chain.
+a file. Nothing owns that split yet: RFC-0014 puts write authority in separate
+versioned profiles and gives its three domains plain `io`, and #1244 is affine
+authority state.
 
 Where the boundary applies: `pure fn` is accepted in a source with no `module`
-header, checked on the host. Under a `module` header it is refused as `E2S50`,
-and `kofun build` for `x86_64-linux`, `aarch64-linux` and `wasm32` refuses a
-source that contains it. The refusals close, and they also mean the promise is
-made today only where a source has no header and runs on the host.
+header, by `kofun check` and `kofun run` for the machine they run on. Under a
+`module` header it is refused as `E2S50`, and `kofun build` for `x86_64-linux`,
+`aarch64-linux` and `wasm32` refuses a source that contains it. The refusals
+close, and they also mean the promise is made today only where a source has no
+header and is built for the machine that checks it. No fixture pins the `E2S50`
+refusal or the three target refusals; they were observed at the commit that
+wrote this paragraph.
+
+`bin/kofun` falls back to the Stage 1 compiler when Stage 2 exits 3, and Stage 1
+has no notion of `pure`. That path is closed twice today: `E2S176` exits 1 and
+is reported first, and Stage 1 refuses a source that contains `pure fn`: `EA103`
+at the `pure` token for the program I tried. That is a parse failure on a word
+Stage 1 does not know, not a refusal of a violated boundary. Neither is pinned.
 
 The boundary is a statement about the call graph the compiler can see, and not
 about what executes. `pure fn apply(f: (Int) -> Int, x: Int)`, handed an `io`
@@ -153,18 +182,19 @@ program using it there compiles and there is no other value position to
 observe. The `pure fn` boundary below and the published `effect` fact ask this
 one predicate, so they charge the same names.
 
-The effect is charged where the value is created, not where it is called. A
-call through a callable parameter — `f(x)` inside `apply` — names no top-level
-function and adds no edge, so `apply` itself stays `pure` whatever it is
-handed, unless its callable parameter is spelled like a host root
-([Host roots](#host-roots)). That is sound rather than optimistic: every caller that hands `apply`
-an `io` function has already named that function, and is `io` through the
-value it named. Passing a `pure` function keeps the caller `pure`. The charge
-does not ask whether the receiver ever calls the value: `ignore(noisy, x)`,
-where `ignore` never calls its callable parameter, still makes its caller `io`.
-That over-approximation is the rule, not an accident of it; a summary for
-`apply` or `ignore` that depended on its argument would be effect
-polymorphism, which v1 does not have.
+The effect is charged where the value is created, not where it is called. A call
+through a callable parameter — `f(x)` inside `apply` — names no top-level
+function and adds no edge, so `apply` itself stays `pure` whatever it is handed,
+unless its callable parameter is spelled like a host root ([Host
+roots](#host-roots)) or like a top-level function, which is charged as that
+function as the paragraph on shadowing below says. That is sound rather than
+optimistic: every caller that hands `apply` an `io` function has already named
+that function, and is `io` through the value it named. Passing a `pure` function
+keeps the caller `pure`. The charge does not ask whether the receiver ever calls
+the value: `ignore(noisy, x)`, where `ignore` never calls its callable
+parameter, still makes its caller `io`. That over-approximation is the rule, not
+an accident of it; a summary for `apply` or `ignore` that depended on its
+argument would be effect polymorphism, which v1 does not have.
 
 A function value has exactly two origins in this profile: naming a top-level
 function, which adds the edge above, and a lambda, whose body lies inside the
