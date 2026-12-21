@@ -5,11 +5,9 @@
 - Status: accepted
 - Decided: 2026-08-09
 
-Proposal for [#555](https://github.com/kofun-lang/kofun/issues/555). Review opened with the ledger's announced window; it closes when the
-shepherd closes it, and the ledger records that day. This proposal
-records target semantics only. Production parsing, checking, lowering,
-scheduling, diagnostics, backend support, and release capability remain
-unimplemented.
+Decision for [#555](https://github.com/kofun-lang/kofun/issues/555). Acceptance
+established the language contract. The subsequent [integer checkpoint](../spec/concurrency/scoped-parallelism-v1.md#11-compatibility-and-implementation-handoff)
+executes a subset. The ledger remains `accepted` while full coverage is open.
 
 ## Summary
 
@@ -279,9 +277,8 @@ join, or failure-precedence rules recorded here.
 
 ## Compatibility and migration
 
-The proposal is **additive**. No released parser accepts the `par` form and no
-tracked Kofun source uses the proposed `par`, `.spawn(`, or `.join(` surface.
-At the current proposal integration base
+The proposal was **additive**. At the time of the proposal no released
+parser accepted the `par` form. The recorded source search used integration base
 `516e8fb3925088dd64b291e8cd749764a41891b1`:
 
 ```sh
@@ -331,7 +328,7 @@ network, clock, random, ambient-file, or thread execution.
 | Layer | Command | Evidence |
 | --- | --- | --- |
 | Contract/model | `sh spec/concurrency/scoped-parallelism-v1/check.sh` | positive and negative fixtures, stable diagnostics, canonical repeated output, scope drain and failure precedence |
-| RFC schema/ledger | `node tests/rfc/validate-registry.mjs schema` and `node tests/rfc/validate-registry.mjs validate` | RFC-0003 is proposed for 14 days and carries no implementation record |
+| RFC schema/ledger | `node tests/rfc/validate-registry.mjs schema` and `node tests/rfc/validate-registry.mjs validate` | RFC-0003 is accepted and carries no full implementation record |
 | RFC mutations | `sh tests/rfc/check-registry.sh` | acceptance, implementation, review, path, and compatibility boundaries fail closed |
 | Repository contracts | `task repository-check` | repository metadata and contracts remain coherent |
 
@@ -350,7 +347,5 @@ and the production effect spelling are deliberately outside RFC-0003. Each
 requires a later proposal or implementation issue and cannot silently widen
 the v1 contract during review.
 
-A substantive change to any normative v1 rule restarts the review window rather
-than being folded into implementation. Until review closes on 2026-08-16 and
-the ledger state is updated after an explicit decision, RFC-0003 remains
-`proposed`.
+A substantive change to any normative v1 rule restarts the review window.
+The ledger records the acceptance decision dated 2026-08-09.

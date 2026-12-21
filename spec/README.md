@@ -101,10 +101,10 @@ executable bootstrap implementation.
   place-disjointness proofs, scope-exit drain with deterministic panic and
   cancellation precedence, and six required diagnostic classes. Its bounded
   executable model, fixtures, and `concurrency/scoped-parallelism-v1/check.sh`
-  are gated by `task scoped-parallelism`. The document is a normative input to
-  proposed `RFC-0003`, whose review closes 2026-08-16; no parser, ownership
-  checker, scheduler, or backend implements it, so passing the gate is evidence
-  about the contract only.
+  are gated by `task scoped-parallelism`. RFC-0003 is accepted.
+  `task scoped-parallelism-production` separately runs the lexical Int
+  profile on C11 Stage 2 and Linux x86-64 and AArch64, and checks the
+  Stage 1 and bare wasm32 refusals.
 - `concurrency/scoped-captures-v1.md`, its three closed JSON schemas, pure
   normalization model, canonical fixture, KSE2 frame goldens, and mutation
   checker freeze the analysis-only `kofun-scope-hir/v2` representation for

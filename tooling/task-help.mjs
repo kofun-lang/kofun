@@ -54,7 +54,7 @@ export const GROUPS = Object.freeze([
             'affine-resumption', 'affine-resource-handle',
             'scoped-parallelism', 'concurrency-capture-contract', 'concurrency-hir', 'concurrency-places',
             'concurrency-captures-direct', 'concurrency-captures', 'concurrency-capture-events', 'concurrency-ownership',
-            'concurrency-runtime',
+            'concurrency-runtime', 'scoped-parallelism-production',
             'schedule-trace', 'type-reduction-trace',
             'generics', 'const-generics', 'generic-record-hir', 'generic-records-stage2', 'generic-adt-hir', 'law-declaration-hir', 'law-operation-bodies', 'law-case-plan', 'law-bool-counterexample', 'hm-levels', 'effect-inference',
             'pure-boundary', 'traits',

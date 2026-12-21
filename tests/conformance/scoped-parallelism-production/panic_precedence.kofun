@@ -1,0 +1,17 @@
+# expect-stdout: 42
+# expect-stderr: panic: first failed
+# expect-stderr: related panic: last failed
+# expect-exit: 1
+fn main() -> Int {
+    par |scope| {
+        let first = scope.spawn(fn() => panic("first failed"))
+        let sibling = scope.spawn(fn() {
+            print(42)
+            return 1
+        })
+        let last = scope.spawn(fn() => panic("last failed"))
+        last.join()
+        print(999)
+    }
+    return 0
+}

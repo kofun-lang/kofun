@@ -1,0 +1,17 @@
+# expect-stdout: 41
+# expect-stdout: 43
+# expect-stdout: 42
+fn consume(take value: Int) -> Int { return value + 1 }
+
+fn main() -> Int {
+    let item = 41
+    par |scope| {
+        let left = scope.spawn(fn() => item)
+        let right = scope.spawn(fn() => item + 2)
+        print(left.join())
+        print(right.join())
+        let owner = scope.spawn(fn() => consume(take item))
+        print(owner.join())
+    }
+    return 0
+}

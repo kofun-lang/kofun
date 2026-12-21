@@ -1,9 +1,7 @@
 # Scoped parallelism v1
 
-Status: accepted normative contract (RFC-0003, decided 2026-08-09) and bounded
-executable model; production parsing, lowering, and scheduling are not
-implemented, and the production ownership check is an analysis entry only
-(§11).
+Status: accepted normative contract (RFC-0003, decided 2026-08-09). Section 11
+describes the separate ownership analysis and executable integer subset.
 
 Issue: [#555](https://github.com/kofun-lang/kofun/issues/555)
 
@@ -264,9 +262,13 @@ and deterministic repeated output.
 
 ## 11. Compatibility and implementation handoff
 
-This contract is additive target semantics. No released parser accepts `par`,
-so this slice changes no accepted program, runtime artifact, compiler interface,
-or release capability claim.
+The accepted model fixes the semantics. The
+[production corpus](../../tests/conformance/scoped-parallelism-production)
+checks the bounded Int subset on C11 Stage 2 and Linux x86-64 and AArch64.
+Run `task scoped-parallelism-production` on Linux x86-64 with a C11 compiler,
+POSIX threads, Node.js and `qemu-aarch64`. A build without execution cannot
+establish support. The gate checks explicit refusals on C11 Stage 1 and
+bare wasm32. It does not exercise the separate wasm32 host ABI.
 
 The Stage 2 lexer owns `par` as a keyword and `spec/grammar.ebnf` carries the
 `par_expr` production. The frozen typed frontend still reports `E2S154` and
@@ -312,8 +314,9 @@ inline would bypass the lifecycle and failure precedence required by §7.
 The backend rejects the construct at its identifier span before emitting a
 module. `task concurrency-runtime` checks this decision through the public
 build command. The separate host ABI and WASI profiles keep their own rules.
-The production conformance corpus and its per-adapter rows belong to
-[#1167](https://github.com/kofun-lang/kofun/issues/1167).
+The [per-adapter rows](../../tests/conformance/capabilities.tsv) record the
+integer checkpoint. Execution of disjoint field and slice edits and universal
+support remain open under [#1167](https://github.com/kofun-lang/kofun/issues/1167).
 
 This document is the normative contract of accepted
 [`RFC-0003`](../../rfcs/0003-scoped-parallelism.md), decided 2026-08-09.

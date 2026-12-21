@@ -23,7 +23,10 @@ backend_compile() {
     }
 
     compiler=${CC:-cc}
+    # Match the CLI's link contract only for units using the scoped runtime.
+    set --
+    if grep -qxF '#include "scoped_execution.h"' "$emitted"; then set -- -pthread; fi
     "$compiler" -std=c11 -O2 -Wall -Wextra -Werror \
         -I"$KOFUN_ROOT/bootstrap/stage2" \
-        "$emitted" -o "$output"
+        "$emitted" "$@" -o "$output"
 }

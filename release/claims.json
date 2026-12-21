@@ -1706,6 +1706,50 @@
       }
     },
     {
+      "id": "scoped-parallelism-v1",
+      "public_wording": "bounded production scoped parallelism",
+      "public_status": "Lexical Int tasks execute on C11 Stage 2 (`c11-stage2`), Linux `native-x86_64` and `native-aarch64`. `c11-stage1` and `wasm32-node` refuse the cancellation example. This gate does not test `wasm32-hostabi1`. Field and slice edits remain analysis-only.",
+      "state": "checkpoint",
+      "area": "frontend",
+      "bounded_capability": "Lexical `par` scopes with direct spawn and consuming join over Int values. The compiler rejects conflicting captures and use after transfer. The barrier drains siblings before returning, propagating cancellation or reporting panics in lexical order. Data-race freedom is limited to this profile. No race-condition freedom, deterministic scheduling, deadlock freedom, fairness, detached or dynamic tasks, channels, actors, borrowed results or parallel speedup is claimed.",
+      "targets": [
+        "c11",
+        "native-aarch64",
+        "native-x86_64",
+        "stage2"
+      ],
+      "specification": [
+        "spec/concurrency/scoped-parallelism-v1.md",
+        "spec/stdlib-partial-target-support-v1/PROFILE.md"
+      ],
+      "compatibility": "The universal portable capability remains planned. Checked record fields and disjoint slice edits are outside this executable subset. The host ABI target has no independent adapter.",
+      "positive_gate": {
+        "command": "task scoped-parallelism-production",
+        "observation": "All three supported adapters execute read, edit, take, join, scope drain, panic and cancellation cases with exact exit and output observations. Conflict, use after take and a second join leave no runnable artifact. A missing executor fails this check."
+      },
+      "negative_boundary": {
+        "kind": "rejection",
+        "evidence": "tests/conformance/capabilities.tsv",
+        "observation": "The Int cancellation control yields EA103 from c11-stage1 and EWASM001 from wasm32-node. Neither produces a runnable artifact. Changing either row to supported fails the shared corpus."
+      },
+      "safety": {
+        "classification": "memory-safety",
+        "threat_model": "docs/MEMORY_MODEL.md",
+        "negative_test": "tests/conformance/scoped-parallelism-production/reject_capture_conflict.kofun"
+      },
+      "performance": {
+        "classification": "none"
+      },
+      "reproduction": {
+        "command": "task scoped-parallelism-production",
+        "prerequisites": [
+          "cc",
+          "node",
+          "qemu-aarch64"
+        ]
+      }
+    },
+    {
       "id": "self-recompile",
       "public_wording": "semantic compiler self-recompile",
       "public_status": "three-generation fixed point reached for the frozen profile: C2 == C3 and A2 == A3 byte for byte",

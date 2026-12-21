@@ -145,6 +145,7 @@ roadmap
 rust-shim
 schedule-trace
 scoped-parallelism
+scoped-parallelism-production
 selfhost-b6-acquisition-identity
 selfhost-b6-policy
 selfhost-b6-report

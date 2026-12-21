@@ -56,6 +56,7 @@ Generated from `release/claims.json` by `task release-evidence`. Do not edit.
 | `public-re-exports` | limit | `tests/conformance/modules/re-exports/run.sh` | Chains and counts beyond the stated bounds are refused rather than truncated. |
 | `reproducible-bootstrap` | limit | `bootstrap/stage1/SHA256SUMS` | A digest mismatch fails the gate instead of accepting the regenerated artifact. |
 | `rust-crate-shim` | skip | `examples/rust-shim/check.sh` | Without Cargo the gate reports a skip rather than a pass. |
+| `scoped-parallelism-v1` | rejection | `tests/conformance/capabilities.tsv` | The Int cancellation control yields EA103 from c11-stage1 and EWASM001 from wasm32-node. Neither produces a runnable artifact. Changing either row to supported fails the shared corpus. |
 | `self-recompile` | rejection | `bootstrap/selfhost/driver/corpus_reject.kofun` | A source outside the profile is refused identically by both seeds and writes no C. |
 | `selfhost-native-corpus` | limit | `bootstrap/selfhost/driver/corpus_reject.stdout` | The refusing corpus keeps its pinned output; a change in either path fails the gate. |
 | `source-extension` | rejection | `Taskfile.yml` | A `.kf`, `.py`, `.pyc` or `.pyo` file, or a `pyproject.toml`, fails `repository-check`. |

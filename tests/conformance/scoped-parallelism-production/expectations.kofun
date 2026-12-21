@@ -1,0 +1,25 @@
+# Executable manifest for kofun.backend-differential/v1.
+
+fn corpus_name() -> Text {
+    return "scoped-parallelism-production"
+}
+
+fn expected_cases() -> Int {
+    return 7
+}
+
+fn case_names() -> List[Text] {
+    return [
+        "cancellation.kofun",
+        "drain.kofun",
+        "join_and_take.kofun",
+        "panic_precedence.kofun",
+        "reject_after_take.kofun",
+        "reject_capture_conflict.kofun",
+        "reject_double_join.kofun"
+    ]
+}
+
+fn observations_sha256() -> Text {
+    return "fe5bf2510a73304dae64df43694551b19f117a9d3ddee229ebe397fa21d0a585"
+}
