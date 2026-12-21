@@ -26531,9 +26531,70 @@ fn first_io_callee(
     return ""
 }
 
+# #1831. The host roots: every builtin whose lowering reads or changes
+# something outside the program's own memory. `spec/effects/host-roots-v1.tsv`
+# classifies every builtin and `task effect-host-roots` fails when this table
+# and its `host` rows differ, so a builtin cannot be lowered unclassified.
+#
+# The order is the order a diagnostic prefers: `print` is first, so a function
+# that reaches `print` and another root is explained exactly as it was while
+# `print` was the only one.
+# host-roots:begin
+fn effect_host_root(index: Int) -> Text {
+    if index == 0 { return "print" }
+    if index == 1 { return "write_text" }
+    if index == 2 { return "read_text" }
+    if index == 3 { return "args" }
+    if index == 4 { return "stage2_bytes_read_file" }
+    if index == 5 { return "stage2_bytes_stream_open" }
+    if index == 6 { return "stage2_bytes_stream_stdin" }
+    if index == 7 { return "stage2_bytes_stream_read" }
+    if index == 8 { return "stage2_command_operand_count" }
+    if index == 9 { return "stage2_command_operand_text" }
+    if index == 10 { return "stage2_command_stderr" }
+    if index == 11 { return "stage2_same_file" }
+    return ""
+}
+# host-roots:end
+
+# The roots this unit can reach, as `|name|name|` in table order. A unit that
+# declares a top-level function with a root's name calls that function and not
+# the builtin -- `call_resolves_to_builtin` decides lowering the same way -- so
+# the name is charged through the declaration's own summary. A name the source
+# never spells cannot be called, and leaving it out keeps a program that only
+# prints on the one-root path it always had.
+fn effect_host_roots(source: Text) -> Text {
+    let mut roots = "|"
+    let mut index = 0
+    let mut name = effect_host_root(index)
+    while len(name) > 0 {
+        if contains(source, name) && function_start_named(source, name) < 0 {
+            roots = roots + name + "|"
+        }
+        index = index + 1
+        name = effect_host_root(index)
+    }
+    return roots
+}
+
+# The first root, in table order, this range calls or names as a value.
+fn first_host_root(source: Text, start: Int, end: Int, roots: Text) -> Text {
+    let mut index = 0
+    let mut name = effect_host_root(index)
+    while len(name) > 0 {
+        if contains(roots, "|" + name + "|") &&
+           function_calls_name(source, start, end, name) {
+            return name
+        }
+        index = index + 1
+        name = effect_host_root(index)
+    }
+    return ""
+}
+
 # The io set, as `|name|name|`. One round per call to this function; the caller
 # iterates until it stops growing.
-fn io_functions_round(source: Text, known: Text, root: Text) -> Text {
+fn io_functions_round(source: Text, known: Text, roots: Text) -> Text {
     let mut found = known
     let mut function_start = next_function_start(source, 0)
     while function_start < len(source) {
@@ -26548,12 +26609,12 @@ fn io_functions_round(source: Text, known: Text, root: Text) -> Text {
         }
         let name = function_name(source, function_start)
         if !contains(found, "|" + name + "|") {
-            let mut reaches = function_calls_name(
+            let mut reaches = len(first_io_callee(
                 source,
                 parameters_close,
                 function_close,
-                root
-            )
+                roots
+            )) > 0
             if !reaches {
                 # Any already-known io function reached from this body makes
                 # this one io as well.
@@ -26587,12 +26648,12 @@ fn io_functions_round(source: Text, known: Text, root: Text) -> Text {
 }
 
 # Keep argument refusals and the declaration boundary on the same summary.
-fn inferred_io_functions(source: Text, root: Text) -> Text {
+fn inferred_io_functions(source: Text, roots: Text) -> Text {
     let bound = source_function_count(source)
     let mut known = "|"
     let mut round = 0
     while round <= bound {
-        let next = io_functions_round(source, known, root)
+        let next = io_functions_round(source, known, roots)
         if next == known {
             return known
         }
@@ -26600,6 +26661,26 @@ fn inferred_io_functions(source: Text, root: Text) -> Text {
         round = round + 1
     }
     return known
+}
+
+# #1831. The first root, in table order, that some call in this range carries.
+# One root at a time, so the root a diagnostic names is one the named callee
+# reaches. Only a refusal asks this; the verdict itself is the one fixed point
+# over every root.
+fn root_through_callee(source: Text, start: Int, end: Int, roots: Text) -> Text {
+    let mut index = 0
+    let mut name = effect_host_root(index)
+    while len(name) > 0 {
+        if contains(roots, "|" + name + "|") {
+            let carriers = inferred_io_functions(source, "|" + name + "|")
+            if len(first_io_callee(source, start, end, carriers)) > 0 {
+                return name
+            }
+        }
+        index = index + 1
+        name = effect_host_root(index)
+    }
+    return ""
 }
 
 fn pure_argument_parameter(
@@ -26616,8 +26697,8 @@ fn pure_argument_parameter(
 }
 
 fn pure_argument_error(
-    source: Text, hir: Text, io_set: Text, callee: Text, name_at: Int,
-    argument: Int, end: Int
+    source: Text, hir: Text, io_set: Text, roots: Text, callee: Text,
+    name_at: Int, argument: Int, end: Int
 ) -> Text {
     if name_at < 0 || end <= argument {
         return ""
@@ -26657,16 +26738,21 @@ fn pure_argument_error(
     let slot = " to `pure` parameter `" + token_text(source, name_at) +
         "` of `" + callee + "`"
     let location = " at byte " + to_text(argument)
-    let root = bare && len(binding) == 0 && name == "print"
+    let root = bare && len(binding) == 0 && contains(roots, "|" + name + "|")
     if root || (start >= 0 && stop > start) {
+        let mut reached = name
+        if !root {
+            reached = first_host_root(source, start, stop, roots)
+        }
         let mut via = ""
-        if root || function_calls_name(source, start, stop, "print") {
+        if len(reached) > 0 {
             via = " directly"
-        } else {
-            let hop = first_io_callee(source, start, stop, io_set)
-            if len(hop) > 0 {
-                via = " through `" + hop + "`"
-            }
+        } else if len(first_io_callee(source, start, stop, io_set)) > 0 {
+            reached = root_through_callee(source, start, stop, roots)
+            let hop = first_io_callee(
+                source, start, stop,
+                inferred_io_functions(source, "|" + reached + "|"))
+            via = " through `" + hop + "`"
         }
         if len(via) == 0 {
             return ""
@@ -26676,7 +26762,7 @@ fn pure_argument_error(
             argument_name = "lambda argument"
         }
         return "error[E2S218]: " + argument_name + slot +
-            " reaches `print`" + via + location
+            " reaches `" + reached + "`" + via + location
     }
     if len(binding) > 0 && callable_parameter_type_start(source, hir, binding) >= 0 {
         let declaration = hir_binding_declaration_start(hir, binding)
@@ -26692,7 +26778,8 @@ fn validate_pure_callable_arguments(source: Text, hir: Text) -> Text {
     if !contains(hir, "|Fn[pure]|") {
         return ""
     }
-    let io_set = inferred_io_functions(source, "print")
+    let roots = effect_host_roots(source)
+    let io_set = inferred_io_functions(source, roots)
     let mut best = ""
     let mut best_at = len(source)
     let mut cursor = skip_trivia(source, 0)
@@ -26720,7 +26807,7 @@ fn validate_pure_callable_arguments(source: Text, hir: Text) -> Text {
                         let name_at = parameter_internal_start(source, parameter, parameters_end)
                         let end = coalescing_expression_end(source, subject)
                         let error = pure_argument_error(
-                            source, hir, io_set, callee, name_at, subject, end)
+                            source, hir, io_set, roots, callee, name_at, subject, end)
                         if len(error) > 0 {
                             best = error
                             best_at = subject
@@ -26740,7 +26827,7 @@ fn validate_pure_callable_arguments(source: Text, hir: Text) -> Text {
                     if parameter >= 0 && value < best_at {
                         let name_at = parameter_internal_start(source, parameter, parameters_end)
                         let error = pure_argument_error(
-                            source, hir, io_set, callee, name_at, value, end)
+                            source, hir, io_set, roots, callee, name_at, value, end)
                         if len(error) > 0 {
                             best = error
                             best_at = value
@@ -26760,7 +26847,7 @@ fn validate_pure_callable_arguments(source: Text, hir: Text) -> Text {
                         source, declaration, parameters_end, slot)
                     if parameter >= 0 {
                         let name_at = parameter_internal_start(source, parameter, parameters_end)
-                        let error = pure_argument_error(source, hir, io_set, callee,
+                        let error = pure_argument_error(source, hir, io_set, roots, callee,
                             name_at, skip_trivia(source, close),
                             lambda_parameters_end(source, -1, trailing))
                         if len(error) > 0 {
@@ -26796,19 +26883,19 @@ fn has_pure_callable_requirement(source: Text) -> Bool {
     return false
 }
 
-# #1245 criterion 8. The one checked function-boundary query. The io root and
+# #1245 criterion 8. The one checked function-boundary query. The root set and
 # the diagnostic code are parameters because the environment integration child
 # asks this same question about its own root when it emits E356; a second copy
 # of the fixed point over there is exactly the duplicated inference the
 # criterion forbids.
-fn pure_boundary_violation(source: Text, root: Text, code: Text) -> Text {
+fn pure_boundary_violation(source: Text, roots: Text, code: Text) -> Text {
     let annotated = annotated_pure_declarations(source)
     # Cheap exit: no annotation, no work. Keeps the fixed point off every
     # program that does not use the feature.
     if annotated == "|" {
         return "ok"
     }
-    let io_set = inferred_io_functions(source, root)
+    let io_set = inferred_io_functions(source, roots)
     let mut function_start = next_function_start(source, 0)
     while function_start < len(source) {
         let function_close = function_end(source, function_start)
@@ -26824,23 +26911,30 @@ fn pure_boundary_violation(source: Text, root: Text, code: Text) -> Text {
         if contains(annotated, "|" + to_text(function_start) + "|") &&
            contains(io_set, "|" + name + "|") {
             # Name the first forcing thing, not merely that it is io: the root
-            # when the body reaches it directly, otherwise the first call in
-            # the body that carries it.
-            if function_calls_name(
+            # when the body reaches it directly, otherwise a root the body
+            # reaches and the first call in the body that carries it.
+            let direct = first_host_root(
                 source,
                 parameters_close,
                 function_close,
-                root
-            ) {
+                roots
+            )
+            if len(direct) > 0 {
                 return "error[" + code + "]: `pure fn " + name +
-                "` reaches `" + root + "` directly at byte " +
+                "` reaches `" + direct + "` directly at byte " +
                 to_text(function_start)
             }
+            let root = root_through_callee(
+                source,
+                parameters_close,
+                function_close,
+                roots
+            )
             let callee = first_io_callee(
                 source,
                 parameters_close,
                 function_close,
-                io_set
+                inferred_io_functions(source, "|" + root + "|")
             )
             return "error[" + code + "]: `pure fn " + name +
             "` reaches `" + root + "` through `" + callee +
@@ -26864,7 +26958,12 @@ fn pure_boundary_violation(source: Text, root: Text, code: Text) -> Text {
 # Stage 2 frontend refusal with an emitter today, so it takes an ordinary
 # Stage 2 code and leaves those bands to the proposals that named them.
 fn validate_pure_annotations(source: Text) -> Text {
-    let boundary = pure_boundary_violation(source, "print", "E2S176")
+    # No annotation, no root lookup: the cheap exit stays ahead of both.
+    if annotated_pure_declarations(source) == "|" {
+        return "ok"
+    }
+    let boundary = pure_boundary_violation(
+        source, effect_host_roots(source), "E2S176")
     if !starts_with(boundary, "error[") || !has_pure_callable_requirement(source) {
         return boundary
     }
@@ -26886,9 +26985,9 @@ fn validate_pure_annotations(source: Text) -> Text {
 # the same one the `pure fn` boundary asks, so silence and the published fact
 # agree.
 fn discarded_arguments_are_pure(
-    source: Text, hir: Text, start: Int, end: Int, io_set: Text
+    source: Text, hir: Text, start: Int, end: Int, io_set: Text, roots: Text
 ) -> Bool {
-    if function_calls_name(source, start, end, "print") ||
+    if len(first_host_root(source, start, end, roots)) > 0 ||
        len(first_io_callee(source, start, end, io_set)) > 0 {
         return false
     }
@@ -26941,11 +27040,13 @@ fn discarded_pure_call_error(
         }
         index = index + 1
     }
-    let io_set = inferred_io_functions(source, "print")
+    let roots = effect_host_roots(source)
+    let io_set = inferred_io_functions(source, roots)
     if contains(io_set, "|" + name + "|") {
         return ""
     }
-    if !discarded_arguments_are_pure(source, hir, token_end(source, open), value_end, io_set) {
+    if !discarded_arguments_are_pure(
+        source, hir, token_end(source, open), value_end, io_set, roots) {
         return ""
     }
     return "error[E2S223]: discarded result of pure call `" + name +

@@ -38998,11 +38998,89 @@ static char *first_io_callee(
     return owned_text("");
 }
 
+/*
+ * #1831. The host roots: every builtin whose lowering reads or changes
+ * something outside the program's own memory. `spec/effects/host-roots-v1.tsv`
+ * classifies every builtin and `task effect-host-roots` fails when this table
+ * and its `host` rows differ, so a builtin cannot be lowered unclassified.
+ *
+ * The order is the order a diagnostic prefers: `print` is first, so a function
+ * that reaches `print` and another root is explained exactly as it was while
+ * `print` was the only one.
+ */
+/* host-roots:begin */
+static const char *const effect_host_root_table[] = {
+    "print",
+    "write_text",
+    "read_text",
+    "args",
+    "stage2_bytes_read_file",
+    "stage2_bytes_stream_open",
+    "stage2_bytes_stream_stdin",
+    "stage2_bytes_stream_read",
+    "stage2_command_operand_count",
+    "stage2_command_operand_text",
+    "stage2_command_stderr",
+    "stage2_same_file",
+};
+/* host-roots:end */
+
+static const char *effect_host_root(int64_t index) {
+    int64_t count = (int64_t)(sizeof(effect_host_root_table) /
+        sizeof(effect_host_root_table[0]));
+    return index >= 0 && index < count ? effect_host_root_table[index] : "";
+}
+
+/*
+ * The roots this unit can reach, as `|name|name|` in table order. A unit that
+ * declares a top-level function with a root's name calls that function and not
+ * the builtin -- `call_resolves_to_builtin` decides lowering the same way -- so
+ * the name is charged through the declaration's own summary. A name the source
+ * never spells cannot be called, and leaving it out keeps a program that only
+ * prints on the one-root path it always had.
+ */
+static char *effect_host_roots(const char *source) {
+    Buffer roots;
+    buffer_init(&roots);
+    buffer_append(&roots, "|");
+    for (int64_t index = 0; effect_host_root(index)[0] != '\0'; ++index) {
+        const char *name = effect_host_root(index);
+        if (strstr(source, name) != NULL &&
+            function_start_named(source, name) < 0) {
+            buffer_append(&roots, name);
+            buffer_append(&roots, "|");
+        }
+    }
+    return roots.data;
+}
+
+/* The first root, in table order, this range calls or names as a value. */
+static const char *first_host_root(
+    const char *source,
+    int64_t start,
+    int64_t end,
+    const char *roots
+) {
+    for (int64_t index = 0; effect_host_root(index)[0] != '\0'; ++index) {
+        const char *name = effect_host_root(index);
+        Buffer key;
+        bool active;
+        buffer_init(&key);
+        buffer_format(&key, "|%s|", name);
+        active = strstr(roots, key.data) != NULL;
+        free(key.data);
+        if (active && function_calls_name(source, start, end, name)) {
+            return name;
+        }
+    }
+    return "";
+}
+
 /* One round of the io set, held as `|name|name|`. */
 static char *io_functions_round(
     const char *source,
     const char *known,
-    const char *root
+    const char *roots
 ) {
     int64_t length = source_length(source);
     Buffer found;
@@ -39020,8 +39098,10 @@ static char *io_functions_round(
         buffer_init(&key);
         buffer_format(&key, "|%s|", name);
         if (strstr(found.data, key.data) == NULL) {
-            bool reaches = function_calls_name(
-                source, parameters_close, function_close, root);
+            char *rooted = first_io_callee(
+                source, parameters_close, function_close, roots);
+            bool reaches = rooted[0] != '\0';
+            free(rooted);
             if (!reaches) {
                 int64_t probe = next_function_start(source, 0);
                 while (probe < length && !reaches) {
@@ -39055,17 +39135,54 @@ static char *io_functions_round(
 }
 
 /* Keep argument refusals and the declaration boundary on the same summary. */
-static char *inferred_io_functions(const char *source, const char *root) {
+static char *inferred_io_functions(const char *source, const char *roots) {
     int64_t bound = source_function_count(source);
     char *known = owned_text("|");
     for (int64_t round = 0; round <= bound; ++round) {
-        char *next = io_functions_round(source, known, root);
+        char *next = io_functions_round(source, known, roots);
         bool settled = strcmp(known, next) == 0;
         free(known);
         known = next;
         if (settled) break;
     }
     return known;
+}
+
+/*
+ * #1831. The first root, in table order, that some call in this range carries,
+ * and through `*callee` the first call in the range that carries it. One root
+ * at a time, so the root a diagnostic names is one the named callee reaches.
+ * Only a refusal asks this; the verdict itself is the one fixed point over
+ * every root.
+ */
+static const char *root_through_callee(
+    const char *source,
+    int64_t start,
+    int64_t end,
+    const char *roots,
+    char **callee
+) {
+    *callee = owned_text("");
+    for (int64_t index = 0; effect_host_root(index)[0] != '\0'; ++index) {
+        const char *name = effect_host_root(index);
+        Buffer key;
+        buffer_init(&key);
+        buffer_format(&key, "|%s|", name);
+        if (strstr(roots, key.data) != NULL) {
+            char *carriers = inferred_io_functions(source, key.data);
+            char *found = first_io_callee(source, start, end, carriers);
+            free(carriers);
+            if (found[0] != '\0') {
+                free(key.data);
+                free(*callee);
+                *callee = found;
+                return name;
+            }
+            free(found);
+        }
+        free(key.data);
+    }
+    return "";
 }
 
 static int64_t pure_argument_parameter(
@@ -39093,7 +39210,7 @@ static int64_t pure_argument_parameter(
 }
 
 static void check_pure_argument(
-    const char *source, const char *hir, const char *io_set,
+    const char *source, const char *hir, const char *io_set, const char *roots,
     const char *callee, int64_t parameter, int64_t parameters_end,
     int64_t argument, int64_t end, MoveFinding *best
 ) {
@@ -39136,11 +39253,27 @@ static void check_pure_argument(
         char *target = token_copy(source, name_at);
         Buffer message;
         buffer_init(&message);
-        bool root = bare && binding[0] == '\0' && strcmp(name, "print") == 0;
+        Buffer root_key;
+        buffer_init(&root_key);
+        buffer_format(&root_key, "|%s|", name);
+        bool root = bare && binding[0] == '\0' &&
+            strstr(roots, root_key.data) != NULL;
+        free(root_key.data);
         if (root || (start >= 0 && stop > start)) {
-            bool direct = root || function_calls_name(source, start, stop, "print");
-            char *hop = direct ? owned_text("")
-                : first_io_callee(source, start, stop, io_set);
+            const char *reached = root ? name
+                : first_host_root(source, start, stop, roots);
+            bool direct = reached[0] != '\0';
+            char *hop = owned_text("");
+            if (!direct) {
+                char *carried = first_io_callee(source, start, stop, io_set);
+                bool carries = carried[0] != '\0';
+                free(carried);
+                if (carries) {
+                    free(hop);
+                    reached = root_through_callee(
+                        source, start, stop, roots, &hop);
+                }
+            }
             if (direct || hop[0] != '\0') {
                 candidate.code = "E2S218";
                 if (lambda >= 0) {
@@ -39149,8 +39282,8 @@ static void check_pure_argument(
                     buffer_format(&message, "argument `%s`", name);
                 }
                 buffer_format(&message,
-                    " to `pure` parameter `%s` of `%s` reaches `print`",
-                    target, callee);
+                    " to `pure` parameter `%s` of `%s` reaches `%s`",
+                    target, callee, reached);
                 if (direct) buffer_append(&message, " directly");
                 else buffer_format(&message, " through `%s`", hop);
             }
@@ -39193,7 +39326,8 @@ static void check_pure_argument(
 
 static char *validate_pure_callable_arguments(const char *source, const char *hir) {
     if (strstr(hir, "|Fn[pure]|") == NULL) return owned_text("");
-    char *io_set = inferred_io_functions(source, "print");
+    char *roots = effect_host_roots(source);
+    char *io_set = inferred_io_functions(source, roots);
     MoveFinding best = {0};
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, 0);
@@ -39217,7 +39351,7 @@ static char *validate_pure_callable_arguments(const char *source, const char *hi
                 if (subject >= 0) {
                     int64_t parameter = pure_argument_parameter(
                         source, parameters, parameters_end, 0);
-                    check_pure_argument(source, hir, io_set, callee, parameter,
+                    check_pure_argument(source, hir, io_set, roots, callee, parameter,
                         parameters_end, subject, coalescing_expression_end(source, subject),
                         &best);
                 }
@@ -39228,7 +39362,7 @@ static char *validate_pure_callable_arguments(const char *source, const char *hi
                     int64_t slot = labelled_argument_slot(source, callee, argument, index);
                     int64_t parameter = pure_argument_parameter(
                         source, parameters, parameters_end, slot);
-                    check_pure_argument(source, hir, io_set, callee, parameter,
+                    check_pure_argument(source, hir, io_set, roots, callee, parameter,
                         parameters_end, labelled_argument_value(source, argument), end,
                         &best);
                     int64_t separator = skip_trivia(source, end);
@@ -39241,7 +39375,7 @@ static char *validate_pure_callable_arguments(const char *source, const char *hi
                     int64_t slot = parameter_count(source, declaration) - 1;
                     int64_t parameter = pure_argument_parameter(
                         source, parameters, parameters_end, slot);
-                    check_pure_argument(source, hir, io_set, callee, parameter,
+                    check_pure_argument(source, hir, io_set, roots, callee, parameter,
                         parameters_end, skip_trivia(source, close),
                         lambda_parameters_end(source, -1, trailing), &best);
                 }
@@ -39254,6 +39388,7 @@ static char *validate_pure_callable_arguments(const char *source, const char *hi
         cursor = next;
     }
     free(io_set);
+    free(roots);
     if (!best.present) return owned_text("");
     stage2_diagnostic_set(best.code, best.primary_start, best.primary_end, true, best.message);
     stage2_diagnostic_related(best.related_start, best.related_end, best.related_label);
@@ -39273,7 +39408,7 @@ static bool has_pure_callable_requirement(const char *source) {
 }
 
 /*
- * #1245 criterion 8. The one checked function-boundary query. The io root and
+ * #1245 criterion 8. The one checked function-boundary query. The root set and
  * the diagnostic code are parameters because the environment integration child
  * asks this same question about its own root when it emits E356; a second copy
  * of the fixed point over there is exactly the duplicated inference the
@@ -39281,7 +39416,7 @@ static bool has_pure_callable_requirement(const char *source) {
  */
 static char *pure_boundary_violation(
     const char *source,
-    const char *root,
+    const char *roots,
     const char *code
 ) {
     char *annotated = annotated_pure_declarations(source);
@@ -39293,7 +39428,7 @@ static char *pure_boundary_violation(
         return owned_text("ok");
     }
     length = source_length(source);
-    char *io_set = inferred_io_functions(source, root);
+    char *io_set = inferred_io_functions(source, roots);
     function_start = next_function_start(source, 0);
     while (function_start < length) {
         int64_t function_close = function_end(source, function_start);
@@ -39316,16 +39451,19 @@ static char *pure_boundary_violation(
         if (annotated_here && strstr(io_set, key.data) != NULL) {
             /*
              * Name the first forcing thing, not merely that it is io: the root
-             * when the body reaches it directly, otherwise the first call in
-             * the body that carries it.
+             * when the body reaches it directly, otherwise a root the body
+             * reaches and the first call in the body that carries it.
              */
-            bool direct = function_calls_name(
-                source, parameters_close, function_close, root);
-            char *callee = direct
-                ? owned_text("")
-                : first_io_callee(
-                      source, parameters_close, function_close, io_set);
+            const char *root = first_host_root(
+                source, parameters_close, function_close, roots);
+            bool direct = root[0] != '\0';
+            char *callee = owned_text("");
             Buffer message;
+            if (!direct) {
+                free(callee);
+                root = root_through_callee(
+                    source, parameters_close, function_close, roots, &callee);
+            }
             char *error;
             buffer_init(&message);
             if (direct) {
@@ -39378,7 +39516,14 @@ static char *pure_boundary_violation(
  * them.
  */
 static char *validate_pure_annotations(const char *source) {
-    char *boundary = pure_boundary_violation(source, "print", "E2S176");
+    /* No annotation, no root lookup: the cheap exit stays ahead of both. */
+    char *annotated = annotated_pure_declarations(source);
+    bool unannotated = strcmp(annotated, "|") == 0;
+    free(annotated);
+    if (unannotated) return owned_text("ok");
+    char *roots = effect_host_roots(source);
+    char *boundary = pure_boundary_violation(source, roots, "E2S176");
+    free(roots);
     if (strncmp(boundary, "error[", 6) != 0 ||
         !has_pure_callable_requirement(source)) {
         return boundary;
@@ -39417,10 +39562,11 @@ static bool discarded_arguments_are_pure(
     const char *hir,
     int64_t start,
     int64_t end,
-    const char *io_set
+    const char *io_set,
+    const char *roots
 ) {
     char *callee;
-    if (function_calls_name(source, start, end, "print")) return false;
+    if (first_host_root(source, start, end, roots)[0] != '\0') return false;
     callee = first_io_callee(source, start, end, io_set);
     bool has_io = callee[0] != '\0';
     free(callee);
@@ -39450,6 +39596,7 @@ static char *discarded_pure_call_error(
     char *result;
     int64_t count;
     char *io_set;
+    char *roots;
     bool refused;
     if (strcmp(token_kind(source, cursor), "identifier") != 0) {
         return owned_text("");
@@ -39489,7 +39636,8 @@ static char *discarded_pure_call_error(
             return owned_text("");
         }
     }
-    io_set = inferred_io_functions(source, "print");
+    roots = effect_host_roots(source);
+    io_set = inferred_io_functions(source, roots);
     {
         Buffer key;
         buffer_init(&key);
@@ -39498,9 +39646,11 @@ static char *discarded_pure_call_error(
         free(key.data);
     }
     if (refused) {
-        refused = discarded_arguments_are_pure(source, hir, token_end(source, open), value_end, io_set);
+        refused = discarded_arguments_are_pure(
+            source, hir, token_end(source, open), value_end, io_set, roots);
     }
     free(io_set);
+    free(roots);
     if (!refused) {
         free(name);
         return owned_text("");
