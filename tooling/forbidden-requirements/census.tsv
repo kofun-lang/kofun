@@ -518,6 +518,7 @@ node	source	1	required-today	required	tests/conformance/core-text-io/pair.mjs
 node	source	1	required-today	required	tests/conformance/decimal-fixed/carrier/pair.mjs
 node	source	1	required-today	required	tests/conformance/decimal-fixed/identity/pair.mjs
 node	source	1	required-today	required	tests/conformance/effect-plan/pair.mjs
+node	source	1	required-today	required	tests/conformance/effects/host-roots/check.mjs
 node	source	1	required-today	required	tests/conformance/effects/pure-boundary/report.mjs
 node	source	1	required-today	required	tests/conformance/effects/pure-io/report.mjs
 node	source	1	required-today	required	tests/conformance/generic-records-stage2/check-layout.mjs
