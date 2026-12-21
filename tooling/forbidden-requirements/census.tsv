@@ -450,7 +450,9 @@ node	source	1	required-today	required	spec/kif-generics-v1/model.mjs
 node	source	1	required-today	required	spec/law-declaration-hir-v1/case-plan.mjs
 node	source	1	required-today	required	spec/law-declaration-hir-v1/check-bodies.mjs
 node	source	1	required-today	required	spec/law-declaration-hir-v1/check-case-plan.mjs
+node	source	1	required-today	required	spec/law-declaration-hir-v1/check-counterexample.mjs
 node	source	1	required-today	required	spec/law-declaration-hir-v1/check.mjs
+node	source	1	required-today	required	spec/law-declaration-hir-v1/evaluate-bool.mjs
 node	source	1	required-today	required	spec/native-toolchain-v1/check.mjs
 node	source	1	required-today	required	spec/native-toolchain-v1/model.mjs
 node	source	1	required-today	required	spec/reuse-candidate-v1/check.mjs

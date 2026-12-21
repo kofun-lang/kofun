@@ -319,6 +319,11 @@ tasks:
     cmds:
       - "sh spec/law-declaration-hir-v1/check-bodies.sh"
 
+  law-bool-counterexample:
+    desc: "Evaluate checked Boolean laws and replay the first counterexample"
+    cmds:
+      - "sh spec/law-declaration-hir-v1/check.sh --evaluate"
+
   hm-levels:
     desc: "Verify bounded Algorithm J inference for local lambdas"
     cmds:
@@ -1761,6 +1766,7 @@ tasks:
             law-declaration-hir \
             law-case-plan \
             law-operation-bodies \
+            law-bool-counterexample \
             hm-levels \
             effect-inference \
             pure-boundary \

@@ -80,6 +80,11 @@ function refuse(input, expected, logicalPath = logical, mode = '--emit-law-hir')
 }
 
 const canonical = path.join(root, 'tests/usability/06_monad_laws.kofun');
+if (process.argv[5] === '--evaluate') {
+    const {checkCounterexample} = await import('./check-counterexample.mjs');
+    checkCounterexample({emitPair, file, fixtures, read});
+    process.exit(0);
+}
 if (process.argv[5] === '--bodies') {
     const {checkBodies} = await import('./check-bodies.mjs');
     checkBodies({canonical, emitPair, file, fixtures, logical, read, refuse});
