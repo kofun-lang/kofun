@@ -1,0 +1,51 @@
+# Host roots v1 (#1831). The builtins in the arity tables of both halves of the Stage 2 pair, and
+# `print`, which neither table lists and the gate adds by hand, each classified by what its
+# lowering does. `host` reads or changes something outside the program's own memory and is a
+# direct `io` root; `local` is a function of its arguments or a change to a carrier the caller
+# passed. The `host` rows, in this order, are the root tables of both halves of the pair.
+# `task pure-boundary` fails when a name has no row, a row names nothing, or the three lists of
+# roots differ. It does not check that a row's class is right: a file-writing builtin entered as
+# `local` and left out of both tables passes, so each class is a reading of its basis.
+# Columns: name, class, basis.
+print	host	writes standard output
+write_text	host	overwrites a file named by its argument
+read_text	host	reads a file named by its argument
+args	host	reads the process command line
+stage2_bytes_read_file	host	reads a file into a carrier
+stage2_bytes_stream_open	host	opens a file as the one open stream
+stage2_bytes_stream_stdin	host	selects standard input as the one open stream, which no value in the program carries
+stage2_bytes_stream_read	host	consumes the open stream
+stage2_command_operand_count	host	reads the process command line
+stage2_command_operand_text	host	reads the process command line
+stage2_command_stderr	host	writes standard error
+stage2_same_file	host	calls stat on both paths
+chars	local	a function of its argument
+contains	local	a function of its arguments
+fail	local	ends the process and writes nothing; divergence stays pure in pure-io-v1
+find	local	a function of its arguments
+is_digit	local	a function of its argument
+is_space	local	a function of its argument
+is_xid_continue	local	a function of its argument
+len	local	a function of its argument
+replace	local	a function of its arguments
+starts_with	local	a function of its arguments
+text_slice	local	a function of its arguments
+to_text	local	a function of its argument
+trim	local	a function of its argument
+validate_unicode_source	local	a function of its argument
+stage2_unicode_scalar_at	local	a function of its arguments
+stage2_http_origin	local	validates a record the caller passed; an invalid one writes one line (R039) to standard error and exits 1
+stage2_list_append	local	changes the list the caller passed
+stage2_bytes_empty	local	builds a carrier
+stage2_bytes_assign_zeroed	local	changes the carrier the caller passed
+stage2_bytes_len	local	reads the carrier the caller passed
+stage2_bytes_capacity	local	reads the carrier the caller passed
+stage2_bytes_clear	local	changes the carrier the caller passed
+stage2_bytes_byte_at	local	reads the carrier the caller passed
+stage2_bytes_reserve	local	changes the carrier the caller passed
+stage2_bytes_append	local	changes the carrier the caller passed
+stage2_bytes_byte_set	local	changes the carrier the caller passed
+stage2_bytes_append_self	local	changes the carrier the caller passed
+stage2_bytes_append_range	local	changes the carrier the caller passed
+stage2_bytes_assign_text	local	changes the carrier the caller passed
+stage2_bytes_text	local	reads the carrier the caller passed

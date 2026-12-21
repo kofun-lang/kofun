@@ -1,0 +1,35 @@
+fn writer(name: Text) -> Int {
+    write_text(name, "replaced")
+    return 0
+}
+
+fn reader(name: Text) -> Text {
+    return read_text(name)
+}
+
+fn printer(x: Int) -> Int {
+    print(x)
+    return x
+}
+
+fn both(name: Text) -> Int {
+    print(name)
+    write_text(name, "replaced")
+    return 0
+}
+
+fn via_writer(name: Text) -> Int {
+    return writer(name)
+}
+
+fn via_reader(name: Text) -> Int {
+    return len(reader(name))
+}
+
+fn local_only(text: Text) -> Int {
+    return len(text)
+}
+
+fn main() -> Int {
+    return local_only("x")
+}

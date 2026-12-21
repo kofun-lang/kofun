@@ -1,0 +1,1 @@
+error[E2S218]: argument `saver` to `pure` parameter `f` of `apply_pure` reaches `write_text` directly at byte 328

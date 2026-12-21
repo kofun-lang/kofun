@@ -1,0 +1,8 @@
+both|io|effect-io-root-print|print
+local_only|pure|-|-
+main|pure|-|-
+printer|io|effect-io-root-print|print
+reader|io|-|host
+via_reader|io|effect-io-callee|reader
+via_writer|io|effect-io-callee|writer
+writer|io|-|host

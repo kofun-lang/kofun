@@ -1,0 +1,17 @@
+# #1831. A root inside a `while` and an `if` is reached like one at the top of
+# the body: the boundary asks about the whole function, not its first statement.
+pure fn sweep(name: Text, count: Int) -> Int {
+    let mut i = 0
+    while i < count {
+        if i == 3 {
+            write_text(name, "marked")
+        }
+        i = i + 1
+    }
+    return i
+}
+
+fn main() -> Int {
+    print(sweep("victim.txt", 5))
+    return 0
+}

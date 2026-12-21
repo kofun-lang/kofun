@@ -177,7 +177,7 @@ cc	invoke	10	required-today	required	tests/conformance/discovery/run.sh
 cc	invoke	1	required-today	required	tests/conformance/discovery/sanitizer-cc-wrapper.sh
 cc	invoke	2	required-today	required	tests/conformance/discovery/sanitizer-objects.sh
 cc	invoke	3	required-today	required	tests/conformance/effect-plan/run.sh
-cc	invoke	6	required-today	required	tests/conformance/effects/pure-boundary/run.sh
+cc	invoke	8	required-today	required	tests/conformance/effects/pure-boundary/run.sh
 cc	invoke	1	required-today	required	tests/conformance/effects/pure-io/run.sh
 cc	invoke	1	required-today	required	tests/conformance/generic-records-stage2/check.mjs
 cc	invoke	3	required-today	required	tests/conformance/generics/run.sh
@@ -289,7 +289,7 @@ cargo	invoke	4	required-today	required	examples/rust-shim/check.sh
 cargo	invoke	2	required-today	required	tests/build_system.sh
 zig	-	0	-	-	-
 node	invoke	4	required-today	required	.github/workflows/pages.yml
-node	invoke	28	required-today	required	Taskfile.yml
+node	invoke	29	required-today	required	Taskfile.yml
 node	invoke	6	required-today	required	bin/kofun
 node	invoke	1	required-today	required	bootstrap/native/check-macho64-signed.sh
 node	invoke	1	required-today	required	bootstrap/native/check-macho64.sh
@@ -518,6 +518,7 @@ node	source	1	required-today	required	tests/conformance/core-text-io/pair.mjs
 node	source	1	required-today	required	tests/conformance/decimal-fixed/carrier/pair.mjs
 node	source	1	required-today	required	tests/conformance/decimal-fixed/identity/pair.mjs
 node	source	1	required-today	required	tests/conformance/effect-plan/pair.mjs
+node	source	1	required-today	required	tests/conformance/effects/host-roots/check.mjs
 node	source	1	required-today	required	tests/conformance/effects/pure-boundary/report.mjs
 node	source	1	required-today	required	tests/conformance/effects/pure-io/report.mjs
 node	source	1	required-today	required	tests/conformance/generic-records-stage2/check-layout.mjs

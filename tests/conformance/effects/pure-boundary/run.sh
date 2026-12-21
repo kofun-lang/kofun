@@ -62,7 +62,7 @@ compile() {
 # The two programs the boundary must not touch: one that keeps its promise, and
 # one that never made it.
 
-for stem in accept identifier callable_argument_pure discarded_accept; do
+for stem in accept identifier callable_argument_pure discarded_accept host_discard host_declared host_local_name host_member; do
     compile "$stem"
     assert_num "$stem exit" "$compile_status" -eq 0
     assert_file_nonempty "$stem C output" "$WORK/$stem.c"
@@ -99,6 +99,22 @@ assert_eq 'accepted discards keep their effects' \
 7
 3
 42'
+
+# #1831. A parameter and a local that are spelled like roots are the program's
+# own bindings. Running the program is what proves `len(args)` and
+# `len(read_text)` still read those values: 2 and 3.
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror "$WORK/host_local_name.c" \
+    -o "$WORK/host_local_name"
+local_name_output=$("$WORK/host_local_name")
+assert_eq 'a local spelled like a root is the local' "$local_name_output" 5
+
+# #1831. The boundary does not charge a name after a dot. Running the program
+# is what proves the member call reads nothing today: a file read would not
+# leave the length of the literal, 10.
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror "$WORK/host_member.c" \
+    -o "$WORK/host_member"
+member_output=$("$WORK/host_member")
+assert_eq 'a member call spelled like a root reads nothing' "$member_output" 10
 
 # ------------------------------------------------------------------ negatives
 #
@@ -148,6 +164,18 @@ callable_field:E2S32
 discarded_pure:E2S223
 discarded_precedence:E353
 discarded_unit:E2S15
+host_write:E2S176
+host_read:E2S176
+host_stream:E2S176
+host_stat:E2S176
+host_through:E2S176
+host_both:E2S176
+host_argument:E2S218
+host_value:E2S35
+host_called_binding:E2S176
+host_loop:E2S176
+host_lambda:E2S176
+host_cycle:E2S176
 '
 
 previous_ifs=$IFS
@@ -168,6 +196,29 @@ for entry in $negatives; do
 '
 done
 IFS=$previous_ifs
+
+# The value rule rests on one fact about eleven roots: a root other than
+# `print`, spelled as a bare value that the program does not bind, is refused as
+# an unknown lexical binding. One fixture names one root. Reading the table
+# makes every root, and any added later, face the same check, in the position
+# `host_value` uses.
+value_roots=$(awk -F '\t' '!/^#/ && $2 == "host" && $1 != "print" { print $1 }' \
+    "$ROOT/spec/effects/host-roots-v1.tsv")
+test -n "$value_roots" || fail 'no host root other than print in the table'
+value_count=0
+for value_root in $value_roots; do
+    sed "s/read_text/$value_root/" "$CASES/host_value.kofun" \
+        >"$WORK/value-$value_root.kofun"
+    compile "value-$value_root" "value-$value_root" \
+        "$WORK/value-$value_root.kofun"
+    assert_num "value $value_root exit" "$compile_status" -eq 1
+    assert_grep "value $value_root diagnostic" \
+        -F "error[E2S35]: unknown lexical binding \`$value_root\`" \
+        "$WORK/value-$value_root.actual"
+    value_count=$((value_count + 1))
+done
+assert_num 'every host root but print was tried as a value' \
+    "$value_count" -ge 11
 
 # ---------------------------------------------------------------- determinism
 #
@@ -375,7 +426,7 @@ mutant_agrees() {
 # started as -- an annotation that parses and is never checked -- and every
 # refusal below it disappears.
 mutate no-enforcement \
-    's/^    char \*boundary = pure_boundary_violation(source, "print", "E2S176");$/    char *boundary = owned_text("ok");/'
+    's/^    char \*boundary = pure_boundary_violation(source, roots, "E2S176");$/    char *boundary = owned_text("ok");/'
 mutant_disagrees no-enforcement direct
 mutant_disagrees no-enforcement one_hop
 
@@ -390,7 +441,7 @@ mutant_agrees annotation-ignored direct
 # The io root. Without it nothing is io, so a `pure` function that prints is
 # accepted -- the mutation that makes the analysis run and mean nothing.
 mutate no-root \
-    's/^                source, parameters_close, function_close, root);$/                source, parameters_close, function_close, "");/'
+    's/^        if (strstr(source, name) != NULL \&\&$/        if (false \&\& strstr(source, name) != NULL \&\&/'
 mutant_disagrees no-root direct
 
 # Transitivity. One round of the io set settles a program whose callees are
@@ -444,6 +495,30 @@ mutate discard-ignores-arguments \
     's/^        refused = discarded_arguments_are_pure(.*);$/        refused = true;/'
 mutant_disagrees discard-ignores-arguments discarded_accept
 
+# #1831. The root set is every host builtin. A root is charged where it is
+# called, and a root other than `print` is not charged where it is only
+# spelled as a value: the front end refuses an unbound name, and a name the
+# program binds is its own. Dropping one root accepts the program that reaches
+# it while every other refusal survives, charging a declared function as the
+# builtin refuses a program that never reaches the host, and charging every
+# spelled value as a root refuses a program that only has a local named `args`.
+mutate host-root-dropped \
+    '/^    "write_text",$/d'
+mutant_disagrees host-root-dropped host_write
+mutant_agrees host-root-dropped host_read
+mutant_agrees host-root-dropped direct
+
+mutate host-root-ignores-declaration \
+    's/^            function_start_named(source, name) < 0) {$/            true) {/'
+mutant_disagrees host-root-ignores-declaration host_declared
+
+mutate host-value-charges-every-root \
+    's/^    if (names_other_root_value(source, cursor)) return false;$/    if (false) return false;/'
+mutant_disagrees host-value-charges-every-root host_local_name
+mutant_disagrees host-value-charges-every-root host_value
+mutant_agrees host-value-charges-every-root host_write
+mutant_agrees host-value-charges-every-root callable_root
+
 printf '%s\n' \
     'PASS: direct, one-hop, multi-hop, back-edge, self- and mutually recursive boundaries are refused' \
     'PASS: a function or the root passed by name is charged to its caller; every other function-value route is refused' \
@@ -451,4 +526,5 @@ printf '%s\n' \
     'PASS: the refusal survives reordering, remapping, repetition, and O0/O2' \
     'PASS: an accepted program keeps its inferred effect facts and both pipelines agree' \
     'PASS: a discarded pure result is refused; `let _`, io arguments, callable parameters, and edit callees are exempt' \
-    'PASS: ten mutations of the boundary and the discard rule are each caught by a named fixture'
+    'PASS: ten mutations of the boundary and the discard rule are each caught by a named fixture' \
+    'PASS: every host builtin is a root where it is called; a declared function, a parameter or a local of the same name is not; each is caught by a named fixture'

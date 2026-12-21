@@ -337,9 +337,10 @@ tasks:
       - "KOFUN_PURE_IO_CASES=96 sh tests/fuzz/pure_io.sh"
 
   pure-boundary:
-    desc: "Verify the source-level `pure fn` boundary over inferred effects"
+    desc: "Verify the source-level `pure fn` boundary over inferred effects and the host-root classification"
     cmds:
       - "sh tests/conformance/effects/pure-boundary/run.sh"
+      - "node tests/conformance/effects/host-roots/check.mjs"
 
   traits:
     desc: "Verify the bounded trait declaration frontend and dictionary shape"
