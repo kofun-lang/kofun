@@ -6,7 +6,7 @@
     "VERSION": "aed240d640c881f22ad3d975b66c18b87cd6bedcf0a665486d080688b0b4daec",
     "release/claims.json": "fcf4d19b2d91e094ab5ee9a6756ae0b570a1173117732ff54850370eb7dab73a",
     "spec/release-claim.schema.json": "06af4520ca7f4e5d364d5d795a8eeab6ea4dba6185f005c2bd29f778fd5d5366",
-    "bootstrap/manifest.json": "971b968b3e2cce12fc87e6c8a2f1cfcb8a874f21793af8b73d5cba7cef6ae887"
+    "bootstrap/manifest.json": "d58c0c5cef89b91041c99f6a428f9064545e6af7fa6b7bd4f52b114a8ddd1a43"
   },
   "states": {
     "checkpoint": 44,
@@ -852,7 +852,7 @@
   ],
   "evidence_digests": {
     ".github/workflows/native-hosts.yml": "212c15d303c8adb242c6dd67e81b6936a67206c7cec27c817ddf7367d1d39bad",
-    "Taskfile.yml": "e6d0bd7d557d80f4f812e7d634c8e002a38b06690a03492318f49401ca686a6f",
+    "Taskfile.yml": "b5929e0b8e8fe0c4c4a5b06292f14f235cda1d0e05c614f6c44a80e43a987b8f",
     "bootstrap/native/README.md": "6dfaafe46612b9119af0859e891efc619b52e48b51266f2f1134a5e9edd97957",
     "bootstrap/native/check-macho64-signed.sh": "6fc51ddfec599ea85b8b06a5c16d68b6fdc994621cdb8ca4267e20be38141393",
     "bootstrap/native/check-macho64.sh": "d6bd52e3f6756aa607a2dc44a0117defeaaa55e64fa3f4221986da6406251e15",
