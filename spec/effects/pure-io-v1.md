@@ -7,8 +7,10 @@ bounded compilation unit. The lattice is exactly:
 pure < io
 ```
 
-`print` is the only direct `io` root in this profile. A caller is `io` when it
-can reach that root through the compiler's resolved top-level function-call
+The direct `io` roots are the host builtins, defined in
+[Host roots](#host-roots): `print` and every other builtin whose lowering reads
+or changes something outside the program's own memory. A caller is `io` when it
+can reach a root through the compiler's resolved top-level function-call
 observations; otherwise it is `pure`. A value reference — a top-level function
 named in value position — is one of those observations, as
 [Function values](#function-values) defines. The monotone analysis computes
@@ -18,8 +20,10 @@ Divergence and panic remain `pure`: this summary does not claim termination or
 totality.
 
 The result is emitted as the existing typed-sidecar `effect` fact on each
-function declaration. Its display is exactly `pure` or `io`. Direct roots use
-the public reason `effect-io-root-print`. Transitive facts use
+function declaration. Its display is exactly `pure` or `io`. A function that
+reaches `print` directly uses the public reason `effect-io-root-print`; one that
+reaches another host root directly and not `print` publishes `io` with no
+reason, as [Host roots](#host-roots) states. Transitive facts use
 `effect-io-callee` and depend on the lexicographically first immediate resolved
 `io` callee's function node, which names the explanation without copying a
 possibly private identifier into a free-form reason string. That choice is
@@ -35,6 +39,49 @@ This slice has no effect rows or row variables, subtyping, polymorphism,
 handlers, resumptions, capability checking, runtime change, or optimization
 promise. The representation can be widened by a later version, but `pure` and
 `io` are the complete executable set in v1.
+
+## Host roots
+
+A root is a builtin whose lowering reads or changes something outside the
+program's own memory: a file, a process argument or stream, standard output or
+error, or the file system's identity of a path. `host-roots-v1.tsv` in this
+directory classifies every builtin the Stage 2 emitter can lower as `host` or
+`local`, with a one-line basis, and the twelve `host` rows are the roots, in
+the order a diagnostic prefers: `print`, `write_text`, `read_text`, `args`,
+`stage2_bytes_read_file`, `stage2_bytes_stream_open`,
+`stage2_bytes_stream_stdin`, `stage2_bytes_stream_read`,
+`stage2_command_operand_count`, `stage2_command_operand_text`,
+`stage2_command_stderr` and `stage2_same_file`.
+
+A `local` builtin is a function of its arguments, or a change to a carrier the
+caller passed. A write through an `edit` parameter is therefore not a root:
+that stays the separate work *Resolved conflicts* records. `fail` ends the
+process and writes nothing, and divergence and panic remain `pure` as above.
+
+`stage2_bytes_stream_stdin` reads nothing itself. It selects the one open
+stream that a later `stage2_bytes_stream_read` consumes, which is state no value
+in the program carries, so it is a root.
+
+The set is kept complete by a gate. `task pure-boundary` runs
+`tests/conformance/effects/host-roots/check.mjs`, which reads the builtins both
+halves of the pair can lower and fails when one has no row, when a row names no
+builtin, or when the root tables in either half differ from the `host` rows.
+A builtin cannot be lowered without being classified.
+
+A root is charged only where its name resolves to the builtin. A unit that
+declares a top-level function with a root's name calls that function, exactly
+as lowering resolves the call, so the name is charged through the declaration's
+own summary and not as a root.
+
+The typed sidecar's v1 reason vocabulary holds one root reason, and it is true
+only for `print`. A function that reaches another host root directly and not
+`print` therefore publishes `io`, status `validated`, with no reason and no
+dependency; a function that reaches `print` directly keeps
+`effect-io-root-print`. Which root it was is in the compile diagnostic and not
+in the sidecar. Naming host roots in the sidecar needs a new version and is a
+separate decision. #1801 and #1802 lowered `read_text` and `write_text` without
+adding a root, so `pure fn` accepted a function that overwrote a file;
+[#1831](https://github.com/kofun-lang/kofun/issues/1831) closed that gap.
 
 ## Function values
 
@@ -159,7 +206,7 @@ statement is refused when all four conditions hold:
 
 An argument's summary is what evaluating that argument contributes under the
 observations the first section defines. It is `io` when the argument calls a
-function whose summary is `io`, the root `print` included, or names one as a
+function whose summary is `io`, a host root included, or names one as a
 value; otherwise it is `pure`. An argument that names a top-level function
 counts as that function's effect, which is the same edge #1711 adds to the
 published fact.
@@ -300,7 +347,7 @@ The decision owner resolved both on 2026-11-23; #1730 implements the answers.
 
 **Mutation through a borrow: exempt the callee.** The decision rests on a
 discarded `pure` call being deletable without changing what the program does.
-In this profile `pure` means only that a function cannot reach `print`. It says
+In this profile `pure` means that a function cannot reach a host root. It says
 nothing about a write through an `edit` parameter, which DD-006 and
 `spec/bytes-bounded-v1.md` § 3 admit. Measured on the commit above:
 
