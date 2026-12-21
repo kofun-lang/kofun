@@ -91,7 +91,7 @@ boundary reads the source and runs before scopes exist, so a program that has
 both a root call and such a name reports `E2S176` first; either way nothing is
 lowered or published. No root needs a value edge but `print`, which the front
 end accepts as a value and no later stage lowers: `kofun check` accepts
-`apply(x, print)` and `kofun run` then fails in the C compiler. `print` named as
+`apply(x, print)` and `kofun run` then fails in the C compiler (#1869). `print` named as
 a value is charged as it was before #1831, and also when a local has that
 name.
 
@@ -105,7 +105,7 @@ would let a real call through, so the scan refuses: this adds charges and never
 removes one. A name after a dot is not charged: `x.read_text()` is not a call of
 the builtin, and today no member call lowers to one. The front end drops the
 call and the program reads nothing (`host_member` pins that, without
-endorsing it). When a member call can reach a root, that fixture stops printing
+endorsing it; #1868 tracks the defect). When a member call can reach a root, that fixture stops printing
 10 and the scan has to charge it.
 
 The typed sidecar's v1 reason vocabulary holds one root reason, and it is true

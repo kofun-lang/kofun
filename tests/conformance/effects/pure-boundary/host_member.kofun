@@ -1,9 +1,10 @@
 # #1831. A name after a dot is not a call of the builtin, and today no member
 # call lowers to one: the front end drops `.read_text()` on a Text, the program
-# reads no file, and `t` is the literal, whose length is 10. That is a defect of
-# the front end and not a rule, and this fixture does not endorse it. It is the
-# witness for the boundary's `.` exclusion: when a member call can reach a root
-# this program stops printing 10, and the boundary has to charge the call.
+# reads no file, and `t` is the literal, whose length is 10. That is a defect
+# of the front end (#1868) and not a rule, and this fixture does not endorse
+# it. It is the witness for the boundary's `.` exclusion: when a member call
+# can reach a root this program stops printing 10, and the boundary has to
+# charge the call.
 pure fn size(x: Int) -> Int {
     let t = "victim.txt".read_text()
     return len(t) + x
