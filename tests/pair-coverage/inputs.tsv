@@ -858,6 +858,7 @@ tests/conformance/effects/pure-boundary/host_discard.kofun
 tests/conformance/effects/pure-boundary/host_lambda.kofun
 tests/conformance/effects/pure-boundary/host_local_name.kofun
 tests/conformance/effects/pure-boundary/host_loop.kofun
+tests/conformance/effects/pure-boundary/host_member.kofun
 tests/conformance/effects/pure-boundary/host_read.kofun
 tests/conformance/effects/pure-boundary/host_stat.kofun
 tests/conformance/effects/pure-boundary/host_stream.kofun

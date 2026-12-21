@@ -62,7 +62,7 @@ compile() {
 # The two programs the boundary must not touch: one that keeps its promise, and
 # one that never made it.
 
-for stem in accept identifier callable_argument_pure discarded_accept host_discard host_declared host_local_name; do
+for stem in accept identifier callable_argument_pure discarded_accept host_discard host_declared host_local_name host_member; do
     compile "$stem"
     assert_num "$stem exit" "$compile_status" -eq 0
     assert_file_nonempty "$stem C output" "$WORK/$stem.c"
@@ -107,6 +107,14 @@ assert_eq 'accepted discards keep their effects' \
     -o "$WORK/host_local_name"
 local_name_output=$("$WORK/host_local_name")
 assert_eq 'a local spelled like a root is the local' "$local_name_output" 5
+
+# #1831. The boundary does not charge a name after a dot. Running the program
+# is what proves the member call reads nothing today: a file read would not
+# leave the length of the literal, 10.
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror "$WORK/host_member.c" \
+    -o "$WORK/host_member"
+member_output=$("$WORK/host_member")
+assert_eq 'a member call spelled like a root reads nothing' "$member_output" 10
 
 # ------------------------------------------------------------------ negatives
 #
@@ -188,6 +196,29 @@ for entry in $negatives; do
 '
 done
 IFS=$previous_ifs
+
+# The value rule rests on one fact about eleven roots: a root other than
+# `print`, spelled as a bare value that the program does not bind, is refused as
+# an unknown lexical binding. One fixture names one root. Reading the table
+# makes every root, and any added later, face the same check, in the position
+# `host_value` uses.
+value_roots=$(awk -F '\t' '!/^#/ && $2 == "host" && $1 != "print" { print $1 }' \
+    "$ROOT/spec/effects/host-roots-v1.tsv")
+test -n "$value_roots" || fail 'no host root other than print in the table'
+value_count=0
+for value_root in $value_roots; do
+    sed "s/read_text/$value_root/" "$CASES/host_value.kofun" \
+        >"$WORK/value-$value_root.kofun"
+    compile "value-$value_root" "value-$value_root" \
+        "$WORK/value-$value_root.kofun"
+    assert_num "value $value_root exit" "$compile_status" -eq 1
+    assert_grep "value $value_root diagnostic" \
+        -F "error[E2S35]: unknown lexical binding \`$value_root\`" \
+        "$WORK/value-$value_root.actual"
+    value_count=$((value_count + 1))
+done
+assert_num 'every host root but print was tried as a value' \
+    "$value_count" -ge 11
 
 # ---------------------------------------------------------------- determinism
 #

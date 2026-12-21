@@ -84,11 +84,16 @@ own summary and not as a root.
 A parameter or a local spelled like a root is the program's own binding when it
 is used as a call argument. `let args = [x, x]` followed by `len(args)` reads a
 local and reaches nothing (`host_local_name`). Any other root spelled as a bare
-value that the program does not bind is refused earlier, by the front end, as
-`E2S35` unknown lexical binding whether or not the function is `pure`
-(`host_value`), so no root needs a value edge but `print`, which the front end
-accepts as a value and no later stage lowers. `print` named as a value is
-charged as it was before #1831, and also when a local has that name.
+value that the program does not bind is refused as `E2S35` unknown lexical
+binding, whether or not the function is `pure`. `task pure-boundary` tries every
+`host` row but `print` in that position (`host_value` is the readable one). The
+boundary reads the source and runs before scopes exist, so a program that has
+both a root call and such a name reports `E2S176` first; either way nothing is
+lowered or published. No root needs a value edge but `print`, which the front
+end accepts as a value and no later stage lowers: `kofun check` accepts
+`apply(x, print)` and `kofun run` then fails in the C compiler. `print` named as
+a value is charged as it was before #1831, and also when a local has that
+name.
 
 A call is the one place the spelling alone decides. A callable parameter or a
 local function value that is spelled like a root and then called is charged as
@@ -97,7 +102,11 @@ that function is refused through it (`host_called_binding`). It was already so
 for a parameter named `print`. Telling the binding from the builtin takes scope
 that the scan does not have, and reading a record field `args:` as a binding
 would let a real call through, so the scan refuses: this adds charges and never
-removes one.
+removes one. A name after a dot is not charged: `x.read_text()` is not a call of
+the builtin, and today no member call lowers to one. The front end drops the
+call and the program reads nothing (`host_member` pins that, without
+endorsing it). When a member call can reach a root, that fixture stops printing
+10 and the scan has to charge it.
 
 The typed sidecar's v1 reason vocabulary holds one root reason, and it is true
 only for `print`. A function that reaches another host root directly and not
@@ -123,6 +132,13 @@ header, checked on the host. Under a `module` header it is refused as `E2S50`,
 and `kofun build` for `x86_64-linux`, `aarch64-linux` and `wasm32` refuses a
 source that contains it. The refusals close, and they also mean the promise is
 made today only where a source has no header and runs on the host.
+
+The boundary is a statement about the call graph the compiler can see, and not
+about what executes. `pure fn apply(f: (Int) -> Int, x: Int)`, handed an `io`
+function by a caller that is not `pure`, is accepted, and the `io` function runs
+while `apply` does: the effect is charged where the value is created, as
+[Function values](#function-values) says. Declaring the parameter
+`pure (Int) -> Int` refuses that argument (`E2S218`, `host_argument`).
 
 ## Function values
 
