@@ -56,32 +56,73 @@ the order a diagnostic prefers: `print`, `write_text`, `read_text`, `args`,
 A `local` builtin is a function of its arguments, or a change to a carrier the
 caller passed. A write through an `edit` parameter is therefore not a root:
 that stays the separate work *Resolved conflicts* records. `fail` ends the
-process and writes nothing, and divergence and panic remain `pure` as above.
+process and writes nothing. Divergence and panic remain `pure` as above. A
+panic does write `error[R010]: …` to standard error and exits 1, and the
+function stays `pure`: the runtime reports that the program stopped, and no
+builtin of the program wrote the line.
 
 `stage2_bytes_stream_stdin` reads nothing itself. It selects the one open
 stream that a later `stage2_bytes_stream_read` consumes, which is state no value
 in the program carries, so it is a root.
 
-The set is kept complete by a gate. `task pure-boundary` runs
-`tests/conformance/effects/host-roots/check.mjs`, which reads the builtins both
-halves of the pair can lower and fails when one has no row, when a row names no
-builtin, or when the root tables in either half differ from the `host` rows.
-A builtin cannot be lowered without being classified.
+A gate holds the names, not the classes. `task pure-boundary` runs
+`tests/conformance/effects/host-roots/check.mjs`, which reads the builtins in
+the arity tables of both halves of the pair, adds `print` by hand because
+neither table lists it, and fails when one has no row, when a row names no
+builtin, or when the root tables in either half differ from the `host` rows. It
+does not check that a row's class is right: a file-writing builtin entered as
+`local` and left out of both root tables passes. Each class is a reading of its
+row's basis, made in review.
 
-A root is charged only where its name resolves to the builtin. A unit that
-declares a top-level function with a root's name calls that function, exactly
-as lowering resolves the call, so the name is charged through the declaration's
+A root is charged where it is called, `name(`, and for `print` alone where it
+is named as a value. The match is by spelling, as it is for any function name
+([Function values](#function-values)), with one resolution: a unit that declares
+a top-level function with a root's name calls that function, exactly as
+lowering resolves the call, so the name is charged through the declaration's
 own summary and not as a root.
+
+A parameter or a local spelled like a root is the program's own binding when it
+is used as a call argument. `let args = [x, x]` followed by `len(args)` reads a
+local and reaches nothing (`host_local_name`). Any other root spelled as a bare
+value that the program does not bind is refused earlier, by the front end, as
+`E2S35` unknown lexical binding whether or not the function is `pure`
+(`host_value`), so no root needs a value edge but `print`, which the front end
+accepts as a value and no later stage lowers. `print` named as a value is
+charged as it was before #1831, and also when a local has that name.
+
+A call is the one place the spelling alone decides. A callable parameter or a
+local function value that is spelled like a root and then called is charged as
+the root, so the function that declares it is `io` and a `pure fn` that calls
+that function is refused through it (`host_called_binding`). It was already so
+for a parameter named `print`. Telling the binding from the builtin takes scope
+that the scan does not have, and reading a record field `args:` as a binding
+would let a real call through, so the scan refuses: this adds charges and never
+removes one.
 
 The typed sidecar's v1 reason vocabulary holds one root reason, and it is true
 only for `print`. A function that reaches another host root directly and not
 `print` therefore publishes `io`, status `validated`, with no reason and no
 dependency; a function that reaches `print` directly keeps
-`effect-io-root-print`. Which root it was is in the compile diagnostic and not
-in the sidecar. Naming host roots in the sidecar needs a new version and is a
-separate decision. #1801 and #1802 lowered `read_text` and `write_text` without
-adding a root, so `pure fn` accepted a function that overwrote a file;
+`effect-io-root-print`. The reason says that `print` is among the roots the
+function reaches directly, not that it is the only one: a body that overwrites a
+file and then prints is refused naming `print` and publishes
+`effect-io-root-print`. Which root it was is in the compile diagnostic for a
+program that is refused. For a function that is accepted and publishes `io`, the
+root is in neither the sidecar nor a diagnostic, and its reader reads the body.
+Naming host roots in the sidecar needs a new version and is a separate decision.
+#1801 and #1802 lowered `read_text` and `write_text` without adding a root, so
+`pure fn` accepted a function that overwrote a file;
 [#1831](https://github.com/kofun-lang/kofun/issues/1831) closed that gap.
+
+What #1831 did not close: `write_text` still takes a bare path and no
+authority, and `io` does not separate printing from reading or from overwriting
+a file. Both stay with RFC-0014 and the #1244 chain.
+
+Where the boundary applies: `pure fn` is accepted in a source with no `module`
+header, checked on the host. Under a `module` header it is refused as `E2S50`,
+and `kofun build` for `x86_64-linux`, `aarch64-linux` and `wasm32` refuses a
+source that contains it. The refusals close, and they also mean the promise is
+made today only where a source has no header and runs on the host.
 
 ## Function values
 
@@ -99,7 +140,8 @@ one predicate, so they charge the same names.
 The effect is charged where the value is created, not where it is called. A
 call through a callable parameter — `f(x)` inside `apply` — names no top-level
 function and adds no edge, so `apply` itself stays `pure` whatever it is
-handed. That is sound rather than optimistic: every caller that hands `apply`
+handed, unless its callable parameter is spelled like a host root
+([Host roots](#host-roots)). That is sound rather than optimistic: every caller that hands `apply`
 an `io` function has already named that function, and is `io` through the
 value it named. Passing a `pure` function keeps the caller `pure`. The charge
 does not ask whether the receiver ever calls the value: `ignore(noisy, x)`,

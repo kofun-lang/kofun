@@ -1,8 +1,12 @@
-# Host roots v1 (#1831). Every builtin the Stage 2 emitter can lower, classified by what its
+# Host roots v1 (#1831). The builtins in the arity tables of both halves of the Stage 2 pair, and
+# `print`, which neither table lists and the gate adds by hand, each classified by what its
 # lowering does. `host` reads or changes something outside the program's own memory and is a
 # direct `io` root; `local` is a function of its arguments or a change to a carrier the caller
-# passed. The `host` rows, in this order, are the root tables of both halves of the Stage 2 pair;
-# `task effect-host-roots` fails when any of the three differs. Columns: name, class, basis.
+# passed. The `host` rows, in this order, are the root tables of both halves of the pair.
+# `task pure-boundary` fails when a name has no row, a row names nothing, or the three lists of
+# roots differ. It does not check that a row's class is right: a file-writing builtin entered as
+# `local` and left out of both tables passes, so each class is a reading of its basis.
+# Columns: name, class, basis.
 print	host	writes standard output
 write_text	host	overwrites a file named by its argument
 read_text	host	reads a file named by its argument

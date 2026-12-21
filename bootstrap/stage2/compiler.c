@@ -38841,6 +38841,31 @@ static char *authority_binding_misuse(
     return owned_text("ok");
 }
 
+static const char *effect_host_root(int64_t index);
+
+/*
+ * #1831. Whether the identifier at `cursor` is a host root other than `print`
+ * that no top-level function of the unit declares. A root is charged where it
+ * is called. Spelled as a bare value it is charged only for `print`, the one
+ * root the front end accepts as a value: any other root spelled that way is
+ * E2S35 `unknown lexical binding` unless the program binds the name itself, in
+ * a `let` or a parameter, and then it is that binding and not the builtin. A
+ * top-level function with a root's name is a function and keeps its edge.
+ */
+static bool names_other_root_value(const char *source, int64_t cursor) {
+    char *text = token_copy(source, cursor);
+    bool other = false;
+    for (int64_t index = 0; effect_host_root(index)[0] != '\0'; ++index) {
+        if (strcmp(text, effect_host_root(index)) == 0) {
+            other = strcmp(text, "print") != 0 &&
+                function_start_named(source, text) < 0;
+            break;
+        }
+    }
+    free(text);
+    return other;
+}
+
 /*
  * #1711. Whether the identifier at `cursor` names a function as a value.
  *
@@ -38859,15 +38884,17 @@ static char *authority_binding_misuse(
  * different set of names than the compiler accepts. `semantic_producer.c`
  * includes this file and asks this function for its published edges, so the
  * boundary and the `effect` fact agree by construction. Every caller has
- * already matched the token to an identifier naming a function. The `,`/`)`
- * test is only the cheap exit: `call_argument_position` rescans from byte
- * zero, and an ordinary argument such as `x` in `f(x)` has the same shape.
+ * already matched the token to an identifier naming a function, except a host
+ * root, which `names_other_root_value` takes out first. The `,`/`)` test is
+ * only the cheap exit: `call_argument_position` rescans from byte zero, and an
+ * ordinary argument such as `x` in `f(x)` has the same shape.
  */
 static bool names_function_value(const char *source, int64_t cursor) {
     int64_t after = skip_trivia(source, token_end(source, cursor));
     if (!token_equal(source, after, ",") && !token_equal(source, after, ")")) {
         return false;
     }
+    if (names_other_root_value(source, cursor)) return false;
     return call_argument_position(source, cursor);
 }
 
@@ -39001,8 +39028,9 @@ static char *first_io_callee(
 /*
  * #1831. The host roots: every builtin whose lowering reads or changes
  * something outside the program's own memory. `spec/effects/host-roots-v1.tsv`
- * classifies every builtin and `task effect-host-roots` fails when this table
- * and its `host` rows differ, so a builtin cannot be lowered unclassified.
+ * classifies every builtin, and `task pure-boundary` fails when a builtin has
+ * no row or when the rows and this table name different roots. It does not
+ * decide whether a row's class is right: that is a reading of the row's basis.
  *
  * The order is the order a diagnostic prefers: `print` is first, so a function
  * that reaches `print` and another root is explained exactly as it was while

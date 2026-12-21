@@ -1,0 +1,13 @@
+# #1831. A root is charged where it is called. A parameter or a local that is
+# spelled like a root and used as a call argument is the program's own binding
+# and not the builtin: this program reads and writes nothing, so a `pure fn`
+# may use `args` and `read_text` as names.
+pure fn count(read_text: Text, x: Int) -> Int {
+    let args = [x, x]
+    return len(args) + len(read_text)
+}
+
+fn main() -> Int {
+    print(count("abc", 4))
+    return 0
+}

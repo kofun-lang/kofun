@@ -1,0 +1,21 @@
+# #1831. The deliberate over-approximation: a root is read by spelling where it
+# is called. A callable parameter spelled like a root and then called is charged
+# as the root, so `apply` is `io` and its caller is refused through it, as it
+# already was for a parameter spelled `print`. Telling the binding from the
+# builtin takes scope the scan does not have; refusing is the safe answer, and
+# this golden changes when that scope arrives.
+fn apply(args: (Int) -> Int, x: Int) -> Int {
+    return args(x)
+}
+
+fn twice(x: Int) -> Int {
+    return x + x
+}
+
+pure fn quiet(x: Int) -> Int {
+    return apply(twice, x)
+}
+
+fn main() -> Int {
+    return quiet(4)
+}
