@@ -155,6 +155,9 @@ host_stat:E2S176
 host_through:E2S176
 host_both:E2S176
 host_argument:E2S218
+host_loop:E2S176
+host_lambda:E2S176
+host_cycle:E2S176
 '
 
 previous_ifs=$IFS
