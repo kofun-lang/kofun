@@ -483,7 +483,7 @@ closing parenthesis. Each such kind/span pair is unique in this projection,
 so occurrence is zero. The test fixtures freeze exact half-open byte spans
 and independently recompute every identity. Par/Task/Join preimages remain §4.
 
-Ordinary v1 HIR and compilation retain their existing refusals. This entry
+Ordinary v1 HIR retains its existing refusals. This entry
 validates lexical identities and lifecycle shape only; it does not check
 captures, call effects or conflicts, accept parallel execution, or publish a
 capability. The canonical source is executed through the existing bounded
@@ -658,8 +658,9 @@ facts and SHA/KPL/KUN preimages. It checks repeat/O0/O2/sanitizers, source
 refusals with absent and preexisting destinations, lexical filtering,
 projection and mode merging, and exact/over-limit boundaries. The independent
 `concurrency-hir`, `concurrency-places` and `scoped-parallelism` gates remain.
-Ordinary parallel compilation retains its existing refusal and no runtime or
-release capability is promoted by this analysis entry.
+Executable lowering of the bounded Int profile is checked separately by
+`task scoped-parallelism-production`. An accepted field or slice projection
+here does not imply that a backend can execute the corresponding edit.
 
 ## 14. Complete checked capture producer
 
@@ -669,8 +670,8 @@ The separate analysis-only entry
 checked lexical facts with same-unit call summaries. The direct entry retains
 its independent semantics and gate. Both entries use the same closed v2 wire
 schema, framing, normalization, file/alias validation and transactional output
-boundary. Ordinary scoped-parallel compilation remains refused. This entry
-neither emits KSE2 transactions nor promotes a runtime capability.
+boundary. This entry neither emits KSE2 transactions nor promotes a
+runtime capability.
 
 The complete entry first validates all source bodies under §13. A private call
 edge is recorded only after resolving the declaration or lexical callable,

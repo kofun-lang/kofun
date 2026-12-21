@@ -7,6 +7,7 @@ c11-stage1	int-bits-lowering	unsupported	-	The Stage 1 C11 Core has no postfix m
 c11-stage1	list	unsupported	-	The Stage 1 C11 Core does not lower List values
 c11-stage1	numeric	supported	tests/conformance/run.sh	-
 c11-stage1	optional-coalescing	unsupported	-	The Stage 1 C11 Core has no executable Optional(Int) carrier or coalescing lowering
+c11-stage1	scoped-parallelism-production	unsupported	-	The Stage 1 Core has no Stage 2 scoped task path and refuses the Int control with EA103 before producing an executable
 c11-stage1	text	unsupported	-	The Stage 1 C11 Core does not lower Text values
 c11-stage2	const-generics	supported	tests/conformance/run.sh	-
 c11-stage2	decimal-fixed	supported	tests/conformance/run.sh	-
@@ -16,6 +17,7 @@ c11-stage2	int-bits-lowering	supported	tests/conformance/run.sh	-
 c11-stage2	list	unsupported	-	The Stage 2 C11 Core supports capacity-64 List[Int] locals, direct signatures, and nominal record fields and field reads; general List[T], List[Text], growth, heap-backed lists, and nested aggregate lowering remain unsupported
 c11-stage2	numeric	supported	tests/conformance/run.sh	-
 c11-stage2	optional-coalescing	supported	tests/conformance/optional-coalescing/run.sh	-
+c11-stage2	scoped-parallelism-production	supported	tests/conformance/run.sh	-
 c11-stage2	text	unsupported	-	The Stage 2 C11 Core supports Text literals, direct parameters and results, UTF-8 output, and Text fields and field reads in the bounded nominal-record bridge; the general Text corpus remains unsupported
 native-aarch64	const-generics	unsupported	-	The direct AArch64 backend does not specialize per distinct const literal
 native-aarch64	decimal-fixed	unsupported	-	The direct AArch64 backend has no Decimal/Fixed runtime and no const specialization
@@ -25,6 +27,7 @@ native-aarch64	int-bits-lowering	unsupported	-	The direct AArch64 backend does n
 native-aarch64	list	supported	bootstrap/native/check.sh	-
 native-aarch64	numeric	supported	bootstrap/native/check.sh	-
 native-aarch64	optional-coalescing	unsupported	-	The direct AArch64 backend has no executable Optional(Int) carrier or coalescing lowering
+native-aarch64	scoped-parallelism-production	supported	tests/conformance/run.sh	-
 native-aarch64	text	supported	bootstrap/native/check.sh	-
 native-x86_64	const-generics	unsupported	-	The direct x86-64 backend does not specialize per distinct const literal
 native-x86_64	decimal-fixed	unsupported	-	The direct x86-64 backend has no Decimal/Fixed runtime and no const specialization
@@ -34,6 +37,7 @@ native-x86_64	int-bits-lowering	unsupported	-	The direct x86-64 backend does not
 native-x86_64	list	supported	bootstrap/native/check.sh	-
 native-x86_64	numeric	supported	bootstrap/native/check.sh	-
 native-x86_64	optional-coalescing	unsupported	-	The direct x86-64 backend has no executable Optional(Int) carrier or coalescing lowering
+native-x86_64	scoped-parallelism-production	supported	tests/conformance/run.sh	-
 native-x86_64	text	supported	bootstrap/native/check.sh	-
 wasm32-node	const-generics	unsupported	-	The wasm32 backend does not specialize per distinct const literal
 wasm32-node	decimal-fixed	unsupported	-	The wasm32 backend is an intentionally Int-only bare target with no Decimal/Fixed runtime
@@ -43,4 +47,5 @@ wasm32-node	int-bits-lowering	unsupported	-	The wasm32 backend does not lower RF
 wasm32-node	list	unsupported	-	The wasm32 Core does not lower List values
 wasm32-node	numeric	supported	bootstrap/wasm/check.sh	-
 wasm32-node	optional-coalescing	unsupported	-	The wasm32 backend has no executable Optional(Int) carrier or coalescing lowering
+wasm32-node	scoped-parallelism-production	unsupported	-	Bare wasm32 refuses scoped parallelism with EWASM001 and produces no module
 wasm32-node	text	unsupported	-	The wasm32 Core does not lower Text values

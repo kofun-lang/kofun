@@ -9,9 +9,10 @@ Contract identifiers:
 - modeled task semantics: `kofun.scoped-concurrency/model-v1`
 
 This contract is deterministic test evidence for the structured-concurrency
-direction in #555 and the virtual scheduler in #627. Kofun has no production
-task scheduler today. The executable bounded model is neither a language
-runtime nor evidence that `spawn`, channels, or handlers are implemented.
+direction in #555 and the virtual scheduler in #627. The production scheduler
+executes a bounded Int profile checked by `task scoped-parallelism-production`.
+Trace generation and replay here operate on the model. The execution
+checkpoint makes no claim about deterministic scheduling or trace replay.
 
 The words **must**, **must not**, **should**, and **may** are normative.
 

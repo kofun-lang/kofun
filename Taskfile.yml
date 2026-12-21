@@ -750,6 +750,11 @@ tasks:
     cmds:
       - "sh spec/concurrency/scoped-parallelism-v1/check.sh"
 
+  scoped-parallelism-production:
+    desc: "Run scoped Int programs on the three executing backends and verify explicit refusals"
+    cmds:
+      - "node tests/conformance/scoped-parallelism-production/check.mjs"
+
   concurrency-hir:
     desc: "Verify production scoped-parallel identities in the analysis-only HIR v2"
     cmds:
@@ -1847,6 +1852,7 @@ tasks:
             kotest \
             clock-adapters \
             scoped-parallelism \
+            scoped-parallelism-production \
             concurrency-capture-contract \
             concurrency-hir \
             concurrency-places \

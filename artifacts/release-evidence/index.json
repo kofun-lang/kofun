@@ -4,12 +4,12 @@
   "version": "0.15.0-seed",
   "inputs": {
     "VERSION": "aed240d640c881f22ad3d975b66c18b87cd6bedcf0a665486d080688b0b4daec",
-    "release/claims.json": "f272c516b02097fbf7fa9c3eb15c2a0cd39448367b3f8595fa4c177241c63973",
+    "release/claims.json": "fcf4d19b2d91e094ab5ee9a6756ae0b570a1173117732ff54850370eb7dab73a",
     "spec/release-claim.schema.json": "06af4520ca7f4e5d364d5d795a8eeab6ea4dba6185f005c2bd29f778fd5d5366",
     "bootstrap/manifest.json": "971b968b3e2cce12fc87e6c8a2f1cfcb8a874f21793af8b73d5cba7cef6ae887"
   },
   "states": {
-    "checkpoint": 43,
+    "checkpoint": 44,
     "implemented": 10,
     "design": 1,
     "open": 3
@@ -668,6 +668,25 @@
       ]
     },
     {
+      "id": "scoped-parallelism-v1",
+      "state": "checkpoint",
+      "area": "frontend",
+      "targets": [
+        "c11",
+        "native-aarch64",
+        "native-x86_64",
+        "stage2"
+      ],
+      "positive_gate": "task scoped-parallelism-production",
+      "negative_boundary": "tests/conformance/capabilities.tsv",
+      "reproduction": "task scoped-parallelism-production",
+      "prerequisites": [
+        "cc",
+        "node",
+        "qemu-aarch64"
+      ]
+    },
+    {
       "id": "self-recompile",
       "state": "checkpoint",
       "area": "self-hosting",
@@ -833,7 +852,7 @@
   ],
   "evidence_digests": {
     ".github/workflows/native-hosts.yml": "212c15d303c8adb242c6dd67e81b6936a67206c7cec27c817ddf7367d1d39bad",
-    "Taskfile.yml": "33edfab3cc1bd00fa707187b6e9b32e25742e97256368777b474c5fbf6b1de3a",
+    "Taskfile.yml": "e6d0bd7d557d80f4f812e7d634c8e002a38b06690a03492318f49401ca686a6f",
     "bootstrap/native/README.md": "6dfaafe46612b9119af0859e891efc619b52e48b51266f2f1134a5e9edd97957",
     "bootstrap/native/check-macho64-signed.sh": "6fc51ddfec599ea85b8b06a5c16d68b6fdc994621cdb8ca4267e20be38141393",
     "bootstrap/native/check-macho64.sh": "d6bd52e3f6756aa607a2dc44a0117defeaaa55e64fa3f4221986da6406251e15",
@@ -857,8 +876,8 @@
     "docs/GETTING_STARTED.md": "cbbe5d0df1a008c9ca2194792e5619527d8701bedf7fd6b6b777e27169008f0c",
     "docs/LAW_SYSTEM.md": "51e5dc5eaebacbc535695877f3c2bce01b31e75cd11f528a3e650d19bb04c983",
     "docs/LINGUIST_RECOGNITION.md": "279f9afa7157c90e41d656974c2f5020f8b6d25acbbd389ee760efbb2d6d6166",
-    "docs/MEMORY_MODEL.md": "50c3819bcf49d96a1c70c6b4df8a618f3d359b78bec850a8dc9853e20f40722e",
-    "docs/MVP_IMPLEMENTED.md": "d99c01e66dd8cd1fcba94cb6900eae65aae30ea01c95fb908133aae6c46444a3",
+    "docs/MEMORY_MODEL.md": "6113cda83d5a0490a81ee1ed33c573969f4f1f7e80fe030659ff3366603c0ce4",
+    "docs/MVP_IMPLEMENTED.md": "34db33d6d2d4aecff2a695423e679b49b610564c5d6f06049742481148d5a680",
     "docs/NATIVE_BACKEND.md": "cc5b3680a3e250a4bcaa31170d40f5c7cf3fa3ecc74a489613a9a61bfeafd51f",
     "docs/ROADMAP.md": "df0c367548625307b31994baf8702d234ebb59bcc42d3afd7c2c0b79090b0c12",
     "docs/RUST_CRATE_SHIMS.md": "4365b064cbc9a05733710d3a609c1db2623b28cb9ed4ba0e48536e35f9d58c47",
@@ -873,12 +892,14 @@
     "rfcs/0015-decimal-fixed-backend-profiles.md": "7a69351bdd776a47bf8260188770f5dd86f81aa444533021fdbddcad87ca4002",
     "spec/benchmark-report-v1.md": "5556b5a0a9e9391ba8ae3bbf5607788573ee2a71fd749b652464fa4f8c1aa389",
     "spec/bytes-bounded-v1.md": "b1666a16fc15f99fb99b6351e24d8180ab55f3c45a828c66bfdb1afdaf62418d",
+    "spec/concurrency/scoped-parallelism-v1.md": "79c2a32613f148697892ff7c2d0298bdc646371a84c08e489c64e59abe85930d",
     "spec/enum-match-exhaustiveness.md": "ac383d5cdc76a3d0817bc7cacb12a473c4b18d099551d2e9a098928cc4980f43",
     "spec/modules/module-identity.md": "9fc02e1888a5d585aa9c747e3800e9d72d947eaa9d722a60fa4e4a7b385ae5a0",
     "spec/modules/re-exports.md": "adaaaa3af3a08302b979a1d92871d6a552f0dd76838a67147d876c510ef95ce3",
     "spec/modules/visibility.md": "40209bbc776037f0f397b169b428e3f6d9cf8a0536c2ba12c10988f20a7c0c22",
     "spec/records-v1.md": "f194d068f72697548dc341e1c243864b84d3b277a6c1364a2b816c51298e4a50",
     "spec/semantics.md": "79909588ff01f3f48b79840d434ed2ccea9918d12ebe8a03fd87b60a054c67d3",
+    "spec/stdlib-partial-target-support-v1/PROFILE.md": "8baf72b76f0d31459ce9e7d9aa32c48e87ff4f507a638c22197d32ca27ae22f3",
     "spec/tooling/typed-sidecar.md": "f0adb1081f7f37d58e86eb61d7df344cf57fb7364470e7635900901307692691",
     "spec/typed-sidecar/kofun.typed-sidecar.v1.schema.json": "2574494144647b9e89ff45a126dc768ab947ed21a02044965ee22a0076f77460",
     "spec/wasm-host-abi-v1.md": "b49538b8b8bbdd29c36faa7b8bcd07e34c1dc14fb86cb654f1dbe6c93f25beaf",
@@ -889,7 +910,7 @@
     "tests/cli_stage2_outcomes.sh": "39997e23a0b7f6806721c3953e4fd4526744ae26935b2d99fc61dc35d656dbc8",
     "tests/conformance/aggregate-bridge/README.md": "aec3624a10648a59d18723bf7429422ff017cec17995402653e403f065ec0f0a",
     "tests/conformance/bytes-mutation/same_carrier.kofun": "114d7b5fc79b76c38d23bac12dc5d3dcec523edb57ca7f605c34ba920b92eceb",
-    "tests/conformance/capabilities.tsv": "f4bd34a594132ec95cc6379c9b4f23e25341db1a95b669bf5846b7095d62c459",
+    "tests/conformance/capabilities.tsv": "c717a515d2b6c92f56ec47c6b1752974dfeb7fe3e6c2d238ad8ea87a4840a479",
     "tests/conformance/functions/division_floor_signs.kofun": "6bfd48679ebcf604305c78271b80e803866a64d8e9c8f732f5b1884d4d0d67b0",
     "tests/conformance/modules/re-exports/run.sh": "c7fcf06c0d2bad456a1a2620efd2ca98fde9664c598efcb117203c330999200f",
     "tests/conformance/move-call-crossings/bytes_double.kofun": "ffd5986c03db01bf41531c28e786a4149d25202732bd5eae7596df76e6ddfe5f",
@@ -897,6 +918,7 @@
     "tests/conformance/numeric/reject_slash_operator.kofun": "49a14dbd0392e6920a681168af44018182f78175a921592283631c9942045c24",
     "tests/conformance/records/partial_move.kofun": "7d418d3ab0531f864cbd61256cbdeaeb46f7a65b213d62bf776229ddcfa67b85",
     "tests/conformance/records/stage2_unsupported_field.kofun": "3a2a267549694c0ccf71e682b37992d94ff5b0a59b1b6438726b5384d3c46e82",
+    "tests/conformance/scoped-parallelism-production/reject_capture_conflict.kofun": "71b6571266379592aeec398192d95827a648cfec6c931c5e2f5bce974fb6bc23",
     "tests/conformance/syntax/issues_35_47/enum_payload_unsupported_field.kofun": "e1b4ce6cda998dac0a955ed016c8eb2f81a9effaed91b823011572cf68f6c59e",
     "tests/diagnostics/README.md": "0c915028a977e49a363c31304fec0e0e4635f0c814cb0cce5cfd4cabca6ff70e",
     "tests/diagnostics/registry.tsv": "3d1e10478e56a43822a026c709035c26060c6126cb9d2bdd00d0ca5fba57c52b",
