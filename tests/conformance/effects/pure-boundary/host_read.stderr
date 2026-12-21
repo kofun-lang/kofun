@@ -1,0 +1,1 @@
+error[E2S176]: `pure fn helper` reaches `read_text` directly at byte 97

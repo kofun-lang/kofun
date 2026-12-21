@@ -1,0 +1,10 @@
+# #1831. The chunked-read surface is a root: opening a path selects the one open
+# stream that a later read consumes.
+pure fn helper(name: Text) -> Int {
+    return stage2_bytes_stream_open(name)
+}
+
+fn main() -> Int {
+    print(helper("victim.txt"))
+    return 0
+}

@@ -1,0 +1,10 @@
+# #1831. A read is a root too: the result depends on something the program does
+# not hold.
+pure fn helper(name: Text) -> Text {
+    return read_text(name)
+}
+
+fn main() -> Int {
+    print(helper("victim.txt"))
+    return 0
+}

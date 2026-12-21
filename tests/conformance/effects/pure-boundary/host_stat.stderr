@@ -1,0 +1,1 @@
+error[E2S176]: `pure fn same` reaches `stage2_same_file` directly at byte 61

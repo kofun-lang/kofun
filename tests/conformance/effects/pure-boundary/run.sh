@@ -62,7 +62,7 @@ compile() {
 # The two programs the boundary must not touch: one that keeps its promise, and
 # one that never made it.
 
-for stem in accept identifier callable_argument_pure discarded_accept; do
+for stem in accept identifier callable_argument_pure discarded_accept host_discard host_declared; do
     compile "$stem"
     assert_num "$stem exit" "$compile_status" -eq 0
     assert_file_nonempty "$stem C output" "$WORK/$stem.c"
@@ -148,6 +148,13 @@ callable_field:E2S32
 discarded_pure:E2S223
 discarded_precedence:E353
 discarded_unit:E2S15
+host_write:E2S176
+host_read:E2S176
+host_stream:E2S176
+host_stat:E2S176
+host_through:E2S176
+host_both:E2S176
+host_argument:E2S218
 '
 
 previous_ifs=$IFS
@@ -375,7 +382,7 @@ mutant_agrees() {
 # started as -- an annotation that parses and is never checked -- and every
 # refusal below it disappears.
 mutate no-enforcement \
-    's/^    char \*boundary = pure_boundary_violation(source, "print", "E2S176");$/    char *boundary = owned_text("ok");/'
+    's/^    char \*boundary = pure_boundary_violation(source, roots, "E2S176");$/    char *boundary = owned_text("ok");/'
 mutant_disagrees no-enforcement direct
 mutant_disagrees no-enforcement one_hop
 
@@ -390,7 +397,7 @@ mutant_agrees annotation-ignored direct
 # The io root. Without it nothing is io, so a `pure` function that prints is
 # accepted -- the mutation that makes the analysis run and mean nothing.
 mutate no-root \
-    's/^                source, parameters_close, function_close, root);$/                source, parameters_close, function_close, "");/'
+    's/^        if (strstr(source, name) != NULL \&\&$/        if (false \&\& strstr(source, name) != NULL \&\&/'
 mutant_disagrees no-root direct
 
 # Transitivity. One round of the io set settles a program whose callees are
@@ -444,6 +451,20 @@ mutate discard-ignores-arguments \
     's/^        refused = discarded_arguments_are_pure(.*);$/        refused = true;/'
 mutant_disagrees discard-ignores-arguments discarded_accept
 
+# #1831. The root set is every host builtin, charged only where the name
+# resolves to the builtin. Dropping one root accepts the program that reaches
+# it while every other refusal survives, and charging a declared function as
+# the builtin refuses a program that never reaches the host.
+mutate host-root-dropped \
+    '/^    "write_text",$/d'
+mutant_disagrees host-root-dropped host_write
+mutant_agrees host-root-dropped host_read
+mutant_agrees host-root-dropped direct
+
+mutate host-root-ignores-declaration \
+    's/^            function_start_named(source, name) < 0) {$/            true) {/'
+mutant_disagrees host-root-ignores-declaration host_declared
+
 printf '%s\n' \
     'PASS: direct, one-hop, multi-hop, back-edge, self- and mutually recursive boundaries are refused' \
     'PASS: a function or the root passed by name is charged to its caller; every other function-value route is refused' \
@@ -451,4 +472,5 @@ printf '%s\n' \
     'PASS: the refusal survives reordering, remapping, repetition, and O0/O2' \
     'PASS: an accepted program keeps its inferred effect facts and both pipelines agree' \
     'PASS: a discarded pure result is refused; `let _`, io arguments, callable parameters, and edit callees are exempt' \
-    'PASS: ten mutations of the boundary and the discard rule are each caught by a named fixture'
+    'PASS: ten mutations of the boundary and the discard rule are each caught by a named fixture' \
+    'PASS: every host builtin is a root; a declared function of the same name is not; each is caught by a named fixture'

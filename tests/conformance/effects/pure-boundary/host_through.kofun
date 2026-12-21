@@ -1,0 +1,14 @@
+# #1831. A root reached through a callee is explained like any other: the
+# refusal names the root the body reaches and the first call that carries it.
+fn load(name: Text) -> Text {
+    return read_text(name)
+}
+
+pure fn first(name: Text) -> Text {
+    return load(name)
+}
+
+fn main() -> Int {
+    print(first("victim.txt"))
+    return 0
+}

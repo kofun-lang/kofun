@@ -1793,25 +1793,31 @@ static ProducerFunction *producer_function_for_node(
  * is the boundary's own `names_function_value` from compiler.c, so the
  * published fact and the `pure fn` boundary charge the same names.
  */
-static bool producer_function_has_print(
+static bool producer_function_reaches_root(
     const Producer *producer,
-    const ProducerFunction *function
+    const ProducerFunction *function,
+    const char *root,
+    const char *roots
 ) {
-    int64_t cursor = skip_trivia(producer->source, function->body_open);
-    while (cursor >= 0 && cursor < function->end) {
-        int64_t next = token_end(producer->source, cursor);
-        if (token_equal(producer->source, cursor, "print")) {
-            int64_t open = skip_trivia(producer->source, next);
-            if (open < function->end &&
-                token_equal(producer->source, open, "(")) {
-                return true;
-            }
-            if (names_function_value(producer->source, cursor)) return true;
-        }
-        if (next <= cursor) return false;
-        cursor = skip_trivia(producer->source, next);
-    }
-    return false;
+    Buffer key;
+    bool active;
+    buffer_init(&key);
+    buffer_format(&key, "|%s|", root);
+    active = strstr(roots, key.data) != NULL;
+    free(key.data);
+    return active && function_calls_name(
+        producer->source, function->body_open, function->end, root);
+}
+
+/* #1831. Any host root, `print` included. */
+static bool producer_function_has_host_root(
+    const Producer *producer,
+    const ProducerFunction *function,
+    const char *roots
+) {
+    return first_host_root(
+        producer->source, function->body_open, function->end, roots
+    )[0] != '\0';
 }
 
 /*
@@ -1879,7 +1885,10 @@ static bool producer_declared_purity(Producer *producer) {
     return ok;
 }
 
-static bool producer_add_effect_facts(Producer *producer) {
+static bool producer_add_effect_facts_rooted(
+    Producer *producer,
+    const char *roots
+) {
     KofunEffectGraph graph;
     KofunEffectResult result;
     size_t function_index;
@@ -1896,7 +1905,7 @@ static bool producer_add_effect_facts(Producer *producer) {
         ProducerFunction *function = &producer->functions[function_index];
         graph.names[function_index] = function->name;
         graph.direct_io[function_index] =
-            producer_function_has_print(producer, function);
+            producer_function_has_host_root(producer, function, roots);
     }
     for (node_index = 0u;
          node_index < producer->node_count;
@@ -1939,8 +1948,14 @@ static bool producer_add_effect_facts(Producer *producer) {
             KOFUN_SEMANTIC_VALIDATED,
             result.effects[function_index] == KOFUN_EFFECT_IO ? "io" : "pure",
             result.effects[function_index] == KOFUN_EFFECT_PURE ? "" :
-                (direct ? KOFUN_SEMANTIC_REASON_EFFECT_IO_ROOT_PRINT :
-                    KOFUN_SEMANTIC_REASON_EFFECT_IO_CALLEE)
+                (direct
+                    /* #1831. v1 holds one root reason, and it is true only
+                     * for `print`. Another host root publishes `io` with no
+                     * reason; a version that names it is a separate decision. */
+                    ? (producer_function_reaches_root(
+                           producer, function, "print", roots)
+                           ? KOFUN_SEMANTIC_REASON_EFFECT_IO_ROOT_PRINT : "")
+                    : KOFUN_SEMANTIC_REASON_EFFECT_IO_CALLEE)
         );
         if (fact == NULL) return false;
         if (!direct && result.effects[function_index] == KOFUN_EFFECT_IO) {
@@ -1953,6 +1968,13 @@ static bool producer_add_effect_facts(Producer *producer) {
         }
     }
     return !producer->sidecar_v3 || producer_declared_purity(producer);
+}
+
+static bool producer_add_effect_facts(Producer *producer) {
+    char *roots = effect_host_roots(producer->source);
+    bool ok = producer_add_effect_facts_rooted(producer, roots);
+    free(roots);
+    return ok;
 }
 
 static bool producer_collect_scopes_and_bindings(Producer *producer) {

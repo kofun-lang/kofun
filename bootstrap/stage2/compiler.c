@@ -39646,8 +39646,7 @@ static char *discarded_pure_call_error(
         free(key.data);
     }
     if (refused) {
-        refused = discarded_arguments_are_pure(
-            source, hir, token_end(source, open), value_end, io_set, roots);
+        refused = discarded_arguments_are_pure(source, hir, token_end(source, open), value_end, io_set, roots);
     }
     free(io_set);
     free(roots);

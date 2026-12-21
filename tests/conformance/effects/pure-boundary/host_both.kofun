@@ -1,0 +1,19 @@
+# #1831. When a body reaches `print` and another root, `print` is named, as it
+# was while it was the only root: an existing diagnostic does not change.
+fn load(name: Text) -> Text {
+    return read_text(name)
+}
+
+fn noisy(x: Int) -> Int {
+    print(x)
+    return x
+}
+
+pure fn mixed(name: Text) -> Int {
+    let text = load(name)
+    return noisy(len(text))
+}
+
+fn main() -> Int {
+    return mixed("victim.txt")
+}

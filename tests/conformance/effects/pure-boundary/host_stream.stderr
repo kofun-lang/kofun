@@ -1,0 +1,1 @@
+error[E2S176]: `pure fn helper` reaches `stage2_bytes_stream_open` directly at byte 123
