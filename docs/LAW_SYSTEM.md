@@ -9,10 +9,10 @@ implementation and check, and publishes
 [typed declarations](../spec/law-declaration-hir-v1/README.md).
 The [private operation body check](../spec/law-declaration-hir-v1/README.md#private-operation-bodies)
 accepts pure Boolean returns in the identity and conjunction examples. It
-records the selected function bodies without evaluating the laws.
-`./bin/kofun check` currently rejects the checked-in `law monad` examples with
-`E2S02`; no counterexample is computed and no law result participates in a
-normal build.
+records the selected function bodies. The [internal Boolean evaluator](../spec/law-declaration-hir-v1/README.md#boolean-counterexamples)
+can now reproduce the counterexample below. Ordinary `./bin/kofun check`
+still rejects the checked-in `law monad` examples with `E2S02`. No law result
+participates in a normal build.
 
 The old examples and
 [`kofun.law-evidence/v1`](../spec/law-evidence.schema.json) schema are retained
@@ -291,10 +291,10 @@ fixed point, and the shrink trace terminates without replacing it.
 The check must report, at minimum, the law and equation identity
 (`Monoid.left_identity`), the implementation identity (`BrokenBoolMonoid`),
 the bound parameter (`value = true`), and the two sides that disagree
-(`combine(empty(), true)` evaluating to `false` against `true`). `E2S02` is
-what the active compiler emits for this source today, because none of this is
-parsed yet; the dedicated diagnostic codes are allocated with the parser in
-step 1 of the implementation sequence, not reserved here.
+(`combine(empty(), true)` evaluating to `false` against `true`).
+Run `task law-bool-counterexample` to reconstruct the checked inputs from
+source and replay this observation against the independent table. Ordinary
+compilation still emits `E2S02` for this source.
 
 A failed law records a canonical counterexample and **no** assurance —
 `proven-finite` is not weakened to `bounded-exhaustive` by failure, it is
@@ -537,5 +537,6 @@ The declaration gate verifies the source-to-HIR boundary. The internal
 [case planner](../spec/law-declaration-hir-v1/README.md#planning-finite-cases)
 checks complete Boolean and Optional domains, enumerates their substitutions
 in order, and enforces the standard case limit. Run `task law-case-plan`
-to check this step. Evaluation, search, evidence generation, and normal
-assurance gates remain implementation work.
+to check this step. Boolean equations now have a bounded internal search.
+The general evaluator, evidence generation and normal assurance gates remain
+implementation work.

@@ -110,3 +110,27 @@ record. No operation runs and no assurance or evidence is produced.
 
 Run `task law-case-plan` to check all 264 substitutions of the canonical
 Optional fixture, the 12 Bool monoid substitutions, and the refusal boundaries.
+
+## Boolean counterexamples
+
+`task law-bool-counterexample` rebuilds the declarations and selected bodies
+from the same private source for each run. Both compiler halves must agree
+on the bytes of each projection. A file ID identifies a logical path. Even
+identical declaration bytes can accompany a changed return expression.
+
+[`evaluateBool`](evaluate-bool.mjs) binds operations and equation operands by
+declaration offset. It accepts Boolean parameters, direct operation calls
+and structural Boolean equality. It validates all operands before visiting
+the first case. The ordered plan determines which disagreement is reported.
+Each smaller single-coordinate substitution (`true` to `false`) precedes that
+case in the complete Boolean product. Rechecking each in parameter order
+confirms the fixed point and records the two sides of each shrink attempt.
+
+One step visits a reference, literal, operation call, conjunction or
+equality. Calls evaluate their arguments in order and conjunction stops at
+the first false operand. The search and shrink attempts share the
+`standard-v1` limit of 10,000,000 steps. Each step polls for cancellation.
+The planner owns the 100,000-case cap. `cancelled` and `step-budget` stop
+the traversal without a report. A complete traversal and a counterexample
+are both internal observations. Neither grants assurance, authorizes an
+optimization or writes reusable law evidence.
