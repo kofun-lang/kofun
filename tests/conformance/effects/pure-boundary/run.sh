@@ -454,8 +454,8 @@ mutant_agrees single-round one_hop
 
 # The value-reference edge (#1711). Without it a function passed by name is
 # invisible to the call graph, so `quiet` handing `noisy` to `apply` is
-# accepted -- the defect itself -- and handing over the root is too, while
-# every ordinary call edge survives.
+# accepted. Handing over `print` then reaches lexical resolution (E2S35)
+# instead of the boundary (E2S176). Ordinary call edges survive.
 mutate no-value-edge \
     's/^    return call_argument_position(source, cursor);$/    (void)source; (void)cursor; return false;/'
 mutant_disagrees no-value-edge callable_argument

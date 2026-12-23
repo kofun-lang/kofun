@@ -23490,6 +23490,21 @@ static char *validate_pure_callable_arguments(
     const char *source, const char *hir
 );
 
+static char *unknown_lexical_binding(const char *source, int64_t cursor) {
+    char *name = token_copy(source, cursor);
+    Buffer message;
+    buffer_init(&message);
+    buffer_format(
+        &message, "error[E2S35]: unknown lexical binding `%s` at byte %" PRId64,
+        name, cursor
+    );
+    free(name);
+    stage2_diagnostic_set(
+        "E2S35", cursor, token_end(source, cursor), true, message.data
+    );
+    return message.data;
+}
+
 static char *build_scope_hir_analysis_mode(
     const char *source,
     bool preserve_pattern_candidates,
@@ -23506,6 +23521,7 @@ static char *build_scope_hir_analysis_mode(
     Buffer hir;
     buffer_init(&hir);
     buffer_append(&hir, "kofun-scope-hir/v1\n");
+    int64_t unbound_print = -1;
     stage2_scope_prefix_observe(&hir);
     int64_t next_scope_id = 0;
     if (scoped_analysis) {
@@ -24744,6 +24760,7 @@ static char *build_scope_hir_analysis_mode(
          */
         int64_t use_count = 0, fixed_arms = -1, fixed_arms_end = -1;
         bool unresolved_assignment = false;
+        previous = function_open;
         cursor = skip_trivia(source, token_end(source, function_open));
         while (cursor < function_close) {
             if (cursor == fixed_arms) {
@@ -24827,6 +24844,11 @@ static char *build_scope_hir_analysis_mode(
                     cursor
                 );
                 bool lambda_token = lambda_declaration_syntax_token_mode(source, function_open, cursor, scoped_analysis);
+                /* A print statement owns its syntax errors (E2S13). A value
+                 * named print goes through ordinary lexical resolution. */
+                bool print_head = strcmp(name, "print") == 0 &&
+                    (token_equal(source, skip_trivia(source, token_end(source, cursor)), "(") ||
+                     bytes_private_result_statement_boundary(source, previous, cursor));
                 if (
                     !declaration_token && !record_token &&
                     !initializer_token &&
@@ -24843,7 +24865,7 @@ static char *build_scope_hir_analysis_mode(
                      * binding would make the only spelling of absence an
                      * error. Everywhere else it stays exactly what it was. */
                     !optional_int_null_context(source, cursor) &&
-                    !token_equal(source, cursor, "print") &&
+                    !print_head &&
                     !token_equal(source, cursor, "_")
                 ) {
                     int64_t scope_open = lambda_scope_open_mode(source, function_open, cursor, scoped_analysis);
@@ -25085,36 +25107,17 @@ static char *build_scope_hir_analysis_mode(
                                 hir.data,
                                 cursor
                             );
-                            if (bit_error != NULL) {
+                            if (bit_error != NULL || strcmp(name, "print") != 0) {
                                 free(name);
                                 free(scope_id);
                                 free(binding_id);
                                 free(owner);
                                 free(hir.data);
-                                return bit_error;
+                                if (bit_error != NULL) return bit_error;
+                                return unknown_lexical_binding(source, cursor);
                             }
-                            Buffer message;
-                            buffer_init(&message);
-                            buffer_format(
-                                &message,
-                                "error[E2S35]: unknown lexical binding `%s` "
-                                "at byte %" PRId64,
-                                name,
-                                cursor
-                            );
-                            stage2_diagnostic_set(
-                                "E2S35",
-                                cursor,
-                                token_end(source, cursor),
-                                true,
-                                message.data
-                            );
-                            free(name);
-                            free(scope_id);
-                            free(binding_id);
-                            free(owner);
-                            free(hir.data);
-                            return message.data;
+                            /* Preserve E2S218 for print in a pure callable slot. */
+                            if (unbound_print < 0) unbound_print = cursor;
                         }
                         free(owner);
                     }
@@ -25123,6 +25126,7 @@ static char *build_scope_hir_analysis_mode(
                 }
                 free(name);
             }
+            previous = cursor;
             cursor = skip_trivia(source, token_end(source, cursor));
         }
         /* #1662. The typed `?` nodes come last, once this function's
@@ -25159,6 +25163,10 @@ static char *build_scope_hir_analysis_mode(
         return argument_check;
     }
     free(argument_check);
+    if (unbound_print >= 0) {
+        free(hir.data);
+        return unknown_lexical_binding(source, unbound_print);
+    }
     return hir.data;
 }
 
@@ -38845,12 +38853,10 @@ static const char *effect_host_root(int64_t index);
 
 /*
  * #1831. Whether the identifier at `cursor` is a host root other than `print`
- * that no top-level function of the unit declares. A root is charged where it
- * is called. Spelled as a bare value it is charged only for `print`, the one
- * root the front end accepts as a value: any other root spelled that way is
- * E2S35 `unknown lexical binding` unless the program binds the name itself, in
- * a `let` or a parameter, and then it is that binding and not the builtin. A
- * top-level function with a root's name is a function and keeps its edge.
+ * that no top-level function of the unit declares. An unbound root used as
+ * a value fails lexical resolution (E2S35). The earlier pure boundary keeps
+ * the `print` value edge for diagnostic precedence (#1869). A declared
+ * function with a root's name keeps the edge to that declaration.
  */
 static bool names_other_root_value(const char *source, int64_t cursor) {
     char *text = token_copy(source, cursor);

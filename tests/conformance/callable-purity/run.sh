@@ -83,6 +83,11 @@ for source in "$CASES"/*.kofun; do
     printf '%s\n' "PASS: positive $stem (ASan/UBSan, no leaks)"
 done
 
-node "$CASES/pair.mjs" "$COMPILER" "$WORK/pair" "$CASES"/*.kofun
+# #1869. Pin both sides of the print value rule and the earlier statement
+# and effect diagnostics. impure_root_argument above owns the pure slot.
+node "$CASES/pair.mjs" "$COMPILER" "$WORK/pair" "$CASES"/*.kofun \
+    "$ROOT/tests/diagnostics/stage2/e2s35_print_value.kofun" \
+    "$ROOT/tests/diagnostics/stage2/e2s13_print_call.kofun" \
+    "$ROOT/tests/conformance/effects/pure-boundary/callable_root.kofun"
 
 printf '%s\n' 'PASS: pure callable type parsing, identity, subsumption, and pure-argument checking'
