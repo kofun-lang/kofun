@@ -17365,6 +17365,11 @@ fn validate_one_propagation(source: Text, hir: Text, line: Int) -> Text {
     "; operand at byte " + operand
 }
 
+fn unknown_lexical_binding(source: Text, cursor: Int) -> Text {
+    return "error[E2S35]: unknown lexical binding `" + token_text(source, cursor) +
+        "` at byte " + to_text(cursor)
+}
+
 fn build_scope_hir_analysis_mode(
     source: Text,
     preserve_pattern_candidates: Bool,
@@ -17378,6 +17383,7 @@ fn build_scope_hir_analysis_mode(
         return notation_check
     }
     let mut hir = "kofun-scope-hir/v1\n"
+    let mut unbound_print = -1
     let mut next_scope_id = 0
     if scoped_analysis {
         hir = hir + "scope|0|-1|file|0|" + to_text(len(source)) + "|-1\n"
@@ -18220,12 +18226,14 @@ fn build_scope_hir_analysis_mode(
         let mut fixed_arms = -1
         let mut fixed_arms_end = -1
         let mut unresolved_assignment = false
+        previous = function_open
         cursor = skip_trivia(source, token_end(source, function_open))
         while cursor < function_close {
             # The explicit propagation match has exactly two arm-local binders.
             # Its arm reader resolves their single uses; the operand still goes
             # through ordinary lexical resolution and type checking.
             if cursor == fixed_arms {
+                previous = fixed_arms_end - 1  # closing brace
                 cursor = skip_trivia(source, fixed_arms_end)
                 continue
             }
@@ -18259,6 +18267,9 @@ fn build_scope_hir_analysis_mode(
                 let closing_bar = skip_trivia(source, token_end(source, name))
                 cursor = skip_trivia(source, token_end(source, closing_bar))
             }
+            # Save the original token before a use can advance the cursor.
+            let preceding = previous
+            previous = cursor
             if token_kind(source, cursor) == "identifier" {
                 let name = token_text(source, cursor)
                 let declaration_token = enum_declaration_syntax_token(
@@ -18282,6 +18293,11 @@ fn build_scope_hir_analysis_mode(
                     cursor
                 )
                 let lambda_token = lambda_declaration_syntax_token_mode(source, function_open, cursor, scoped_analysis)
+                # A print statement owns its syntax errors (E2S13). A value
+                # named print goes through ordinary lexical resolution.
+                let print_head = name == "print" &&
+                    (token_text(source, skip_trivia(source, token_end(source, cursor))) == "(" ||
+                     bytes_private_result_statement_boundary(source, preceding, cursor))
                 if !declaration_token && !record_token &&
                    !initializer_token &&
                    !pattern_token && !lambda_token &&
@@ -18292,7 +18308,7 @@ fn build_scope_hir_analysis_mode(
                    !move_statement_head(source, cursor) &&
                    !optional_int_null_context(source, cursor) &&
                    !decimal_rounding_mode_name(name) &&
-                   name != "print" && name != "_" {
+                   !print_head && name != "_" {
                     let mut scope_open = lambda_scope_open_mode(source, function_open, cursor, scoped_analysis)
                     if scope_open >= 0 {
                         # A block-bodied lambda has a block scope *inside* its
@@ -18422,8 +18438,11 @@ fn build_scope_hir_analysis_mode(
                             if len(bit_error) > 0 {
                                 return bit_error
                             }
-                            return "error[E2S35]: unknown lexical binding `" +
-                            name + "` at byte " + to_text(cursor)
+                            if name != "print" {
+                                return unknown_lexical_binding(source, cursor)
+                            }
+                            # Preserve E2S218 for print in a pure callable slot.
+                            if unbound_print < 0 { unbound_print = cursor }
                         }
                     }
                 }
@@ -18450,6 +18469,9 @@ fn build_scope_hir_analysis_mode(
     let argument_check = validate_pure_callable_arguments(source, hir)
     if len(argument_check) > 0 {
         return argument_check
+    }
+    if unbound_print >= 0 {
+        return unknown_lexical_binding(source, unbound_print)
     }
     return hir
 }
@@ -26434,12 +26456,10 @@ fn source_function_count(source: Text) -> Int {
 }
 
 # #1831. Whether the identifier at `cursor` is a host root other than `print`
-# that no top-level function of the unit declares. A root is charged where it
-# is called. Spelled as a bare value it is charged only for `print`, the one
-# root the front end accepts as a value: any other root spelled that way is
-# E2S35 `unknown lexical binding` unless the program binds the name itself, in
-# a `let` or a parameter, and then it is that binding and not the builtin. A
-# top-level function with a root's name is a function and keeps its edge.
+# that no top-level function of the unit declares. An unbound root used as
+# a value fails lexical resolution (E2S35). The earlier pure boundary keeps
+# the `print` value edge for diagnostic precedence (#1869). A declared
+# function with a root's name keeps the edge to that declaration.
 fn names_other_root_value(source: Text, cursor: Int) -> Bool {
     let text = token_text(source, cursor)
     let mut index = 0

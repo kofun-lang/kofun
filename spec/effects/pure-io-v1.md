@@ -95,19 +95,20 @@ a top-level function with a root's name calls that function, exactly as
 lowering resolves the call, so the name is charged through the declaration's
 own summary and not as a root.
 
-A parameter or a local spelled like a root is the program's own binding when it
-is used as a call argument. `let args = [x, x]` followed by `len(args)` reads a
-local and reaches nothing (`host_local_name`). Any other root spelled as a bare
-value that the program does not bind is refused as `E2S35` unknown lexical
-binding, whether or not the function is `pure`. `task pure-boundary` tries every
-`host` row but `print` in that position (`host_value` is the readable one). The
-boundary reads the source and runs before scopes exist, so a program that has
-both a root call and such a name reports `E2S176` first; either way nothing is
-lowered or published. No root needs a value edge but `print`, which the front
-end accepts as a value and no later stage lowers: `kofun check` accepts
-`apply(x, print)` and `kofun run` then fails in the C compiler (#1869). `print`
-named as a value is charged as it was before #1831, and also when a local has
-that name.
+Lexical resolution looks up a bare argument in the program's bindings.
+`let args = [x, x]` followed by `len(args)` reads a local (`host_local_name`).
+A parameter or local named `print` also keeps its value (`print_bindings`).
+Builtins have no first-class value in this profile. An unbound `print` in
+`apply(x, print)` gives `E2S35` at that identifier before any C is emitted
+(`e2s35_print_value`, #1869). `task pure-boundary` checks the other eleven
+host names in argument position (`host_value`).
+
+The earlier effect checks keep their diagnostic precedence. Passing `print`
+to a parameter requiring a pure callable gives `E2S218`
+(`impure_root_argument`). Passing it to an ordinary callable parameter inside
+a `pure fn` gives `E2S176` (`callable_root`). The latter check reads the source
+before lexical resolution and still charges the spelling even when a local
+has that name. A refused program publishes no inferred effect.
 
 For the eleven roots other than `print`, a call is the one place the spelling
 alone decides. A callable parameter or a
@@ -174,9 +175,10 @@ while `apply` does: the effect is charged where the value is created, as
 An edge is a may-call. A top-level function `g` named in value position inside
 the body of `f` — passed by name as a callable argument, as in
 `apply(noisy, x)` — adds the edge `f → g`, exactly as the call `g(...)` would.
-Naming the root as a value, `apply(print, x)`, reaches the root directly.
-Value position is the one place this profile accepts a bare function name as a
-value: a whole call argument, decided by the compiler's own
+The early boundary also charges `apply(print, x)` directly to the root under
+the [precedence rules above](#host-roots). Only declared functions can supply
+a bare top-level function value. The name must fill a whole call argument,
+as decided by the compiler's own
 `call_argument_position`. Anywhere else the name is refused (`E2S35`), so no
 program using it there compiles and there is no other value position to
 observe. The `pure fn` boundary below and the published `effect` fact ask this

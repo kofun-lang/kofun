@@ -76,38 +76,44 @@ for source in "$SUITE"/*.kofun; do
     checked=$((checked + 1))
 done
 
-self="$SUITE/e2s35_self_reference.kofun"
-for command in emit-c build run; do
-    stdout="$WORK/$command.stdout"
-    stderr="$WORK/$command.stderr"
-    set +e
-    case "$command" in
-        emit-c)
-            run_kofun emit-c "$self" "$WORK/rejected.c" \
-                >"$stdout" 2>"$stderr"
-            ;;
-        build)
-            run_kofun build "$self" -o "$WORK/rejected" \
-                >"$stdout" 2>"$stderr"
-            ;;
-        run)
-            run_kofun run "$self" >"$stdout" 2>"$stderr"
-            ;;
-    esac
-    status=$?
-    set -e
-    test "$status" -eq 1 ||
-        fail "$command semantic failure exited $status instead of 1"
-    test ! -s "$stdout" || fail "$command semantic failure wrote stdout"
-    cmp "$SUITE/e2s35_self_reference.stderr" "$stderr" ||
-        fail "$command did not preserve the Stage 2 diagnostic"
-done
-test ! -e "$WORK/rejected.c" ||
-    fail 'emit-c committed output after semantic failure'
-test ! -e "$WORK/rejected" ||
-    fail 'build committed output after semantic failure'
-test ! -e "$STAGE1_BUILD/e2s35_self_reference.c" ||
-    fail 'build committed intermediate C after semantic failure'
+# A semantic refusal must reach every public command before C compilation.
+# In particular, #1869 used to report an undeclared C identifier from run.
+expect_no_output() {
+    stem=$1
+    source="$SUITE/$stem.kofun"
+    for command in emit-c build run; do
+        case "$command" in
+            emit-c) set -- emit-c "$source" "$WORK/$stem.c" ;;
+            build)  set -- build "$source" -o "$WORK/$stem" ;;
+            run)    set -- run "$source" ;;
+        esac
+        stdout="$WORK/$stem.$command.stdout"
+        stderr="$WORK/$stem.$command.stderr"
+        status=0
+        run_kofun "$@" >"$stdout" 2>"$stderr" || status=$?
+        test "$status" -eq 1 ||
+            fail "$stem $command exited $status instead of 1"
+        test ! -s "$stdout" || fail "$stem $command wrote stdout"
+        cmp "$SUITE/$stem.stderr" "$stderr" ||
+            fail "$stem $command did not preserve the Stage 2 diagnostic"
+        test ! -e "$WORK/$stem.c" || fail "$stem $command committed C"
+        test ! -e "$WORK/$stem" || fail "$stem $command committed an executable"
+        test ! -e "$STAGE1_BUILD/$stem.c" || fail "$stem $command committed intermediate C"
+    done
+}
+
+expect_no_output e2s35_self_reference
+expect_no_output e2s35_print_value
+
+# A declaration after the use makes the very same argument a function
+# value. apply(1, print) must invoke it, exit zero and print nothing.
+declared="$WORK/declared_print.kofun"
+sed '/^#/d' "$SUITE/e2s35_print_value.kofun" >"$declared"
+printf '\nfn print(x: Int) -> Int { return x - 1 }\n' >>"$declared"
+run_kofun run "$declared" >"$WORK/declared.stdout" 2>"$WORK/declared.stderr" ||
+    fail 'the declared print function was not passed as a value'
+test ! -s "$WORK/declared.stdout" && test ! -s "$WORK/declared.stderr" ||
+    fail 'passing the declared print function produced output'
 
 compiler="$STAGE2_BUILD/kofun-stage2"
 test -x "$compiler" || fail 'public checks did not build the Stage 2 compiler'
@@ -128,7 +134,7 @@ check_outcome() {
 }
 
 check_outcome valid 0 "$ROOT/bootstrap/fixtures/answer.kofun"
-check_outcome invalid 1 "$self"
+check_outcome invalid 1 "$SUITE/e2s35_self_reference.kofun"
 check_outcome unsupported 3 "$SUITE/e2s10_unsupported_statement.kofun"
 check_outcome ownership 3 \
     "$ROOT/bootstrap/stage2/fixtures/borrowed_copy_int.kofun"

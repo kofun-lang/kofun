@@ -1,0 +1,10 @@
+# diagnostic-mode: compile
+# expect-code: E2S35
+# expect-span: byte 173
+fn apply(x: Int, f: (Int) -> Int) -> Int {
+    return f(x)
+}
+
+fn main() -> Int {
+    return apply(1, print)
+}

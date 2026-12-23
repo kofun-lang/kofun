@@ -160,9 +160,22 @@ for stem in arity_short arity_long float_receiver float_receiver_used \
             type_before_unknown label_before_unknown \
             nested_receiver_before_unknown nested_label_before_unknown \
             callable_named_argument callable_direct_argument \
-            block_trailing_lambda; do
+            block_trailing_lambda receiver_before_print label_before_print; do
+    source="$CASES/$stem.kofun"
+    golden="$CASES/$stem.stderr"
+    case "$stem" in
+        *_before_print)
+            # #1869. The same earlier fault wins when the unresolved value
+            # is print. Only the token after the diagnostic span changes.
+            original=${stem%_print}_unknown
+            source="$WORK/$stem.kofun"
+            sed 's/missing/print/g' "$CASES/$original.kofun" >"$source"
+            cmp -s "$source" "$CASES/$original.kofun" && assert_fail "$stem did not change the argument"
+            golden="$CASES/$original.stderr"
+            ;;
+    esac
     set +e
-    "$WORK/kofun-stage2" --compile-outcome "$CASES/$stem.kofun" \
+    "$WORK/kofun-stage2" --compile-outcome "$source" \
         "$WORK/$stem.c" "$WORK/$stem.ir" "$WORK/$stem.tokens" \
         >"$WORK/$stem.actual" 2>"$WORK/$stem.internal.stderr"
     status=$?
@@ -175,7 +188,7 @@ for stem in arity_short arity_long float_receiver float_receiver_used \
         "$WORK/$stem.ir"
     assert_file_nonempty "$stem lost its token checkpoint" \
         "$WORK/$stem.tokens"
-    cmp "$CASES/$stem.stderr" "$WORK/$stem.actual" ||
+    cmp "$golden" "$WORK/$stem.actual" ||
         assert_fail "$stem diagnostic changed"
 done
 # A parser-owned refusal fires before the IR/token checkpoints exist, and must
