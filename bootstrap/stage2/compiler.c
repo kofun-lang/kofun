@@ -24764,6 +24764,7 @@ static char *build_scope_hir_analysis_mode(
         cursor = skip_trivia(source, token_end(source, function_open));
         while (cursor < function_close) {
             if (cursor == fixed_arms) {
+                previous = fixed_arms_end - 1; /* closing brace */
                 cursor = skip_trivia(source, fixed_arms_end);
                 continue;
             }
@@ -24821,6 +24822,9 @@ static char *build_scope_hir_analysis_mode(
                 int64_t closing_bar = skip_trivia(source, token_end(source, name));
                 cursor = skip_trivia(source, token_end(source, closing_bar));
             }
+            /* Save the original token before a use can advance the cursor. */
+            int64_t preceding = previous;
+            previous = cursor;
             if (strcmp(token_kind(source, cursor), "identifier") == 0) {
                 char *name = token_copy(source, cursor);
                 bool declaration_token = enum_declaration_syntax_token(
@@ -24848,7 +24852,7 @@ static char *build_scope_hir_analysis_mode(
                  * named print goes through ordinary lexical resolution. */
                 bool print_head = strcmp(name, "print") == 0 &&
                     (token_equal(source, skip_trivia(source, token_end(source, cursor)), "(") ||
-                     bytes_private_result_statement_boundary(source, previous, cursor));
+                     bytes_private_result_statement_boundary(source, preceding, cursor));
                 if (
                     !declaration_token && !record_token &&
                     !initializer_token &&
@@ -25126,7 +25130,6 @@ static char *build_scope_hir_analysis_mode(
                 }
                 free(name);
             }
-            previous = cursor;
             cursor = skip_trivia(source, token_end(source, cursor));
         }
         /* #1662. The typed `?` nodes come last, once this function's

@@ -18233,6 +18233,7 @@ fn build_scope_hir_analysis_mode(
             # Its arm reader resolves their single uses; the operand still goes
             # through ordinary lexical resolution and type checking.
             if cursor == fixed_arms {
+                previous = fixed_arms_end - 1  # closing brace
                 cursor = skip_trivia(source, fixed_arms_end)
                 continue
             }
@@ -18266,6 +18267,9 @@ fn build_scope_hir_analysis_mode(
                 let closing_bar = skip_trivia(source, token_end(source, name))
                 cursor = skip_trivia(source, token_end(source, closing_bar))
             }
+            # Save the original token before a use can advance the cursor.
+            let preceding = previous
+            previous = cursor
             if token_kind(source, cursor) == "identifier" {
                 let name = token_text(source, cursor)
                 let declaration_token = enum_declaration_syntax_token(
@@ -18293,7 +18297,7 @@ fn build_scope_hir_analysis_mode(
                 # named print goes through ordinary lexical resolution.
                 let print_head = name == "print" &&
                     (token_text(source, skip_trivia(source, token_end(source, cursor))) == "(" ||
-                     bytes_private_result_statement_boundary(source, previous, cursor))
+                     bytes_private_result_statement_boundary(source, preceding, cursor))
                 if !declaration_token && !record_token &&
                    !initializer_token &&
                    !pattern_token && !lambda_token &&
@@ -18443,7 +18447,6 @@ fn build_scope_hir_analysis_mode(
                     }
                 }
             }
-            previous = cursor
             cursor = skip_trivia(source, token_end(source, cursor))
         }
         # #1662. The typed `?` nodes come last, once this function's bindings
