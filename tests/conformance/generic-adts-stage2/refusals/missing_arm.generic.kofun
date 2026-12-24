@@ -1,0 +1,15 @@
+type Opt[T] =
+    | None
+    | Some(value: T)
+
+type Alt[T] =
+    | Nil
+    | Just(value: T)
+
+fn main() -> Int {
+    let a: Opt[Int] = Some(1)
+    match a {
+        Some(v) => { return v },
+    }
+    return 0
+}

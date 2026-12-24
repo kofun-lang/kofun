@@ -1,0 +1,13 @@
+type A =
+    | None
+    | Some(value: Int)
+
+type B =
+    | Nil
+    | Just(value: Int)
+
+fn main() -> Int {
+    let b: B = Just(1)
+    let a: A = b
+    return 0
+}
