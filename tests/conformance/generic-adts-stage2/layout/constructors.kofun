@@ -1,0 +1,50 @@
+type Flag[T] =
+    | Up
+    | Down
+
+type Opt[T] =
+    | None
+    | Some(value: T)
+
+type Either[L, R] =
+    | Left(left: L)
+    | Right(right: R)
+
+type Nine[T] = {
+    a: T, b: T, c: T,
+    d: T, e: T, f: T,
+    g: T, h: T, i: T,
+}
+
+fn flag_up() -> Flag[Bool] { return Up }
+fn flag_down() -> Flag[Bool] { return Down }
+fn other_up() -> Flag[Int] { return Up }
+fn other_down() -> Flag[Int] { return Down }
+fn absent() -> Opt[Bool] { return None }
+fn present() -> Opt[Bool] { return Some(true) }
+fn missing() -> Opt[Int] { return None }
+fn number() -> Opt[Int] { return Some(42) }
+fn left_number() -> Either[Int, Text] { return Left(7) }
+fn right_text() -> Either[Int, Text] { return Right("right") }
+fn left_text() -> Either[Text, Int] { return Left("left") }
+fn right_number() -> Either[Text, Int] { return Right(9) }
+
+fn bits() -> Nine[Bool] {
+    let value: Nine[Bool] = Nine[Bool](
+        a: true, b: false, c: true,
+        d: false, e: true, f: false,
+        g: true, h: false, i: true
+    )
+    return value
+}
+
+fn nested() -> Either[Nine[Bool], Int] {
+    let value: Nine[Bool] = bits()
+    return Left(value)
+}
+
+fn fallback() -> Either[Nine[Bool], Int] { return Right(17) }
+
+fn main() -> Int {
+    return 0
+}
