@@ -1,0 +1,9 @@
+
+type Opt[T] =
+    | None
+    | Some(value: Int)
+
+fn main() -> Int {
+    let x: Opt[Int] = Some(42)
+    return 0
+}

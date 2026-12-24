@@ -3005,11 +3005,6 @@ fn type_parameter_list_error(source: Text, start: Int) -> Text {
         if starts_with(names, "error[") { return names }
         if len(names) > 0 { return "" }
     }
-    if executable_adt_generic(source, start) {
-        let names = generic_adt_binder_names(source, start, "adt")
-        if starts_with(names, "error[") { return names }
-        if len(names) > 0 { return "" }
-    }
     if token_text(source, keyword) != "const" {
         return "error[E2S148]: type parameters on a nominal type are unsupported; `" +
         name +

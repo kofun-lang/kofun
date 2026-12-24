@@ -1,0 +1,9 @@
+
+type Color =
+    | Red
+    | Green
+
+fn main() -> Int {
+    let c = Red
+    return 0
+}

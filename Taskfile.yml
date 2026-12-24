@@ -304,6 +304,15 @@ tasks:
     cmds:
       - "sh spec/generic-adt-hir-v1/check.sh"
 
+  # #1270: generic-ADT execution through C11 Stage 2. Verifies constructor
+  # lowering, tag dispatch, match/exhaustiveness, ownership/cleanup, and
+  # refused-layout cases for nominal generic ADTs with zero/one substituted
+  # payload per constructor.
+  generic-adts-stage2:
+    desc: "Verify executable generic ADTs through C11 Stage 2 (constructor lowering, tags, match, ownership)"
+    cmds:
+      - "sh tests/conformance/generic-adts-stage2/check.sh"
+
   law-declaration-hir:
     desc: "Verify concrete law declarations and typed equation HIR on the Stage 2 pair"
     cmds:

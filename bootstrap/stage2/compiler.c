@@ -3785,16 +3785,6 @@ static char *type_parameter_list_error(const char *source, int64_t start) {
         }
         free(names);
     }
-    if (ga_executable_decl(source, start)) {
-        char *names = ga_binder_names(source,start,"adt");
-        if (strncmp(names,"error[",6) == 0 || *names != 0) {
-            free(name); free(error.data);
-            if (strncmp(names,"error[",6) == 0) return names;
-            free(names);
-            return owned_text("");
-        }
-        free(names);
-    }
     if (!token_equal(source, keyword, "const")) {
         buffer_format(
             &error,
@@ -50165,6 +50155,10 @@ static GrConcreteLayout *gr_find_layout(GrConcreteLayouts *layouts, const char *
     return NULL;
 }
 
+/* Generic-ADT layout (#1270): tagged-union C struct per constructor set,
+ * one layout per concrete instantiation. Mirrors gr_* for records. */
+
+
 static char *gr_build_layout(const char *source, const char *identity, int64_t at,
                             const GrActiveLayout *parent, GrConcreteLayouts *layouts) {
     if (strlen(identity) > 128 && (parent != NULL || strchr(identity, '[') != NULL))
@@ -50321,12 +50315,10 @@ static char *gr_executable_layouts(const char *source) {
                 if (end >= 0) {
                     char *checked = gr_type(source,at,end,"","","main.kofun","","",0);
                     if (strncmp(checked,"error[",6) == 0) error = checked;
-                    else {
-                        free(checked);
-                        char *identity = gr_substitute_tokens(source,at,end,"","");
-                        error = gr_build_layout(source,identity,at,NULL,&layouts);
-                        free(identity);
-                    }
+                    else free(checked);
+                    char *identity = gr_substitute_tokens(source,at,end,"","");
+                    error = gr_build_layout(source,identity,at,NULL,&layouts);
+                    free(identity);
                 }
             }
             at = skip_trivia(source,token_end(source,at));
@@ -50338,3 +50330,4 @@ static char *gr_executable_layouts(const char *source) {
     free(layouts.definitions.data);
     return error;
 }
+
