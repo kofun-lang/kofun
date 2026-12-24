@@ -50,3 +50,28 @@ for (const name of cases) {
 
     console.log(`PASS: ${name}: ${expected.slice(0, expected.indexOf(":"))}, no C`);
 }
+
+// The declaration-level refusals keep one source each, under the HIR contract.
+// The executable path stops earlier today; when it gets further, it must report
+// the code in the fixture's own `.stderr`.
+const contract = path.join(root, "spec/generic-adt-hir-v1/fixtures");
+for (const name of ["adt_direct_cycle", "adt_mutual_cycle", "mixed_cycle", "arity_mismatch",
+    "unbound_parameter", "depth_exceeded", "instantiation_limit"]) {
+    const outputs = [".c", ".ir", ".tokens"].map(ext => path.join(work, name + ext));
+    const args = [path.join(contract, name + ".kofun"), ...outputs];
+    const later = fs.readFileSync(path.join(contract, name + ".stderr"), "utf8").split(":")[0];
+
+    const result = spawnSync(native, ["--compile-outcome", ...args], { encoding: "utf8" });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 1, `${name}: C half exit status`);
+    assert.ok(result.stdout.startsWith("error[E2S148]:"),
+        `${name}: expected E2S148 today and ${later} once executable, got ${result.stdout}`);
+    assert.ok(!fs.existsSync(outputs[0]), `${name}: C half wrote C`);
+
+    message = "";
+    assert.equal(Number(compiler.compile_file(...args.map(bytes))), 1, `${name}: Kofun half exit status`);
+    assert.equal(message, result.stdout, `${name}: halves disagree`);
+    assert.ok(!fs.existsSync(outputs[0]), `${name}: Kofun half wrote C`);
+
+    console.log(`PASS: ${name}: error[E2S148] today, ${later} once executable, no C`);
+}
