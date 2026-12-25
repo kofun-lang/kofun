@@ -1,0 +1,1 @@
+error[E2S32]: member `foo` cannot be read from a numeric literal; only a field of a bound record local is read at byte 296

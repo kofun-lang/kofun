@@ -11943,6 +11943,82 @@ static char *emit_text_replace(const char *source, const char *hir, int64_t call
     return output.data;
 }
 
+/*
+ * #1868. The refusal for a member written after a receiver that is not a bare
+ * local, or NULL when there is none.
+ *
+ * `field_postfix_end` measures `.name` after any primary, so the member is
+ * inside the span `emit_primary` is given. Only the identifier branch reads a
+ * member. A literal, a list literal, a parenthesised expression and a call
+ * result each emit their own form and return, so everything after that form
+ * was dropped without a word: `"victim.txt".read_text()` compiled to the
+ * literal and read no file. A known `Int` bit method never reaches this check,
+ * because `int_bit_chain_dot` splits the chain off first.
+ */
+static char *unlowered_member_error(
+    const char *source,
+    int64_t cursor,
+    int64_t end
+) {
+    int64_t length = source_length(source);
+    const char *kind = token_kind(source, cursor);
+    const char *receiver = NULL;
+    int64_t base = -1;
+    if (strcmp(kind, "string") == 0) {
+        receiver = "a string literal";
+        base = token_end(source, cursor);
+    } else if (
+        strcmp(kind, "integer") == 0 ||
+        strcmp(kind, "decimal") == 0 ||
+        strcmp(kind, "float") == 0
+    ) {
+        receiver = "a numeric literal";
+        base = token_end(source, cursor);
+    } else if (token_equal(source, cursor, "[")) {
+        receiver = "a list literal";
+        base = balanced_end(source, cursor, "[", "]");
+    } else if (token_equal(source, cursor, "(")) {
+        receiver = "a parenthesised expression";
+        base = balanced_end(source, cursor, "(", ")");
+    } else if (strcmp(kind, "identifier") == 0) {
+        int64_t open = skip_trivia(source, token_end(source, cursor));
+        /* `Decimal.from_int(5)` is a call too, and its result has no
+         * members: the conversions are written `Decimal.format(value)`. */
+        char *conversion = numeric_conversion_at(source, cursor);
+        if (conversion[0] != '\0') {
+            int64_t member = skip_trivia(source, token_end(source, open));
+            open = skip_trivia(source, token_end(source, member));
+        }
+        free(conversion);
+        /* A trailing lambda ends the call's span, so no member follows it. */
+        if (open < length && token_equal(source, open, "(")) {
+            int64_t close = balanced_end(source, open, "(", ")");
+            if (close >= 0 && trailing_lambda_open(source, close) < 0) {
+                receiver = "a call result";
+                base = close;
+            }
+        }
+    }
+    if (base < 0) return NULL;
+    int64_t dot = skip_trivia(source, base);
+    if (dot >= end || !token_equal(source, dot, ".")) return NULL;
+    int64_t member = skip_trivia(source, token_end(source, dot));
+    char *name = token_copy(source, member);
+    Buffer message;
+    buffer_init(&message);
+    buffer_format(
+        &message,
+        "member `%s` cannot be read from %s; only a field of a bound record "
+        "local is read",
+        name,
+        receiver
+    );
+    free(name);
+    char *refusal = lower_error("E2S32", message.data, member);
+    free(message.data);
+    return refusal;
+}
+
 static char *emit_primary(
     const char *source,
     const char *hir,
@@ -11998,6 +12074,8 @@ static char *emit_primary(
         free(index);
         return output.data;
     }
+    char *member_refusal = unlowered_member_error(source, cursor, end);
+    if (member_refusal != NULL) return member_refusal;
     const char *kind = token_kind(source, cursor);
     /* A pipeline never reaches here: `|>` is the lowest-precedence boundary, so
      * `emit_expression` claims the whole production before any deeper layer

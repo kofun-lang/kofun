@@ -1,11 +1,11 @@
-# #1831. A name after a dot is not a call of the builtin, and today no member
-# call lowers to one: the front end drops `.read_text()` on a Text, the program
-# reads no file, and `t` is the literal, whose length is 10. That is a defect
-# of the front end (#1868) and not a rule, and this fixture does not endorse
-# it. It is a witness for the boundary's `.` exclusion, and only for
-# `read_text`: it trips if that name becomes a member call, and it does not
-# watch any other member. The spec's member builtins paragraph says what is
-# not covered.
+# #1831, #1868. A name after a dot is not a call of the builtin, and no member
+# call lowers to one. Until #1868 the front end dropped `.read_text()` on a
+# Text literal: the program read no file, and `t` was the literal, whose length
+# is 10. Now a member on any receiver but a bare local is refused before C is
+# written, as E2S32 naming `read_text`. The boundary's `.` exclusion still
+# holds: the refusal is E2S32 from lowering, not E2S176, because the boundary
+# never charges the name. The fixture does not watch any other member. The
+# spec's member builtins paragraph says what is not covered.
 pure fn size(x: Int) -> Int {
     let t = "victim.txt".read_text()
     return len(t) + x

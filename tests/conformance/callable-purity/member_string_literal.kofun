@@ -1,0 +1,7 @@
+# #1868. A member after a string literal is refused, naming the member. Before
+# the fix the call was dropped, and `t` was the literal itself.
+fn main() -> Int {
+    let t = "victim.txt".len()
+    print(t)
+    return 0
+}
