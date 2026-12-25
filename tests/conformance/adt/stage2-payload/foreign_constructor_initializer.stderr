@@ -1,0 +1,1 @@
+error[E2S32]: constructor `Other` does not belong to enum `A` at byte 424

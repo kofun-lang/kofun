@@ -30,6 +30,7 @@ node "$CASES/check-pair.mjs" \
 node "$CASES/check-pair.mjs" \
     "$ROOT/bootstrap/stage2/compiler.c" \
     "$ROOT/bootstrap/stage2/compiler.kofun" self-test
+node "$CASES/wrapped-diagnostics.mjs" "$WORK/kofun-stage2" "$WORK"
 mkdir -p "$WORK/remapped"
 cp "$CASES/behavior.kofun" "$WORK/remapped/behavior.kofun"
 

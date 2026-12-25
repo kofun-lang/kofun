@@ -5251,6 +5251,42 @@ fn argument_lambda_name(open: Int) -> Text {
 # Lower one value of the bounded concrete-enum representation. Every enum in
 # this internal C11 slice uses a declaration-order tag and one Int payload
 # slot; static types keep distinct enum declarations from crossing boundaries.
+# #1873. The C form of a single-`Int` constructor payload, or a refusal.
+#
+# Both lowerings of a concrete enum value passed the payload to
+# `emit_expression` and pasted whatever came back into the braces. That
+# accepted any type: `Some("no")` wrote C that strict C11 refuses, and
+# `Some(flag)` stored a Bool as 1. It also kept an inner refusal as text, so
+# `Some(1 + "no")` wrote `error[E2S155]: ...` into the C. Now an inner refusal
+# is returned with its own code and byte. A payload whose type is not `Int` is
+# refused at its first token, with the message `Some(true)` already got.
+fn enum_int_payload_value(
+    source: Text,
+    hir: Text,
+    payload_start: Int,
+    payload_end: Int
+) -> Text {
+    let payload = emit_expression(source, hir, payload_start, payload_end)
+    if starts_with(payload, "error[") {
+        return payload
+    }
+    let payload_type = initializer_type_bounded(
+        source,
+        hir,
+        enclosing_function_open(source, payload_start),
+        payload_start,
+        payload_end
+    )
+    if payload_type == "Int" {
+        return payload
+    }
+    return lower_error(
+        "E2S32",
+        "concrete enum payload must be one Int expression",
+        payload_start
+    )
+}
+
 fn emit_enum_value(
     source: Text,
     hir: Text,
@@ -5388,12 +5424,15 @@ fn emit_enum_value(
                 return "error[E2S32]: concrete enum payload must be one Int expression at byte " +
                 to_text(payload_start)
             }
-            payload = emit_expression(
+            payload = enum_int_payload_value(
                 source,
                 hir,
                 payload_start,
                 payload_end
             )
+            if starts_with(payload, "error[") {
+                return payload
+            }
         }
         return "((KofunEnumValue)" +
         enum_value_braces(source, tag, payload) + ")"
@@ -9171,6 +9210,7 @@ fn emit_unary(source: Text, hir: Text, start: Int, end: Int) -> Text {
     if token == "-" {
         let value_start = skip_trivia(source, token_end(source, cursor))
         let value = emit_unary(source, hir, value_start, end)
+        if starts_with(value, "error[") { return value }
         let function_open = enclosing_function_open(source, cursor)
         let value_type = numeric_primary_type(
             source,
@@ -21145,11 +21185,20 @@ fn lower_body(
                             return "error[E2S32]: concrete enum payload must be one Int expression at byte " +
                             to_text(payload_start)
                         }
+                        let payload = enum_int_payload_value(
+                            source,
+                            hir,
+                            payload_start,
+                            payload_end
+                        )
+                        if starts_with(payload, "error[") {
+                            return payload
+                        }
                         emitted = emitted + "    KofunEnumValue " + storage +
                         " = " + enum_value_braces(
                             source,
                             tag,
-                            emit_expression(source, hir, payload_start, payload_end)
+                            payload
                         ) + ";\n" +
                         "    if (kofun_failed) return " + failure_result + ";\n"
                         constructor_end = token_end(source, close)

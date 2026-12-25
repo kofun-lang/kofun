@@ -1,0 +1,25 @@
+# #1873. The arity refusal still comes first: `None` takes no payload, so
+# the Text inside it is never typed.
+type Detail = {
+    count: Int,
+    flag: Bool,
+}
+
+type A =
+    | None
+    | Some(value: Int)
+
+fn consume(a: A) -> Int {
+    let mut v = 0
+    match a {
+        None => { v = 1 },
+        Some(y) => { v = y },
+    }
+    return v
+}
+
+fn main() -> Int {
+    let x: A = None("no")
+    print(consume(x))
+    return 0
+}
