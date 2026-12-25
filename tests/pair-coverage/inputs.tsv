@@ -404,6 +404,17 @@ tests/conformance/adt/one_variant.kofun
 tests/conformance/adt/payload_free_constructor.kofun
 tests/conformance/adt/payload_type_mismatch.kofun
 tests/conformance/adt/recursive_unsupported.kofun
+tests/conformance/adt/stage2-payload/arity_priority_initializer.kofun
+tests/conformance/adt/stage2-payload/bool_binding_argument.kofun
+tests/conformance/adt/stage2-payload/bool_field_initializer.kofun
+tests/conformance/adt/stage2-payload/foreign_constructor_initializer.kofun
+tests/conformance/adt/stage2-payload/inner_bit_method_initializer.kofun
+tests/conformance/adt/stage2-payload/inner_operator_argument.kofun
+tests/conformance/adt/stage2-payload/payload_int_forms.kofun
+tests/conformance/adt/stage2-payload/record_binding_return.kofun
+tests/conformance/adt/stage2-payload/text_binding_argument.kofun
+tests/conformance/adt/stage2-payload/text_call_return.kofun
+tests/conformance/adt/stage2-payload/text_literal_initializer.kofun
 tests/conformance/adt/unknown_constructor.kofun
 tests/conformance/adt/unknown_payload_type.kofun
 tests/conformance/adt/wrong_constructor_arity.kofun

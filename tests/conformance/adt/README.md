@@ -31,7 +31,11 @@ a binding catch-all that is matched again. The syntax checkpoint also runs
 this shared fixture through the public CLI. Since #1697 the same concrete-enum
 profile also carries one flat `Int`/`Bool` record as a constructor's payload
 (`spec/adt-record-payload-v1.md`, gated by `task http-client-errors`); this
-standalone frontend still admits only the zero/one-`Int` shape. Native and Wasm lowering remain
+standalone frontend still admits only the zero/one-`Int` shape. Since #1873
+`stage2-payload/` holds the Stage 2 side of the payload check. A single-`Int`
+payload whose type is not `Int` is refused there in an annotated initializer,
+a return and an argument, in both halves of the pair. The frontend's E2S43
+case above never ran on that path. Native and Wasm lowering remain
 outside both checkpoints. #120 owns the shared layout authority, while
 #73/#93/#118 consume the typed constructor table for patterns, exhaustiveness,
 and wider lowering.

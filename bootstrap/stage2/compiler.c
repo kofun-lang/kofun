@@ -9607,6 +9607,43 @@ static char *emit_record_value(
  * the common internal C shape lets ordinary functions pass and return them
  * without publishing a per-type ABI.
  */
+/*
+ * #1873. The C form of a single-`Int` constructor payload, or a refusal.
+ *
+ * Both lowerings of a concrete enum value passed the payload to
+ * `emit_expression` and pasted whatever came back into the braces. That
+ * accepted any type: `Some("no")` wrote C that strict C11 refuses, and
+ * `Some(flag)` stored a Bool as 1. It also kept an inner refusal as text, so
+ * `Some(1 + "no")` wrote `error[E2S155]: ...` into the C. Now an inner refusal
+ * is returned with its own code and byte. A payload whose type is not `Int` is
+ * refused at its first token, with the message `Some(true)` already got.
+ */
+static char *enum_int_payload_value(
+    const char *source,
+    const char *hir,
+    int64_t payload_start,
+    int64_t payload_end
+) {
+    char *payload = emit_expression(source, hir, payload_start, payload_end);
+    if (strncmp(payload, "error[", 6) == 0) return payload;
+    char *type = initializer_type_bounded(
+        source,
+        hir,
+        enclosing_function_open(source, payload_start),
+        payload_start,
+        payload_end
+    );
+    bool is_int = strcmp(type, "Int") == 0;
+    free(type);
+    if (is_int) return payload;
+    free(payload);
+    return lower_error(
+        "E2S32",
+        "concrete enum payload must be one Int expression",
+        payload_start
+    );
+}
+
 static char *emit_enum_value(
     const char *source,
     const char *hir,
@@ -9862,12 +9899,18 @@ static char *emit_enum_value(
                 );
             }
             free(payload);
-            payload = emit_expression(
+            payload = enum_int_payload_value(
                 source,
                 hir,
                 payload_start,
                 payload_end
             );
+            if (strncmp(payload, "error[", 6) == 0) {
+                free(payload_record);
+                free(constructor_owner);
+                free(name);
+                return payload;
+            }
         }
         char *braces = enum_value_braces(source, tag, payload);
         Buffer output;
@@ -30258,12 +30301,21 @@ static char *lower_body_with_workspace(
                                 payload_start
                             );
                         }
-                        char *payload = emit_expression(
+                        char *payload = enum_int_payload_value(
                             source,
                             hir,
                             payload_start,
                             payload_end
                         );
+                        if (strncmp(payload, "error[", 6) == 0) {
+                            free(payload_record);
+                            free(constructor);
+                            free(enum_type);
+                            free(binding_id);
+                            free(name);
+                            free(emitted.data);
+                            return payload;
+                        }
                         char *payload_braces = enum_value_braces(
                             source,
                             tag,

@@ -1,0 +1,31 @@
+# #1873. A Text-returning call for a single-`Int` payload, in a return.
+type Detail = {
+    count: Int,
+    flag: Bool,
+}
+
+type A =
+    | None
+    | Some(value: Int)
+
+fn consume(a: A) -> Int {
+    let mut v = 0
+    match a {
+        None => { v = 1 },
+        Some(y) => { v = y },
+    }
+    return v
+}
+
+fn label() -> Text {
+    return "no"
+}
+
+fn make() -> A {
+    return Some(label())
+}
+
+fn main() -> Int {
+    print(consume(make()))
+    return 0
+}

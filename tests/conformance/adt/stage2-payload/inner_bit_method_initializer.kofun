@@ -1,0 +1,25 @@
+# #1873. A malformed bit method inside the payload keeps its own diagnostic
+# and byte (E2S168). Before the fix its text was written into the C.
+type Detail = {
+    count: Int,
+    flag: Bool,
+}
+
+type A =
+    | None
+    | Some(value: Int)
+
+fn consume(a: A) -> Int {
+    let mut v = 0
+    match a {
+        None => { v = 1 },
+        Some(y) => { v = y },
+    }
+    return v
+}
+
+fn main() -> Int {
+    let x: A = Some((1).and(true))
+    print(consume(x))
+    return 0
+}

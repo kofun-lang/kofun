@@ -1,0 +1,41 @@
+# #1873. The `Int` payloads a single-`Int` constructor accepts, in the three
+# positions it is checked: an annotated initializer, a return and an argument.
+# The enum also has a record-payload constructor, so the mixed representation
+# is exercised beside the `Int` one. Built under strict C11 by the gate.
+type Detail = {
+    count: Int,
+    flag: Bool,
+}
+
+type Reply =
+    | Empty
+    | Code(value: Int)
+    | Full(detail: Detail)
+
+fn score(reply: Reply) -> Int {
+    let mut result = 0
+    match reply {
+        Empty => { result = 0 },
+        Code(value) => { result = value },
+        Full(detail) => { result = detail.count },
+    }
+    return result
+}
+
+fn measured(text: Text) -> Reply {
+    return Code(len(text))
+}
+
+fn main() -> Int {
+    let detail: Detail = Detail(count: 7, flag: true)
+    let sum: Reply = Code(1 + len("no"))
+    let field: Reply = Code(detail.count)
+    let full: Reply = Full(detail)
+    print(score(sum))
+    print(score(field))
+    print(score(measured("abcd")))
+    print(score(Code(detail.count * 2)))
+    print(score(full))
+    print(score(Empty))
+    return 0
+}
