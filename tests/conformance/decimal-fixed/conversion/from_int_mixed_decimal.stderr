@@ -1,0 +1,1 @@
+error[E2S100]: operator `+` mixes Int and Decimal at byte 59; write Decimal.from_int(...)

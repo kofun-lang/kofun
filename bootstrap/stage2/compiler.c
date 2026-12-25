@@ -33716,6 +33716,84 @@ static bool text_operand(
     return result;
 }
 
+static char *mixed_numeric_error(
+    const char *source,
+    int64_t cursor,
+    const char *left_type,
+    const char *right_type
+) {
+    char *operator_text = token_copy(source, cursor);
+    const char *remedy = numeric_conversion_between(left_type, right_type);
+    Buffer message;
+    buffer_init(&message);
+    buffer_format(
+        &message,
+        "error[E2S100]: operator `%s` mixes %s and %s at byte %" PRId64 "; ",
+        operator_text, left_type, right_type, cursor
+    );
+    if (remedy[0] != '\0') {
+        buffer_format(&message, "write %s(...)", remedy);
+    } else {
+        buffer_append(&message, "no conversion between them exists");
+    }
+    free(operator_text);
+    stage2_diagnostic_set("E2S100", cursor, token_end(source, cursor), true, message.data);
+    return message.data;
+}
+
+/* #1883. An exact conversion is one operand in its enclosing expression.
+ * Check the arithmetic inside it separately. A call such as len(s) is one
+ * value here too, so its argument cannot stand in for its result. */
+static char *decimal_from_int_argument_type(
+    const char *source,
+    const char *hir,
+    int64_t function_open,
+    int64_t start,
+    int64_t end
+) {
+    while (start < end &&
+           (token_equal(source, start, "+") || token_equal(source, start, "-"))) {
+        start = skip_trivia(source, token_end(source, start));
+    }
+    int64_t inner = optional_int_coalescing_transparent_bound(source, start, end, true);
+    if (inner != start) {
+        end = optional_int_coalescing_transparent_bound(source, start, end, false);
+        return decimal_from_int_argument_type(source, hir, function_open, inner, end);
+    }
+    int64_t cursor = start;
+    int64_t op = -1;
+    const char *left = "";
+    bool all_int = true;
+    while (cursor < end) {
+        int64_t bound = unary_end(source, cursor);
+        if (bound <= cursor || bound > end || (cursor == start && bound == end)) break;
+        char *type = decimal_from_int_argument_type(
+            source, hir, function_open, cursor, bound
+        );
+        if (strncmp(type, "error[", 6) == 0) return type;
+        const char *right = numeric_name(type);
+        free(type);
+        if (left[0] != '\0' && right[0] != '\0' && strcmp(left, right) != 0) {
+            return mixed_numeric_error(source, op, left, right);
+        }
+        /* Keep the type of a whole operand such as (x ?? 7). */
+        all_int = all_int && strcmp(right, "Int") == 0;
+        if (bound == end && all_int) return owned_text("Int");
+        op = skip_trivia(source, bound);
+        if (op >= end) break;
+        if (token_equal(source, op, "??")) {
+            /* Check the fallback's arithmetic independently of the optional. */
+            left = "";
+        } else if (arithmetic_operator_at(source, op)) {
+            left = right;
+        } else {
+            break;
+        }
+        cursor = skip_trivia(source, token_end(source, op));
+    }
+    return initializer_type_bounded(source, hir, function_open, start, end);
+}
+
 /*
  * `Int`, `Decimal` and `Float` never receive implicit promotion (#710 frozen
  * decision 4), so an arithmetic expression mixing two of them is a type error
@@ -33785,47 +33863,7 @@ static char *validate_numeric_operand_types(
                         left_type[0] != '\0' && right_type[0] != '\0' &&
                         strcmp(left_type, right_type) != 0
                     ) {
-                        char *operator_text = token_copy(source, cursor);
-                        const char *remedy = numeric_conversion_between(
-                            left_type,
-                            right_type
-                        );
-                        char advice[80];
-                        if (remedy[0] != '\0') {
-                            snprintf(
-                                advice,
-                                sizeof advice,
-                                "write %s(...)",
-                                remedy
-                            );
-                        } else {
-                            snprintf(
-                                advice,
-                                sizeof advice,
-                                "no conversion between them exists"
-                            );
-                        }
-                        Buffer message;
-                        buffer_init(&message);
-                        buffer_format(
-                            &message,
-                            "error[E2S100]: operator `%s` mixes %s and %s "
-                            "at byte %" PRId64 "; %s",
-                            operator_text,
-                            left_type,
-                            right_type,
-                            cursor,
-                            advice
-                        );
-                        free(operator_text);
-                        stage2_diagnostic_set(
-                            "E2S100",
-                            cursor,
-                            token_end(source, cursor),
-                            true,
-                            message.data
-                        );
-                        return message.data;
+                        return mixed_numeric_error(source, cursor, left_type, right_type);
                     }
                     last_primary = right;
                 } else {
@@ -34638,21 +34676,25 @@ static char *validate_numeric_conversions(
                                 cursor
                             );
                             code = "E2S17";
-                        } else {
+                        } else if (actual == 1) {
                             int64_t argument = skip_trivia(
                                 source,
                                 token_end(source, open)
                             );
-                            const char *argument_type = numeric_primary_type(
-                                source,
-                                hir,
-                                function_open,
-                                argument
+                            /* #1883. A non-numeric argument has a type too.
+                             * Bound the query to this argument so a comparison
+                             * in the next statement cannot turn it into Bool. */
+                            int64_t end = argument_end(source, argument);
+                            if (end < 0) end = token_end(source, argument);
+                            char *argument_type = decimal_from_int_argument_type(
+                                source, hir, function_open, argument, end
                             );
-                            if (
-                                argument_type[0] != '\0' &&
-                                strcmp(argument_type, "Int") != 0
-                            ) {
+                            if (strncmp(argument_type, "error[", 6) == 0) {
+                                free(conversion);
+                                free(message.data);
+                                return argument_type;
+                            }
+                            if (strcmp(argument_type, "Int") != 0) {
                                 buffer_format(
                                     &message,
                                     "error[E2S15]: builtin `%s` expects Int "
@@ -34666,6 +34708,7 @@ static char *validate_numeric_conversions(
                             } else if (valid_conversion < 0) {
                                 valid_conversion = cursor;
                             }
+                            free(argument_type);
                         }
                     }
                     free(conversion);
