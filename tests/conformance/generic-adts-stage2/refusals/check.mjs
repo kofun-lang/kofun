@@ -41,14 +41,42 @@ for (const name of cases) {
     assert.equal(result.status, 1, `${name}: C half exit status`);
     assert.equal(result.stderr, "", `${name}: C half stderr`);
     assert.equal(result.stdout, expected, `${name}: C half diagnostic`);
-    assert.ok(!fs.existsSync(outputs[0]), `${name}: C half wrote C`);
+    // E2S148 must leave no output at all; a concrete refusal may keep IR and tokens.
+    const absent = expected.startsWith("error[E2S148]:") ? outputs : [outputs[0]];
+    for (const file of absent) assert.ok(!fs.existsSync(file), `${name}: C half wrote ${file}`);
 
     message = "";
     assert.equal(Number(compiler.compile_file(...args.map(bytes))), 1, `${name}: Kofun half exit status`);
     assert.equal(message, expected, `${name}: Kofun half diagnostic`);
-    assert.ok(!fs.existsSync(outputs[0]), `${name}: Kofun half wrote C`);
+    for (const file of absent) assert.ok(!fs.existsSync(file), `${name}: Kofun half wrote ${file}`);
 
     console.log(`PASS: ${name}: ${expected.slice(0, expected.indexOf(":"))}, no C`);
+}
+
+// A refusal counts only if repairing the one mistake makes the program compile.
+// Without this, a construct the slice does not support at all looks like a
+// correct refusal.
+const repairs = {
+    foreign_constructor: ["let a: A = Just(1)", "let a: A = Some(1)"],
+    foreign_pattern: ["Just(v) =>", "Some(v) =>"],
+    missing_arm: ["        Some(v) => { return v },\n", "        None => { return 0 },\n        Some(v) => { return v },\n"],
+    payload_type: ["Some(true)", "Some(1)"],
+};
+for (const [name, [mistake, repair]] of Object.entries(repairs)) {
+    const original = fs.readFileSync(path.join(directory, name + ".concrete.kofun"), "utf8");
+    assert.equal(original.split(mistake).length, 2, `${name}: the mistake occurs once`);
+    const source = path.join(work, name + ".repaired.kofun");
+    fs.writeFileSync(source, original.replace(mistake, repair));
+    const outputs = [".c", ".ir", ".tokens"].map(ext => path.join(work, name + ".repaired" + ext));
+    const args = [source, ...outputs];
+
+    const result = spawnSync(native, ["--compile-outcome", ...args], { encoding: "utf8" });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, `${name}: repaired C half: ${result.stdout}`);
+    message = "";
+    assert.equal(Number(compiler.compile_file(...args.map(bytes))), 0, `${name}: repaired Kofun half: ${message}`);
+
+    console.log(`PASS: ${name}: compiles once the mistake is repaired`);
 }
 
 // The declaration-level refusals keep one source each, under the HIR contract.

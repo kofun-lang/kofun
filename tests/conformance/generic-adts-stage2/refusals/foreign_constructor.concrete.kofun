@@ -8,6 +8,6 @@ type B =
 
 fn main() -> Int {
     let b: B = Just(1)
-    let a: A = b
+    let a: A = Just(1)
     return 0
 }

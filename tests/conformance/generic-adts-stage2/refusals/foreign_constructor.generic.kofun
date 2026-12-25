@@ -8,6 +8,6 @@ type Alt[T] =
 
 fn main() -> Int {
     let b: Alt[Int] = Just(1)
-    let a: Opt[Int] = b
+    let a: Opt[Int] = Just(1)
     return 0
 }
