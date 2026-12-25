@@ -8346,9 +8346,15 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             let open = skip_trivia(source, token_end(source, member))
             let first = numeric_member_argument(source, open, 0)
             let first_end = argument_end(source, first)
+            # #1868. An argument's refusal is the answer; pasting it into the
+            # call wrote the diagnostic into the C. Each member returns it in
+            # the order the C half emits its arguments.
             if numeric_member == "Decimal.from_int" {
-                return "kofun_decimal_value_from_int(" + emit_expression(
-                    source, hir, first, first_end) + ")"
+                let value = emit_expression(source, hir, first, first_end)
+                if starts_with(value, "error[") {
+                    return value
+                }
+                return "kofun_decimal_value_from_int(" + value + ")"
             }
             if numeric_member == "Decimal.from_fixed" {
                 let binding_id = hir_use_binding_id(hir, first)
@@ -8358,7 +8364,11 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
                     to_text(first)
                 }
                 if token_text(source, fixed_match_next(source, first)) == "." {
-                    return "kofun_decimal_value_from_fixed(&" + emit_expression(source, hir, first, first_end) + ".value)"
+                    let value = emit_expression(source, hir, first, first_end)
+                    if starts_with(value, "error[") {
+                        return value
+                    }
+                    return "kofun_decimal_value_from_fixed(&" + value + ".value)"
                 }
                 if fixed_borrow(hir, binding_id) {
                     return "kofun_decimal_value_from_fixed(&k_b" + binding_id + "->value)"
@@ -8369,26 +8379,48 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             if numeric_member == "Decimal.round" {
                 let scale = numeric_member_argument(source, open, 1)
                 let mode = numeric_member_argument(source, open, 2)
-                return "kofun_decimal_value_round(" + emit_expression(
-                    source, hir, first, first_end) + ", " + emit_expression(
-                    source, hir, scale, argument_end(source, scale)) + ", " +
+                let value = emit_expression(source, hir, first, first_end)
+                if starts_with(value, "error[") {
+                    return value
+                }
+                let scale_value = emit_expression(
+                    source, hir, scale, argument_end(source, scale))
+                if starts_with(scale_value, "error[") {
+                    return scale_value
+                }
+                return "kofun_decimal_value_round(" + value + ", " +
+                    scale_value + ", " +
                     decimal_rounding_c_name(token_text(source, mode)) + ")"
             }
             if numeric_member == "Decimal.divide" {
                 let right = numeric_member_argument(source, open, 1)
                 let scale = numeric_member_argument(source, open, 2)
                 let mode = numeric_member_argument(source, open, 3)
-                return "kofun_decimal_value_divide_rounded(" +
-                emit_expression(source, hir, first, first_end) + ", " +
-                emit_expression(
-                    source, hir, right, argument_end(source, right)) + ", " +
-                emit_expression(
-                    source, hir, scale, argument_end(source, scale)) + ", " +
+                let value = emit_expression(source, hir, first, first_end)
+                if starts_with(value, "error[") {
+                    return value
+                }
+                let right_value = emit_expression(
+                    source, hir, right, argument_end(source, right))
+                if starts_with(right_value, "error[") {
+                    return right_value
+                }
+                let scale_value = emit_expression(
+                    source, hir, scale, argument_end(source, scale))
+                if starts_with(scale_value, "error[") {
+                    return scale_value
+                }
+                return "kofun_decimal_value_divide_rounded(" + value + ", " +
+                right_value + ", " + scale_value + ", " +
                 decimal_rounding_c_name(token_text(source, mode)) + ")"
             }
             if numeric_member == "DecimalError.code" {
+                let value = emit_expression(source, hir, first, first_end)
+                if starts_with(value, "error[") {
+                    return value
+                }
                 return "kofun_decimal_status_code((KofunDecimalStatus)(" +
-                emit_expression(source, hir, first, first_end) + ").code)"
+                value + ").code)"
             }
             if numeric_member == "Decimal.format" {
                 let scale = numeric_member_argument(source, open, 1)
@@ -8400,6 +8432,9 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
                 )
                 let mut receiver = emit_expression(
                     source, hir, first, first_end)
+                if starts_with(receiver, "error[") {
+                    return receiver
+                }
                 if starts_with(first_type, "Fixed[") {
                     let id = hir_use_binding_id(hir, first)
                     if token_text(source, fixed_match_next(source, first)) == "." {
@@ -8409,12 +8444,19 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
                         if fixed_borrow(hir, id) { receiver = "&k_b" + id + "->value" }
                     }
                 }
+                let scale_value = emit_expression(
+                    source, hir, scale, argument_end(source, scale))
+                if starts_with(scale_value, "error[") {
+                    return scale_value
+                }
                 return "kofun_decimal_value_format(" + receiver + ", " +
-                emit_expression(
-                    source, hir, scale, argument_end(source, scale)) + ")"
+                scale_value + ")"
             }
             if numeric_member == "Decimal.parse" {
                 let text = emit_expression(source, hir, first, first_end)
+                if starts_with(text, "error[") {
+                    return text
+                }
                 return "kofun_decimal_value_parse(" + text +
                 ", strlen(" + text + "))"
             }
@@ -9106,7 +9148,9 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
     if token_text(source, cursor) == "(" {
         let value_start = skip_trivia(source, token_end(source, cursor))
         let close = skip_trivia(source, expression_end(source, value_start))
-        return "(" + emit_expression(source, hir, value_start, close) + ")"
+        let value = emit_expression(source, hir, value_start, close)
+        if starts_with(value, "error[") { return value }
+        return "(" + value + ")"
     }
     return ""
 }

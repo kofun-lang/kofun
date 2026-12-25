@@ -12173,6 +12173,13 @@ static char *emit_primary(
                     first,
                     first_end
                 );
+                /* #1868. An argument's refusal is the answer; pasting it
+                 * into the call wrote the diagnostic into the C. */
+                if (strncmp(text_value, "error[", 6) == 0) {
+                    free(converted.data);
+                    free(conversion);
+                    return text_value;
+                }
                 buffer_format(
                     &converted,
                     "kofun_decimal_value_parse(%s, strlen(%s))",
@@ -12187,7 +12194,15 @@ static char *emit_primary(
                     first,
                     first_end
                 );
+                /* #1868. Each member below returns this refusal where the
+                 * Kofun half emits the argument, and in the same order. */
+                bool first_failed = strncmp(first_value, "error[", 6) == 0;
                 if (strcmp(conversion, "Decimal.from_int") == 0) {
+                    if (first_failed) {
+                        free(converted.data);
+                        free(conversion);
+                        return first_value;
+                    }
                     buffer_format(
                         &converted,
                         "kofun_decimal_value_from_int(%s)",
@@ -12196,6 +12211,12 @@ static char *emit_primary(
                 } else if (strcmp(conversion, "Decimal.from_fixed") == 0) {
                     char *binding = hir_use_binding_id(hir, first);
                     if (token_equal(source, skip_trivia(source, token_end(source, first)), ".")) {
+                        if (first_failed) {
+                            free(binding);
+                            free(converted.data);
+                            free(conversion);
+                            return first_value;
+                        }
                         buffer_format(&converted, "kofun_decimal_value_from_fixed(&%s.value)", first_value);
                     } else buffer_format(
                         &converted,
@@ -12207,12 +12228,23 @@ static char *emit_primary(
                 } else if (strcmp(conversion, "Decimal.round") == 0) {
                     int64_t scale = numeric_member_argument(source, open, 1);
                     int64_t mode = numeric_member_argument(source, open, 2);
+                    if (first_failed) {
+                        free(converted.data);
+                        free(conversion);
+                        return first_value;
+                    }
                     char *scale_value = emit_expression(
                         source,
                         hir,
                         scale,
                         argument_end(source, scale)
                     );
+                    if (strncmp(scale_value, "error[", 6) == 0) {
+                        free(first_value);
+                        free(converted.data);
+                        free(conversion);
+                        return scale_value;
+                    }
                     char *mode_name = token_copy(source, mode);
                     buffer_format(
                         &converted,
@@ -12227,18 +12259,36 @@ static char *emit_primary(
                     int64_t right = numeric_member_argument(source, open, 1);
                     int64_t scale = numeric_member_argument(source, open, 2);
                     int64_t mode = numeric_member_argument(source, open, 3);
+                    if (first_failed) {
+                        free(converted.data);
+                        free(conversion);
+                        return first_value;
+                    }
                     char *right_value = emit_expression(
                         source,
                         hir,
                         right,
                         argument_end(source, right)
                     );
+                    if (strncmp(right_value, "error[", 6) == 0) {
+                        free(first_value);
+                        free(converted.data);
+                        free(conversion);
+                        return right_value;
+                    }
                     char *scale_value = emit_expression(
                         source,
                         hir,
                         scale,
                         argument_end(source, scale)
                     );
+                    if (strncmp(scale_value, "error[", 6) == 0) {
+                        free(right_value);
+                        free(first_value);
+                        free(converted.data);
+                        free(conversion);
+                        return scale_value;
+                    }
                     char *mode_name = token_copy(source, mode);
                     buffer_format(
                         &converted,
@@ -12252,15 +12302,31 @@ static char *emit_primary(
                     free(scale_value);
                     free(right_value);
                 } else if (strcmp(conversion, "DecimalError.code") == 0) {
+                    if (first_failed) {
+                        free(converted.data);
+                        free(conversion);
+                        return first_value;
+                    }
                     buffer_format(&converted, "kofun_decimal_status_code((KofunDecimalStatus)(%s).code)", first_value);
                 } else if (strcmp(conversion, "Decimal.format") == 0) {
                     int64_t scale = numeric_member_argument(source, open, 1);
+                    if (first_failed) {
+                        free(converted.data);
+                        free(conversion);
+                        return first_value;
+                    }
                     char *scale_value = emit_expression(
                         source,
                         hir,
                         scale,
                         argument_end(source, scale)
                     );
+                    if (strncmp(scale_value, "error[", 6) == 0) {
+                        free(first_value);
+                        free(converted.data);
+                        free(conversion);
+                        return scale_value;
+                    }
                     char *format_binding = hir_use_binding_id(hir, first);
                     char *format_type = fixed_place_type(source, hir, first);
                     const char *receiver = first_value;
@@ -13450,6 +13516,7 @@ static char *emit_primary(
         int64_t value_start = skip_trivia(source, token_end(source, cursor));
         int64_t close = skip_trivia(source, expression_end(source, value_start));
         char *value = emit_expression(source, hir, value_start, close);
+        if (strncmp(value, "error[", 6) == 0) return value;
         Buffer output;
         buffer_init(&output);
         buffer_format(&output, "(%s)", value);
