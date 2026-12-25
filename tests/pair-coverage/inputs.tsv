@@ -893,6 +893,7 @@ tests/conformance/functions/tail_position_accumulators.kofun
 tests/conformance/functions/tail_position_boundary.kofun
 tests/conformance/functions/tail_position_guards.kofun
 tests/conformance/functions/values_across_calls.kofun
+tests/conformance/generic-adts-stage2/layout/constructors.kofun
 tests/conformance/generic-adts-stage2/refusals/foreign_constructor.concrete.kofun
 tests/conformance/generic-adts-stage2/refusals/foreign_constructor.generic.kofun
 tests/conformance/generic-adts-stage2/refusals/foreign_pattern.concrete.kofun
