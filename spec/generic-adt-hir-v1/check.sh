@@ -33,6 +33,10 @@ kofun_stage2_build "$ROOT" "$WORK/kofun-stage2"
 "${CC:-cc}" -std=c11 -O0 -Wall -Wextra -Werror -pedantic \
     "$ROOT/bootstrap/stage2/compiler.c" -o "$WORK/kofun-stage2-o0"
 
+# Pin what the executable path refuses, with the same compiler (#1270).
+KOFUN_STAGE2_COMPILER="$WORK/kofun-stage2" \
+    sh "$ROOT/tests/conformance/generic-adts-stage2/refusals/check.sh"
+
 KOFUN_GENERIC_ADT_STAGE2="$WORK/kofun-stage2" \
 KOFUN_GENERIC_ADT_STAGE2_O0="$WORK/kofun-stage2-o0" \
 KOFUN_GENERIC_ADT_WORK="$WORK" \

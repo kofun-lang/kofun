@@ -13415,6 +13415,7 @@ static char *emit_primary(
         int64_t value_start = skip_trivia(source, token_end(source, cursor));
         int64_t close = skip_trivia(source, expression_end(source, value_start));
         char *value = emit_expression(source, hir, value_start, close);
+        if (strncmp(value, "error[", 6) == 0) return value;
         Buffer output;
         buffer_init(&output);
         buffer_format(&output, "(%s)", value);
@@ -13455,6 +13456,7 @@ static char *emit_unary(
     if (token_equal(source, cursor, "-")) {
         int64_t value_start = skip_trivia(source, token_end(source, cursor));
         char *value = emit_unary(source, hir, value_start, end);
+        if (strncmp(value, "error[", 6) == 0) return value;
         Buffer output;
         buffer_init(&output);
         int64_t function_open = enclosing_function_open(source, cursor);

@@ -905,6 +905,14 @@ tests/conformance/functions/tail_position_boundary.kofun
 tests/conformance/functions/tail_position_guards.kofun
 tests/conformance/functions/values_across_calls.kofun
 tests/conformance/generic-adts-stage2/layout/constructors.kofun
+tests/conformance/generic-adts-stage2/refusals/foreign_constructor.concrete.kofun
+tests/conformance/generic-adts-stage2/refusals/foreign_constructor.generic.kofun
+tests/conformance/generic-adts-stage2/refusals/foreign_pattern.concrete.kofun
+tests/conformance/generic-adts-stage2/refusals/foreign_pattern.generic.kofun
+tests/conformance/generic-adts-stage2/refusals/missing_arm.concrete.kofun
+tests/conformance/generic-adts-stage2/refusals/missing_arm.generic.kofun
+tests/conformance/generic-adts-stage2/refusals/payload_type.concrete.kofun
+tests/conformance/generic-adts-stage2/refusals/payload_type.generic.kofun
 tests/conformance/generic-records-stage2/distinct.kofun
 tests/conformance/generic-records-stage2/execute.kofun
 tests/conformance/generic-records-stage2/mixed.kofun

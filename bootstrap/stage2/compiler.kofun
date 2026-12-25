@@ -9082,7 +9082,9 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
     if token_text(source, cursor) == "(" {
         let value_start = skip_trivia(source, token_end(source, cursor))
         let close = skip_trivia(source, expression_end(source, value_start))
-        return "(" + emit_expression(source, hir, value_start, close) + ")"
+        let value = emit_expression(source, hir, value_start, close)
+        if starts_with(value, "error[") { return value }
+        return "(" + value + ")"
     }
     return ""
 }
@@ -9103,6 +9105,7 @@ fn emit_unary(source: Text, hir: Text, start: Int, end: Int) -> Text {
     if token == "-" {
         let value_start = skip_trivia(source, token_end(source, cursor))
         let value = emit_unary(source, hir, value_start, end)
+        if starts_with(value, "error[") { return value }
         let function_open = enclosing_function_open(source, cursor)
         let value_type = numeric_primary_type(
             source,
