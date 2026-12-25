@@ -190,6 +190,7 @@ cc	invoke	1	required-today	required	tests/conformance/http-client-response/run.s
 cc	invoke	4	required-today	required	tests/conformance/incremental/run.sh
 cc	invoke	3	required-today	required	tests/conformance/inference/hm-levels/run.sh
 cc	invoke	2	required-today	required	tests/conformance/int-bits/run.sh
+cc	invoke	1	required-today	required	tests/conformance/int-bits/wrapped-diagnostics.mjs
 cc	invoke	1	required-today	required	tests/conformance/modules/confusable-visible-set/run.sh
 cc	invoke	6	required-today	required	tests/conformance/modules/import-aliases/run.sh
 cc	invoke	6	required-today	required	tests/conformance/modules/imports-qualified/run.sh
@@ -360,7 +361,7 @@ node	invoke	2	required-today	required	tests/conformance/http-client-headers/run.
 node	invoke	2	required-today	required	tests/conformance/http-client-origin/run.sh
 node	invoke	3	required-today	required	tests/conformance/http-client-request/run.sh
 node	invoke	3	required-today	required	tests/conformance/http-client-response/run.sh
-node	invoke	3	required-today	required	tests/conformance/int-bits/run.sh
+node	invoke	4	required-today	required	tests/conformance/int-bits/run.sh
 node	invoke	1	required-today	required	tests/conformance/move-call-crossings/run.sh
 node	invoke	3	required-today	required	tests/conformance/optional-construction/run.sh
 node	invoke	2	required-today	required	tests/conformance/record-bytes-fields/run.sh
@@ -532,6 +533,7 @@ node	source	1	required-today	required	tests/conformance/http-client-errors/value
 node	source	1	required-today	required	tests/conformance/http-client-request/check.mjs
 node	source	1	required-today	required	tests/conformance/http-client-response/check.mjs
 node	source	1	required-today	required	tests/conformance/int-bits/check-pair.mjs
+node	source	1	required-today	required	tests/conformance/int-bits/wrapped-diagnostics.mjs
 node	source	1	required-today	required	tests/conformance/move-call-crossings/check.mjs
 node	source	1	required-today	required	tests/conformance/record-bytes-fields/pair.mjs
 node	source	1	required-today	required	tests/conformance/record-list/pair.mjs
