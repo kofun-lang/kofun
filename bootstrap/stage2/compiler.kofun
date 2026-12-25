@@ -23011,6 +23011,73 @@ fn arithmetic_operator(token: Text) -> Bool {
     token == "/" || token == "//" || token == "%" || token == "**"
 }
 
+fn mixed_numeric_error(source: Text, cursor: Int, left_type: Text, right_type: Text) -> Text {
+    let remedy = numeric_conversion_between(left_type, right_type)
+    let mut advice = "no conversion between them exists"
+    if len(remedy) > 0 {
+        advice = "write " + remedy + "(...)"
+    }
+    return "error[E2S100]: operator `" + token_text(source, cursor) +
+    "` mixes " + left_type + " and " + right_type +
+    " at byte " + to_text(cursor) + "; " + advice
+}
+
+# #1883. An exact conversion is one operand in its enclosing expression.
+# Check the arithmetic inside it separately. A call such as len(s) is one
+# value here too, so its argument cannot stand in for its result.
+fn decimal_from_int_argument_type(
+    source: Text,
+    hir: Text,
+    function_open: Int,
+    argument: Int,
+    limit: Int
+) -> Text {
+    let mut start = argument
+    let mut end = limit
+    while start < end &&
+          (token_text(source, start) == "+" || token_text(source, start) == "-") {
+        start = skip_trivia(source, token_end(source, start))
+    }
+    let inner = optional_int_coalescing_transparent_bound(source, start, end, true)
+    if inner != start {
+        end = optional_int_coalescing_transparent_bound(source, start, end, false)
+        return decimal_from_int_argument_type(source, hir, function_open, inner, end)
+    }
+    let mut cursor = start
+    let mut op = -1
+    let mut left = ""
+    let mut all_int = true
+    while cursor < end {
+        let bound = unary_end(source, cursor)
+        if bound <= cursor || bound > end || (cursor == start && bound == end) {
+            break
+        }
+        let value_type = decimal_from_int_argument_type(
+            source, hir, function_open, cursor, bound
+        )
+        if starts_with(value_type, "error[") { return value_type }
+        let right = numeric_name(value_type)
+        if len(left) > 0 && len(right) > 0 && left != right {
+            return mixed_numeric_error(source, op, left, right)
+        }
+        # Keep the type of a whole operand such as (x ?? 7).
+        all_int = all_int && right == "Int"
+        if bound == end && all_int { return "Int" }
+        op = skip_trivia(source, bound)
+        if op >= end { break }
+        if token_text(source, op) == "??" {
+            # Check the fallback's arithmetic independently of the optional.
+            left = ""
+        } else if arithmetic_operator(token_text(source, op)) {
+            left = right
+        } else {
+            break
+        }
+        cursor = skip_trivia(source, token_end(source, op))
+    }
+    return initializer_type_bounded(source, hir, function_open, start, end)
+}
+
 # `Int`, `Decimal` and `Float` never receive implicit promotion (#710 frozen
 # decision 4), so an arithmetic expression mixing two of them is a type error
 # rather than a conversion.
@@ -23059,17 +23126,7 @@ fn validate_numeric_operand_types(source: Text, hir: Text) -> Text {
                         source, hir, function_open, right)
                     if len(left_type) > 0 && len(right_type) > 0 &&
                        left_type != right_type {
-                        let remedy = numeric_conversion_between(
-                            left_type,
-                            right_type
-                        )
-                        let mut advice = "no conversion between them exists"
-                        if len(remedy) > 0 {
-                            advice = "write " + remedy + "(...)"
-                        }
-                        return "error[E2S100]: operator `" + token +
-                        "` mixes " + left_type + " and " + right_type +
-                        " at byte " + to_text(cursor) + "; " + advice
+                        return mixed_numeric_error(source, cursor, left_type, right_type)
                     }
                     last_primary = right
                 } else if token_kind(source, cursor) == "integer" ||
@@ -23613,7 +23670,9 @@ fn validate_numeric_conversions(source: Text, hir: Text) -> Text {
                     }
                     let mode_index = numeric_member_mode_index(conversion)
                     let mut index = 0
-                    while index < expected_arity {
+                    # A malformed from_int argument belongs to the parser (#1411).
+                    while index < expected_arity &&
+                          (conversion != "Decimal.from_int" || actual == 1) {
                         let argument = numeric_member_argument(
                             source,
                             open,
@@ -23634,12 +23693,19 @@ fn validate_numeric_conversions(source: Text, hir: Text) -> Text {
                                 conversion,
                                 index
                             )
-                            let actual_type = initializer_type(
-                                source,
-                                hir,
-                                function_open,
-                                argument
-                            )
+                            # #1883. A comparison in the next statement
+                            # cannot change the type of this argument.
+                            let mut actual_type = ""
+                            if conversion == "Decimal.from_int" {
+                                let mut end = argument_end(source, argument)
+                                if end < 0 { end = token_end(source, argument) }
+                                actual_type = decimal_from_int_argument_type(
+                                    source, hir, function_open, argument, end
+                                )
+                                if starts_with(actual_type, "error[") { return actual_type }
+                            } else {
+                                actual_type = initializer_type(source, hir, function_open, argument)
+                            }
                             let mut accepted = len(expected) > 0 &&
                             actual_type == expected
                             if conversion == "Decimal.from_fixed" {

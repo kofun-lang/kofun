@@ -1,0 +1,6 @@
+fn main() -> Int {
+    let flag: Bool = true
+    let d: Decimal = Decimal.from_int(flag)
+    print(d)
+    return 0
+}
