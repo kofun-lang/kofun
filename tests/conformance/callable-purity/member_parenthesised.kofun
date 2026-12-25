@@ -1,0 +1,8 @@
+# #1868. A member after a parenthesised variable is refused, naming the member.
+# The bare variable `name.read_text()` was already refused as E2S32.
+fn main() -> Int {
+    let name = "victim.txt"
+    let t = (name).read_text()
+    print(len(t))
+    return 0
+}

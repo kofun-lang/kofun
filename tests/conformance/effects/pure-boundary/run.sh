@@ -62,7 +62,7 @@ compile() {
 # The two programs the boundary must not touch: one that keeps its promise, and
 # one that never made it.
 
-for stem in accept identifier callable_argument_pure discarded_accept host_discard host_declared host_local_name host_member; do
+for stem in accept identifier callable_argument_pure discarded_accept host_discard host_declared host_local_name; do
     compile "$stem"
     assert_num "$stem exit" "$compile_status" -eq 0
     assert_file_nonempty "$stem C output" "$WORK/$stem.c"
@@ -108,14 +108,6 @@ assert_eq 'accepted discards keep their effects' \
 local_name_output=$("$WORK/host_local_name")
 assert_eq 'a local spelled like a root is the local' "$local_name_output" 5
 
-# #1831. The boundary does not charge a name after a dot. Running the program
-# is what proves the member call reads nothing today: a file read would not
-# leave the length of the literal, 10.
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror "$WORK/host_member.c" \
-    -o "$WORK/host_member"
-member_output=$("$WORK/host_member")
-assert_eq 'a member call spelled like a root reads nothing' "$member_output" 10
-
 # ------------------------------------------------------------------ negatives
 #
 # Each case names the shape it pins. The goldens carry the whole message
@@ -138,6 +130,11 @@ assert_eq 'a member call spelled like a root reads nothing' "$member_output" 10
 # after a label, bound at module level, stored in a record field. Their goldens
 # are tripwires: admitting any of those surfaces changes the answer here, and
 # the change has to bring the edge with it.
+#
+# `host_member` is #1868: `"victim.txt".read_text()` in a `pure fn`. The name
+# after the dot is still not charged, so the answer is lowering's E2S32 naming
+# the member, not E2S176. Until #1868 the call was dropped and the program
+# compiled.
 
 negatives='
 direct:E2S176
@@ -176,6 +173,7 @@ host_called_binding:E2S176
 host_loop:E2S176
 host_lambda:E2S176
 host_cycle:E2S176
+host_member:E2S32
 '
 
 previous_ifs=$IFS

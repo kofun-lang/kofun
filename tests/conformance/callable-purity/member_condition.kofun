@@ -1,0 +1,8 @@
+# #1868. A member in an `if` condition is refused, naming the member. Before
+# the fix the program compiled, and the binary it produced crashed.
+fn main() -> Int {
+    if "a".len() == 1 {
+        print(1)
+    }
+    return 0
+}

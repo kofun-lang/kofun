@@ -1,0 +1,12 @@
+# #1868. A member after the result of a program function is refused, naming
+# the member.
+fn id(value: Text) -> Text {
+    return value
+}
+
+fn main() -> Int {
+    let name = "victim.txt"
+    let t = id(name).read_text()
+    print(len(t))
+    return 0
+}

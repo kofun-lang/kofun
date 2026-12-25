@@ -61,7 +61,7 @@ Member builtins are outside the table and outside its gate: `Decimal.parse`,
 spelling of a host read is a member, `Environment.get` (RFC-0002), so when it
 lands it needs a row, a gate that sees members, and a decision about the
 name-after-a-dot rule below (#1871). Nothing here will notice it until then:
-`host_member` trips only if `read_text` itself becomes a member call.
+`host_member` changes only if a member on a literal starts to lower.
 
 A `local` builtin is a function of its arguments, or a change to a carrier the
 caller passed. A write through an `edit` parameter is therefore not a root:
@@ -120,11 +120,14 @@ that the scan does not have, and reading a record field `args:` as a binding
 would let a real call through, so the scan refuses: this adds charges and never
 removes one. A name after a dot is not charged: `x.read_text()` is not a call of
 the builtin, and today no member call lowers to a root. On a bare variable the
-call is refused (`E2S32`, or `E2S168` on an Int). On any other receiver it is
-dropped and the program reads nothing: a Text literal, a parenthesised
-variable, a call result, a concatenation, `to_text(x)`, `"…".trim()`.
-`host_member` pins one such case without endorsing it, and #1868 tracks the
-defect. The fixture does not watch other members; see the member builtins
+call is refused (`E2S32`, or `E2S168` on an Int). Since #1868 every other
+receiver is refused before any C is written, also as `E2S32` naming the member:
+a literal, a list literal, a parenthesised expression (a variable or a
+concatenation) and a call result (`to_text(x)`, `Decimal.from_int(5)`), so
+`"…".trim()` is refused at `trim`. Before #1868 those were dropped, and the
+program read nothing. `host_member` pins the refusal inside a `pure fn`: a
+member call never reaches the boundary, so the answer is `E2S32` and not
+`E2S176`. The fixture does not watch other members; see the member builtins
 above.
 
 The typed sidecar's v1 reason vocabulary holds one root reason, and it is true

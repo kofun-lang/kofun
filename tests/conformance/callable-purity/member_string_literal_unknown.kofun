@@ -1,0 +1,7 @@
+# #1868. An unknown member with arguments after a string literal is refused,
+# naming the member. Before the fix the call and its arguments were dropped.
+fn main() -> Int {
+    let t = "victim.txt".no_such_thing(1, 2, 3)
+    print(len(t))
+    return 0
+}

@@ -1,0 +1,9 @@
+# #1868. A member after an Int literal that is not a bit method is refused,
+# naming the member. Before the fix the whole span was pasted into
+# `INT64_C(...)`, and the C did not compile. A bit method such as `6 .xor(1)`
+# is split off earlier and still lowers.
+fn main() -> Int {
+    let v = 5 .foo()
+    print(v)
+    return 0
+}

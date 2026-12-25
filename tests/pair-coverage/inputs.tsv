@@ -575,6 +575,17 @@ tests/conformance/callable-purity/impure_lambda.kofun
 tests/conformance/callable-purity/impure_root_argument.kofun
 tests/conformance/callable-purity/labelled_parameter.kofun
 tests/conformance/callable-purity/lambda_argument.kofun
+tests/conformance/callable-purity/member_call_result.kofun
+tests/conformance/callable-purity/member_concatenation.kofun
+tests/conformance/callable-purity/member_condition.kofun
+tests/conformance/callable-purity/member_conversion_argument.kofun
+tests/conformance/callable-purity/member_conversion_result.kofun
+tests/conformance/callable-purity/member_list_literal.kofun
+tests/conformance/callable-purity/member_numeric_literal.kofun
+tests/conformance/callable-purity/member_parenthesised.kofun
+tests/conformance/callable-purity/member_parenthesised_inner.kofun
+tests/conformance/callable-purity/member_string_literal.kofun
+tests/conformance/callable-purity/member_string_literal_unknown.kofun
 tests/conformance/callable-purity/named_argument.kofun
 tests/conformance/callable-purity/nominal_pure.kofun
 tests/conformance/callable-purity/print_bindings.kofun
