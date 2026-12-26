@@ -1458,11 +1458,14 @@ tests/conformance/result-propagation/value_if_operand.kofun
 tests/conformance/scoped-parallelism-production/cancellation.kofun
 tests/conformance/scoped-parallelism-production/drain.kofun
 tests/conformance/scoped-parallelism-production/expectations.kofun
+tests/conformance/scoped-parallelism-production/field_edits.kofun
 tests/conformance/scoped-parallelism-production/join_and_take.kofun
 tests/conformance/scoped-parallelism-production/panic_precedence.kofun
 tests/conformance/scoped-parallelism-production/reject_after_take.kofun
 tests/conformance/scoped-parallelism-production/reject_capture_conflict.kofun
 tests/conformance/scoped-parallelism-production/reject_double_join.kofun
+tests/conformance/scoped-parallelism-production/reject_field_overlap.kofun
+tests/conformance/scoped-parallelism-production/reject_record_read.kofun
 tests/conformance/syntax/issues_35_47/enum_constructor_escape.kofun
 tests/conformance/syntax/issues_35_47/enum_match.kofun
 tests/conformance/syntax/issues_35_47/enum_match_constructor_mismatch.kofun

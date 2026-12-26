@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { cases, rejected } from './programs.mjs'
+import { view } from '../ownership/normalize.mjs'
 import { bytes, loadCompiler, text } from '../../../../bootstrap/stage2/host-driver.mjs'
 
 const root = fileURLToPath(new URL('../../../../', import.meta.url))
@@ -25,6 +26,46 @@ function build(name, source) {
     writeFileSync(input, source)
     const result = run(cli, 'build', input, '--emit-c', c, '-o', binary)
     return {input, binary, c, result}
+}
+
+// Feed the very same inputs to the ownership checker. It locates a capture at
+// the call, whereas the executable parser points at the conflicting argument.
+function checkOwnership(name, edits, code, reads = []) {
+    const input = join(work, name + '.kofun')
+    const output = join(work, name + '.ownership.json')
+    const [status, stdout, stderr] = run(process.env.KOFUN_STAGE2_COMPILER,
+        '--check-scoped-ownership', input, output, 'src/ownership.kofun')
+    assert.equal(status, code ? 1 : 0, name + ': ' + stdout)
+    assert.equal(stderr, '', name)
+    const report = JSON.parse(readFileSync(output, 'utf8'))
+    assert.equal(report.scopes.length, 1, name)
+    const [scope] = report.scopes
+    assert.equal(scope.decision.status, code ? 'rejected' : 'accepted', name)
+    assert.deepEqual(scope.decision.diagnostics.map(d => d.compiler_code), code ? [code] : [], name)
+    const names = new Map(scope.names.map(entry => [entry.id, entry.display.text]))
+    const { captures, parent } = view(scope.model_input.scope, { rename: id => names.get(id) })
+    assert.deepEqual(Object.values(captures), edits.map(place => ['edit ' + place]), name)
+    assert.deepEqual(parent, reads.map(place => 'read ' + place), name)
+}
+
+// A whole-record copy back can appear correct on a lucky schedule. Each
+// worker must touch only its own slot, regardless of the order of execution.
+function checkFieldWorkers(name, emitted) {
+    const workers = [...emitted.matchAll(/\bKofunParOutcome\s+\w+\s*\([^)]*\)\s*\{([^{}]*)}/g)]
+    assert.equal(workers.length, 2, name)
+    const slots = workers.map(([, body]) => {
+        const base = body.match(/\b(\w+)\s*=\s*\w+\s*->\s*slots\s*;/)
+        assert.ok(base, name + ': missing worker slots')
+        const accesses = [...body.matchAll(/\b(\w+)\s*\[\s*(\d+)\s*\]\s*(=(?!=))?/g)]
+            .filter(match => match[1] === base[1])
+        assert.ok(accesses.some(match => !match[3]), name + ': missing field read')
+        assert.ok(accesses.some(match => match[3]), name + ': missing field write')
+        const indices = new Set(accesses.map(match => match[2]))
+        assert.equal(indices.size, 1, name + ': worker accessed a sibling')
+        return accesses[0][2]
+    })
+    assert.notEqual(slots[0], slots[1], name)
+    assert.equal([...emitted.matchAll(/\bscoped_join\s*\(/g)].length, name === 'joined-field' ? 1 : 0, name)
 }
 
 try {
@@ -51,6 +92,7 @@ try {
         assert.match(emitted, /kofun_par_scope_enter\(/)
         assert.match(emitted, /scoped_spawn\(/)
         assert.match(emitted, /scoped_finish\(/)
+        if (name === 'distinct-fields' || name === 'joined-field') checkFieldWorkers(name, emitted)
         for (let n = 0; n < (name === 'panic-precedence' ? 100 : 1); ++n) {
             assert.deepEqual(run(binary), [stderr ? 1 : 0, stdout, stderr], name)
         }
@@ -61,6 +103,17 @@ try {
         assert.equal(existsSync(binary), false, name)
         assert.equal(existsSync(c), false, name)
     }
+    checkOwnership('distinct-fields', ['pair.left', 'pair.right'])
+    checkOwnership('one-field', ['pair.left'])
+    checkOwnership('joined-field', ['pair.left', 'pair.right'])
+    checkOwnership('read-after-field-join', ['pair.left', 'pair.right'], undefined, ['pair.left'])
+    checkOwnership('mode-as-record-name', ['edit.left', 'edit.right'])
+    checkOwnership('helper-in-initializer', ['pair.left'])
+    checkOwnership('separate-records', ['pair.left', 'other.left'])
+    checkOwnership('same-field', ['pair.left', 'pair.left'], 'E2S183')
+    checkOwnership('parent-whole-record', ['pair.left'], 'E2S185', ['pair'])
+    // The ownership view ranks the three distinct bounds 0, 4 and 8.
+    checkOwnership('disjoint-slices', ['items[0..1]', 'items[1..2]'])
     const pair = run(process.execPath, join(root, 'tests/conformance/core-text-io/pair.mjs'),
         process.env.KOFUN_STAGE2_COMPILER, join(work, 'pair'),
         ...[...cases, ...rejected].map(([name]) => join(work, name + '.kofun')))

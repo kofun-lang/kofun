@@ -27,8 +27,10 @@ fn main() -> Int {
 The shared source checker in `../stage2/scoped_program.h` resolves each
 binding and checks the lifetime of each capture before the writer opens the
 output. The executable profile uses Int places, straight-line blocks and up
-to 64 lexical spawn sites per program. Nested scopes, projected places and
-debug information for scoped programs remain unsupported. An unused handle
+to 64 lexical spawn sites per program. Each field of a flat Int record has
+its own slot. An editing worker writes that slot directly, so join and
+drain need no record copy back. Nested scopes, indexed places and debug
+information for scoped programs remain unsupported. An unused handle
 and a bare spawn both join at the end of the scope. A second join, an escape,
 an access after a take or overlapping mutable accesses are errors.
 

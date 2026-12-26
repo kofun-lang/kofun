@@ -1,0 +1,12 @@
+# expect-reject: E2S183 two live edits of the same field
+type Pair = { left: Int, right: Int }
+fn bump(edit value: Int) { value = value + 1 }
+
+fn main() -> Int {
+    let pair: Pair = Pair(left: 1, right: 2)
+    par |scope| {
+        scope.spawn(fn() { bump(pair.left) })
+        scope.spawn(fn() { bump(pair.left) })
+    }
+    return 0
+}

@@ -5,21 +5,24 @@ fn corpus_name() -> Text {
 }
 
 fn expected_cases() -> Int {
-    return 7
+    return 10
 }
 
 fn case_names() -> List[Text] {
     return [
         "cancellation.kofun",
         "drain.kofun",
+        "field_edits.kofun",
         "join_and_take.kofun",
         "panic_precedence.kofun",
         "reject_after_take.kofun",
         "reject_capture_conflict.kofun",
-        "reject_double_join.kofun"
+        "reject_double_join.kofun",
+        "reject_field_overlap.kofun",
+        "reject_record_read.kofun"
     ]
 }
 
 fn observations_sha256() -> Text {
-    return "fe5bf2510a73304dae64df43694551b19f117a9d3ddee229ebe397fa21d0a585"
+    return "296f65b75b217c1e105f37f16d63d7666f3f94f8ffe56513769e3de1ff30e82d"
 }

@@ -27628,7 +27628,7 @@ fn spx_next(source: Text, at: Int) -> Int {
 }
 
 fn spx_name(word: Text) -> Bool {
-    return len(word) < 64 && spx_letter(text_slice(word, 0, 1))
+    return len(word) < 64 && spx_letter(text_slice(word, 0, 1)) && !keyword(word)
 }
 
 fn spx_number(word: Text) -> Text {
@@ -27685,6 +27685,56 @@ fn spx_lookup(rows: Text, name: Text, column: Int) -> Text {
     return hir_field(rows, row + 1, column)
 }
 
+# A declaration row stores the type name, width and labels in declaration
+# order. Names contain neither the row separator nor the column separator.
+fn spx_record_type(source: Text, start: Int, types: Text) -> Text {
+    let name = spx_word(source, start)
+    if !spx_name(name) { return spx_fail("E2S154", "expected a bounded identifier", start) }
+    if reserved_type_name(name) || spx_lookup(types, name, 1) != "" {
+        return spx_fail("E2S154", "invalid scoped record type", start)
+    }
+    let mut at = spx_next(source, start)
+    if spx_word(source, at) != "=" { return spx_need("=", at) }
+    at = spx_next(source, at)
+    if spx_word(source, at) != "{" { return spx_need("{", at) }
+    at = spx_next(source, at)
+    let mut fields = "|"
+    let mut width = 0
+    while true {
+        if width >= 64 { return spx_fail("E2S154", "too many scoped record fields", at) }
+        let field = spx_word(source, at)
+        if !spx_name(field) { return spx_fail("E2S154", "expected a bounded identifier", at) }
+        if contains(fields, "|" + field + "|") {
+            return spx_fail("E2S154", "duplicate scoped record field", at)
+        }
+        fields = fields + field + "|"
+        width = width + 1
+        at = spx_next(source, at)
+        if spx_word(source, at) != ":" { return spx_need(":", at) }
+        at = spx_next(source, at)
+        if spx_word(source, at) != "Int" { return spx_need("Int", at) }
+        at = spx_next(source, at)
+        if spx_word(source, at) != "," { break }
+        at = spx_next(source, at)
+    }
+    if spx_word(source, at) != "}" { return spx_need("}", at) }
+    return spx_result(to_text(spx_next(source, at)), name + "|" + to_text(width) + fields + "\n", "")
+}
+
+# The root reserves a name but has no integer slot. Its next width rows are
+# separate editable places, regardless of the order of the initializers.
+fn spx_record_slots(types: Text, annotation: Text, name: Text, base: Int) -> Text {
+    let row = find(types, "\n" + annotation + "|") + 1
+    let width = decimal_value(hir_field(types, row, 1))
+    let mut rows = "\n" + name + "|record|" + to_text(width) + "\n"
+    let mut i = 0
+    while i < width {
+        rows = rows + name + "." + hir_field(types, row, i + 2) + "|" + to_text(base + i) + "|mut\n"
+        i = i + 1
+    }
+    return rows
+}
+
 # Keep counts on the first ledger row. A capacity error belongs to the
 # operation that first crosses the bound, even inside a partially read body.
 fn spx_count(facts: Text, exprs: Int, stmts: Int, at: Int) -> Text {
@@ -27721,6 +27771,7 @@ fn spx_access(env: Text, facts: Text, name: Text, mode: Text, at: Int) -> Text {
     if slot == "" {
         return lower_error("E2S154", "unresolved scoped integer binding", at)
     }
+    if slot == "record" && mode == "edit" { return lower_error("E2S188", "edit requires a mutable binding", at) }
     let mut updated = facts
     if spx_field(env, 2) != "" && spx_field(env, 5) == "" {
         let actions = decimal_value(hir_field(facts, 0, 2)) + 1
@@ -27766,6 +27817,38 @@ fn spx_access(env: Text, facts: Text, name: Text, mode: Text, at: Int) -> Text {
     }
     if mode == "take" { updated = updated + "take|" + slot + "\n" }
     return updated
+}
+
+# A whole read must still report a conflict with any live field edit before
+# refusing the unsupported aggregate value.
+fn spx_whole_read(env: Text, facts: Text, name: Text, at: Int) -> Text {
+    let slots = spx_field(env, 1)
+    let mut row = find(slots, "\n" + name + "|") + 1
+    let width = decimal_value(hir_field(slots, row, 2))
+    let mut ledger = facts
+    let mut i = 0
+    while i < width {
+        row = capture_line_end(slots, row) + 1
+        ledger = spx_access(env, ledger, hir_field(slots, row, 0), "read", at)
+        if starts_with(ledger, "error[") { return spx_result("-1", ledger, "") }
+        i = i + 1
+    }
+    return spx_fail("E2S154", "whole scoped record is not an Int", at)
+}
+
+fn spx_project(source: Text, start: Int, env: Text, facts: Text) -> Text {
+    let name = spx_word(source, start)
+    let dot = spx_next(source, start)
+    if spx_word(source, dot) != "." { return spx_whole_read(env, facts, name, start) }
+    let at = spx_next(source, dot)
+    let field = spx_word(source, at)
+    if !spx_name(field) { return spx_fail("E2S154", "expected a bounded identifier", at) }
+    let place = name + "." + field
+    let slot = spx_lookup(spx_field(env, 1), place, 1)
+    let after = spx_next(source, at)
+    if spx_word(source, after) == "(" { return spx_fail("E2S154", "scoped record field is not callable", after) }
+    if slot == "" { return spx_fail("E2S154", "unknown scoped record field", at) }
+    return spx_result(to_text(after), place, slot)
 }
 
 # A helper is a unary integer function. Its checked mode, target and
@@ -27827,29 +27910,56 @@ fn spx_function(source: Text, start: Int, name: Text) -> Text {
 }
 
 fn spx_call(source: Text, start: Int, name: Text, env: Text, facts: Text, statement: Bool) -> Text {
-    let mut at = start
+    let open = spx_next(source, start)
+    if name == spx_field(env, 2) { return spx_fail("E2S187", "scope token may not escape", open) }
+    if spx_lookup(spx_field(env, 1), name, 1) != "" {
+        return spx_fail("E2S154", "scoped binding is not callable", start)
+    }
+    # A handle enters scope after its own initializer.
+    if name != spx_field(env, 5) && spx_lookup(spx_field(env, 3), name, 1) != "" {
+        return spx_fail("E2S187", "task handle cannot be called", start)
+    }
+    let mut at = spx_next(source, open)
     if spx_field(env, 5) != "" && name == "cancelled" && spx_word(source, at) == ")" {
         return spx_emit(spx_next(source, at), "cancelled\n", facts, 1, 0)
     }
     let mode = spx_lookup(spx_field(env, 0), name, 1)
     if mode == "" { return spx_fail("E2S154", "unsupported scoped call", at) }
+    let actual = at
     let supplied = spx_word(source, at)
-    if spx_mode(supplied) {
+    if spx_mode(supplied) && spx_word(source, spx_next(source, at)) != "." {
         at = spx_next(source, at)
         if supplied != mode {
             return spx_fail("E2S188", "argument mode differs from declaration", at)
         }
     }
-    let arg = spx_word(source, at)
+    let arg_start = at
+    let mut arg = spx_word(source, at)
     if !spx_name(arg) { return spx_fail("E2S154", "expected a bounded identifier", at) }
-    at = spx_next(source, at)
+    let mut slot = spx_lookup(spx_field(env, 1), arg, 1)
+    let projected = slot == "record"
+    if projected {
+        if actual != at { return spx_fail("E2S154", "scoped field arguments use the declared mode", actual) }
+        let place = spx_project(source, at, env, facts)
+        if spx_field(place, 0) == "-1" { return place }
+        at = decimal_value(spx_field(place, 0))
+        arg = spx_field(place, 1)
+        slot = spx_field(place, 2)
+    } else {
+        at = spx_next(source, at)
+    }
     if spx_word(source, at) != ")" { return spx_need(")", at) }
+    let close = at
     at = spx_next(source, at)
-    let slot = spx_lookup(spx_field(env, 1), arg, 1)
     if slot == "" && (arg == spx_field(env, 2) || spx_lookup(spx_field(env, 3) + spx_field(env, 4), arg, 1) != "") {
         return spx_fail("E2S187", "scope tokens and handles cannot be passed", at)
     }
-    let updated = spx_access(env, facts, arg, mode, at)
+    let mut access_at = at
+    if projected {
+        if mode == "take" { return spx_fail("E2S154", "cannot transfer a scoped record field", arg_start) }
+        access_at = arg_start
+    }
+    let updated = spx_access(env, facts, arg, mode, access_at)
     if starts_with(updated, "error[") { return spx_result("-1", updated, "") }
     let mut code = "local|" + slot + "\n"
     let op = spx_lookup(spx_field(env, 0), name, 3)
@@ -27862,6 +27972,9 @@ fn spx_call(source: Text, start: Int, name: Text, env: Text, facts: Text, statem
         if spx_field(env, 5) == "" { return spx_fail("E2S154", "edit operation requires a task body", at) }
         if !statement || spx_op(spx_word(source, at)) != "" {
             return spx_fail("E2S154", "edit operation is a statement, not an Int", at)
+        }
+        if projected && spx_word(source, at) != "}" && !contains(text_slice(source, close, at), "\n") {
+            return spx_fail("E2S154", "expected end of scoped field edit", at)
         }
         return spx_emit(at, code + "set|" + slot + "\nint|0\neval\n", updated, nodes + 1, 2)
     }
@@ -27896,6 +28009,15 @@ fn spx_atom(source: Text, start: Int, env: Text, facts: Text, depth: Int) -> Tex
     }
     if !spx_name(word) { return spx_fail("E2S154", "expected a bounded identifier", start) }
     if word == spx_field(env, 2) { return spx_fail("E2S187", "scope token may not escape", at) }
+    if spx_word(source, at) == "(" { return spx_call(source, start, word, env, facts, false) }
+    let slot = spx_lookup(spx_field(env, 1), word, 1)
+    if slot == "record" {
+        let place = spx_project(source, start, env, facts)
+        if spx_field(place, 0) == "-1" { return place }
+        let ledger = spx_access(env, facts, spx_field(place, 1), "read", start)
+        if starts_with(ledger, "error[") { return spx_result("-1", ledger, "") }
+        return spx_emit(decimal_value(spx_field(place, 0)), "local|" + spx_field(place, 2) + "\n", ledger, 1, 0)
+    }
     if spx_word(source, at) == "." {
         at = spx_next(source, at)
         let id = spx_lookup(spx_field(env, 3), word, 1)
@@ -27921,10 +28043,6 @@ fn spx_atom(source: Text, start: Int, env: Text, facts: Text, depth: Int) -> Tex
         let joined = "join|" + id + "\n"
         return spx_emit(spx_next(source, at), joined, facts + joined, 1, 0)
     }
-    if spx_word(source, at) == "(" {
-        return spx_call(source, spx_next(source, at), word, env, facts, false)
-    }
-    let slot = spx_lookup(spx_field(env, 1), word, 1)
     if slot == "" && spx_lookup(spx_field(env, 3) + spx_field(env, 4), word, 1) != "" {
         return spx_fail("E2S187", "task handle may not escape", at)
     }
@@ -27955,6 +28073,51 @@ fn spx_expr(source: Text, start: Int, env: Text, facts: Text, prec: Int, depth: 
     return spx_result(to_text(at), code, updated)
 }
 
+# Evaluate each initializer against the old environment and store it in the
+# slot for its label. Only the caller publishes the new binding on success.
+fn spx_record_init(source: Text, start: Int, env: Text, facts: Text, annotation: Text, name: Text, members: Text) -> Text {
+    let constructor = spx_word(source, start)
+    let mut at = spx_next(source, start)
+    if constructor != annotation {
+        if spx_lookup(spx_field(env, 1), constructor, 1) == "record" && spx_word(source, at) != "." {
+            return spx_whole_read(env, facts, constructor, start)
+        }
+        return spx_need(annotation, start)
+    }
+    if spx_word(source, at) != "(" { return spx_need("(", at) }
+    at = spx_next(source, at)
+    let width = decimal_value(spx_lookup(members, name, 2))
+    let mut seen = "|"
+    let mut ledger = facts
+    let mut code = ""
+    let mut i = 0
+    while i < width {
+        if i > 0 {
+            if spx_word(source, at) != "," { return spx_need(",", at) }
+            at = spx_next(source, at)
+        }
+        let label = spx_word(source, at)
+        if !spx_name(label) { return spx_fail("E2S154", "expected a bounded identifier", at) }
+        let slot = spx_lookup(members, name + "." + label, 1)
+        if slot == "" { return spx_fail("E2S154", "unknown scoped record field", at) }
+        if contains(seen, "|" + label + "|") {
+            return spx_fail("E2S154", "duplicate scoped record field", at)
+        }
+        seen = seen + label + "|"
+        at = spx_next(source, at)
+        if spx_word(source, at) != ":" { return spx_need(":", at) }
+        let value = spx_expr(source, spx_next(source, at), env, ledger, 0, 1)
+        if spx_field(value, 0) == "-1" { return value }
+        at = decimal_value(spx_field(value, 0))
+        ledger = spx_count(spx_field(value, 2), 0, 1, at)
+        if starts_with(ledger, "error[") { return spx_result("-1", ledger, "") }
+        code = code + spx_field(value, 1) + "set|" + slot + "\n"
+        i = i + 1
+    }
+    if spx_word(source, at) != ")" { return spx_need(")", at) }
+    return spx_result(to_text(spx_next(source, at)), code, ledger)
+}
+
 fn spx_statement(source: Text, start: Int, env: Text, facts: Text, final: Bool) -> Text {
     let word = spx_word(source, start)
     let next = spx_next(source, start)
@@ -27967,8 +28130,9 @@ fn spx_statement(source: Text, start: Int, env: Text, facts: Text, final: Bool) 
         if spx_word(source, next) != "(" { return spx_need("(", next) }
         at = spx_next(source, next)
         action = "print"
-    } else if spx_field(env, 5) != "" && spx_word(source, next) == "(" && spx_lookup(spx_field(env, 0), word, 2) == "set" {
-        return spx_call(source, spx_next(source, next), word, env, facts, true)
+    } else if spx_field(env, 5) != "" && spx_word(source, next) == "(" &&
+              spx_lookup(spx_field(env, 0), word, 2) == "set" {
+        return spx_call(source, start, word, env, facts, true)
     } else if spx_name(word) && spx_word(source, next) == "=" {
         at = spx_next(source, next)
         if spx_field(env, 5) != "" {
@@ -28068,10 +28232,31 @@ fn scoped_executable_plan(source: Text) -> Text {
     at = first
     let mut functions = "\n"
     let mut function_count = 0
+    let mut types = "\n"
+    let mut type_count = 0
     while true {
+        if spx_word(source, at) == "type" {
+            at = spx_next(source, at)
+            if type_count >= 64 { return lower_error("E2S154", "too many scoped record types", at) }
+            if spx_lookup(functions, spx_word(source, at), 1) != "" {
+                return lower_error("E2S154", "scoped constructor conflicts with a function", at)
+            }
+            let record = spx_record_type(source, at, types)
+            if spx_field(record, 0) == "-1" { return spx_field(record, 1) }
+            types = types + spx_field(record, 1)
+            type_count = type_count + 1
+            at = decimal_value(spx_field(record, 0))
+            continue
+        }
         if spx_word(source, at) != "fn" { return lower_error("E2S154", "expected 'fn' in scoped program", at) }
         at = spx_next(source, at)
         let name = spx_word(source, at)
+        if spx_lookup(types, name, 1) != "" {
+            return lower_error("E2S154", "scoped constructor conflicts with a function", at)
+        }
+        if name == "print" || name == "panic" || name == "cancelled" {
+            return lower_error("E2S154", "scoped function shadows a built-in operation", at)
+        }
         if !spx_name(name) { return lower_error("E2S154", "expected a bounded identifier", at) }
         at = spx_next(source, at)
         if name == "main" { break }
@@ -28168,6 +28353,8 @@ fn scoped_executable_plan(source: Text) -> Text {
         let mut name = ""
         let mut mutable = ""
         let mut annotated = false
+        let mut record_type = ""
+        let mut width = 0
         if word == "let" {
             at = next
             if spx_word(source, at) == "mut" {
@@ -28183,11 +28370,30 @@ fn scoped_executable_plan(source: Text) -> Text {
             if spx_word(source, at) == ":" {
                 annotated = true
                 at = spx_next(source, at)
-                if spx_word(source, at) != "Int" { return lower_error("E2S154", "expected 'Int' in scoped program", at) }
+                let annotation = spx_word(source, at)
+                if annotation != "Int" {
+                    let size = spx_lookup(types, annotation, 1)
+                    if size == "" { return lower_error("E2S154", "expected 'Int' in scoped program", at) }
+                    if mutable != "" { return lower_error("E2S154", "scoped record bindings are immutable", at) }
+                    record_type = annotation
+                    width = decimal_value(size)
+                    if slot_count + width > 256 { return lower_error("E2S154", "scoped binding limit is 256", at) }
+                }
                 at = spx_next(source, at)
             }
             if spx_word(source, at) != "=" { return lower_error("E2S154", "expected '=' in scoped program", at) }
             at = spx_next(source, at)
+            if record_type != "" {
+                let members = spx_record_slots(types, record_type, name, slot_count)
+                let record = spx_record_init(source, at, env, facts, record_type, name, members)
+                if spx_field(record, 0) == "-1" { return spx_field(record, 1) }
+                at = decimal_value(spx_field(record, 0))
+                slots = slots + members
+                slot_count = slot_count + width
+                main_code = main_code + spx_field(record, 1)
+                facts = spx_field(record, 2)
+                continue
+            }
         }
         if scope != "" && spx_word(source, at) == scope {
             at = spx_next(source, at)
