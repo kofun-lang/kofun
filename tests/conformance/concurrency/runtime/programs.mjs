@@ -1,5 +1,8 @@
 // Shared executable examples. Each entry gives the source and its complete
 // expected output. Refusals additionally pin the diagnostic and byte offset.
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
 const main = (body) => `fn main() -> Int {
 ${body}
     return 0
@@ -142,3 +145,69 @@ export const rejected = [
         task.join()`), 'E2S188', 'expected a live task handle for join', 108],
     ['over-capacity', scoped(spawns(65)), 'E2S188', 'scoped task limit is 64', 2732],
 ]
+
+// #1875. Keep the same source as the ownership gate, including the immutable
+// record binding and the implicit edit mode at each call site.
+const corpus = JSON.parse(readFileSync(new URL('../ownership/cases.json', import.meta.url), 'utf8'))
+const example = name => corpus.cases.find(test => test.name === name).source
+const fields = example('distinct-fields')
+const left = 'scope.spawn(fn() { bump(pair.left) })'
+const right = 'scope.spawn(fn() { bump(pair.right) })'
+function change(source, before, after) {
+    const changed = source.replace(before, after)
+    assert.notEqual(changed, source, 'missing ownership example fragment: ' + before)
+    return changed
+}
+const observed = change(fields, ' return 0', ' print(pair.left)\n print(pair.right)\n return 0')
+const single = change(observed, '  ' + right + '\n', '')
+const joined = change(change(observed, left, 'let first = ' + left), right, right + '\n  first.join()')
+// The right initializer releases pair.left. Evaluating in declaration order
+// would turn the safe example into a conflict and accept the unsafe one.
+const afterJoin = change(change(joined, 'bump(pair.left) }', 'bump(pair.left)\n   return 8 }'),
+    'first.join()', 'let other: Pair = Pair(right: first.join(), left: pair.left)\n  print(other.left)\n  print(other.right)')
+const beforeJoin = change(afterJoin, 'right: first.join(), left: pair.left', 'left: pair.left, right: first.join()')
+const records = change(observed, 'Pair(left: 1, right: 2)',
+    'Pair(right: 20, left: 4)\n let other: Pair = Pair(left: 11, right: 40)')
+const separate = change(change(records, 'bump(pair.right)', 'bump(other.left)'),
+    ' return 0', ' print(other.left)\n print(other.right)\n return 0')
+cases.push(
+    ['distinct-fields', observed, '2\n3\n'],
+    ['one-field', single, '2\n2\n'],
+    ['joined-field', joined, '2\n3\n'],
+    ['read-after-field-join', change(joined, 'first.join()', 'first.join()\n  print(pair.left)'), '2\n2\n3\n'],
+    ['field-initializer-after-join', afterJoin, '2\n8\n2\n3\n'],
+    ['separate-records', separate, '5\n20\n12\n40\n'],
+    ['mode-as-record-name', observed.replaceAll('pair', 'edit'), '2\n3\n'],
+    // The handle is not in scope until after its initializer, or after the scope drains.
+    ['helper-in-initializer', change(single, left, 'let bump = ' + left), '2\n2\n'],
+    ['helper-after-drain', change(observed, ' par |', ' par |p| { let bump = p.spawn(fn() => 1) }\n par |'), '2\n3\n'],
+)
+rejected.push(
+    ['same-field', change(fields, right, left), 'E2S183',
+        'task #1 edit conflicts with task #0 edit on pair.left', 227],
+    ['parent-whole-record', change(fields, right, 'let copy = pair'), 'E2S185',
+        'parent read conflicts with task #0 edit on pair.left', 214],
+    ['field-initializer-before-join', beforeJoin, 'E2S185',
+        'parent read conflicts with task first edit on pair.left', 297],
+    ['unknown-field', change(fields, 'pair.left', 'pair.missing'), 'E2S154',
+        'unknown scoped record field', 192],
+    ['duplicate-initializer', change(fields, 'left: 1', 'right: 1'), 'E2S154',
+        'duplicate scoped record field', 137],
+    ['shadow-by-value', change(fields, ' par |', ' let bump: Int = 0\n par |'), 'E2S154',
+        'scoped binding is not callable', 201],
+    ['shadow-by-handle', change(fields, 'par |scope| {', 'par |scope| {\n  let bump = scope.spawn(fn() => 0)'),
+        'E2S187', 'task handle cannot be called', 218],
+    ['shadow-by-scope', fields.replaceAll('scope', 'bump'), 'E2S187', 'scope token may not escape', 184],
+    ['shadow-by-constructor', fields.replaceAll('bump', 'Pair'), 'E2S154',
+        'scoped constructor conflicts with a function', 41],
+    ['shadow-print', fields.replaceAll('bump', 'print'), 'E2S154',
+        'scoped function shadows a built-in operation', 41],
+    ['call-field', change(fields, 'bump(pair.left)', 'pair.left(2)'), 'E2S154',
+        'scoped record field is not callable', 191],
+    ['call-edit', change(fields, 'bump(pair.left)', 'bump(pair.left)(2)'), 'E2S154',
+        'expected end of scoped field edit', 197],
+    ['explicit-field-mode', change(fields, 'bump(pair.left)', 'bump(edit pair.left)'), 'E2S154',
+        'scoped field arguments use the declared mode', 187],
+    // Slice containment is independent of record-field execution.
+    ['disjoint-slices', example('disjoint-slices'), 'E2S154', "expected 'Int' in scoped program", 17],
+)

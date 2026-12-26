@@ -877,11 +877,23 @@ before reporting the primary and related panics in lexical order.
 The executable subset accepts `fn main() -> Int`, sequential `par` blocks,
 integer bindings, addition, subtraction, multiplication, explicit joins,
 integer printing, short literal panics, cancellation and unary integer helpers
-with checked access modes. Each scope allows up to 256 parent accesses.
-The profile bounds a program at 64 tasks, 256 slots, 512
-statements and 2048 expression nodes. Nested scopes, projected captures,
-loops and general helper bodies need further lowering. The separate
-analysis commands cover a different surface. Cancellation cannot retract a
+with checked access modes. A flat record declared before `main` may contain
+only Int fields. Bind it with a type and a named constructor, for example
+`let pair: Pair = Pair(left: 1, right: 2)`. The expressions run in source
+order. Each label selects a separate slot in declaration order, so tasks
+can call `bump(pair.left)` and `bump(pair.right)` concurrently. A helper's
+parameter declares the mode for a field argument. Write each field edit
+as a separate statement on its own line. The profile rejects helper names
+that collide with constructors or the built-in operations `print`, `panic`
+and `cancelled`. Whole-record values and field transfers are outside the
+executable profile.
+
+Each scope allows up to 256 parent accesses. The profile bounds a program
+at 64 tasks, 64 record types with up to 64 fields each, 256 integer slots
+including record fields, 512 statements and 2048 expression nodes. Nested
+scopes, indexed captures, loops and general helper bodies need further
+lowering. The separate analysis commands cover a different surface.
+Cancellation cannot retract a
 line a worker has already printed.
 
 The semantic event producer counts up to 64 `fn` tokens, including `main`,

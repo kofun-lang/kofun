@@ -361,8 +361,12 @@ defines the ownership and lifecycle rules. `task scoped-parallelism` checks
 the model. `task concurrency-ownership` compares compiler decisions with it.
 
 The executable subset uses lexical scopes over Int values on C11 Stage 2
-and Linux x86-64 and AArch64. Two tasks may read the same value. An edit
-excludes other accesses until the task joins, and a transferred value is
+and Linux x86-64 and AArch64. Two tasks may read the same value. Each field
+of a flat Int record occupies a separate slot. Tasks may edit different
+fields of the same record concurrently. A second edit of the same field
+fails with `E2S183`, and a parent read of the whole record during an edit
+fails with `E2S185`. An edit excludes other accesses to its place until
+the task joins, and a transferred value is
 unavailable to the parent even after joining. Scope exit drains outstanding
 tasks before the parent resumes or a panic or cancellation is reported.
 `task concurrency-runtime` checks compiled programs and exercises the C11
@@ -523,8 +527,9 @@ reopens review rather than being folded into implementation.
 
 ### Still open
 
-The ownership analysis accepts some disjoint field and slice edits that
-the executable subset cannot yet lower. Stage 1 and bare wasm32 refuse
+The ownership analysis accepts disjoint slice edits that the executable
+subset cannot yet lower. Nested records, non-Int fields and whole-record
+transfers remain outside that subset. Stage 1 and bare wasm32 refuse
 the integer control. The universal capability remains planned under
 [#1167](https://github.com/kofun-lang/kofun/issues/1167).
 

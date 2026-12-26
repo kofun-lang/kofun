@@ -1708,10 +1708,10 @@
     {
       "id": "scoped-parallelism-v1",
       "public_wording": "bounded production scoped parallelism",
-      "public_status": "Lexical Int tasks execute on C11 Stage 2 (`c11-stage2`), Linux `native-x86_64` and `native-aarch64`. `c11-stage1` and `wasm32-node` refuse the cancellation example. This gate does not test `wasm32-hostabi1`. Field and slice edits remain analysis-only.",
+      "public_status": "Lexical Int tasks and disjoint edits of Int fields in flat records execute on C11 Stage 2 (`c11-stage2`), Linux `native-x86_64` and `native-aarch64`. `c11-stage1` and `wasm32-node` refuse the cancellation example. This gate does not test `wasm32-hostabi1`. Slice edits remain analysis-only.",
       "state": "checkpoint",
       "area": "frontend",
-      "bounded_capability": "Lexical `par` scopes with direct spawn and consuming join over Int values. The compiler rejects conflicting captures and use after transfer. The barrier drains siblings before returning, propagating cancellation or reporting panics in lexical order. Data-race freedom is limited to this profile. No race-condition freedom, deterministic scheduling, deadlock freedom, fairness, detached or dynamic tasks, channels, actors, borrowed results or parallel speedup is claimed.",
+      "bounded_capability": "Lexical `par` scopes with direct spawn and consuming join over Int values. Each Int field of a flat record has a separate slot, so a worker editing one field never writes its siblings. The compiler rejects conflicting captures and use after transfer. The barrier drains siblings before returning, propagating cancellation or reporting panics in lexical order. Data-race freedom is limited to this profile. No race-condition freedom, deterministic scheduling, deadlock freedom, fairness, detached or dynamic tasks, channels, actors, borrowed results or parallel speedup is claimed.",
       "targets": [
         "c11",
         "native-aarch64",
@@ -1722,10 +1722,10 @@
         "spec/concurrency/scoped-parallelism-v1.md",
         "spec/stdlib-partial-target-support-v1/PROFILE.md"
       ],
-      "compatibility": "The universal portable capability remains planned. Checked record fields and disjoint slice edits are outside this executable subset. The host ABI target has no independent adapter.",
+      "compatibility": "The universal portable capability remains planned. Nested records, non-Int fields, whole-record transfers and slice edits are outside this executable subset. The host ABI target has no independent adapter.",
       "positive_gate": {
         "command": "task scoped-parallelism-production",
-        "observation": "All three supported adapters execute read, edit, take, join, scope drain, panic and cancellation cases with exact exit and output observations. Conflict, use after take and a second join leave no runnable artifact. A missing executor fails this check."
+        "observation": "All three supported adapters execute read, edit, take, join, scope drain, panic and cancellation cases with exact exit and output observations. A joined task and a drained sibling update separate fields of one record. Conflicting captures, a whole-record read during a field edit, use after take and a second join leave no runnable artifact. A missing executor fails this check."
       },
       "negative_boundary": {
         "kind": "rejection",
