@@ -107,6 +107,9 @@ try {
     checkOwnership('one-field', ['pair.left'])
     checkOwnership('joined-field', ['pair.left', 'pair.right'])
     checkOwnership('read-after-field-join', ['pair.left', 'pair.right'], undefined, ['pair.left'])
+    const initializerReads = ['pair.left', 'other.left', 'other.right']
+    checkOwnership('field-initializer-after-join', ['pair.left', 'pair.right'], undefined, initializerReads)
+    checkOwnership('field-initializer-before-join', ['pair.left', 'pair.right'], 'E2S185', initializerReads)
     checkOwnership('mode-as-record-name', ['edit.left', 'edit.right'])
     checkOwnership('helper-in-initializer', ['pair.left'])
     checkOwnership('separate-records', ['pair.left', 'other.left'])

@@ -161,6 +161,11 @@ function change(source, before, after) {
 const observed = change(fields, ' return 0', ' print(pair.left)\n print(pair.right)\n return 0')
 const single = change(observed, '  ' + right + '\n', '')
 const joined = change(change(observed, left, 'let first = ' + left), right, right + '\n  first.join()')
+// The right initializer releases pair.left. Evaluating in declaration order
+// would turn the safe example into a conflict and accept the unsafe one.
+const afterJoin = change(change(joined, 'bump(pair.left) }', 'bump(pair.left)\n   return 8 }'),
+    'first.join()', 'let other: Pair = Pair(right: first.join(), left: pair.left)\n  print(other.left)\n  print(other.right)')
+const beforeJoin = change(afterJoin, 'right: first.join(), left: pair.left', 'left: pair.left, right: first.join()')
 const records = change(observed, 'Pair(left: 1, right: 2)',
     'Pair(right: 20, left: 4)\n let other: Pair = Pair(left: 11, right: 40)')
 const separate = change(change(records, 'bump(pair.right)', 'bump(other.left)'),
@@ -170,6 +175,7 @@ cases.push(
     ['one-field', single, '2\n2\n'],
     ['joined-field', joined, '2\n3\n'],
     ['read-after-field-join', change(joined, 'first.join()', 'first.join()\n  print(pair.left)'), '2\n2\n3\n'],
+    ['field-initializer-after-join', afterJoin, '2\n8\n2\n3\n'],
     ['separate-records', separate, '5\n20\n12\n40\n'],
     ['mode-as-record-name', observed.replaceAll('pair', 'edit'), '2\n3\n'],
     // The handle is not in scope until after its initializer, or after the scope drains.
@@ -181,6 +187,8 @@ rejected.push(
         'task #1 edit conflicts with task #0 edit on pair.left', 227],
     ['parent-whole-record', change(fields, right, 'let copy = pair'), 'E2S185',
         'parent read conflicts with task #0 edit on pair.left', 214],
+    ['field-initializer-before-join', beforeJoin, 'E2S185',
+        'parent read conflicts with task first edit on pair.left', 297],
     ['unknown-field', change(fields, 'pair.left', 'pair.missing'), 'E2S154',
         'unknown scoped record field', 192],
     ['duplicate-initializer', change(fields, 'left: 1', 'right: 1'), 'E2S154',
