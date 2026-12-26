@@ -37,6 +37,7 @@ Generated from `release/claims.json` by `task release-evidence`. Do not edit.
 | `elf64-image-writer` | limit | `tests/conformance/capabilities.tsv` | Corpora outside the lowered profiles are recorded as unsupported with a stated reason. |
 | `enum-matching` | rejection | `tests/conformance/syntax/issues_35_47/enum_payload_unsupported_field.kofun` | Enum shapes outside the slice — a payload that is neither an `Int` nor a flat `Int`/`Bool` record, more than one payload field, or a payload arity the pattern does not match — are refused rather than silently accepted. |
 | `fixed-decimal-v1` | limit | `tests/conformance/capabilities.tsv` | C11 Stage 1, native-aarch64, native-x86_64, and wasm32-node each carry an explicit unsupported `decimal-fixed` row, and the focused gate flips each one to `supported` in scratch data and observes the adapter fail to execute the corpus. |
+| `generic-functions-stage2` | rejection | `tests/conformance/generic-functions-stage2/nested.kofun` | A call from a generic function to another generic function reports E2S83 at the call and produces no C file. |
 | `http-framework` | limit | `tests/http/check.sh` | Requests beyond the bounded state machine are refused rather than buffered without limit. |
 | `macho64-ad-hoc-signing` | rejection | `bootstrap/native/check-macho64-signed.sh` | Unknown CPUs, empty or oversized code, bytes outside 0..255, and empty, oversized, NUL-containing, non-ASCII identifiers refuse before image writing; independent mutations of signed header, code, identifier, page hash, signature magic, and signature offset fail validation. |
 | `macho64-image-writer` | rejection | `bootstrap/native/check-macho64.sh` | Unknown CPUs, empty or oversized code, and bytes outside 0..255 refuse before image writing; magic, CPU, command-size, section-offset, and entry-offset mutations fail structural validation. |
@@ -56,6 +57,7 @@ Generated from `release/claims.json` by `task release-evidence`. Do not edit.
 | `public-re-exports` | limit | `tests/conformance/modules/re-exports/run.sh` | Chains and counts beyond the stated bounds are refused rather than truncated. |
 | `reproducible-bootstrap` | limit | `bootstrap/stage1/SHA256SUMS` | A digest mismatch fails the gate instead of accepting the regenerated artifact. |
 | `rust-crate-shim` | skip | `examples/rust-shim/check.sh` | Without Cargo the gate reports a skip rather than a pass. |
+| `scoped-parallelism-v1` | rejection | `tests/conformance/capabilities.tsv` | The Int cancellation control yields EA103 from c11-stage1 and EWASM001 from wasm32-node. Neither produces a runnable artifact. Changing either row to supported fails the shared corpus. |
 | `self-recompile` | rejection | `bootstrap/selfhost/driver/corpus_reject.kofun` | A source outside the profile is refused identically by both seeds and writes no C. |
 | `selfhost-native-corpus` | limit | `bootstrap/selfhost/driver/corpus_reject.stdout` | The refusing corpus keeps its pinned output; a change in either path fails the gate. |
 | `source-extension` | rejection | `Taskfile.yml` | A `.kf`, `.py`, `.pyc` or `.pyo` file, or a `pyproject.toml`, fails `repository-check`. |

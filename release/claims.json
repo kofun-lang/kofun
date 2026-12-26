@@ -986,6 +986,45 @@
       }
     },
     {
+      "id": "generic-functions-stage2",
+      "public_wording": "explicit generic function calls",
+      "public_status": "Stage 2 C11 checkpoint for explicit Int, Bool and Text tuples in non-generic callers",
+      "state": "checkpoint",
+      "area": "c-backend",
+      "bounded_capability": "The Stage 2 pair checks the original signatures and bodies before creating one C11 function for each declaration and concrete tuple. Calls from non-generic functions can name a later definition. Repeated calls share an instance.",
+      "targets": [
+        "c11",
+        "stage2"
+      ],
+      "specification": [
+        "docs/COMPILER_ARCHITECTURE.md",
+        "tests/conformance/generic-functions-stage2/README.md"
+      ],
+      "compatibility": "The single-file checkpoint covers up to eight parameters, typed locals, print and terminal returns. It excludes inference, ownership modes, bounds, calls from one generic function to another, cross-unit use, and native and Wasm lowering.",
+      "positive_gate": {
+        "command": "task generic-functions-stage2",
+        "observation": "The pair agrees on C, IR and tokens. Each emitted function has the concrete C signature derived from the independent typed oracle. Strict C11 executables agree at O0, O2 and under ASan and UBSan."
+      },
+      "negative_boundary": {
+        "kind": "rejection",
+        "evidence": "tests/conformance/generic-functions-stage2/nested.kofun",
+        "observation": "A call from a generic function to another generic function reports E2S83 at the call and produces no C file."
+      },
+      "safety": {
+        "classification": "none"
+      },
+      "performance": {
+        "classification": "none"
+      },
+      "reproduction": {
+        "command": "task generic-functions-stage2",
+        "prerequisites": [
+          "cc",
+          "node"
+        ]
+      }
+    },
+    {
       "id": "http-framework",
       "public_wording": "Linux HTTP/1.1 epoll framework through C ABI",
       "public_status": "bounded library implementation",
@@ -1553,10 +1592,10 @@
     {
       "id": "positional-move-crossings",
       "public_wording": "bounded positional take and record-edit checking",
-      "public_status": "checkpoint for direct bare owning Bytes, Int/Bool and Bytes-field records, including a list append's element; BindingId-based E2S123 and by-value record-edit E2S181; no general CFG ownership",
+      "public_status": "direct positional take and list append of bare owning Bytes, Int/Bool and Bytes-field records; E2S123 for reuse or a conditional or loop transfer of an enclosing owner, E2S181 for by-value record edit; no general CFG ownership",
       "state": "checkpoint",
       "area": "frontend",
-      "bounded_capability": "A bare owning Bytes, Int/Bool-only or Bytes-field nominal record passed to a resolved direct current-file positional take parameter, or appended as the element of a direct stage2_list_append, is a source-order move. Later use and second transfer of that BindingId are E2S123 with exact primary and related spans; a fresh shadowing BindingId remains distinct. Trivial-record read keeps its by-value ABI and edit is refused as E2S181 at the mode token before C publication. The gate runs real complete-source positive/refusal fixtures at O0/O2, sanitizer-checks accepted ownership paths, preserves standalone/labelled/pipeline wording, and mutation-tests mode, direct-resolution, bare-binding, type/owner, straight-line and identity decisions, and the list-append element slot, with production-built HIR. Component exclusion witnesses do not imply full backend admission. Authorities, resource-bearing composite records, Text-field and nested records, indirect/member calls, borrowed-to-owning escalation, conditional/loop crossings and general CFG/lifetime/cleanup analysis remain outside the checkpoint.",
+      "bounded_capability": "A bare owning Bytes, Int/Bool-only or Bytes-field nominal record passed to a resolved direct current-file positional take parameter, or appended as the element of a direct stage2_list_append, moves the binding on a straight-line path through its declaring body. A branch or loop moving an enclosing owner is refused with E2S123 at the argument and its declaration, even without a later use. Later use and second transfer of that BindingId are E2S123 with exact primary and related spans; a fresh shadowing BindingId remains distinct. Trivial-record read keeps its by-value ABI and edit is refused as E2S181 at the mode token before C publication. The gate runs real complete-source positive/refusal fixtures at O0/O2, sanitizer-checks accepted ownership paths, preserves standalone/labelled/pipeline wording, and mutation-tests mode, direct-resolution, bare-binding, type/owner, straight-line and identity decisions, and the list-append element slot, with production-built HIR. Component exclusion witnesses do not imply full backend admission. Authorities, resource-bearing composite records, Text-field and nested records, indirect/member calls, borrowed-to-owning escalation and general CFG/lifetime/cleanup analysis remain outside the checkpoint.",
       "targets": [
         "c11",
         "stage2"
@@ -1569,7 +1608,7 @@
       "compatibility": "Only the named single-file C11 checkpoint and diagnostics at this release commit are evidenced. No general ownership pass, new source syntax, record reference ABI, authority guarantee or cross-release compatibility is promised.",
       "positive_gate": {
         "command": "task move-call-crossings",
-        "observation": "Bytes borrowing and one-time transfer, trivial-record read and one-time transfer, and fresh record shadowing execute with exact stdout at O0/O2 under ASan/UBSan. Component boundaries and missing-rule mutations fail by name."
+        "observation": "Bytes borrowing, one-time transfer (including a fresh local on each iteration), trivial-record read and transfer, and fresh shadowing execute with exact stdout at O0/O2 under ASan/UBSan. Component boundaries and missing-rule mutations fail by name."
       },
       "negative_boundary": {
         "kind": "rejection",
@@ -1702,6 +1741,50 @@
         "command": "task rust-shim",
         "prerequisites": [
           "cargo"
+        ]
+      }
+    },
+    {
+      "id": "scoped-parallelism-v1",
+      "public_wording": "bounded production scoped parallelism",
+      "public_status": "Lexical Int tasks and disjoint edits of Int fields in flat records execute on C11 Stage 2 (`c11-stage2`), Linux `native-x86_64` and `native-aarch64`. `c11-stage1` and `wasm32-node` refuse the cancellation example. This gate does not test `wasm32-hostabi1`. Slice edits remain analysis-only.",
+      "state": "checkpoint",
+      "area": "frontend",
+      "bounded_capability": "Lexical `par` scopes with direct spawn and consuming join over Int values. Each Int field of a flat record has a separate slot, so a worker editing one field never writes its siblings. The compiler rejects conflicting captures and use after transfer. The barrier drains siblings before returning, propagating cancellation or reporting panics in lexical order. Data-race freedom is limited to this profile. No race-condition freedom, deterministic scheduling, deadlock freedom, fairness, detached or dynamic tasks, channels, actors, borrowed results or parallel speedup is claimed.",
+      "targets": [
+        "c11",
+        "native-aarch64",
+        "native-x86_64",
+        "stage2"
+      ],
+      "specification": [
+        "spec/concurrency/scoped-parallelism-v1.md",
+        "spec/stdlib-partial-target-support-v1/PROFILE.md"
+      ],
+      "compatibility": "The universal portable capability remains planned. Nested records, non-Int fields, whole-record transfers and slice edits are outside this executable subset. The host ABI target has no independent adapter.",
+      "positive_gate": {
+        "command": "task scoped-parallelism-production",
+        "observation": "All three supported adapters execute read, edit, take, join, scope drain, panic and cancellation cases with exact exit and output observations. A joined task and a drained sibling update separate fields of one record. Conflicting captures, a whole-record read during a field edit, use after take and a second join leave no runnable artifact. A missing executor fails this check."
+      },
+      "negative_boundary": {
+        "kind": "rejection",
+        "evidence": "tests/conformance/capabilities.tsv",
+        "observation": "The Int cancellation control yields EA103 from c11-stage1 and EWASM001 from wasm32-node. Neither produces a runnable artifact. Changing either row to supported fails the shared corpus."
+      },
+      "safety": {
+        "classification": "memory-safety",
+        "threat_model": "docs/MEMORY_MODEL.md",
+        "negative_test": "tests/conformance/scoped-parallelism-production/reject_capture_conflict.kofun"
+      },
+      "performance": {
+        "classification": "none"
+      },
+      "reproduction": {
+        "command": "task scoped-parallelism-production",
+        "prerequisites": [
+          "cc",
+          "node",
+          "qemu-aarch64"
         ]
       }
     },

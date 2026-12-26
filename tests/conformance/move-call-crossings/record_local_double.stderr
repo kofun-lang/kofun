@@ -1,0 +1,1 @@
+error[E2S123]: `point` was already moved by `take` at bytes 244..249; first moved by `take` at bytes 214..219

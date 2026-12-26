@@ -1,0 +1,14 @@
+fn cents() -> Result[Fixed[2], DecimalError] {
+    let mut dest: Fixed[2] = Fixed.from_decimal(0.0, HalfUp)?
+    dest = 1.25
+    return Fixed.from_decimal(0.0, HalfUp)
+}
+
+fn main() -> Int {
+    let result: Result[Fixed[2], DecimalError] = cents()
+    match take result {
+        Ok(value) => { print(Decimal.format(value, 2)) },
+        Err(error) => { print(DecimalError.code(error)) },
+    }
+    return 0
+}

@@ -13,6 +13,7 @@ fail() {
 }
 
 command -v "$CC" >/dev/null 2>&1 || fail 'a C11 compiler is required'
+command -v node >/dev/null 2>&1 || fail 'node is required for the pair check'
 case $WORK in
     */adt-frontend|*/adt-frontend.*) ;;
     *) fail "work directory must end in adt-frontend[.suffix]: $WORK" ;;
@@ -182,6 +183,44 @@ test "$(grep -c 'KofunEnumValue k_b[0-9]* = kofun_fn_decide();' \
     "$WORK/inferred_enum_call.c")" -eq 2 ||
     fail 'the inferred and annotated calls did not use the same enum carrier'
 
+# #1873. A single-`Int` payload is checked on the executable path, in the
+# three positions that lower it: an annotated initializer, a return and an
+# argument. The E2S43 case above runs through the separate ADT frontend, so it
+# never covered this path. Each refusal exits 1 with its golden and writes no
+# C. A malformed inner operation keeps its own code and byte, and the arity and
+# foreign-constructor refusals still come first. Both halves of the pair must
+# agree on every fixture, and the positive builds under strict C11.
+PAYLOADS="$CASES/stage2-payload"
+for source in "$PAYLOADS"/*.kofun; do
+    stem=$(basename "${source%.kofun}")
+    golden="$PAYLOADS/$stem.stderr"
+    test -f "$golden" || continue
+    output="$WORK/payload-$stem.c"
+    set +e
+    "$WORK/kofun-stage2" --compile-outcome "$source" "$output" \
+        "$WORK/payload-$stem.ir" "$WORK/payload-$stem.tokens" \
+        >"$WORK/payload-$stem.actual" 2>"$WORK/payload-$stem.internal"
+    status=$?
+    set -e
+    test "$status" -eq 1 || fail "payload $stem exited $status instead of 1"
+    test ! -s "$WORK/payload-$stem.internal" ||
+        fail "payload $stem wrote internal stderr"
+    test ! -e "$output" || fail "payload $stem emitted C"
+    cmp "$golden" "$WORK/payload-$stem.actual" ||
+        fail "payload $stem diagnostic differs from its golden"
+done
+"$WORK/kofun-stage2" --compile-outcome "$PAYLOADS/payload_int_forms.kofun" \
+    "$WORK/payload_int_forms.c" "$WORK/payload_int_forms.ir" \
+    "$WORK/payload_int_forms.tokens" >/dev/null ||
+    fail 'the Int payload forms were refused'
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
+    "$WORK/payload_int_forms.c" -o "$WORK/payload_int_forms"
+"$WORK/payload_int_forms" >"$WORK/payload_int_forms.stdout"
+cmp "$PAYLOADS/payload_int_forms.stdout" "$WORK/payload_int_forms.stdout" ||
+    fail 'the Int payload forms printed unexpected output'
+node "$ROOT/tests/conformance/callable-purity/pair.mjs" "$WORK/kofun-stage2" \
+    "$WORK/payload-pair" "$PAYLOADS"/*.kofun
+
 printf '%s\n' \
     'PASS: MaybeInt declarations and uses carry deterministic nominal IDs' \
     'PASS: declarations are collected before constructor body resolution' \
@@ -190,4 +229,5 @@ printf '%s\n' \
     'PASS: generic, recursive, multi-field, and malformed forms are explicit' \
     'PASS: Stage 2 executes payload enum arguments, returns, and catch-all bindings' \
     'PASS: a payload-free constructor is a value in argument and return position, lowering to its declaration-order tag with a zero payload' \
-    'PASS: unannotated and annotated enum-returning calls lower to the same concrete-enum carrier'
+    'PASS: unannotated and annotated enum-returning calls lower to the same concrete-enum carrier' \
+    'PASS: a single-Int payload is typed in initializer, return and argument position, in both halves'

@@ -62,7 +62,7 @@ compile() {
 # The two programs the boundary must not touch: one that keeps its promise, and
 # one that never made it.
 
-for stem in accept identifier callable_argument_pure discarded_accept; do
+for stem in accept identifier callable_argument_pure discarded_accept host_discard host_declared host_local_name host_called_binding host_called_local host_print_local_value host_member_root; do
     compile "$stem"
     assert_num "$stem exit" "$compile_status" -eq 0
     assert_file_nonempty "$stem C output" "$WORK/$stem.c"
@@ -100,6 +100,29 @@ assert_eq 'accepted discards keep their effects' \
 3
 42'
 
+# #1831. A parameter and a local that are spelled like roots are the program's
+# own bindings. Running the program is what proves `len(args)` and
+# `len(read_text)` still read those values: 2 and 3.
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror "$WORK/host_local_name.c" \
+    -o "$WORK/host_local_name"
+local_name_output=$("$WORK/host_local_name")
+assert_eq 'a local spelled like a root is the local' "$local_name_output" 5
+
+# #1870. A callable parameter and a block-local function value spelled like a
+# root are the program's own callables, and calling them reads nothing.
+# Running both programs is what proves each call still calls the binding.
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror "$WORK/host_called_binding.c" \
+    -o "$WORK/host_called_binding"
+called_binding_output=$("$WORK/host_called_binding")
+assert_eq 'a callable parameter spelled like a root is the parameter' \
+    "$called_binding_output" 8
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror "$WORK/host_called_local.c" \
+    -o "$WORK/host_called_local"
+called_local_output=$("$WORK/host_called_local")
+assert_eq 'a local function value spelled like a root is the local' \
+    "$called_local_output" '8
+0'
+
 # ------------------------------------------------------------------ negatives
 #
 # Each case names the shape it pins. The goldens carry the whole message
@@ -122,6 +145,11 @@ assert_eq 'accepted discards keep their effects' \
 # after a label, bound at module level, stored in a record field. Their goldens
 # are tripwires: admitting any of those surfaces changes the answer here, and
 # the change has to bring the edge with it.
+#
+# `host_member` is #1868: `"victim.txt".read_text()` in a `pure fn`. The name
+# after the dot is still not charged, so the answer is lowering's E2S32 naming
+# the member, not E2S176. Until #1868 the call was dropped and the program
+# compiled.
 
 negatives='
 direct:E2S176
@@ -148,6 +176,23 @@ callable_field:E2S32
 discarded_pure:E2S223
 discarded_precedence:E353
 discarded_unit:E2S15
+host_write:E2S176
+host_read:E2S176
+host_stream:E2S176
+host_stat:E2S176
+host_through:E2S176
+host_both:E2S176
+host_argument:E2S218
+host_value:E2S35
+host_called_shadow_real:E2S176
+host_called_local_outer:E2S176
+host_field_label:E2S176
+host_loop:E2S176
+host_lambda:E2S176
+host_cycle:E2S176
+host_member:E2S32
+member_pipeline:E2S158
+member_value:E2S102
 '
 
 previous_ifs=$IFS
@@ -168,6 +213,29 @@ for entry in $negatives; do
 '
 done
 IFS=$previous_ifs
+
+# The value rule rests on one fact about eleven roots: a root other than
+# `print`, spelled as a bare value that the program does not bind, is refused as
+# an unknown lexical binding. One fixture names one root. Reading the table
+# makes every root, and any added later, face the same check, in the position
+# `host_value` uses.
+value_roots=$(awk -F '\t' '!/^#/ && $2 == "host" && $1 != "print" { print $1 }' \
+    "$ROOT/spec/effects/host-roots-v1.tsv")
+test -n "$value_roots" || fail 'no host root other than print in the table'
+value_count=0
+for value_root in $value_roots; do
+    sed "s/read_text/$value_root/" "$CASES/host_value.kofun" \
+        >"$WORK/value-$value_root.kofun"
+    compile "value-$value_root" "value-$value_root" \
+        "$WORK/value-$value_root.kofun"
+    assert_num "value $value_root exit" "$compile_status" -eq 1
+    assert_grep "value $value_root diagnostic" \
+        -F "error[E2S35]: unknown lexical binding \`$value_root\`" \
+        "$WORK/value-$value_root.actual"
+    value_count=$((value_count + 1))
+done
+assert_num 'every host root but print was tried as a value' \
+    "$value_count" -ge 11
 
 # ---------------------------------------------------------------- determinism
 #
@@ -259,6 +327,31 @@ node "$CASES/report.mjs" "$WORK/callable_argument_pure.json" \
 cmp "$CASES/callable_argument_pure.expected" \
     "$WORK/callable_argument_pure.report" ||
     fail 'the published effect facts of a pure callable argument changed'
+
+# #1870. The callable parameter spelled `args` publishes what the boundary
+# accepted: `apply` and `quiet` are `pure`. The producer resolves the spelling
+# from the same scope HIR, so the fact and the boundary cannot disagree.
+"$WORK/kofun-stage2-semantic-events" \
+    "$CASES/host_called_binding.kofun" src/host_called_binding.kofun \
+    "$WORK/host_called_binding.kse" 1
+node "$ROOT/tooling/typed-sidecar/emit-stage2.mjs" \
+    "$WORK/host_called_binding.kse" "$WORK/host_called_binding.json" \
+    "$CASES/host_called_binding.kofun"
+node "$ROOT/spec/typed-sidecar/validate.mjs" validate \
+    "$WORK/host_called_binding.json" >/dev/null
+node "$CASES/report.mjs" "$WORK/host_called_binding.json" \
+    "$CASES/host_called_binding.kofun" >"$WORK/host_called_binding.report"
+cmp "$CASES/host_called_binding.expected" \
+    "$WORK/host_called_binding.report" ||
+    fail 'the published effect facts of a shadowed root changed'
+
+# #1871. Every member is `local` today, so a `pure fn` that calls
+# `Decimal.parse` keeps its promise. Running it is what proves the members
+# still compute: 2 plus the length of "1.5".
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$ROOT/bootstrap/stage2" \
+    "$WORK/host_member_root.c" -o "$WORK/host_member_root"
+member_root_output=$("$WORK/host_member_root")
+assert_eq 'a local member keeps a pure function pure' "$member_root_output" 5
 
 # The same program through the other compile pipeline. `semantic_producer.c`
 # calls `stage2_compile_outcome`, the copy of the pipeline behind
@@ -375,7 +468,7 @@ mutant_agrees() {
 # started as -- an annotation that parses and is never checked -- and every
 # refusal below it disappears.
 mutate no-enforcement \
-    's/^    char \*boundary = pure_boundary_violation(source, "print", "E2S176");$/    char *boundary = owned_text("ok");/'
+    's/^    char \*boundary = pure_boundary_violation(source, roots, "E2S176");$/    char *boundary = owned_text("ok");/'
 mutant_disagrees no-enforcement direct
 mutant_disagrees no-enforcement one_hop
 
@@ -390,7 +483,7 @@ mutant_agrees annotation-ignored direct
 # The io root. Without it nothing is io, so a `pure` function that prints is
 # accepted -- the mutation that makes the analysis run and mean nothing.
 mutate no-root \
-    's/^                source, parameters_close, function_close, root);$/                source, parameters_close, function_close, "");/'
+    's/^        if (strstr(source, spelled) != NULL \&\&$/        if (false \&\& strstr(source, spelled) != NULL \&\&/'
 mutant_disagrees no-root direct
 
 # Transitivity. One round of the io set settles a program whose callees are
@@ -403,8 +496,8 @@ mutant_agrees single-round one_hop
 
 # The value-reference edge (#1711). Without it a function passed by name is
 # invisible to the call graph, so `quiet` handing `noisy` to `apply` is
-# accepted -- the defect itself -- and handing over the root is too, while
-# every ordinary call edge survives.
+# accepted. Handing over `print` then reaches lexical resolution (E2S35)
+# instead of the boundary (E2S176). Ordinary call edges survive.
 mutate no-value-edge \
     's/^    return call_argument_position(source, cursor);$/    (void)source; (void)cursor; return false;/'
 mutant_disagrees no-value-edge callable_argument
@@ -444,6 +537,93 @@ mutate discard-ignores-arguments \
     's/^        refused = discarded_arguments_are_pure(.*);$/        refused = true;/'
 mutant_disagrees discard-ignores-arguments discarded_accept
 
+# #1831. The root set is every host builtin. A root is charged where it is
+# called, and a root other than `print` is not charged where it is only
+# spelled as a value: the front end refuses an unbound name, and a name the
+# program binds is its own. Dropping one root accepts the program that reaches
+# it while every other refusal survives, charging a declared function as the
+# builtin refuses a program that never reaches the host, and charging every
+# spelled value as a root refuses an unbound root passed as a value with E2S176
+# where E2S35 belongs. A local named `args` no longer witnesses that last rule:
+# since #1870 scope HIR resolves it to the local first, so it stays accepted
+# under the mutation, and the `#1870` mutations below prove that resolution.
+mutate host-root-dropped \
+    '/^    "write_text",$/d'
+mutant_disagrees host-root-dropped host_write
+mutant_agrees host-root-dropped host_read
+mutant_agrees host-root-dropped direct
+
+mutate host-root-ignores-declaration \
+    's/^            function_start_named(source, name) < 0) {$/            true) {/'
+mutant_disagrees host-root-ignores-declaration host_declared
+
+mutate host-value-charges-every-root \
+    's/^    if (names_other_root_value(source, cursor)) return false;$/    if (false) return false;/'
+mutant_agrees host-value-charges-every-root host_local_name
+mutant_disagrees host-value-charges-every-root host_value
+mutant_agrees host-value-charges-every-root host_write
+mutant_agrees host-value-charges-every-root callable_root
+
+# #1870. A root's spelling is resolved before it is charged, and each half of
+# that is load-bearing. Ignoring the marks refuses the two programs whose
+# callables are spelled like roots, and makes the shadowed refusal name
+# `apply`, which reads nothing, instead of `count`. Never building scope HIR at
+# the boundary refuses the parameter case the same way. Marking every spelling
+# as lexical accepts the two programs whose real `args()` call has to stay the
+# root.
+mutate lexical-use-ignored \
+    's/^    snprintf(key, sizeof(key), "|@%lld|", (long long)cursor);$/    snprintf(key, sizeof(key), "|@never|");/'
+mutant_disagrees lexical-use-ignored host_called_binding
+mutant_disagrees lexical-use-ignored host_called_local
+mutant_disagrees lexical-use-ignored host_called_shadow_real
+mutant_agrees lexical-use-ignored host_called_local_outer
+mutant_agrees lexical-use-ignored host_field_label
+mutant_agrees lexical-use-ignored host_local_name
+
+mutate no-boundary-scope \
+    's/^                found = after >= length || !token_equal(source, after, "(");$/                found = false;/'
+mutant_disagrees no-boundary-scope host_called_binding
+mutant_agrees no-boundary-scope host_field_label
+
+mutate every-spelling-lexical \
+    "s/^                bool lexical_spelling = binding\\[0\\] != '\\\\0';\$/                bool lexical_spelling = true;/"
+mutant_disagrees every-spelling-lexical host_called_shadow_real
+mutant_disagrees every-spelling-lexical host_field_label
+mutant_agrees every-spelling-lexical host_called_binding
+
+# #1871 (D4). No member is a root today, so the member charge is proved by
+# making one. Both halves get `Decimal.parse` appended to their host-root
+# table. Each must then refuse `host_member_root` with E2S176 naming the
+# member, with the same message, while the unmutated compiler accepts it
+# (above, and in both halves through `callable-purity`'s pair check).
+mutate member-root-charged \
+    's/^    "stage2_same_file",$/    "stage2_same_file",\n    "Decimal.parse",/'
+set +e
+"$WORK/mutant-member-root-charged" "$CASES/host_member_root.kofun" \
+    "$WORK/member-root-c.c" "$WORK/member-root-c.ir" \
+    "$WORK/member-root-c.tokens" >"$WORK/member-root-c.actual" 2>&1
+member_root_c_status=$?
+set -e
+assert_num 'the C mutant refuses a member root' "$member_root_c_status" -eq 1
+assert_grep 'the C mutant names the member root' \
+    -F 'reaches `Decimal.parse` directly' "$WORK/member-root-c.actual"
+sed 's/^    if index == 11 { return "stage2_same_file" }$/    if index == 11 { return "stage2_same_file" }\n    if index == 12 { return "Decimal.parse" }/' \
+    "$ROOT/bootstrap/stage2/compiler.kofun" >"$WORK/mutant-member-root.kofun"
+if cmp -s "$ROOT/bootstrap/stage2/compiler.kofun" \
+    "$WORK/mutant-member-root.kofun"; then
+    assert_fail 'the Kofun member-root mutation changed nothing'
+fi
+set +e
+node "$CASES/kofun-outcome.mjs" "$ROOT" "$WORK/mutant-member-root.kofun" \
+    "$CASES/host_member_root.kofun" "$WORK/member-root-kofun" \
+    >"$WORK/member-root-kofun.actual" 2>&1
+member_root_kofun_status=$?
+set -e
+assert_num 'the Kofun mutant refuses a member root' \
+    "$member_root_kofun_status" -eq 1
+cmp "$WORK/member-root-c.actual" "$WORK/member-root-kofun.actual" ||
+    fail 'the two halves refuse a member root differently'
+
 printf '%s\n' \
     'PASS: direct, one-hop, multi-hop, back-edge, self- and mutually recursive boundaries are refused' \
     'PASS: a function or the root passed by name is charged to its caller; every other function-value route is refused' \
@@ -451,4 +631,7 @@ printf '%s\n' \
     'PASS: the refusal survives reordering, remapping, repetition, and O0/O2' \
     'PASS: an accepted program keeps its inferred effect facts and both pipelines agree' \
     'PASS: a discarded pure result is refused; `let _`, io arguments, callable parameters, and edit callees are exempt' \
-    'PASS: ten mutations of the boundary and the discard rule are each caught by a named fixture'
+    'PASS: ten mutations of the boundary and the discard rule are each caught by a named fixture' \
+    'PASS: every host builtin is a root where it is called; a declared function, a parameter or a local of the same name is not; each is caught by a named fixture' \
+    'PASS: a root spelled by a callable parameter or a local is resolved by scope HIR before it is charged; a real call beside it stays the root; three mutations prove it' \
+    'PASS: a static member is charged as a root once its row is host, in both halves; the member pipeline and value forms stay refused'

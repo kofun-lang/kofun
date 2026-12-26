@@ -1,0 +1,103 @@
+# #1854. Exercise a compiler output path using the existing Core operations.
+# The caller has already identified a token in validated UTF-8. Keep byte
+# offsets into its source so no intermediate Text must hold the token.
+fn scalar_width(scalar: Int) -> Int {
+    if scalar < 128 { return 1 }
+    if scalar < 2048 { return 2 }
+    if scalar < 65536 { return 3 }
+    return 4
+}
+
+# Only ASCII spans reach this check. Reserve the escape marker itself (#1852).
+fn escape_prefix(source: Text, start: Int, stop: Int) -> Int {
+    if stop - start < 4 { return 0 }
+    if stage2_unicode_scalar_at(source, start) != 107 { return 0 }
+    if stage2_unicode_scalar_at(source, start + 1) != 95 { return 0 }
+    if stage2_unicode_scalar_at(source, start + 2) != 117 { return 0 }
+    let next = stage2_unicode_scalar_at(source, start + 3)
+    if next == 48 { return 1 }
+    if next == 49 { return 1 }
+    if next == 120 { return 1 }
+    return 0
+}
+
+# Return 0 on success, 1 for a bad span, 2 for insufficient room in this
+# destination, or 3 for a failed reservation. A refusal never appends a prefix.
+fn append_identifier(edit out: Bytes, source: Text, start: Int, stop: Int) -> Int {
+    if start < 0 { return 1 }
+    if stop <= start { return 1 }
+    if stop > len(source) { return 1 }
+    let old = stage2_bytes_len(out)
+    let room = 65536 - old
+    if stop - start > room { return 2 }
+
+    let mut cursor = start
+    let mut count = 0
+    let mut ascii = 1
+    while cursor < stop {
+        let scalar = stage2_unicode_scalar_at(source, cursor)
+        if scalar >= 128 { ascii = 0 }
+        cursor = cursor + scalar_width(scalar)
+        count = count + 1
+    }
+    if cursor != stop { return 1 }
+    let mut insert = 0
+    let mut width = 1 + 8 * count
+    if ascii == 1 {
+        insert = escape_prefix(source, start, stop)
+        width = count + insert
+    }
+    if width > room { return 2 }
+    let total = old + width
+    stage2_bytes_reserve(out, total)
+    # The mutation status is private. Capacity proves all appends will fit.
+    if stage2_bytes_capacity(out) < total { return 3 }
+
+    cursor = start
+    if ascii == 0 { stage2_bytes_append(out, 107) }
+    while cursor < stop {
+        let scalar = stage2_unicode_scalar_at(source, cursor)
+        if ascii == 1 {
+            stage2_bytes_append(out, scalar)
+            if insert == 1 {
+                if cursor == start + 2 { stage2_bytes_append(out, 120) }
+            }
+        } else {
+            stage2_bytes_append(out, 95)
+            stage2_bytes_append(out, 117)
+            let mut place = 1048576
+            while place > 0 {
+                let digit = scalar // place % 16
+                if digit < 10 {
+                    stage2_bytes_append(out, 48 + digit)
+                } else {
+                    stage2_bytes_append(out, 55 + digit)
+                }
+                place = place // 16
+            }
+        }
+        cursor = cursor + scalar_width(scalar)
+    }
+    return 0
+}
+
+# Keep the first name while later iterations overwrite the same Text slots.
+fn fill_names(edit out: Bytes) -> Int {
+    let mut i = 0
+    while i < 5001 {
+        let name = "n" + to_text(i)
+        let status = append_identifier(out, name, 0, len(name))
+        if status != 0 { return status }
+        i = i + 1
+    }
+    return 0
+}
+
+fn main() -> Int {
+    let out = stage2_bytes_empty()
+    let status = fill_names(out)
+    if status != 0 { return status }
+    print(stage2_bytes_len(out))
+    print(stage2_bytes_text(out, 0, 2))
+    return 0
+}

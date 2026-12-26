@@ -125,8 +125,12 @@ Both predate this slice and are measured on `origin/main@79df6079`:
   gate holds that fixture to outcome, emitted C, and tokens, and requires the IR
   to differ only in `binding|` rows.
 - A record binding in an `Int` position compiles to C that does not compile
-  (`print(detail)`, or `Ready(detail)` for a one-`Int` payload). The gate does
-  not pin it, because pinning it would record a hole as behaviour.
+  (`print(detail)`). The gate does not pin it, because pinning it would record
+  a hole as behaviour. `Ready(detail)` for a one-`Int` payload was the same
+  hole and is now refused (#1873). A single-`Int` payload whose type is not
+  `Int` gets `E2S32` "concrete enum payload must be one Int expression" at its
+  first token, in an annotated initializer, a return and an argument. Its
+  fixtures are `tests/conformance/adt/stage2-payload/`.
 
 ## Compatibility
 

@@ -329,7 +329,7 @@ positive(fixtures.positive.find((t) => t.name === 'same-unit-field-effect'), [O2
     assert.equal(result.status, 0, result.stdout);
     decode(fs.readFileSync(output), 'e2s154');
     const compiled = run(compilerBinary, ['--compile-outcome', file, `${output}.c`, `${output}.ir`, `${output}.tokens`]);
-    assert.deepEqual([compiled.status, compiled.stdout], [1, 'error[E2S154]: scoped parallelism `par` is specified but not implemented at byte 88\n']);
+    assert.deepEqual([compiled.status, compiled.stdout], [1, 'error[E2S154]: executable par requires fn main() -> Int at byte 88\n']);
     console.log('PASS: after successful analysis ordinary compilation still refuses E2S154 at byte 88');
 }
 

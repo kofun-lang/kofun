@@ -1,0 +1,8 @@
+# #1868. A member refused inside a numeric conversion's argument stays
+# refused. Before the conversion passed the refusal on, its text was written
+# into `kofun_decimal_value_parse(...)`, and the compile still exited 0.
+fn main() -> Int {
+    let d = Decimal.parse("1.5".trim())
+    print(1)
+    return 0
+}

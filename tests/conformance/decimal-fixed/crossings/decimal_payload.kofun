@@ -1,0 +1,2 @@
+type Box = | Value(amount: Decimal)
+fn main() -> Int { return 0 }

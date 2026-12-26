@@ -1,0 +1,11 @@
+# #1803. A list of Text is a value with its own carrier, not the `chars` view:
+# `len` counts the strings rather than the characters of a concatenation, and a
+# subscript reads one whole element. The emitted C names `KofunTextList` and
+# both operations, so the proof is the emitted code and not only the output.
+fn main() -> Int {
+    let words = ["alpha", "bravo", "charlie"]
+    print(len(words))
+    print(words[0])
+    print(words[2])
+    return 0
+}

@@ -1,0 +1,13 @@
+# #1804. `args()` is the process arguments as an ordinary List[Text], the
+# program name excluded: `len` counts the user arguments and a subscript
+# reads one whole argument, a space or an empty string included. With no
+# arguments the list is empty, so the program prints only its length and
+# never indexes it.
+fn main() -> Int {
+    let arguments = args()
+    print(len(arguments))
+    if len(arguments) > 0 {
+        print(arguments[0])
+    }
+    return 0
+}

@@ -57,6 +57,17 @@ cmp "$ROOT/tests/conformance/effects/pure-io/callable.expected" \
     "$WORK/callable.report" ||
     fail 'pure/io: the value-reference edge facts changed (callable.expected)'
 
+# #1831. Every host builtin is a direct root. `print` keeps its reason; another
+# root publishes `io` with no reason and no callee, because the v1 vocabulary
+# holds one root reason and it is true only for `print`. A caller is `io`
+# through the callee as before, and a function that only calls local builtins
+# stays `pure`.
+project "$ROOT/tests/conformance/effects/pure-io/host.kofun" \
+    host src/host.kofun
+cmp "$ROOT/tests/conformance/effects/pure-io/host.expected" \
+    "$WORK/host.report" ||
+    fail 'pure/io: the host-root facts changed (host.expected)'
+
 project "$ROOT/tests/conformance/effects/pure-io/order-a.kofun" \
     order-a src/order.kofun
 project "$ROOT/tests/conformance/effects/pure-io/order-b.kofun" \

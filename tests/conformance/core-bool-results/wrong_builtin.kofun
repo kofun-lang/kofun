@@ -1,0 +1,2 @@
+fn check() -> Bool { return is_digit(7) }
+fn main() -> Int { return 0 }

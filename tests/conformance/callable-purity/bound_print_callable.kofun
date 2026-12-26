@@ -1,0 +1,5 @@
+fn main() -> Int {
+    let print = fn(y) => y - y
+    print("seen")
+    return 0
+}

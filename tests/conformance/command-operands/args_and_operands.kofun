@@ -1,0 +1,15 @@
+# Both surfaces can read the same invocation. Only the bounded operand API
+# includes the executable name. A literal still has its own element storage.
+fn main() -> Int {
+    let arguments = args()
+    let words = ["literal", "second"]
+    print(len(arguments))
+    print(stage2_command_operand_count())
+    print(words[0])
+    if len(arguments) > 0 {
+        print(arguments[0])
+        print(stage2_command_operand_text(1))
+        print(args()[0] + "!")
+    }
+    return 0
+}

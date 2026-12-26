@@ -60,8 +60,15 @@ printf '%s\n' \
 expect_rejection unknown-observed "unknown observed code: Z999" \
     "$REGISTRY" "$WORK/unknown-observed.tsv"
 
+# Drop only the int-bits observer, not the whole set: R010's registered
+# observers grow as adapters adopt the row (#1803 added core-text-io), and a
+# fixture that rewrote the set to one name would make the checker report the
+# first remaining unregistered owner instead of the one named below.
 awk -F '\t' 'BEGIN { OFS = FS }
-    $1 == "R010" { $13 = "runtime" }
+    $1 == "R010" {
+        gsub(/(^|,)int-bits(,|$)/, ",", $13)
+        sub(/,+$/, "", $13)
+    }
     { print }
 ' "$REGISTRY" >"$WORK/unregistered-observer.tsv"
 expect_rejection unregistered-observer "unregistered observing adapter for R010: int-bits" \

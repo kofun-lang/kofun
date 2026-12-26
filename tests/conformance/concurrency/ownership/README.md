@@ -2,8 +2,9 @@
 
 `task concurrency-ownership` exercises the maintained C CLI
 `--check-scoped-ownership INPUT OUTPUT LOGICAL-PATH` and canonical Kofun
-`check_scoped_ownership_file` (#1162). This is an analysis entry. Ordinary
-compilation still refuses `par` with `E2S154`, and the gate checks that too.
+`check_scoped_ownership_file` (#1162). The gate also builds and runs a two-task
+program with implicit joins, and checks the exact `E2S154` refusal for a
+`par` in a Unit entry point outside the executable profile.
 
 For each `par`, the entry derives one bounded input for the accepted model,
 `spec/concurrency/scoped-parallelism-v1/model.mjs`:

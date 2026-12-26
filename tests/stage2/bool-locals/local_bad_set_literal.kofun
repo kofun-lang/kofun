@@ -1,0 +1,5 @@
+fn main() -> Int {
+    let mut x = 1
+    x = false
+    return 0
+}

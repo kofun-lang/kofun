@@ -40,7 +40,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: kofun-lang/kofun-site
-          ref: 31467e7b3650c2376d8486f8e9fc3d30f934ddc1
+          ref: 6f43776a95ca6260ba7d8bcbe4d1c5d6b4e96aae
           path: site
           persist-credentials: false
       - name: Check out the verified Kofun source

@@ -1,0 +1,11 @@
+# #1885. An index after a call result is refused.
+# The list local is what makes a subscript part of the primary at all.
+fn f() -> Int {
+    return 7
+}
+
+fn main() -> Int {
+    let xs = [41]
+    print(f()[0])
+    return 0
+}

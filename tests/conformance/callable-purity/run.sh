@@ -11,6 +11,17 @@ set -eu
 # a pure summary, pure lambdas and forwarding of a pure parameter. Impure and
 # unproven arguments have distinct refusals.
 #
+# The `member_` refusals are #1868: a member after a literal, a list literal,
+# a parenthesised expression or a call result is refused as E2S32 naming the
+# member. Each form used to be dropped without a word, so a `pure fn` could
+# write `"victim.txt".read_text()` and read nothing.
+# #1885 adds the postfixes the identifier branch does not lower, after an
+# indexed element or a record field, and an index after those receivers.
+# The `bound_` cases are #1890. A call through a binding that is not callable
+# is refused under any builtin's name, and a callable binding named `len`,
+# `print`, `to_text` or `text_slice` is refused while those names are still
+# recognised by spelling. `bound_builtin_names` is what keeps running.
+#
 # Positives build under strict C11 and ASan/UBSan, and both halves must agree
 # on outcome, emitted C, tokens, and scope HIR. Refusals exit 1, write no C,
 # and match their golden.
@@ -83,6 +94,23 @@ for source in "$CASES"/*.kofun; do
     printf '%s\n' "PASS: positive $stem (ASan/UBSan, no leaks)"
 done
 
-node "$CASES/pair.mjs" "$COMPILER" "$WORK/pair" "$CASES"/*.kofun
+# #1869. Pin both sides of the print value rule and the earlier statement
+# and effect diagnostics. impure_root_argument above owns the pure slot.
+# #1870. The pure-boundary programs whose root spelling is resolved by scope
+# HIR are compared here too, so both halves resolve it the same way.
+node "$CASES/pair.mjs" "$COMPILER" "$WORK/pair" "$CASES"/*.kofun \
+    "$ROOT/tests/diagnostics/stage2/e2s35_print_value.kofun" \
+    "$ROOT/tests/diagnostics/stage2/e2s13_print_call.kofun" \
+    "$ROOT/tests/conformance/effects/pure-boundary/callable_root.kofun" \
+    "$ROOT/tests/conformance/effects/pure-boundary/host_called_binding.kofun" \
+    "$ROOT/tests/conformance/effects/pure-boundary/host_called_local.kofun" \
+    "$ROOT/tests/conformance/effects/pure-boundary/host_called_shadow_real.kofun" \
+    "$ROOT/tests/conformance/effects/pure-boundary/host_called_local_outer.kofun" \
+    "$ROOT/tests/conformance/effects/pure-boundary/host_field_label.kofun" \
+    "$ROOT/tests/conformance/effects/pure-boundary/host_print_local_value.kofun" \
+    "$ROOT/tests/conformance/effects/pure-boundary/host_local_name.kofun" \
+    "$ROOT/tests/conformance/effects/pure-boundary/host_member_root.kofun" \
+    "$ROOT/tests/conformance/effects/pure-boundary/member_pipeline.kofun" \
+    "$ROOT/tests/conformance/effects/pure-boundary/member_value.kofun"
 
 printf '%s\n' 'PASS: pure callable type parsing, identity, subsumption, and pure-argument checking'

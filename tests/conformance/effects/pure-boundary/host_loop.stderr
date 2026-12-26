@@ -1,0 +1,1 @@
+error[E2S176]: `pure fn sweep` reaches `write_text` directly at byte 165

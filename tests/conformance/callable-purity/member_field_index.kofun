@@ -1,0 +1,13 @@
+# #1885. An index after a record field that is not a list is refused.
+# The list local is what makes a subscript part of the primary at all.
+type P = {
+    n: Int,
+    s: Text,
+}
+
+fn main() -> Int {
+    let xs = [41]
+    let p: P = P(n: 9, s: "hey")
+    print(p.s[0])
+    return 0
+}

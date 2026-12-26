@@ -1,0 +1,1 @@
+error[E2S32]: member `len` cannot be read from an indexed element; only a field of a bound record local is read at byte 178

@@ -1,0 +1,1 @@
+error[E411]: `bill` owns a `Invoice`, which is not Copy; an alias initializer would give it a second owner at byte 229

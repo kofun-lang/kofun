@@ -33,6 +33,17 @@ function project(name) {
   return result.document;
 }
 
+// #1837. Underline the subject without creating a call node for it.
+const pipelineEvents = read("pipeline");
+const pipelineError = pipelineEvents.find(event => event.kind === "diagnostic");
+assert.equal(pipelineError.code, "E2S158");
+assert.deepEqual(pipelineError.primary_span, {start: 121, end: 125}); // root
+assert.equal(pipelineError.affected_ids.length, 1);
+const pipelineCall = pipelineEvents.find(event => event.id === pipelineError.affected_ids[0]);
+assert.equal(pipelineCall.kind, "node");
+assert.equal(pipelineCall.node_kind, 8); // KOFUN_SEMANTIC_NODE_CALL
+assert.deepEqual(pipelineCall.span, {start: 129, end: 136}); // consume
+
 function assertDeepFrozen(root) {
   const pending = [root];
   const seen = new WeakSet();

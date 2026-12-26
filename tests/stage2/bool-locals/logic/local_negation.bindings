@@ -1,0 +1,8 @@
+binding|0|1|field|immutable|Int|copy|initialized|27|32|36
+binding|1|1|wildcard|immutable|Bool|copy|initialized|45|53|66
+binding|2|1|named|immutable|Bool|copy|initialized|75|80|127
+use|56|61|1|0|read
+use|83|88|1|0|read
+use|104|109|1|0|read
+use|119|127|1|1|read
+use|135|140|1|2|read

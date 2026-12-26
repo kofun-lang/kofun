@@ -12,6 +12,7 @@ For the adjacent bounded compiler checkpoints, see
 The current repository has a Kofun-written seed, a runnable compiler-produced
 compiler, and the three-generation semantic fixed point for the frozen
 profile: `C2 == C3` and `A2 == A3` byte for byte under
-`task selfhost-fixed-point`, with independent reproduction (B6) and diverse
-double compilation (B7) still open. This file intentionally remains a short
-pointer so that bootstrap status has one authority.
+`task selfhost-fixed-point`. Diverse double compilation (B7, #1136) is closed by
+`task selfhost-diverse-double-compilation`; independent reproduction (B6) is
+still open. This file intentionally remains a short pointer so that bootstrap
+status has one authority.

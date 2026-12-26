@@ -354,28 +354,25 @@ RFC.
 
 ## 12. Concurrency stance
 
-Recorded from the survey in
-[#555](https://github.com/kofun-lang/kofun/issues/555). None of these semantics is
-implemented: the compiler owns `par` as a keyword and refuses the construct by
-name with `E2S154`, but no capture derivation, ownership checking, scheduling,
-or lowering exists. It is written down here because a concurrency design decided later
-and separately would be one the ownership rules in this document cannot check,
-and because §1 promises a safety property that needs a precise name.
+The survey in [#555](https://github.com/kofun-lang/kofun/issues/555) led to
+the accepted [RFC-0003](../rfcs/0003-scoped-parallelism.md). The
+[scoped parallelism contract](../spec/concurrency/scoped-parallelism-v1.md)
+defines the ownership and lifecycle rules. `task scoped-parallelism` checks
+the model. `task concurrency-ownership` compares compiler decisions with it.
 
-This section is the reasoning, not the contract. The normative form of the v1
-rules — grammar, handle lifecycle, liveness, the exclusivity table, the closed
-set of disjointness proofs, scope-exit drain, and the required diagnostic
-classes — is
-[`spec/concurrency/scoped-parallelism-v1.md`](../spec/concurrency/scoped-parallelism-v1.md),
-checked by `task scoped-parallelism` and proposed as
-[`RFC-0003`](../rfcs/0003-scoped-parallelism.md) with review closing
-2026-08-16. Where this section and that contract disagree, the contract wins.
-Passing its gate is evidence about the contract, not about a compiler:
-production parsing and lowering remain unwritten. The production ownership
-check exists as an analysis entry only, compared with the contract's model by
-`task concurrency-ownership` (#1162). A bounded scheduler runtime exists with
-no compiler caller yet; `task concurrency-runtime` compares it with the same
-model and runs it under ThreadSanitizer (#1164).
+The executable subset uses lexical scopes over Int values on C11 Stage 2
+and Linux x86-64 and AArch64. Two tasks may read the same value. Each field
+of a flat Int record occupies a separate slot. Tasks may edit different
+fields of the same record concurrently. A second edit of the same field
+fails with `E2S183`, and a parent read of the whole record during an edit
+fails with `E2S185`. An edit excludes other accesses to its place until
+the task joins, and a transferred value is
+unavailable to the parent even after joining. Scope exit drains outstanding
+tasks before the parent resumes or a panic or cancellation is reported.
+`task concurrency-runtime` checks compiled programs and exercises the C11
+scheduler under ThreadSanitizer. `task scoped-parallelism-production` checks
+the [same observations across backends](../tests/conformance/scoped-parallelism-production),
+including rejection of a sibling read during a live edit with `E2S183`.
 
 ### Data-race freedom is not race-condition freedom
 
@@ -530,21 +527,16 @@ reopens review rather than being folded into implementation.
 
 ### Still open
 
-Not the decision — the implementation. Nothing in the production compiler
-executes `par`: no capture derivation, ownership checking, scheduling, or
-lowering exists, and the compiler refuses the construct by name with `E2S154`.
+The ownership analysis accepts disjoint slice edits that the executable
+subset cannot yet lower. Nested records, non-Int fields and whole-record
+transfers remain outside that subset. Stage 1 and bare wasm32 refuse
+the integer control. The universal capability remains planned under
+[#1167](https://github.com/kofun-lang/kofun/issues/1167).
 
 Everything v1 deliberately excludes needs its own later proposal — detached
 tasks, long-lived isolated state, channels, actors, session types, a
 `Send`/`Sync`-style trait, dynamic and recursive spawning, and borrowed task
 results ([#571](https://github.com/kofun-lang/kofun/issues/571)).
-
-The whole production path is unwritten. RFC-0003's implementation plan splits
-it into separately gated work: parser and HIR identities for the three forms,
-capture derivation from checked bodies, the liveness and place-overlap
-ownership checker, numeric allocation for the six diagnostic classes, a bounded
-scheduler with scope-exit drain, backend lowering, and only then capability and
-release evidence.
 
 ## 13. Historical Stage 0 and current boundary
 
@@ -578,7 +570,10 @@ Five bounded mechanisms exist. They do not form one general ownership pass.
 The first is an opt-in subcommand of the Stage 2 binary. The second reaches the
 ordinary Stage 2 C11 path for explicit, source-order whole-record moves and for
 a bare binding placed in a direct top-level labelled `take` slot, while the
-standalone evaluator keeps the same messages. The third is a clock library
+standalone evaluator keeps the same messages. For the positional owners and
+append elements in [the Bytes profile](../spec/bytes-bounded-v1.md), a move
+must be straight-line from the binding's own body. A conditional or loop
+transfer from an enclosing body is E2S123 (`task move-call-crossings`). The third is a clock library
 type, the fourth is one RFC-0010 per-type table plus a host-boundary generation
 check, and the fifth is limited to the named carrier, transfer, mutation, and
 refusal fixtures in `spec/bytes-bounded-v1.md`. `bin/kofun build` therefore has

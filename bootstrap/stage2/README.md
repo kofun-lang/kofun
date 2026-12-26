@@ -257,6 +257,11 @@ monomorphization, dictionary selection, layout, or backend emission. The main
 CLI does not route ordinary builds through it. Run its analyzer- and
 sanitizer-backed gate with `task generics`.
 
+For execution, the Stage 2 pair checks explicit applications in non-generic
+callers and specializes each used declaration and concrete tuple before Core
+lowering. Run `task generic-functions-stage2` for the [C11 checkpoint and its
+limits](../../tests/conformance/generic-functions-stage2/README.md).
+
 `bootstrap/stage2/const_generics_frontend.c` is the separate typed-only
 checkpoint for integer const generics (#916). It accepts a nominal type
 declared with one `const NAME: Int` parameter, gives every instantiation an
@@ -770,7 +775,10 @@ Calls containing a list parameter evaluate every list and companion `Int`
 argument exactly once in written order through typed C11 temporary slots.
 
 Nominal records may store that same capacity-64 carrier inline beside
-`Int`/`Bool`/`Text` fields. Reading the field yields a by-value carrier copy,
+`Int`/`Bool`/`Text` fields. A constructor such as `R(n: 5, l: [3, 4])`
+copies the literal into the field directly. Indexing `r.l[1]` then yields
+`4` even if the program has no local list binding (#1887).
+Reading the field yields a by-value carrier copy,
 so mutating a local copy cannot mutate the record. `task aggregate-bridge`
 pins that mixed path through construction, whole-record pass/return, all field
 reads in production emitted C and runtime, `len`, checked indexing, non-ASCII
@@ -779,7 +787,7 @@ typed-sidecar facts the current event format actually carries: nominal,
 function, resolved base-reference, and concrete-type facts, but no selector or
 field-use fact.
 
-This is not general list lowering. Direct literal arguments/returns, mutation
+Direct literal function arguments and returns, mutation
 through parameters or immutable bindings, assignment expressions,
 `List[Text]`, nested/general lists, indirect list calls, named nested aggregate
 fields, non-C11 backends, variable capacities, and collection ownership
@@ -862,3 +870,52 @@ boundaries, strict C11, and deterministic emission executable. The companion
 `tests/stage2/optional-pair/run.sh` gate derives the Optional semantic family
 from both canonical files, pins its load-bearing dispatch points, and mutates a
 member and validation call to prove that source/seed drift cannot pass silently.
+
+## Scoped integer programs
+
+The production C11 path and [Linux ELF path](../native/README.md) share the
+checked straight-line profile in `scoped_program.h`. The Kofun implementation
+constructs its own postfix plan in `scoped_executable_plan`. The two emitters
+are compared on the same source, including refusals, checkpoints and C bytes.
+Only the parent may consume a handle. An unused handle and an anonymous
+spawn are both joined at scope exit. Joining a task with no value is a
+statement. Failed joins skip later parent work and drain all started tasks
+before reporting the primary and related panics in lexical order.
+
+The executable subset accepts `fn main() -> Int`, sequential `par` blocks,
+integer bindings, addition, subtraction, multiplication, explicit joins,
+integer printing, short literal panics, cancellation and unary integer helpers
+with checked access modes. A flat record declared before `main` may contain
+only Int fields. Bind it with a type and a named constructor, for example
+`let pair: Pair = Pair(left: 1, right: 2)`. The expressions run in source
+order. Each label selects a separate slot in declaration order, so tasks
+can call `bump(pair.left)` and `bump(pair.right)` concurrently. A helper's
+parameter declares the mode for a field argument. Write each field edit
+as a separate statement on its own line. The profile rejects helper names
+that collide with constructors or the built-in operations `print`, `panic`
+and `cancelled`. Whole-record values and field transfers are outside the
+executable profile.
+
+Each scope allows up to 256 parent accesses. The profile bounds a program
+at 64 tasks, 64 record types with up to 64 fields each, 256 integer slots
+including record fields, 512 statements and 2048 expression nodes. Nested
+scopes, indexed captures, loops and general helper bodies need further
+lowering. The separate analysis commands cover a different surface.
+Cancellation cannot retract a
+line a worker has already printed.
+
+The semantic event producer counts up to 64 `fn` tokens, including `main`,
+helpers and anonymous task bodies. A program with 64 tasks can therefore
+compile while its event stream reports a tooling limit (ETS04). Within
+that limit, scoped compilation errors carry the diagnostic code and byte
+span into the stream. Run `task stage2-events` to compare those errors.
+
+`bin/kofun build` selects the runtime only for scoped C. To compile such an
+emitted translation unit separately, use
+`cc -std=c11 -O2 -Ibootstrap/stage2 -pthread program.c -o program`.
+Run `task concurrency-runtime` for the scheduler, fault injection, sanitizer,
+compiler pair, C11 and direct ELF checks. Native execution needs a matching
+Linux CPU or QEMU. The test reports skipped execution separately from builds.
+
+See [When two programs look the same](../../docs/research/what-we-observe.md)
+for the distinction between checking a result and checking a barrier.

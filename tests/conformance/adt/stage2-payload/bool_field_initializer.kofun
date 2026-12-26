@@ -1,0 +1,26 @@
+# #1873. A projected Bool field for a single-`Int` payload, in an annotated
+# initializer.
+type Detail = {
+    count: Int,
+    flag: Bool,
+}
+
+type A =
+    | None
+    | Some(value: Int)
+
+fn consume(a: A) -> Int {
+    let mut v = 0
+    match a {
+        None => { v = 1 },
+        Some(y) => { v = y },
+    }
+    return v
+}
+
+fn main() -> Int {
+    let d: Detail = Detail(count: 7, flag: true)
+    let x: A = Some(d.flag)
+    print(consume(x))
+    return 0
+}

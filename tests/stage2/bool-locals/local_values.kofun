@@ -1,0 +1,25 @@
+fn chosen() -> Bool {
+    let answer = "same" == "same"
+    return answer
+}
+
+fn main() -> Int {
+    let mut current: Bool = true
+    let copy = current
+    current = false
+    if current { print(99) } else if copy { print(1) } else { print(98) }
+    current = copy
+    let mut count = 0
+    while current {
+        count = count + 1
+        if count > 1 { return 9 }
+        current = false
+    }
+    print(count)
+    if current { print(97) } else { print(2) }
+    current = chosen()
+    if current { print(3) }
+    let mut write_only = false
+    write_only = true
+    return 0
+}

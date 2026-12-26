@@ -1,0 +1,42 @@
+type Header = { name: Bytes, value: Bytes }
+
+fn transfer(take owned: Bytes) -> Int {
+    return stage2_bytes_len(owned)
+}
+
+fn sized(skip: Int) -> Int {
+    if true {
+        let fresh = stage2_bytes_empty()
+        stage2_bytes_assign_zeroed(fresh, 6)
+        if skip == 1 {
+            return 0
+        }
+        return transfer(fresh)
+    }
+    return 0
+}
+
+fn main() -> Int {
+    let headers: List[Header] = []
+    let owned = stage2_bytes_empty()
+    stage2_bytes_assign_zeroed(owned, 7)
+    if true {
+        let owned = stage2_bytes_empty()
+        stage2_bytes_assign_zeroed(owned, 3)
+        print(transfer(owned))
+    }
+    print(transfer(owned))
+    let mut index = 0
+    while index < 2 {
+        let chunk = stage2_bytes_empty()
+        stage2_bytes_assign_zeroed(chunk, 4)
+        print(transfer(((chunk))))
+        let header: Header = Header(name: stage2_bytes_empty(), value: stage2_bytes_empty())
+        stage2_list_append(headers, header)
+        index = index + 1
+    }
+    print(len(headers))
+    print(sized(1))
+    print(sized(0))
+    return 0
+}

@@ -48,6 +48,11 @@ const rows = functions.map((node) => {
       fail(`${names.get(node.id)} direct print root has a forcing callee`);
     }
     forcing = "print";
+  } else if (node.effect.display === "io" && reason === "-" &&
+             calleeNames.length === 0) {
+    // #1831. Any other host root publishes `io` with no reason and no callee;
+    // v1 holds one root reason, and it is true only for `print`.
+    forcing = "host";
   } else if (node.effect.display === "io" || reason !== "-") {
     fail(`${names.get(node.id)} has inconsistent effect reason ${reason}`);
   }

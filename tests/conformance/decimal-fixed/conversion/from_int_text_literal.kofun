@@ -1,0 +1,5 @@
+fn main() -> Int {
+    let d: Decimal = Decimal.from_int("ab")
+    print(d)
+    return 0
+}

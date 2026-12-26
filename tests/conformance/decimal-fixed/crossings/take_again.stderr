@@ -1,0 +1,1 @@
+error[E2S123]: `amount` was already moved into `Ok` at bytes 299..309; first moved by `take` at bytes 279..285

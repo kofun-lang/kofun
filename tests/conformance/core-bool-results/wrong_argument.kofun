@@ -1,0 +1,6 @@
+fn ready() -> Bool { return true }
+fn consume(value: Int) -> Int { return value }
+fn main() -> Int {
+    print(consume(ready()))
+    return 0
+}

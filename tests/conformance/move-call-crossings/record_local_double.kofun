@@ -1,0 +1,16 @@
+type Point = { x: Int }
+
+fn consume(take point: Point) -> Int {
+    return point.x
+}
+
+fn main() -> Int {
+    let mut index = 0
+    while index < 2 {
+        let point: Point = Point(x: index)
+        print(consume(point))
+        print(consume(point))
+        index = index + 1
+    }
+    return 0
+}

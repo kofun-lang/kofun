@@ -1,0 +1,11 @@
+# #1831. DD-042 refuses a discarded call because deleting it changes nothing.
+# Deleting this one leaves the file unwritten, so the call is not refused.
+fn save(name: Text) -> Int {
+    write_text(name, "replaced")
+    return 0
+}
+
+fn main() -> Int {
+    save("victim.txt")
+    return 0
+}

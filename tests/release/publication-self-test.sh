@@ -6,8 +6,8 @@
 # document must not move it out of the proof, so this drives the command with a
 # scratch git remote, a `gh` stand-in and a digest stand-in, and asserts that
 # each way a broken publication can look is refused: a draft, a non-prerelease,
-# a short asset list, a missing asset, a digest mismatch, and a release commit
-# that disagrees with `HEAD`.
+# a short asset list, a missing asset, an incomplete or repeated manifest
+# entry, a digest mismatch, and a release commit that disagrees with `HEAD`.
 set -eu
 
 ROOT=$(CDPATH= cd -P -- "$(dirname -- "$0")/../.." && pwd)
@@ -78,21 +78,29 @@ esac
 SHIM
 chmod +x "$WORK/bin/gh"
 
-# A digest stand-in: `-c FILE` fails when FILE contains BAD, which is how the
-# digest-mismatch mutation is expressed without real hashes.
+# Check the downloaded bytes independently, without building the compiler in
+# the scratch repository. A renamed CLI can have a perfectly valid digest.
 cat >"$WORK/bin/fake-digest" <<'SHIM'
 #!/bin/sh
-if test "${1:-}" = '-c'; then
-    if grep -q BAD "$2"; then
-        printf 'fake digest: mismatch\n' >&2
-        exit 1
-    fi
-fi
-exit 0
+test "$#" -eq 2 && test "$1" = -c || exit 2
+exec node --input-type=module - "$2" <<'CHECK'
+import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+for (const row of readFileSync(process.argv[2], 'utf8').trimEnd().split('\n')) {
+    const [hash, file] = row.split('  ')
+    if (createHash('sha256').update(readFileSync(file)).digest('hex') !== hash) process.exit(1)
+}
+CHECK
 SHIM
 chmod +x "$WORK/bin/fake-digest"
 
 version=0.0.1-seed
+stage2_sums="kofun-stage2-$version-SHA256SUMS"
+stage2_arm="kofun-stage2-$version-linux-aarch64"
+stage2_x86="kofun-stage2-$version-linux-x86_64"
+# Fixture digests of the distinct two-byte payloads x and a, each with LF.
+x_sum=73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac
+a_sum=87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7
 make_fixture() {
     dir=$1
     rm -rf "$dir"
@@ -108,8 +116,7 @@ make_fixture() {
     do
         printf 'x\n' >"$dir/assets/$asset"
     done
-    printf '0000000000000000000000000000000000000000000000000000000000000000  kofun-%s.tar.gz\n' \
-        "$version" >"$dir/assets/kofun-$version.tar.gz.sha256"
+    printf '%s  kofun-%s.tar.gz\n' "$x_sum" "$version" >"$dir/assets/kofun-$version.tar.gz.sha256"
     : >"$dir/assets/kofun-native-checkpoint-$version-SHA256SUMS"
     for asset in \
         "kofun-native-checkpoint-$version-linux-aarch64.elf" \
@@ -119,12 +126,14 @@ make_fixture() {
         "kofun-native-checkpoint-$version-windows-aarch64.exe" \
         "kofun-native-checkpoint-$version-windows-x86_64.exe"
     do
-        printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' \
-            "$asset" >>"$dir/assets/kofun-native-checkpoint-$version-SHA256SUMS"
+        printf '%s  %s\n' "$x_sum" "$asset" >>"$dir/assets/kofun-native-checkpoint-$version-SHA256SUMS"
     done
+    printf 'a\n' >"$dir/assets/$stage2_arm"
+    printf 'x\n' >"$dir/assets/$stage2_x86"
+    printf '%s  %s\n' "$x_sum" "$stage2_x86" "$a_sum" "$stage2_arm" >"$dir/assets/$stage2_sums"
     printf 'false\n' >"$dir/is_draft"
     printf 'true\n' >"$dir/is_prerelease"
-    printf '9\n' >"$dir/asset_count"
+    printf '12\n' >"$dir/asset_count"
 }
 make_fixture "$WORK/fx-ok"
 
@@ -162,29 +171,27 @@ if run_verify "$WORK/fx-pre" >"$WORK/pre.out" 2>&1; then
 fi
 grep -q 'pre-release' "$WORK/pre.out" || note 'the prerelease refusal does not say `pre-release`'
 
-# 4. An asset count other than nine is refused.
+# 4. The old nine-asset publication is insufficient for this release.
 cp -r "$WORK/fx-ok" "$WORK/fx-count"
-printf '8\n' >"$WORK/fx-count/asset_count"
+printf '9\n' >"$WORK/fx-count/asset_count"
 if run_verify "$WORK/fx-count" >"$WORK/count.out" 2>&1; then
     note 'a short asset list was accepted'
 fi
-grep -q 'nine assets' "$WORK/count.out" || note 'the count refusal does not say `nine assets`'
+grep -q 'twelve assets' "$WORK/count.out" || note 'the count refusal does not say `twelve assets`'
 
-# 5. A missing expected asset is refused even when the count is nine.
+# 5. A missing expected asset is refused even when the count is twelve.
 cp -r "$WORK/fx-ok" "$WORK/fx-missing"
 rm "$WORK/fx-missing/assets/kofun-$version.tar.gz"
 printf 'x\n' >"$WORK/fx-missing/assets/kofun-$version-unexpected.bin"
 if run_verify "$WORK/fx-missing" >"$WORK/missing.out" 2>&1; then
     note 'a wrong asset name was accepted'
 fi
-grep -q 'nine expected names' "$WORK/missing.out" ||
-    note 'the asset-name refusal does not say `nine expected names`'
+grep -q 'twelve expected names' "$WORK/missing.out" ||
+    note 'the asset-name refusal does not say `twelve expected names`'
 
-# 6. A digest mismatch is refused. The manifest stays one line naming the
-#    archive, so the `is not one line` check does not fire first; the digest
-#    stand-in rejects the BAD hash.
+# 6. The manifest stays one line naming the archive, so only the digest differs.
 cp -r "$WORK/fx-ok" "$WORK/fx-bad"
-printf 'BAD  kofun-%s.tar.gz\n' "$version" \
+printf '%s  kofun-%s.tar.gz\n' "$a_sum" "$version" \
     >"$WORK/fx-bad/assets/kofun-$version.tar.gz.sha256"
 if run_verify "$WORK/fx-bad" >"$WORK/bad.out" 2>&1; then
     note 'a digest mismatch was accepted'
@@ -201,7 +208,47 @@ if ( cd "$repo" && PATH="$WORK/bin:$PATH" GH_FIXTURE="$WORK/fx-ok" \
 fi
 grep -q 'HEAD moved off' "$WORK/sha.out" || note 'the SHA refusal does not say `HEAD moved off`'
 
+# 8. The names on GitHub must include both architectures and the CLI manifest.
+#    Renaming a file in place keeps the asset count correct.
+for asset in "$stage2_arm" "$stage2_x86" "$stage2_sums"; do
+    cp -r "$WORK/fx-ok" "$WORK/fx-$asset"
+    mv "$WORK/fx-$asset/assets/$asset" "$WORK/fx-$asset/assets/$asset.unexpected"
+    if run_verify "$WORK/fx-$asset" >"$WORK/name.out" 2>&1; then
+        note "a renamed $asset was accepted"
+    fi
+    grep -q 'twelve expected names' "$WORK/name.out" || note "wrong refusal for a renamed $asset"
+done
+
+# 9. Every listed hash is correct. Only the membership or count is wrong.
+for mutation in short duplicate extra unrelated; do
+    cp -r "$WORK/fx-ok" "$WORK/fx-$mutation"
+    sums="$WORK/fx-$mutation/assets/$stage2_sums"
+    printf '%s  %s\n' "$a_sum" "$stage2_arm" >"$sums"
+    case "$mutation" in
+        short) ;;
+        duplicate) printf '%s  %s\n' "$a_sum" "$stage2_arm" >>"$sums" ;;
+        extra) printf '%s  %s\n' "$x_sum" "$stage2_x86" "$x_sum" "kofun-$version.tar.gz" >>"$sums" ;;
+        unrelated) printf '%s  %s\n' "$x_sum" "kofun-$version.tar.gz" >>"$sums" ;;
+    esac
+    if run_verify "$WORK/fx-$mutation" >"$WORK/manifest.out" 2>&1; then
+        note "a $mutation Stage 2 manifest was accepted"
+    fi
+    grep -q 'must name each Linux Stage 2 CLI exactly once' "$WORK/manifest.out" ||
+        note "wrong refusal for a $mutation Stage 2 manifest"
+done
+
+# 10. Mutate each executable independently, keeping the manifest intact.
+for asset in "$stage2_arm" "$stage2_x86"; do
+    cp -r "$WORK/fx-ok" "$WORK/fx-corrupt-$asset"
+    printf 'corrupt\n' >"$WORK/fx-corrupt-$asset/assets/$asset"
+    if run_verify "$WORK/fx-corrupt-$asset" >"$WORK/corrupt.out" 2>&1; then
+        note "changed bytes in $asset were accepted"
+    fi
+    grep -q 'Linux Stage 2 CLI does not match its digest' "$WORK/corrupt.out" ||
+        note "wrong refusal for changed bytes in $asset"
+done
+
 if test "$failures" -ne 0; then
     exit 1
 fi
-printf '%s\n' 'PASS: release/verify-publication.sh refuses a draft, a non-prerelease, a short list, a wrong name, a digest mismatch and a disagreeing SHA, and passes the honest publication'
+printf '%s\n' 'PASS: publication verification accepts all twelve assets, rejects bad release metadata, asset names, manifest membership, payload digests and a disagreeing SHA'

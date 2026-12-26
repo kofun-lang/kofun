@@ -1,0 +1,20 @@
+type Invoice = { total: Fixed[2], count: Int }
+fn show(read price: Fixed[2]) -> Int {
+    print(Decimal.format(price, 2))
+    return 7
+}
+fn cents() -> Result[Fixed[2], DecimalError] {
+    let amount: Fixed[2] = Fixed.from_decimal(1.25, HalfUp)?
+    let bill: Invoice = Invoice(total: amount, count: 2)
+    print(show(amount))
+    return Fixed.clone(bill.total)
+}
+
+fn main() -> Int {
+    let result: Result[Fixed[2], DecimalError] = cents()
+    match take result {
+        Ok(value) => { print(Decimal.format(value, 2)) },
+        Err(error) => { print(DecimalError.code(error)) },
+    }
+    return 0
+}

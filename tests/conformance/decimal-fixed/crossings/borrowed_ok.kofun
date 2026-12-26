@@ -1,0 +1,2 @@
+fn transfer(read amount: Fixed[2]) -> Result[Fixed[2], DecimalError] { return Ok(amount) }
+fn main() -> Int { return 0 }

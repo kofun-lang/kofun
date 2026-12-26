@@ -1,0 +1,6 @@
+fn main() -> Int {
+    let label: Text = "ab"
+    let d: Decimal = Decimal.from_int(label)
+    print(d)
+    return 0
+}

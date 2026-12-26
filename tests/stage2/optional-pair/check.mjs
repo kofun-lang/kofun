@@ -32,6 +32,7 @@ const minimumCalls = new Map([
   ["optional_int_binding", 5],
   ["optional_int_carrier_position", 2],
   ["optional_int_condition", 4],
+  ["optional_int_test_at", 3],
   ["optional_int_block_returns", 2],
   ["optional_int_refined", 2],
   ["optional_int_null_context", 2],

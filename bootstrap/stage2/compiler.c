@@ -2523,20 +2523,8 @@ static int64_t parameter_open(const char *source, int64_t start) {
     return after_name;
 }
 
-/*
- * The `[` opening a type parameter list on a function, or -1.
- *
- * `fn identity[T](value: T)` gets no further than its name today:
- * `parameter_open` wants `(`, finds `[`, and returns -1, so every generic
- * function lands on `E2S03: malformed function` — a message a stray brace also
- * produces, spanning the `fn` rather than the binder. #1268 records that as a
- * boundary that is unnamed rather than refused, and says in as many words that
- * the existing wording is not a contract to preserve.
- *
- * Naming it is all this does. Admitting the binder is the port that follows,
- * and when that lands the caller narrows to the constructs still unsupported
- * rather than deleting the refusal.
- */
+/* The ordinary parser records the original binder span. C11 compilation
+ * uses it to enter the bounded generic checker before lowering (#1878). */
 static int64_t generic_binder_open(const char *source, int64_t start) {
     int64_t length = source_length(source);
     int64_t after_fn = skip_trivia(source, token_end(source, start));
@@ -2583,7 +2571,33 @@ static int64_t parameter_count(const char *source, int64_t start) {
     return count;
 }
 
+/* Repeated declaration lookups visit every function in the same order.
+ * Cache only successful body scans for lower_c's immutable source. A full
+ * probe window falls back to scanning, without evicting the next lookup. */
+enum { FUNCTION_END_SLOTS = 2048, FUNCTION_END_PROBES = 16 };
+typedef struct {
+    int64_t start;
+    int64_t end; /* Zero denotes an unused slot, including for start == 0. */
+} FunctionEndEntry;
+typedef struct {
+    const char *source;
+    FunctionEndEntry entries[FUNCTION_END_SLOTS];
+} FunctionEndCache;
+static FunctionEndCache *function_end_cache;
+
 static int64_t function_end(const char *source, int64_t start) {
+    FunctionEndEntry *empty = NULL;
+    if (function_end_cache != NULL && function_end_cache->source == source) {
+        for (size_t probe = 0; probe < FUNCTION_END_PROBES; ++probe) {
+            size_t slot = ((uint64_t)start + probe) % FUNCTION_END_SLOTS;
+            FunctionEndEntry *entry = &function_end_cache->entries[slot];
+            if (entry->end == 0) {
+                empty = entry;
+                break;
+            }
+            if (entry->start == start) return entry->end;
+        }
+    }
     int64_t length = source_length(source);
     char *name = function_name(source, start);
     if (!token_equal(source, start, "fn") || name[0] == '\0') {
@@ -2609,7 +2623,9 @@ static int64_t function_end(const char *source, int64_t start) {
         if (type_tokens == 0) return -1;
     }
     if (cursor >= length || !token_equal(source, cursor, "{")) return -1;
-    return balanced_end(source, cursor, "{", "}");
+    int64_t end = balanced_end(source, cursor, "{", "}");
+    if (empty != NULL && end > 0) *empty = (FunctionEndEntry){start, end};
+    return end;
 }
 
 static char *type_name(const char *source, int64_t start) {
@@ -3045,11 +3061,16 @@ static char *gr_binder_names(const char *, int64_t);
 static char *gr_record_symbol(const char *, const char *);
 static bool gr_executable_enabled(const char *);
 static char *gr_executable_layouts(const char *);
+static int64_t annotation_type_end(const char *source, int64_t type_start);
+static char *annotation_type_text(const char *source, int64_t type_start);
+
 static int64_t record_field_type_end(
     const char *source,
     int64_t field_type,
     int64_t limit
 ) {
+    if (token_equal(source, field_type, "Fixed"))
+        return annotation_type_end(source, field_type);
     int64_t generic_end = gr_application_end(source, field_type);
     if (generic_end >= 0) return generic_end;
     int64_t adt_end = ga_application_end(source, field_type);
@@ -3110,6 +3131,8 @@ static bool admissible_record_field_token(
     const char *source,
     int64_t index
 ) {
+    if (token_equal(source, index, "Fixed"))
+        return annotation_type_end(source, index) > token_end(source, index);
     if (token_equal(source, index, "Bytes")) return true;
     return admissible_composite_member_token(source, index);
 }
@@ -3149,6 +3172,8 @@ static int64_t payload_member_type_token(
  * one yet, and admitting a name this source cannot see would be the same
  * unexamined position the check exists to close.
  */
+static bool record_has_fixed_field(const char *source, const char *record_type);
+
 static bool admissible_payload_type_token(
     const char *source,
     int64_t index,
@@ -3157,7 +3182,7 @@ static bool admissible_payload_type_token(
     if (admissible_composite_member_token(source, index)) return true;
     if (parameter_list_type_end(source, index, close) >= 0) return true;
     char *text = token_copy(source, index);
-    bool declared = record_declaration_start(source, text) >= 0 ||
+    bool declared = (record_declaration_start(source, text) >= 0 && !record_has_fixed_field(source, text)) ||
                     enum_declaration_start(source, text) >= 0;
     free(text);
     return declared;
@@ -3268,6 +3293,8 @@ static char *record_field_text(
         int64_t colon = skip_trivia(source, token_end(source, cursor));
         int64_t field_type = skip_trivia(source, token_end(source, colon));
         if (index == wanted_index) {
+            if (want_type && token_equal(source, field_type, "Fixed"))
+                return annotation_type_text(source, field_type);
             if (want_type && (gr_executable_decl(source, declaration) ||
                               gr_application_end(source, field_type) >= 0))
                 return gr_field_substitution(source, declaration, field_type, close, record_type);
@@ -3315,6 +3342,19 @@ static int64_t record_field_index(
         if (found) return index;
     }
     return -1;
+}
+
+/* A direct Fixed field makes a whole record an owner. */
+static bool record_has_fixed_field(const char *source, const char *record_type) {
+    if (strstr(source, "Fixed") == NULL) return false;
+    int64_t fields = record_field_count(source, record_type);
+    for (int64_t i = 0; i < fields; ++i) {
+        char *type = record_field_text(source, record_type, i, true);
+        bool fixed = strncmp(type, "Fixed[", 6) == 0;
+        free(type);
+        if (fixed) return true;
+    }
+    return false;
 }
 
 /*
@@ -4092,6 +4132,7 @@ static bool reserved_type_name(const char *name) {
 }
 
 static char *function_return_type(const char *source, const char *wanted);
+static const char *builtin_return_type(const char *name);
 static char *function_return_type_containing(
     const char *source,
     int64_t position
@@ -4414,7 +4455,8 @@ static char *validate_trailing_lambda_surface(const char *source) {
      * spelling in tests/conformance/syntax/issues_35_47.
      */
     int64_t cursor = skip_trivia(source, 0);
-    int64_t previous = -1;
+    int64_t previous = -1, before = -1, receiver_dot = -1;
+    bool in_scoped_source = false;
     while (cursor < length) {
         /*
          * #1398 admits the block body in the trailing position and only
@@ -4426,7 +4468,11 @@ static char *validate_trailing_lambda_surface(const char *source) {
          * rather than whichever misparse the span happens to produce.
          */
         if (token_equal(source, cursor, "fn") && previous >= 0 &&
-            !token_equal(source, previous, ")"))
+            !token_equal(source, previous, ")") &&
+            !(in_scoped_source && receiver_dot >= 0 &&
+              token_equal(source, receiver_dot, ".") &&
+              token_equal(source, before, "spawn") &&
+              token_equal(source, previous, "(")))
         {
             int64_t lambda_open = skip_trivia(
                 source,
@@ -4472,6 +4518,11 @@ static char *validate_trailing_lambda_surface(const char *source) {
                 }
             }
         }
+        if (token_equal(source, cursor, "par") &&
+            token_equal(source, skip_trivia(source, token_end(source, cursor)), "|"))
+            in_scoped_source = true;
+        receiver_dot = before;
+        before = previous;
         previous = cursor;
         cursor = skip_trivia(source, token_end(source, cursor));
     }
@@ -4483,7 +4534,8 @@ static int64_t pipeline_call_end(const char *source, int64_t pipe);
 static char *pipeline_refusal(
     const char *source,
     const char *reason,
-    int64_t pipe
+    int64_t site,
+    int64_t affected_call
 );
 
 /*
@@ -4662,6 +4714,7 @@ static char *validate_pipeline_shapes(const char *source) {
                           "not a member call"
                         : "a pipeline target must be a direct call written "
                           "with its parentheses",
+                    cursor,
                     cursor
                 );
             }
@@ -6281,6 +6334,18 @@ static void append_c_escaped(Buffer *output, char symbol) {
     buffer_append(output, single);
 }
 
+/* C11 only guarantees 4095 bytes after concatenating adjacent literals.
+ * Larger values use file-scope storage, including when returned by a helper. */
+/* The physical newline cannot occur inside an escaped user string. */
+static const char long_text_prefix[] = "((const char *)\n        kofun_long_text_";
+
+static char *long_text_reference(int64_t start) {
+    Buffer reference;
+    buffer_init(&reference);
+    buffer_format(&reference, "%s%" PRId64 ")", long_text_prefix, start);
+    return reference.data;
+}
+
 /*
  * Decode the literal at `start` and re-encode it as a canonical C string
  * literal, or return an `error[...]` the caller propagates.  The emitted C
@@ -6296,7 +6361,9 @@ static char *text_literal_c_form(const char *source, int64_t start) {
     buffer_init(&output);
     buffer_append(&output, "\"");
     int64_t cursor = start + 1;
+    int64_t decoded_length = 0;
     while (cursor < finish - 1) {
+        ++decoded_length;
         char symbol = source[cursor];
         if (symbol == '\\') {
             if (cursor + 1 >= finish - 1) {
@@ -6334,8 +6401,46 @@ static char *text_literal_c_form(const char *source, int64_t start) {
             cursor += 1;
         }
     }
+    if (decoded_length > 4095) {
+        free(output.data);
+        return long_text_reference(start);
+    }
     buffer_append(&output, "\"");
     return output.data;
+}
+
+/* Only emitted references need definitions. Walk the original token stream
+ * once, so a literal used multiple times still has a single address. */
+static void emit_long_text_declarations(
+    Buffer *out, const char *source, const char *prototypes, const char *bodies
+) {
+    int64_t length = source_length(source);
+    if (length < 4098 || (strstr(prototypes, long_text_prefix) == NULL &&
+                          strstr(bodies, long_text_prefix) == NULL)) {
+        return;
+    }
+    for (int64_t at = skip_trivia(source, 0); at < length;) {
+        int64_t finish = token_end(source, at);
+        if (finish <= at) return;
+        if (source[at] == '"' && finish - at > 4097) {
+            char *reference = long_text_reference(at);
+            bool used = strstr(prototypes, reference) != NULL || strstr(bodies, reference) != NULL;
+            free(reference);
+            if (used) {
+                buffer_format(out, "static const unsigned char kofun_long_text_%" PRId64 "[] = {", at);
+                size_t count = 0;
+                for (int64_t i = at + 1; i < finish - 1; ++i) {
+                    char byte = source[i];
+                    if (byte == '\\') byte = text_escape_byte(source[++i]);
+                    buffer_format(out, "%s%u,", count % 16 == 0 ? "\n    " : " ",
+                                  (unsigned)(unsigned char)byte);
+                    ++count;
+                }
+                buffer_append(out, " 0\n};\n");
+            }
+        }
+        at = skip_trivia(source, finish);
+    }
 }
 
 
@@ -7340,6 +7445,19 @@ static char *validate_const_erasure(const char *source) {
                 );
                 if (field_type < close) {
                     char *field_type_text = token_copy(source, field_type);
+                    char *owner_parameter = const_parameter_name(source, type_start);
+                    bool generic_fixed = strcmp(field_type_text, "Fixed") == 0 &&
+                        (owner_parameter[0] != '\0' || gr_executable_decl(source, type_start));
+                    free(owner_parameter);
+                    if (generic_fixed || record_has_fixed_field(source, field_type_text) ||
+                        strcmp(field_type_text, "Decimal") == 0) {
+                        free(field_type_text);
+                        Buffer error;
+                        buffer_init(&error);
+                        buffer_format(&error, "error[E2S32]: Decimal and nested or generic Fixed fields are unavailable at byte %" PRId64,
+                            field_type);
+                        return const_generic_refusal(&error);
+                    }
                     char *parameter = const_parameter_of_type(
                         source,
                         field_type_text
@@ -7368,7 +7486,7 @@ static char *validate_const_erasure(const char *source) {
                 }
                 int64_t separator = skip_trivia(
                     source,
-                    token_end(source, field_type)
+                    record_field_type_end(source, field_type, close)
                 );
                 if (separator < close && token_equal(source, separator, ",")) {
                     field = skip_trivia(source, token_end(source, separator));
@@ -7549,6 +7667,10 @@ static bool call_has_labelled_argument(const char *source, int64_t open) {
     return false;
 }
 
+static int64_t optional_int_coalescing_transparent_bound(
+    const char *source, int64_t start, int64_t end, bool want_start
+);
+
 /*
  * Expected type or ownership mode of the call argument beginning exactly at
  * `target`.
@@ -7602,7 +7724,25 @@ static char *call_argument_parameter_property(
                                 );
                             }
                         }
-                        if (argument == target || value == target) {
+                        /* The Bytes emitter transfers a parenthesized binding
+                         * just as it does a bare one. Resolve the identifier
+                         * only when it occupies the entire positional slot. */
+                        bool grouped = false;
+                        if (label < 0 && value < target && token_equal(source, value, "(") &&
+                            strcmp(property, "type") != 0 &&
+                            strcmp(token_kind(source, target), "identifier") == 0) {
+                            int64_t bound = argument_end(source, value);
+                            if (bound > target &&
+                                optional_int_coalescing_transparent_bound(source, value, bound, true) == target &&
+                                optional_int_coalescing_transparent_bound(source, value, bound, false) == token_end(source, target)) {
+                                char *callee = token_copy(source, cursor);
+                                char *type = function_parameter_type(source, callee, positional_index);
+                                grouped = strcmp(type, "Bytes") == 0;
+                                free(type);
+                                free(callee);
+                            }
+                        }
+                        if (argument == target || value == target || grouped) {
                             if (strcmp(property, "callee") == 0) {
                                 if (previous >= 0 && token_equal(source, previous, ".")) {
                                     return owned_text("");
@@ -7783,6 +7923,59 @@ static char *argument_lambda_name(int64_t open) {
 }
 
 /*
+ * #1871. Every member builtin the compiler recognises, as `Receiver.member`.
+ *
+ * A member is spelled after a dot, so it has no row in the arity tables that
+ * list the call-form builtins. This table is the one list of members both
+ * halves of the pair recognise. `int_bit_method_arity`, `numeric_conversion_result`
+ * and `validate_fixed_value_positions` each refuse a member that is not in it,
+ * so a member cannot be recognised without a row. `spec/effects/host-roots-v1.tsv`
+ * classifies every row, and `task pure-boundary` fails when the rows, this table
+ * and the Kofun half's table disagree. `compiler.ensure_move` is not listed: it
+ * is a compile-time assertion erased before lowering, and the Kofun half does
+ * not recognise it at all.
+ */
+/* member-builtins:begin */
+static const char *const member_builtin_table[] = {
+    "Int.not",
+    "Int.and",
+    "Int.or",
+    "Int.xor",
+    "Int.shl",
+    "Int.shr",
+    "Int.rotr",
+    "Int.wrapping_add",
+    "Decimal.parse",
+    "Decimal.divide",
+    "Decimal.round",
+    "Decimal.format",
+    "Decimal.from_int",
+    "Decimal.from_float",
+    "Decimal.from_fixed",
+    "DecimalError.code",
+    "Float.from_decimal",
+    "Fixed.from_decimal",
+    "Fixed.clone",
+};
+/* member-builtins:end */
+
+static bool member_builtin_known(const char *path) {
+    size_t count = sizeof(member_builtin_table) / sizeof(member_builtin_table[0]);
+    for (size_t index = 0; index < count; ++index) {
+        if (strcmp(path, member_builtin_table[index]) == 0) return true;
+    }
+    return false;
+}
+
+/* `member_builtin_known` for `receiver.member`, the member a token names. */
+static bool member_builtin_named(const char *receiver, const char *member) {
+    char path[96];
+    int written = snprintf(path, sizeof(path), "%s.%s", receiver, member);
+    return written > 0 && (size_t)written < sizeof(path) &&
+        member_builtin_known(path);
+}
+
+/*
  * RFC-0013. The eight bit operations are members of an `Int` receiver, not
  * reserved words: `and` stays an ordinary identifier everywhere else, exactly
  * as `join` does, so `fn and()` still declares and `type P = { xor: Int }`
@@ -7796,6 +7989,7 @@ static char *argument_lambda_name(int64_t open) {
  * means the two cannot disagree about what the set is.
  */
 static int64_t int_bit_method_arity(const char *name) {
+    if (!member_builtin_named("Int", name)) return -1;
     if (strcmp(name, "not") == 0) return 0;
     if (
         strcmp(name, "and") == 0 || strcmp(name, "or") == 0 ||
@@ -7972,17 +8166,12 @@ static int64_t field_read_postfix_end(
      * rest unconsumed keeps the existing refusal rather than inventing a
      * shape for it.
      *
-     * The guard is the same whole-source one the bound-local case uses, and
-     * it is sufficient here rather than needing a record-field variant: a
-     * literal must be bound before it can be passed, so every program that
-     * populates a `List[Int]` field has a `List[Int]` local somewhere in the
-     * file to have built the value from.
+     * A record field can be initialized directly from a list literal (#1887).
+     * Consume its subscript even when the file declares no list local. The
+     * emitter checks the field's declared type before lowering the index.
      */
     int64_t index_open = skip_trivia(source, token_end(source, field));
-    if (
-        index_open < length && token_equal(source, index_open, "[") &&
-        source_has_list_int_local(source)
-    ) {
+    if (index_open < length && token_equal(source, index_open, "[")) {
         return balanced_end(source, index_open, "[", "]");
     }
     return token_end(source, field);
@@ -8057,9 +8246,10 @@ static bool source_has_list_int_local(const char *source) {
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, 0);
     while (cursor < length) {
-        if (token_equal(source, cursor, "chars") &&
+        const char *constructor = token_equal(source, cursor, "args") ? "args" : "chars";
+        if (token_equal(source, cursor, constructor) &&
             token_equal(source, skip_trivia(source, token_end(source, cursor)), "(") &&
-            function_start_named(source, "chars") < 0) return true;
+            function_start_named(source, constructor) < 0) return true;
         if (token_equal(source, cursor, "let")) {
             int64_t name = skip_trivia(source, token_end(source, cursor));
             if (token_equal(source, name, "mut")) {
@@ -8731,7 +8921,19 @@ static char *c_identifier_name(const char *identifier) {
             break;
         }
     }
-    if (ascii) return owned_text(identifier);
+    /* #1852. Unicode starts with k_u0 or k_u1. Escape the ASCII
+     * marker k_ux too, so inserting x cannot introduce another alias. */
+    if (ascii) {
+        if (strncmp(identifier, "k_u", 3) != 0 ||
+            (identifier[3] != '0' && identifier[3] != '1' && identifier[3] != 'x')) {
+            return owned_text(identifier);
+        }
+        Buffer escaped;
+        buffer_init(&escaped);
+        buffer_append(&escaped, "k_ux");
+        buffer_append(&escaped, identifier + 3);
+        return escaped.data;
+    }
 
     Buffer output;
     buffer_init(&output);
@@ -8908,7 +9110,7 @@ static char *fixed_carrier_prelude(const char *source) {
         buffer_format(
             &prelude,
             "typedef struct { KofunDecimal value; } %s;\n"
-            "typedef struct { bool ok; int32_t code; KofunDecimal value; } %s;\n"
+            "typedef struct { bool ok; int32_t code; union { struct { KofunDecimal value; }; %s payload; }; } %s;\n"
             "static inline %s kofun_fixed_ok__%s(KofunDecimal value) {\n"
             "    %s result;\n"
             "    result.ok = true; result.code = 0; result.value = value;\n"
@@ -8940,7 +9142,7 @@ static char *fixed_carrier_prelude(const char *source) {
             "    return result;\n"
             "}\n",
             fixed_type,
-            result_type,
+            fixed_type, result_type,
             result_type, scale,
             result_type,
             result_type, scale,
@@ -8964,6 +9166,21 @@ static char *fixed_carrier_prelude(const char *source) {
             "}\n",
             scale,
             result_type
+        );
+        buffer_format(
+            &prelude,
+            "static inline %s kofun_fixed_move__%s(%s *source) {\n"
+            "    %s moved = { kofun_fixed_take__%s(source) };\n"
+            "    return moved;\n"
+            "}\n"
+            "static inline %s kofun_fixed_clone__%s(const %s *source) {\n"
+            "    KofunDecimal cloned;\n"
+            "    KofunDecimalStatus status = kofun_fixed_clone(&source->value, &cloned);\n"
+            "    if (status != KOFUN_DECIMAL_OK) return kofun_fixed_err__%s((int32_t)status);\n"
+            "    return kofun_fixed_ok__%s(cloned);\n"
+            "}\n",
+            fixed_type, scale, fixed_type, fixed_type, scale,
+            result_type, scale, fixed_type, scale, scale
         );
         free(result_type);
         free(fixed_type);
@@ -9404,6 +9621,102 @@ static char *format_two(const char *name, const char *left, const char *right) {
     return output.data;
 }
 
+/* #1664. An owned Fixed is inline. A read/edit parameter and a borrowing
+ * match payload already denote a pointer to storage owned by the caller. */
+static bool fixed_borrow(const char *hir, const char *id) {
+    char *mode = hir_binding_field(hir, id, 6);
+    bool borrowed = strcmp(mode, "read") == 0 || strcmp(mode, "edit") == 0;
+    free(mode);
+    return borrowed;
+}
+
+static char *fixed_place_type(const char *source, const char *hir, int64_t at) {
+    char *id = hir_use_binding_id(hir, at);
+    char *type = hir_binding_field(hir, id, 5);
+    free(id);
+    int64_t next = skip_trivia(source, token_end(source, at));
+    if (token_equal(source, next, ".") && record_has_fixed_field(source, type)) {
+        int64_t field = skip_trivia(source, token_end(source, next));
+        char *name = token_copy(source, field);
+        char *member = record_field_type_named(source, type, name);
+        free(name);
+        free(type);
+        return member;
+    }
+    return type;
+}
+
+static char *fixed_crossing(
+    const char *source, const char *hir, int64_t at, int64_t end,
+    const char *expected, const char *mode
+) {
+    int64_t next = skip_trivia(source, token_end(source, at));
+    bool take = strcmp(mode, "take") == 0;
+    bool edit = strcmp(mode, "edit") == 0;
+    bool fixed = strncmp(expected, "Fixed[", 6) == 0;
+    if (next < end && token_equal(source, next, "(") && take &&
+        balanced_end(source, next, "(", ")") == end) {
+        char *name = token_copy(source, at);
+        char *result = function_return_type(source, name);
+        bool match = strcmp(result, expected) == 0;
+        free(name);
+        free(result);
+        if (match) return emit_primary(source, hir, at, end);
+    }
+    char *id = hir_use_binding_id(hir, at);
+    char *type = hir_binding_field(hir, id, 5);
+    bool field = next < end && token_equal(source, next, ".");
+    char *member = NULL;
+    if (field) {
+        int64_t field_at = skip_trivia(source, token_end(source, next));
+        char *name = token_copy(source, field_at);
+        char *field_type = record_field_type_named(source, type, name);
+        member = record_c_field_name(name);
+        free(name);
+        free(type);
+        type = field_type;
+        next = skip_trivia(source, token_end(source, field_at));
+    }
+    char *access = hir_binding_field(hir, id, 6);
+    char *mutability = hir_binding_field(hir, id, 4);
+    char *error = NULL;
+    Buffer value;
+    buffer_init(&value);
+    if (id[0] == '\0' || next < end || strcmp(type, expected) != 0) {
+        error = lower_error("E409", "a Fixed crossing requires the same type and scale", at);
+    } else if (field && (take || edit)) {
+        error = lower_error("E2S122", "a Fixed field can only be borrowed for reading", at);
+    } else if (take && fixed_borrow(hir, id)) {
+        error = lower_error("E2S122", "cannot move a borrowed Fixed owner", at);
+    } else if (edit && strcmp(access, "edit") != 0 && strcmp(mutability, "mutable") != 0) {
+        error = lower_error("E2S22", "editing a Fixed value requires a mutable binding", at);
+    } else if (field) {
+        buffer_format(&value, "&k_b%s.%s", id, member);
+    } else if (!fixed) {
+        if (take) {
+            char *carrier = record_c_type_name(expected);
+            buffer_format(&value, "%s_move(&k_b%s)", carrier, id);
+            free(carrier);
+        } else {
+            buffer_format(&value, "k_b%s", id);
+        }
+    } else if (take) {
+        char *scale = const_argument_of(expected);
+        buffer_format(&value, "kofun_fixed_move__%s(&k_b%s)", scale, id);
+        free(scale);
+    } else {
+        buffer_format(&value, "%sk_b%s", fixed_borrow(hir, id) ? "" : "&", id);
+    }
+    free(access);
+    free(mutability);
+    free(member);
+    free(type);
+    free(id);
+    if (error == NULL) return value.data;
+    free(value.data);
+    return error;
+}
+
 static char *emit_record_value(
     const char *source,
     const char *hir,
@@ -9412,6 +9725,8 @@ static char *emit_record_value(
     const char *record_type
 ) {
     int64_t cursor = skip_trivia(source, start);
+    if (record_has_fixed_field(source, record_type))
+        return fixed_crossing(source, hir, cursor, end, record_type, "take");
     if (strcmp(token_kind(source, cursor), "identifier") != 0) {
         return lower_error(
             "E2S32",
@@ -9548,6 +9863,43 @@ static char *emit_record_value(
  * the common internal C shape lets ordinary functions pass and return them
  * without publishing a per-type ABI.
  */
+/*
+ * #1873. The C form of a single-`Int` constructor payload, or a refusal.
+ *
+ * Both lowerings of a concrete enum value passed the payload to
+ * `emit_expression` and pasted whatever came back into the braces. That
+ * accepted any type: `Some("no")` wrote C that strict C11 refuses, and
+ * `Some(flag)` stored a Bool as 1. It also kept an inner refusal as text, so
+ * `Some(1 + "no")` wrote `error[E2S155]: ...` into the C. Now an inner refusal
+ * is returned with its own code and byte. A payload whose type is not `Int` is
+ * refused at its first token, with the message `Some(true)` already got.
+ */
+static char *enum_int_payload_value(
+    const char *source,
+    const char *hir,
+    int64_t payload_start,
+    int64_t payload_end
+) {
+    char *payload = emit_expression(source, hir, payload_start, payload_end);
+    if (strncmp(payload, "error[", 6) == 0) return payload;
+    char *type = initializer_type_bounded(
+        source,
+        hir,
+        enclosing_function_open(source, payload_start),
+        payload_start,
+        payload_end
+    );
+    bool is_int = strcmp(type, "Int") == 0;
+    free(type);
+    if (is_int) return payload;
+    free(payload);
+    return lower_error(
+        "E2S32",
+        "concrete enum payload must be one Int expression",
+        payload_start
+    );
+}
+
 static char *emit_enum_value(
     const char *source,
     const char *hir,
@@ -9845,12 +10197,18 @@ static char *emit_enum_value(
                 );
             }
             free(payload);
-            payload = emit_expression(
+            payload = enum_int_payload_value(
                 source,
                 hir,
                 payload_start,
                 payload_end
             );
+            if (strncmp(payload, "error[", 6) == 0) {
+                free(payload_record);
+                free(constructor_owner);
+                free(name);
+                return payload;
+            }
         }
         Buffer output;
         buffer_init(&output);
@@ -9895,6 +10253,19 @@ static char *emit_enum_value(
     );
 }
 
+static bool function_result_is_bool(const char *source, const char *name) {
+    char *type = function_return_type(source, name);
+    bool result = strcmp(type, "Bool") == 0;
+    free(type);
+    return result;
+}
+
+static bool ends_with(const char *value, const char *suffix);
+
+static bool gf_checked(const char *hir) {
+    return ends_with(hir, "\ngeneric-functions|checked\n");
+}
+
 /*
  * One argument's C expression.
  *
@@ -9917,6 +10288,18 @@ static char *emit_argument(
         callee,
         argument_index
     );
+    if (strcmp(expected_type, "Bool") == 0 && gf_checked(hir) &&
+        (token_equal(source, cursor, "true") || token_equal(source, cursor, "false"))) {
+        free(expected_type);
+        return token_copy(source, cursor);
+    }
+    if (strncmp(expected_type, "Fixed[", 6) == 0 || record_has_fixed_field(source, expected_type)) {
+        char *mode = function_parameter_mode(source, callee, argument_index);
+        char *value = fixed_crossing(source, hir, cursor, end, expected_type, mode);
+        free(mode);
+        free(expected_type);
+        return value;
+    }
     if (strcmp(expected_type, "Int?") == 0) {
         char *value = optional_int_value(source, hir, cursor, end);
         free(expected_type);
@@ -10062,13 +10445,18 @@ static char *emit_argument(
         free(value);
         return crossing.data;
     }
-    char *actual_type = initializer_type(
+    char *actual_type = initializer_type_bounded(
         source,
         hir,
         enclosing_function_open(source, start),
-        start
+        start,
+        end
     );
     if (
+        /* A standalone literal outside the Int grammar keeps E2S12. */
+        (strcmp(actual_type, "Bool") == 0 && expected_type[0] != '\0' &&
+         strcmp(expected_type, "Bool") != 0 &&
+         expression_end(source, start) >= 0) ||
         strcmp(actual_type, "List") == 0 || (strcmp(actual_type, "List[Int]") == 0 &&
         strcmp(expected_type, "List[Int]") != 0)
     ) {
@@ -10079,7 +10467,7 @@ static char *emit_argument(
             "Core function `%s` expects %s for argument %" PRId64
             ", got %s",
             callee,
-            expected_type,
+            strcmp(expected_type, "(") == 0 ? "Fn" : expected_type,
             argument_index + 1,
             strcmp(actual_type, "List") == 0 ? "List[Text]" : actual_type
         );
@@ -10152,6 +10540,11 @@ static char *emit_argument(
                 function_arity(source, name) >= 0 &&
                 call_argument_position(source, cursor)
             ) {
+                if (function_result_is_bool(source, name)) {
+                    free(name);
+                    free(value_binding);
+                    return lower_error("E2S15", "Bool helpers require a direct call", cursor);
+                }
                 char *c_name = c_identifier_name(name);
                 Buffer output;
                 buffer_init(&output);
@@ -10667,14 +11060,16 @@ static char *emit_fixed_slot_call(
  * An expression-bodied lambda has no brace to bound it, so its extent is what
  * `lambda_parameters_end` spans and its statements begin after the arrow.
  */
-static int64_t chars_constructor_index(
+static int64_t text_list_constructor_index(
     const char *source, const char *hir, int64_t start, int64_t end
 ) {
     int64_t cursor = start;
     while (cursor < end && token_equal(source, cursor, "(")) {
         cursor = skip_trivia(source, token_end(source, cursor));
     }
-    if (cursor >= end || !token_equal(source, cursor, "chars")) return -1;
+    if (cursor >= end) return -1;
+    const char *name = token_equal(source, cursor, "args") ? "args" : "chars";
+    if (!token_equal(source, cursor, name)) return -1;
     int64_t open = skip_trivia(source, token_end(source, cursor));
     if (open >= end || !token_equal(source, open, "(")) return -1;
     int64_t close = balanced_end(source, open, "(", ")");
@@ -10684,12 +11079,47 @@ static int64_t chars_constructor_index(
         after = skip_trivia(source, token_end(source, after));
     }
     if (after >= end || !token_equal(source, after, "[")) return -1;
-    return call_resolves_to_builtin(source, hir, cursor, "chars") ? after : -1;
+    return call_resolves_to_builtin(source, hir, cursor, name) ? after : -1;
 }
 
 static int64_t grouped_char_list_index(
     const char *source, const char *hir, int64_t start, int64_t end
 );
+
+static char *hir_scope_field(const char *hir, const char *scope_id, int field);
+
+/* #1858. Only a bare, immutable Text parameter has a stable byte length
+ * for the whole invocation. A loop can rebuild an immutable local in place. */
+static char *text_parameter_length_slot(
+    const char *source, const char *hir, int64_t call, int64_t open,
+    const char *callee
+) {
+    int64_t value = skip_trivia(source, token_end(source, open));
+    if (strcmp(token_kind(source, value), "identifier") != 0) return NULL;
+    int64_t after = skip_trivia(source, token_end(source, value));
+    if (!token_equal(source, after, strcmp(callee, "len") == 0 ? ")" : ",") ||
+        !call_resolves_to_builtin(source, hir, call, callee)) return NULL;
+    char *binding = hir_use_binding_id(hir, value);
+    if (!binding[0]) { free(binding); return NULL; }
+    char *type = hir_binding_field(hir, binding, 5);
+    char *mode = hir_binding_field(hir, binding, 4);
+    char *scope = hir_binding_field(hir, binding, 2);
+    char *kind = hir_scope_field(hir, scope, 3);
+    char *result = NULL;
+    if (strcmp(type, "Text") == 0 && strcmp(mode, "immutable") == 0 &&
+        strcmp(kind, "parameters") == 0) {
+        Buffer slot;
+        buffer_init(&slot);
+        buffer_format(&slot, "kofun_length_b%s", binding);
+        result = slot.data;
+    }
+    free(kind);
+    free(scope);
+    free(mode);
+    free(type);
+    free(binding);
+    return result;
+}
 
 static char *emit_fixed_slot_call_temporaries(
     const char *source,
@@ -10723,10 +11153,21 @@ static char *emit_fixed_slot_call_temporaries(
                 fixed_slot_temporary_body(source, cursor) == body_open
             ) {
                 char *callee = token_copy(source, cursor);
+                if (strcmp(callee, "len") == 0 || strcmp(callee, "stage2_unicode_scalar_at") == 0) {
+                    char *slot = text_parameter_length_slot(source, hir, cursor, open, callee);
+                    if (slot) {
+                        Buffer declaration;
+                        buffer_init(&declaration);
+                        buffer_format(&declaration, "    size_t %s = SIZE_MAX;\n", slot);
+                        if (!strstr(output.data, declaration.data)) buffer_append(&output, declaration.data);
+                        free(declaration.data);
+                        free(slot);
+                    }
+                }
                 if (strcmp(callee, "replace") == 0 && call_resolves_to_builtin(source, hir, cursor, callee)) {
                     buffer_format(&output, "    const char *kofun_replace_args_%" PRId64 "[3];\n", cursor);
                 }
-                if (strcmp(callee, "chars") == 0 && chars_constructor_index(source, hir, cursor, close) >= 0) {
+                if (strcmp(callee, "chars") == 0 && text_list_constructor_index(source, hir, cursor, close) >= 0) {
                     buffer_format(&output, "    KofunCharList kofun_char_receiver_%" PRId64 ";\n", cursor);
                 }
                 bool labelled = call_has_labelled_argument(source, open);
@@ -11211,9 +11652,83 @@ static char *emit_list_int_literal(
     return output.data;
 }
 
+static bool source_calls_builtin(const char *source, const char *hir, const char *name);
+
+/* #1803. A list of Text is a fixed-capacity value, not the `chars` view: each
+ * element is a whole string, so `len` counts strings and a subscript reads one
+ * instead of one character. */
+static char *emit_text_list_literal(
+    const char *source,
+    const char *hir,
+    int64_t open
+) {
+    int64_t count = list_int_literal_count(source, open, NULL);
+    if (count < 0) {
+        return lower_error("E2S157", "malformed List[Text] literal", open);
+    }
+    if (count > LIST_INT_CAPACITY) {
+        return lower_error(
+            "E2S157",
+            "List[Text] literal capacity is 64 elements",
+            open
+        );
+    }
+    Buffer output;
+    buffer_init(&output);
+    bool with_args = source_calls_builtin(source, hir, "args");
+    if (count == 0) {
+        buffer_append(&output, with_args
+            ? "((KofunTextList){UINT64_C(0), {NULL}, NULL})"
+            : "((KofunTextList){UINT64_C(0), {NULL}})");
+        return output.data;
+    }
+    buffer_format(&output, "((KofunTextList){UINT64_C(%" PRId64 "), {", count);
+    int64_t element = skip_trivia(source, token_end(source, open));
+    for (int64_t index = 0; index < count; ++index) {
+        int64_t bound = expression_end(source, element);
+        if (bound < 0) {
+            free(output.data);
+            return lower_error("E2S157", "malformed List[Text] literal", open);
+        }
+        char *actual = initializer_type(
+            source,
+            hir,
+            enclosing_function_open(source, element),
+            element
+        );
+        if (strcmp(actual, "Text") != 0) {
+            Buffer message;
+            buffer_init(&message);
+            buffer_format(
+                &message,
+                "List[Text] element must have type Text, got %s",
+                actual
+            );
+            free(actual);
+            free(output.data);
+            char *error = lower_error("E2S157", message.data, element);
+            free(message.data);
+            return error;
+        }
+        free(actual);
+        char *value = emit_expression(source, hir, element, bound);
+        if (strncmp(value, "error[", 6) == 0) {
+            free(output.data);
+            return value;
+        }
+        if (index > 0) buffer_append(&output, ", ");
+        buffer_append(&output, value);
+        free(value);
+        int64_t separator = skip_trivia(source, bound);
+        element = skip_trivia(source, token_end(source, separator));
+    }
+    buffer_append(&output, with_args ? "}, NULL})" : "}})");
+    return output.data;
+}
+
 /* A whole List[Int] value crosses function boundaries in one fixed-capacity
- * by-value carrier. Literals are copied at local bindings; direct literal
- * arguments and returns stay outside this bounded slice. */
+ * by-value carrier. Literals are copied at local bindings and record fields.
+ * Direct literal arguments to functions and returns stay outside this slice. */
 static char *emit_list_int_value(
     const char *source,
     const char *hir,
@@ -11794,6 +12309,140 @@ static char *emit_text_replace(const char *source, const char *hir, int64_t call
     return output.data;
 }
 
+/*
+ * #1868. The refusal for a member written after a receiver that is not a bare
+ * local, or NULL when there is none.
+ *
+ * `field_postfix_end` measures `.name` after any primary, so the member is
+ * inside the span `emit_primary` is given. Only the identifier branch reads a
+ * member. A literal, a list literal, a parenthesised expression and a call
+ * result each emit their own form and return, so everything after that form
+ * was dropped without a word: `"victim.txt".read_text()` compiled to the
+ * literal and read no file. A known `Int` bit method never reaches this check,
+ * because `int_bit_chain_dot` splits the chain off first.
+ */
+static char *unlowered_member_error(
+    const char *source,
+    const char *hir,
+    int64_t cursor,
+    int64_t end
+) {
+    int64_t length = source_length(source);
+    const char *kind = token_kind(source, cursor);
+    const char *receiver = NULL;
+    int64_t base = -1;
+    if (strcmp(kind, "string") == 0) {
+        receiver = "a string literal";
+        base = token_end(source, cursor);
+    } else if (
+        strcmp(kind, "integer") == 0 ||
+        strcmp(kind, "decimal") == 0 ||
+        strcmp(kind, "float") == 0
+    ) {
+        receiver = "a numeric literal";
+        base = token_end(source, cursor);
+    } else if (token_equal(source, cursor, "[")) {
+        receiver = "a list literal";
+        base = balanced_end(source, cursor, "[", "]");
+    } else if (token_equal(source, cursor, "(")) {
+        receiver = "a parenthesised expression";
+        base = balanced_end(source, cursor, "(", ")");
+    } else if (strcmp(kind, "identifier") == 0) {
+        int64_t open = skip_trivia(source, token_end(source, cursor));
+        /* `Decimal.from_int(5)` is a call too, and its result has no
+         * members: the conversions are written `Decimal.format(value)`. */
+        char *conversion = numeric_conversion_at(source, cursor);
+        if (conversion[0] != '\0') {
+            int64_t member = skip_trivia(source, token_end(source, open));
+            open = skip_trivia(source, token_end(source, member));
+        }
+        free(conversion);
+        /* A trailing lambda ends the call's span, so no member follows it. */
+        if (open < length && token_equal(source, open, "(")) {
+            int64_t close = balanced_end(source, open, "(", ")");
+            if (close >= 0 && trailing_lambda_open(source, close) < 0) {
+                receiver = "a call result";
+                base = close;
+            }
+        } else if (open < length && token_equal(source, open, "[")) {
+            /* #1885. The identifier branch lowers one subscript, and after it
+             * one field of a record element. */
+            receiver = "an indexed element";
+            base = balanced_end(source, open, "[", "]");
+            char *binding = hir_use_binding_id(hir, cursor);
+            char *binding_type = hir_binding_field(hir, binding, 5);
+            char *element = strncmp(binding_type, "List[", 5) == 0
+                ? source_slice(binding_type, 5, (int64_t)strlen(binding_type) - 1)
+                : owned_text("");
+            if (base >= 0 && record_declaration_start(source, element) >= 0) {
+                int64_t dot = skip_trivia(source, base);
+                if (dot < end && token_equal(source, dot, ".")) {
+                    receiver = "a record field";
+                    base = token_end(source, skip_trivia(source, token_end(source, dot)));
+                }
+            }
+            free(element);
+            free(binding_type);
+            free(binding);
+        } else if (open < length && token_equal(source, open, ".")) {
+            /* #1885. One field of a bound record, and one subscript when the
+             * field is a `List[Int]`. An unknown field has its own refusal. */
+            char *binding = hir_use_binding_id(hir, cursor);
+            char *binding_type = hir_binding_field(hir, binding, 5);
+            int64_t field = skip_trivia(source, token_end(source, open));
+            char *field_name = token_copy(source, field);
+            char *field_type = record_field_type_named(source, binding_type, field_name);
+            if (field_type[0] != '\0') {
+                receiver = "a record field";
+                base = token_end(source, field);
+                int64_t subscript_open = skip_trivia(source, base);
+                if (strcmp(field_type, "List[Int]") == 0 && subscript_open < end &&
+                    token_equal(source, subscript_open, "[")) {
+                    receiver = "an indexed element";
+                    base = balanced_end(source, subscript_open, "[", "]");
+                }
+            }
+            free(field_type);
+            free(field_name);
+            free(binding_type);
+            free(binding);
+        }
+    }
+    if (base < 0) return NULL;
+    int64_t postfix = skip_trivia(source, base);
+    if (postfix >= end) return NULL;
+    if (token_equal(source, postfix, "[") || token_equal(source, postfix, "(")) {
+        Buffer refused;
+        buffer_init(&refused);
+        buffer_format(
+            &refused,
+            token_equal(source, postfix, "[")
+                ? "an index cannot follow %s; only a bound list or a `List[Int]` record field is indexed"
+                : "a call cannot follow %s; only a function name is called",
+            receiver
+        );
+        char *error = lower_error("E2S32", refused.data, postfix);
+        free(refused.data);
+        return error;
+    }
+    if (!token_equal(source, postfix, ".")) return NULL;
+    int64_t member = skip_trivia(source, token_end(source, postfix));
+    char *name = token_copy(source, member);
+    Buffer message;
+    buffer_init(&message);
+    buffer_format(
+        &message,
+        "member `%s` cannot be read from %s; only a field of a bound record "
+        "local is read",
+        name,
+        receiver
+    );
+    free(name);
+    char *refusal = lower_error("E2S32", message.data, member);
+    free(message.data);
+    return refusal;
+}
+
 static char *emit_primary(
     const char *source,
     const char *hir,
@@ -11825,7 +12474,7 @@ static char *emit_primary(
         free(binding);
         return output.data;
     }
-    int64_t subscript = chars_constructor_index(source, hir, cursor, end);
+    int64_t subscript = text_list_constructor_index(source, hir, cursor, end);
     if (subscript >= 0) {
         int64_t call = cursor;
         while (token_equal(source, call, "(")) {
@@ -11838,13 +12487,19 @@ static char *emit_primary(
         if (strncmp(index, "error[", 6) == 0) { free(receiver); return index; }
         Buffer output;
         buffer_init(&output);
-        buffer_format(&output, "(kofun_char_receiver_%" PRId64 " = %s, "
-            "kofun_char_list_index(kofun_char_receiver_%" PRId64 ", %s))",
-            call, receiver, call, index);
+        if (token_equal(source, call, "args")) {
+            buffer_format(&output, "kofun_text_list_index(%s, %s)", receiver, index);
+        } else {
+            buffer_format(&output, "(kofun_char_receiver_%" PRId64 " = %s, "
+                "kofun_char_list_index(kofun_char_receiver_%" PRId64 ", %s))",
+                call, receiver, call, index);
+        }
         free(receiver);
         free(index);
         return output.data;
     }
+    char *member_refusal = unlowered_member_error(source, hir, cursor, end);
+    if (member_refusal != NULL) return member_refusal;
     const char *kind = token_kind(source, cursor);
     /* A pipeline never reaches here: `|>` is the lowest-precedence boundary, so
      * `emit_expression` claims the whole production before any deeper layer
@@ -11863,7 +12518,13 @@ static char *emit_primary(
                 source,
                 element_type
             ) >= 0;
+            bool text_element = strcmp(element_type, "Text") == 0;
             free(element_type);
+            /* #1803. A bracketed literal whose first element is Text is the
+             * real text list, lowered to its own carrier. */
+            if (text_element) {
+                return emit_text_list_literal(source, hir, cursor);
+            }
             if (record_element) {
                 return emit_list_record_literal(source, hir, cursor);
             }
@@ -11936,6 +12597,13 @@ static char *emit_primary(
                     first,
                     first_end
                 );
+                /* #1868. An argument's refusal is the answer; pasting it
+                 * into the call wrote the diagnostic into the C. */
+                if (strncmp(text_value, "error[", 6) == 0) {
+                    free(converted.data);
+                    free(conversion);
+                    return text_value;
+                }
                 buffer_format(
                     &converted,
                     "kofun_decimal_value_parse(%s, strlen(%s))",
@@ -11950,7 +12618,15 @@ static char *emit_primary(
                     first,
                     first_end
                 );
+                /* #1868. Each member below returns this refusal where the
+                 * Kofun half emits the argument, and in the same order. */
+                bool first_failed = strncmp(first_value, "error[", 6) == 0;
                 if (strcmp(conversion, "Decimal.from_int") == 0) {
+                    if (first_failed) {
+                        free(converted.data);
+                        free(conversion);
+                        return first_value;
+                    }
                     buffer_format(
                         &converted,
                         "kofun_decimal_value_from_int(%s)",
@@ -11958,21 +12634,41 @@ static char *emit_primary(
                     );
                 } else if (strcmp(conversion, "Decimal.from_fixed") == 0) {
                     char *binding = hir_use_binding_id(hir, first);
-                    buffer_format(
+                    if (token_equal(source, skip_trivia(source, token_end(source, first)), ".")) {
+                        if (first_failed) {
+                            free(binding);
+                            free(converted.data);
+                            free(conversion);
+                            return first_value;
+                        }
+                        buffer_format(&converted, "kofun_decimal_value_from_fixed(&%s.value)", first_value);
+                    } else buffer_format(
                         &converted,
-                        "kofun_decimal_value_from_fixed(&k_b%s.value)",
+                        fixed_borrow(hir, binding) ? "kofun_decimal_value_from_fixed(&k_b%s->value)" :
+                            "kofun_decimal_value_from_fixed(&k_b%s.value)",
                         binding
                     );
                     free(binding);
                 } else if (strcmp(conversion, "Decimal.round") == 0) {
                     int64_t scale = numeric_member_argument(source, open, 1);
                     int64_t mode = numeric_member_argument(source, open, 2);
+                    if (first_failed) {
+                        free(converted.data);
+                        free(conversion);
+                        return first_value;
+                    }
                     char *scale_value = emit_expression(
                         source,
                         hir,
                         scale,
                         argument_end(source, scale)
                     );
+                    if (strncmp(scale_value, "error[", 6) == 0) {
+                        free(first_value);
+                        free(converted.data);
+                        free(conversion);
+                        return scale_value;
+                    }
                     char *mode_name = token_copy(source, mode);
                     buffer_format(
                         &converted,
@@ -11987,18 +12683,36 @@ static char *emit_primary(
                     int64_t right = numeric_member_argument(source, open, 1);
                     int64_t scale = numeric_member_argument(source, open, 2);
                     int64_t mode = numeric_member_argument(source, open, 3);
+                    if (first_failed) {
+                        free(converted.data);
+                        free(conversion);
+                        return first_value;
+                    }
                     char *right_value = emit_expression(
                         source,
                         hir,
                         right,
                         argument_end(source, right)
                     );
+                    if (strncmp(right_value, "error[", 6) == 0) {
+                        free(first_value);
+                        free(converted.data);
+                        free(conversion);
+                        return right_value;
+                    }
                     char *scale_value = emit_expression(
                         source,
                         hir,
                         scale,
                         argument_end(source, scale)
                     );
+                    if (strncmp(scale_value, "error[", 6) == 0) {
+                        free(right_value);
+                        free(first_value);
+                        free(converted.data);
+                        free(conversion);
+                        return scale_value;
+                    }
                     char *mode_name = token_copy(source, mode);
                     buffer_format(
                         &converted,
@@ -12012,28 +12726,42 @@ static char *emit_primary(
                     free(scale_value);
                     free(right_value);
                 } else if (strcmp(conversion, "DecimalError.code") == 0) {
+                    if (first_failed) {
+                        free(converted.data);
+                        free(conversion);
+                        return first_value;
+                    }
                     buffer_format(&converted, "kofun_decimal_status_code((KofunDecimalStatus)(%s).code)", first_value);
                 } else if (strcmp(conversion, "Decimal.format") == 0) {
                     int64_t scale = numeric_member_argument(source, open, 1);
+                    if (first_failed) {
+                        free(converted.data);
+                        free(conversion);
+                        return first_value;
+                    }
                     char *scale_value = emit_expression(
                         source,
                         hir,
                         scale,
                         argument_end(source, scale)
                     );
+                    if (strncmp(scale_value, "error[", 6) == 0) {
+                        free(first_value);
+                        free(converted.data);
+                        free(conversion);
+                        return scale_value;
+                    }
                     char *format_binding = hir_use_binding_id(hir, first);
-                    char *format_type = hir_binding_field(
-                        hir,
-                        format_binding,
-                        5
-                    );
+                    char *format_type = fixed_place_type(source, hir, first);
                     const char *receiver = first_value;
                     Buffer fixed_receiver;
                     buffer_init(&fixed_receiver);
                     if (strncmp(format_type, "Fixed[", 6) == 0) {
-                        buffer_format(
+                        if (token_equal(source, skip_trivia(source, token_end(source, first)), ".")) {
+                            buffer_format(&fixed_receiver, "&%s.value", first_value);
+                        } else buffer_format(
                             &fixed_receiver,
-                            "&k_b%s.value",
+                            fixed_borrow(hir, format_binding) ? "&k_b%s->value" : "&k_b%s.value",
                             format_binding
                         );
                         receiver = fixed_receiver.data;
@@ -12152,6 +12880,12 @@ static char *emit_primary(
             buffer_init(&length);
             if (strcmp(actual, "List[Int]") == 0) {
                 if (token_equal(source, value, "[")) {
+                    if (strncmp(emitted, "error[", 6) == 0) {
+                        free(actual);
+                        free(name);
+                        free(length.data);
+                        return emitted;
+                    }
                     buffer_format(
                         &length,
                         "((int64_t)kofun_list_int_length(%s))",
@@ -12178,6 +12912,20 @@ static char *emit_primary(
                         emitted
                     );
                 }
+            } else if (strcmp(actual, "List[Text]") == 0) {
+                /* #1803. The text list's own length operation, named in the
+                 * emitted C so the carrier's use is visible in the proof. */
+                if (strncmp(emitted, "error[", 6) == 0) {
+                    free(actual);
+                    free(name);
+                    free(length.data);
+                    return emitted;
+                }
+                buffer_format(
+                    &length,
+                    "((int64_t)kofun_text_list_len(%s))",
+                    emitted
+                );
             } else if (strcmp(actual, "List") == 0 || strncmp(actual, "List[", 5) == 0) {
                 /* #1695. A bounded list of records is stored by value, so its
                  * length is the carrier's own `length` word. */
@@ -12198,7 +12946,13 @@ static char *emit_primary(
                 free(length.data);
                 return emitted;
             } else {
-                buffer_format(&length, "((int64_t)strlen(%s))", emitted);
+                char *slot = text_parameter_length_slot(source, hir, cursor, open, name);
+                if (slot) {
+                    buffer_format(&length, "((int64_t)kofun_text_length(%s, &%s))", emitted, slot);
+                    free(slot);
+                } else {
+                    buffer_format(&length, "((int64_t)strlen(%s))", emitted);
+                }
             }
             free(actual);
             free(emitted);
@@ -12342,6 +13096,14 @@ static char *emit_primary(
             );
             free(name);
             return call;
+        }
+        if (
+            open < end && token_equal(source, open, "(") &&
+            strcmp(name, "args") == 0 &&
+            call_resolves_to_builtin(source, hir, cursor, name)
+        ) {
+            free(name);
+            return owned_text("kofun_args()");
         }
         /* #1666. The bounded C11 command surface, lowered directly to its own
          * runtime helpers. All three are ordinary expressions: the count is
@@ -12544,11 +13306,16 @@ static char *emit_primary(
                 free(name);
                 return right_text;
             }
-            const char *helper = strcmp(name, "stage2_same_file") == 0
-                ? "kofun_same_file" : "kofun_unicode_scalar_at";
             Buffer call;
             buffer_init(&call);
-            buffer_format(&call, "%s(%s, %s)", helper, left_text, right_text);
+            if (strcmp(name, "stage2_same_file") == 0) {
+                buffer_format(&call, "kofun_same_file(%s, %s)", left_text, right_text);
+            } else {
+                char *slot = text_parameter_length_slot(source, hir, cursor, open, name);
+                buffer_format(&call, "kofun_unicode_scalar_at(%s, %s, %s%s)",
+                    left_text, right_text, slot ? "&" : "", slot ? slot : "NULL");
+                free(slot);
+            }
             free(right_text);
             free(left_text);
             free(name);
@@ -12638,6 +13405,33 @@ static char *emit_primary(
                     return index;
                 }
                 buffer_format(&output, "kofun_char_list_index(k_b%s, %s)", binding_id, index);
+                free(binding_id);
+                free(index);
+                return output.data;
+            }
+            /* #1803. Indexing the real text list yields a whole Text element
+             * through the carrier's own checked operation. */
+            if (
+                strcmp(subscript_type, "List[Text]") == 0 &&
+                open < end &&
+                token_equal(source, open, "[")
+            ) {
+                char *index = emit_list_int_subscript(
+                    source, hir, open, -1, "List[Text]"
+                );
+                free(subscript_type);
+                free(name);
+                if (strncmp(index, "error[", 6) == 0) {
+                    free(binding_id);
+                    free(output.data);
+                    return index;
+                }
+                buffer_format(
+                    &output,
+                    "kofun_text_list_index(k_b%s, %s)",
+                    binding_id,
+                    index
+                );
                 free(binding_id);
                 free(index);
                 return output.data;
@@ -12925,6 +13719,12 @@ static char *emit_primary(
                 free(output.data);
                 return lowered;
             }
+            if (binding_id[0] == '\0' && function_result_is_bool(source, name)) {
+                free(binding_id);
+                free(name);
+                free(output.data);
+                return lower_error("E2S15", "Bool helpers require a direct call", cursor);
+            }
             /* #924: a bare `Optional(Int)` name is its payload wherever it is
              * read as `Int`. `validate_optional_uses` has already proved the
              * tag was tested on a dominating edge, so this is the projection
@@ -13146,6 +13946,7 @@ static char *emit_primary(
         int64_t value_start = skip_trivia(source, token_end(source, cursor));
         int64_t close = skip_trivia(source, expression_end(source, value_start));
         char *value = emit_expression(source, hir, value_start, close);
+        if (strncmp(value, "error[", 6) == 0) return value;
         Buffer output;
         buffer_init(&output);
         buffer_format(&output, "(%s)", value);
@@ -13157,6 +13958,15 @@ static char *emit_primary(
     return empty;
 }
 
+static bool bounded_bool_value(
+    const char *source, const char *hir, int64_t function_open, int64_t start, int64_t end
+) {
+    char *type = initializer_type_bounded(source, hir, function_open, start, end);
+    bool predicate = strcmp(type, "Bool") == 0;
+    free(type);
+    return predicate;
+}
+
 static char *emit_unary(
     const char *source,
     const char *hir,
@@ -13164,6 +13974,12 @@ static char *emit_unary(
     int64_t end
 ) {
     int64_t cursor = skip_trivia(source, start);
+    if (token_equal(source, cursor, "+") || token_equal(source, cursor, "-")) {
+        if (bounded_bool_value(source, hir, enclosing_function_open(source, cursor),
+                               skip_trivia(source, token_end(source, cursor)), end)) {
+            return lower_error("E2S15", "unary operator requires a number, got Bool", cursor);
+        }
+    }
     if (token_equal(source, cursor, "+")) {
         int64_t value_start = skip_trivia(source, token_end(source, cursor));
         return emit_unary(source, hir, value_start, end);
@@ -13171,6 +13987,7 @@ static char *emit_unary(
     if (token_equal(source, cursor, "-")) {
         int64_t value_start = skip_trivia(source, token_end(source, cursor));
         char *value = emit_unary(source, hir, value_start, end);
+        if (strncmp(value, "error[", 6) == 0) return value;
         Buffer output;
         buffer_init(&output);
         int64_t function_open = enclosing_function_open(source, cursor);
@@ -13195,6 +14012,7 @@ static char *emit_unary(
 
 static const char *numeric_name(const char *name);
 static bool comparison_operator(const char *source, int64_t cursor);
+static int64_t condition_end(const char *source, int64_t start);
 static bool arithmetic_operator_at(const char *source, int64_t cursor);
 
 /*
@@ -13317,8 +14135,8 @@ static char *operator_operand_type(
  *
  * Only what is known is refused, and only known types are named. An
  * aggregate is one the classification names, never its `Int` fallback, and
- * Text arithmetic stays with `E2S155`, which the callers ask first. Bool and
- * mixed-numeric pairs are outside this rule.
+ * Text arithmetic stays with `E2S155`, which the callers ask first. Bool
+ * supports equality with another Bool. Mixed-numeric pairs are outside this rule.
  */
 static char *operator_operands_error(
     const char *source,
@@ -13349,6 +14167,10 @@ static char *operator_operands_error(
     bool right_text = strcmp(right_type, "Text") == 0;
     bool refused = operator_operand_aggregate(source, left_type) ||
         operator_operand_aggregate(source, right_type);
+    if (strcmp(left_type, "Bool") == 0 || strcmp(right_type, "Bool") == 0) {
+        refused = strcmp(left_type, right_type) != 0 ||
+            (strcmp(operator_text, "==") != 0 && strcmp(operator_text, "!=") != 0);
+    }
     if (
         !refused && comparison_operator(source, operator_start) &&
         ((left_text && !right_text) || (!left_text && right_text))
@@ -14120,6 +14942,24 @@ static char *validate_core_types(const char *source, const char *hir) {
         int64_t function_close = function_end(source, function_start);
         char *name = function_name(source, function_start);
         char *declared = function_return_type(source, name);
+        if (strcmp(declared, "Decimal") == 0 || strcmp(declared, "Result") == 0) {
+            int64_t params = parameter_open(source, function_start);
+            int64_t close = balanced_end(source, params, "(", ")");
+            int64_t arrow = skip_trivia(source, close);
+            int64_t result = skip_trivia(source, token_end(source, arrow));
+            bool decimal = token_equal(source, result, "Decimal");
+            int64_t bracket = skip_trivia(source, token_end(source, result));
+            int64_t inner = skip_trivia(source, token_end(source, bracket));
+            if (decimal || (token_equal(source, bracket, "[") && token_equal(source, inner, "Fixed"))) {
+                free(name);
+                free(declared);
+                if (decimal)
+                    return lower_error("E2S15", "plain Decimal results are unavailable", result);
+                int64_t comma = skip_trivia(source, annotation_type_end(source, inner));
+                return lower_error("E2S15", "a Fixed Result requires DecimalError",
+                    skip_trivia(source, token_end(source, comma)));
+            }
+        }
         int64_t function_open = enclosing_function_open(
             source,
             function_start < function_close ?
@@ -14167,7 +15007,8 @@ static char *validate_core_types(const char *source, const char *hir) {
                         strcmp(condition_type, "List") == 0 ||
                         strcmp(condition_type, "List[Int]") == 0;
                     free(condition_type);
-                    if (wrong) {
+                    if (wrong && !(token_equal(source, condition, "(") &&
+                                   condition_end(source, condition) >= 0)) {
                         Buffer error;
                         buffer_init(&error);
                         if (token_equal(source, cursor, "if")) {
@@ -14198,9 +15039,9 @@ static char *validate_core_types(const char *source, const char *hir) {
                     }
                 }
             }
+            /* A return can follow another statement on the same line. */
             if (
                 token_equal(source, cursor, "return") &&
-                statement_context &&
                 declared[0] != '\0' &&
                 strcmp(declared, "Void") != 0
             ) {
@@ -15004,7 +15845,8 @@ static char *validate_record_uses(const char *source) {
 static char *pipeline_refusal(
     const char *source,
     const char *reason,
-    int64_t pipe
+    int64_t site,
+    int64_t affected_call
 ) {
     Buffer error;
     buffer_init(&error);
@@ -15012,19 +15854,19 @@ static char *pipeline_refusal(
         &error,
         "error[E2S158]: %s at byte %" PRId64,
         reason,
-        pipe
+        site
     );
     stage2_diagnostic_set(
         "E2S158",
-        pipe,
-        token_end(source, pipe),
+        site,
+        token_end(source, site),
         true,
         error.data
     );
     stage2_diagnostic_affected(
         STAGE2_DIAGNOSTIC_AFFECTED_CALL,
-        pipe,
-        token_end(source, pipe)
+        affected_call,
+        token_end(source, affected_call)
     );
     return error.data;
 }
@@ -15054,16 +15896,37 @@ static int64_t pipeline_subject_start(
     return -1;
 }
 
-/*
- * Recognize every `|>` and refuse it by name, before the ordinary call
- * validators can report the subject's absence as the author's mistake.
- *
- * Without this the four canonical shapes reach `E2S164 missing argument` or
- * `E2S17 expects N, got N-1` — diagnostics that describe an argument list the
- * author did not get wrong, and that say nothing about the pipeline they did
- * write. Each shape outside the recognized production gets its own wording, so
- * a later slice admitting one leaves the others' evidence intact.
- */
+static int64_t propagation_let_head_end(
+    const char *source, int64_t let_start, int64_t limit
+);
+
+/* #1837. Recognize only the first direct stage of a let initializer.
+ * Reuse the let-head parser so annotations and comments keep their spans. */
+static int64_t direct_let_pipeline_stage(const char *source, int64_t subject) {
+    if (subject < 0) return -1;
+    int64_t pipe = skip_trivia(source, token_end(source, subject));
+    if (!token_equal(source, pipe, "|>") || pipeline_call_end(source, pipe) < 0) return -1;
+    int64_t stage = skip_trivia(source, token_end(source, pipe));
+    char *name = token_copy(source, stage);
+    int64_t declaration = function_start_named(source, name);
+    free(name);
+    if (declaration < 0) return -1;
+    int64_t block = enclosing_function_open(source, subject);
+    if (block < 0) return -1;
+    int64_t at = skip_trivia(source, token_end(source, block));
+    while (at < subject) {
+        if (token_equal(source, at, "let")) {
+            int64_t equals = propagation_let_head_end(source, at, subject);
+            if (equals < subject && token_equal(source, equals, "=") &&
+                skip_trivia(source, token_end(source, equals)) == subject) {
+                return stage;
+            }
+        }
+        at = skip_trivia(source, token_end(source, at));
+    }
+    return -1;
+}
+
 /*
  * Effective arity, slot-checked types, and the bounded take transfer, for a
  * pipeline whose subject has already bound slot 0.
@@ -15122,15 +15985,21 @@ static char *validate_pipeline_checked(
         char *carrier = function_parameter_type(source, callee, 0);
         if (!call_slot_carried(source, carrier)) {
             free(carrier);
-            /* The callee's own offset, not the subject's. This refusal is
-             * about the declaration's carrier rather than the value piped
-             * into it, and it is the one span the frontend checkpoint can
-             * also produce — it resolves no subject, so keying on the subject
-             * here would make the two halves disagree by construction. */
+            /* Keep the callee span except where the copy check handed an
+             * authority initializer to the pipeline checker (#1837). */
+            int64_t site = call_start;
+            if (direct_let_pipeline_stage(source, subject) == call_start) {
+                char *id = hir_use_binding_id(hir, subject);
+                char *type = hir_binding_field(hir, id, 5);
+                if (authority_type_is_owned(type)) site = subject;
+                free(type);
+                free(id);
+            }
             return pipeline_refusal(
                 source,
                 "a pipeline subject whose slot 0 carrier is outside the "
                 "call-arguments v1 matrix is not checked",
+                site,
                 call_start
             );
         }
@@ -15529,6 +16398,7 @@ static char *validate_core_calls(const char *source, const char *hir) {
                         strcmp(name, "to_text") == 0 ||
                         strcmp(name, "stage2_bytes_empty") == 0 ||
                         strcmp(name, "stage2_bytes_assign_zeroed") == 0 ||
+                        strcmp(name, "args") == 0 ||
                         strcmp(name, "stage2_command_operand_count") == 0 ||
                         strcmp(name, "stage2_command_operand_text") == 0 ||
                         strcmp(name, "stage2_command_stderr") == 0 ||
@@ -16669,7 +17539,36 @@ static char *core_parameters(
         int64_t type_end = -1;
         char *binding_id = hir_definition_id_at(hir, name_at);
         char *declarator = NULL;
-        if (callable_end >= 0 && callable_end <= parameters_end) {
+        const char *mode = parameter_ownership_mode(source, cursor);
+        char *identity = annotation_type_text(source, type_cursor);
+        bool fixed = strncmp(identity, "Fixed[", 6) == 0;
+        bool fixed_record = record_has_fixed_field(source, identity);
+        if (strcmp(identity, "Decimal") == 0) {
+            free(name);
+            free(binding_id);
+            free(emitted.data);
+            free(identity);
+            return lower_error("E2S15", "plain Decimal parameters are unavailable", type_cursor);
+        }
+        if ((fixed || fixed_record) && mode[0] == '\0') {
+            free(name);
+            free(binding_id);
+            free(emitted.data);
+            free(identity);
+            return lower_error("E411", "a Fixed owner requires an explicit ownership mode", cursor);
+        }
+        char *fixed_carrier = fixed ? fixed_c_type_name(identity) : NULL;
+        free(identity);
+        if (fixed) {
+            type_end = annotation_type_end(source, type_cursor);
+            Buffer declaration;
+            buffer_init(&declaration);
+            buffer_format(&declaration, "%s%s %sk_b%s",
+                strcmp(mode, "read") == 0 ? "const " : "", fixed_carrier,
+                strcmp(mode, "take") == 0 ? "" : "*", binding_id);
+            declarator = declaration.data;
+            free(fixed_carrier);
+        } else if (callable_end >= 0 && callable_end <= parameters_end) {
             type_end = callable_end;
             Buffer pointer_name;
             buffer_init(&pointer_name);
@@ -16697,6 +17596,12 @@ static char *core_parameters(
             Buffer plain;
             buffer_init(&plain);
             buffer_format(&plain, "int64_t k_b%s", binding_id);
+            declarator = plain.data;
+        } else if (token_equal(source, type_cursor, "Bool") && gf_checked(hir)) {
+            type_end = token_end(source, type_cursor);
+            Buffer plain;
+            buffer_init(&plain);
+            buffer_format(&plain, "bool k_b%s", binding_id);
             declarator = plain.data;
         } else if (token_equal(source, type_cursor, "Text")) {
             type_end = token_end(source, type_cursor);
@@ -16991,7 +17896,26 @@ static bool comparison_operator(const char *source, int64_t cursor) {
            token_equal(source, cursor, ">=");
 }
 
-static int64_t condition_end(const char *source, int64_t start) {
+static bool hir_binding_is_bool(const char *hir, const char *id) {
+    if (id[0] == '\0') return false;
+    char *type = hir_binding_field(hir, id, 5);
+    bool predicate = strcmp(type, "Bool") == 0;
+    free(type);
+    return predicate;
+}
+
+/* Parentheses around a name do not change which binding it reads. */
+static bool bool_binding_at(const char *source, const char *hir, int64_t start) {
+    while (token_equal(source, start, "(")) {
+        start = skip_trivia(source, token_end(source, start));
+    }
+    char *id = hir_use_binding_id(hir, start);
+    bool predicate = hir_binding_is_bool(hir, id);
+    free(id);
+    return predicate;
+}
+
+static int64_t condition_atom_end(const char *source, int64_t start) {
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, start);
     if (
@@ -17011,15 +17935,101 @@ static int64_t condition_end(const char *source, int64_t start) {
             source,
             token_end(source, cursor)
         );
-        return member < left_end && token_equal(source, member, ".")
-            ? left_end
-            : -1;
+        if (member < left_end && token_equal(source, member, ".")) {
+            return left_end;
+        }
+        /* #1847. The grammar can see a bare name here. The emitter also
+         * checks the resolved binding, before C can coerce it to bool. */
+        if (left_end == token_end(source, cursor) &&
+            strcmp(token_kind(source, cursor), "identifier") == 0) {
+            return left_end;
+        }
+        /* #1834. Only a complete direct predicate call qualifies. */
+        if (member < left_end && token_equal(source, member, "(") &&
+            balanced_end(source, member, "(", ")") == left_end) {
+            char *name = token_copy(source, cursor);
+            bool predicate = function_result_is_bool(source, name);
+            if (!predicate) {
+                const char *type = builtin_return_type(name);
+                predicate = type != NULL && strcmp(type, "Bool") == 0 &&
+                    function_start_named(source, name) < 0;
+            }
+            free(name);
+            if (predicate) return left_end;
+        }
+        return -1;
     }
     int64_t right_start = skip_trivia(
         source,
         token_end(source, operator_start)
     );
     return expression_end(source, right_start);
+}
+
+/* Level 0 consumes a predicate, 1 a conjunction and 2 a disjunction.
+ * Only parenthesized groups recurse. Try the comparison grammar first
+ * so (x + 1) < y remains an ordinary comparison. */
+static int64_t condition_span(
+    const char *source, int64_t start, int64_t level, int64_t depth
+) {
+    int64_t cursor = skip_trivia(source, start);
+    while (cursor < source_length(source)) {
+        int64_t end = condition_atom_end(source, cursor);
+        if (end < 0 && token_equal(source, cursor, "(") && depth < 64) {
+            int64_t inner = condition_span(source, token_end(source, cursor), 2, depth + 1);
+            if (inner < 0) return -1;
+            int64_t close = skip_trivia(source, inner);
+            if (!token_equal(source, close, ")")) return -1;
+            end = token_end(source, close);
+        }
+        if (end < 0 || level == 0) return end;
+        int64_t op = skip_trivia(source, end);
+        if (!token_equal(source, op, "&&") &&
+            (level < 2 || !token_equal(source, op, "||"))) return end;
+        cursor = skip_trivia(source, token_end(source, op));
+    }
+    return -1;
+}
+
+static int64_t condition_end(const char *source, int64_t start) {
+    return condition_span(source, start, 2, 0);
+}
+
+/* Scope resolution needs the extent even when the condition emitter
+ * cannot lower a later term such as the compiler's `&& !wildcard`. */
+static int64_t local_operand_end(const char *source, int64_t start) {
+    int64_t at = start;
+    while (at < source_length(source) && token_equal(source, at, "!")) {
+        at = skip_trivia(source, token_end(source, at));
+    }
+    if (at >= source_length(source)) return -1;
+    if (token_equal(source, at, "true") || token_equal(source, at, "false")) {
+        return token_end(source, at);
+    }
+    int64_t end = expression_end(source, at);
+    if (end < 0 && token_equal(source, at, "(") &&
+        lambda_parameters_end(source, -1, at) < 0) {
+        return balanced_end(source, at, "(", ")");
+    }
+    return end;
+}
+
+/* Only an operator can extend the initializer. Leave the outer name
+ * visible in every operand and stop before the next statement. */
+static int64_t local_initializer_end(
+    const char *source, int64_t start, int64_t left_end
+) {
+    int64_t end = left_end < 0 ? local_operand_end(source, start) : left_end;
+    while (end >= 0 && end < source_length(source)) {
+        int64_t op = skip_trivia(source, end);
+        if (op >= source_length(source)) return end;
+        if (!token_equal(source, op, "&&") && !token_equal(source, op, "||") &&
+            !comparison_operator(source, op)) return end;
+        int64_t next = local_operand_end(source, skip_trivia(source, token_end(source, op)));
+        if (next <= end) return end;
+        end = next;
+    }
+    return end;
 }
 
 /*
@@ -17409,6 +18419,35 @@ static bool optional_int_coalescing_null_context(
         optional_int_coalescing_left_site(source, at);
 }
 
+/* Recognize the two operands of one tag test inside a compound condition.
+ * A branch refinement still requires a single direct test of the whole
+ * condition in optional_int_refined. */
+static bool optional_int_test_at(
+    const char *source, int64_t start, int64_t end, int64_t at
+) {
+    if (at < start || at >= end) return false;
+    int64_t part = start;
+    while (part <= at) {
+        if (token_equal(source, part, ")") ||
+            token_equal(source, part, "&&") || token_equal(source, part, "||")) {
+            part = skip_trivia(source, token_end(source, part));
+        } else {
+            int64_t stop = condition_atom_end(source, part);
+            if (stop < 0 && token_equal(source, part, "(")) {
+                part = skip_trivia(source, token_end(source, part));
+                continue;
+            }
+            if (stop <= part || stop > end) return false;
+            if (at < stop) {
+                return (at == part || token_end(source, at) == stop) &&
+                    optional_int_condition(source, part, stop, NULL) != OPTIONAL_CONDITION_NONE;
+            }
+            part = skip_trivia(source, stop);
+        }
+    }
+    return false;
+}
+
 static bool optional_int_null_context(const char *source, int64_t at) {
     if (!token_equal(source, at, "null")) return false;
     if (optional_int_coalescing_null_context(source, at)) {
@@ -17457,18 +18496,7 @@ static bool optional_int_null_context(const char *source, int64_t at) {
                 token_end(source, cursor)
             );
             int64_t condition_close = condition_end(source, condition_start);
-            int64_t name_at = -1;
-            if (
-                condition_close >= 0 &&
-                optional_int_condition(
-                    source,
-                    condition_start,
-                    condition_close,
-                    &name_at
-                ) != OPTIONAL_CONDITION_NONE &&
-                at >= condition_start && at < condition_close &&
-                at != name_at
-            ) {
+            if (optional_int_test_at(source, condition_start, condition_close, at)) {
                 return true;
             }
         } else if (optional_result && token_equal(source, cursor, "return")) {
@@ -17647,6 +18675,7 @@ static char *validate_optional_uses(const char *source) {
          * positions in the scope HIR.
          */
         int64_t carrier = -1;
+        int64_t test_start = -1, test_end = -1;
         int64_t cursor = body_open < function_close
             ? skip_trivia(source, token_end(source, body_open))
             : function_close;
@@ -17710,26 +18739,8 @@ static char *validate_optional_uses(const char *source) {
                 token_equal(source, cursor, "if") ||
                 token_equal(source, cursor, "while")
             ) {
-                int64_t condition_start = skip_trivia(
-                    source,
-                    token_end(source, cursor)
-                );
-                int64_t condition_close = condition_end(
-                    source,
-                    condition_start
-                );
-                int64_t name_at = -1;
-                if (
-                    condition_close >= 0 &&
-                    optional_int_condition(
-                        source,
-                        condition_start,
-                        condition_close,
-                        &name_at
-                    ) != OPTIONAL_CONDITION_NONE
-                ) {
-                    carrier = name_at;
-                }
+                test_start = skip_trivia(source, token_end(source, cursor));
+                test_end = condition_end(source, test_start);
             } else if (
                 token_equal(source, cursor, "return") &&
                 optional_int_result_containing(source, function_start)
@@ -17802,6 +18813,7 @@ static char *validate_optional_uses(const char *source) {
                         );
                     } else if (
                         cursor != carrier &&
+                        !optional_int_test_at(source, test_start, test_end, cursor) &&
                         !optional_int_coalescing_left_site(source, cursor) &&
                         !optional_int_carrier_position(source, cursor) &&
                         !optional_int_refined(source, name, cursor)
@@ -17839,6 +18851,202 @@ static char *validate_optional_uses(const char *source) {
     return owned_text("ok");
 }
 
+static bool pipeline_subject_take(const char *source, int64_t cursor);
+static int64_t fixed_grouped_operand(const char *source, int64_t start);
+
+/* The straight-line move checker cannot merge live and moved paths. */
+static int64_t condition_take_at(
+    const char *source, const char *hir, int64_t start, int64_t end
+) {
+    for (int64_t at = start; at < end; ) {
+        int64_t next = skip_trivia(source, token_end(source, at));
+        if (token_equal(source, at, "(") ||
+            (strcmp(token_kind(source, at), "identifier") == 0 && next < end &&
+             (token_equal(source, next, ")") || token_equal(source, next, ",") ||
+              token_equal(source, next, "|>")))) {
+            int64_t value = fixed_grouped_operand(source, at);
+            char *id = hir_use_binding_id(hir, value);
+            char *type = hir_binding_field(hir, id, 5);
+            bool owned = id[0] != '\0' && !copy_type(type);
+            free(type);
+            free(id);
+            if (owned) {
+                if (pipeline_subject_take(source, at)) return value;
+                char *mode = call_argument_expected_mode(source, at);
+                bool taken = strcmp(mode, "take") == 0;
+                free(mode);
+                if (taken) return value;
+            }
+        }
+        at = next;
+    }
+    return -1;
+}
+
+/* #1844. A check after the entire operand cannot suppress a later
+ * argument or call inside it. A single operation already has a guard. */
+static bool condition_needs_steps(const char *source, int64_t start, int64_t end) {
+    bool seen = false;
+    for (int64_t at = start; at < end; ) {
+        int64_t next = skip_trivia(source, token_end(source, at));
+        if (arithmetic_operator_at(source, at) || token_equal(source, at, "[") ||
+            (strcmp(token_kind(source, at), "identifier") == 0 && next < end &&
+             token_equal(source, next, "("))) {
+            if (seen) return true;
+            seen = true;
+        }
+        at = next;
+    }
+    return false;
+}
+
+/* Preserve the existing emitters for indirect, labelled and non-Int ABIs. */
+static bool condition_int_call(
+    const char *source, const char *hir, int64_t start, int64_t end
+) {
+    if (strcmp(token_kind(source, start), "identifier") != 0) return false;
+    int64_t open = skip_trivia(source, token_end(source, start));
+    if (open >= end || !token_equal(source, open, "(") ||
+        balanced_end(source, open, "(", ")") != end ||
+        call_has_labelled_argument(source, open)) return false;
+    char *id = hir_use_binding_id(hir, start);
+    bool indirect = id[0] != '\0';
+    free(id);
+    if (indirect) return false;
+    char *name = token_copy(source, start);
+    int64_t declaration = function_start_named(source, name);
+    if (declaration < 0) { free(name); return false; }
+    char *result = function_return_type(source, name);
+    int64_t count = parameter_count(source, declaration);
+    bool direct = count > 0 && strcmp(result, "Int") == 0;
+    free(result);
+    for (int64_t slot = 0; direct && slot < count; ++slot) {
+        char *type = function_parameter_type(source, name, slot);
+        direct = strcmp(type, "Int") == 0;
+        free(type);
+    }
+    free(name);
+    return direct;
+}
+
+static const char *condition_int_operation(const char *source, int64_t at) {
+    if (token_equal(source, at, "+")) return "kofun_add";
+    if (token_equal(source, at, "-")) return "kofun_sub";
+    if (token_equal(source, at, "*")) return "kofun_mul";
+    if (token_equal(source, at, "//")) return "kofun_floor_div";
+    if (token_equal(source, at, "%")) return "kofun_floor_mod";
+    return NULL;
+}
+
+/* The original emitter already checked the operand. Fold flat arithmetic
+ * chains iteratively. Calls receive only completed argument values. */
+static char *emit_condition_int_steps(
+    const char *source, const char *hir, int64_t start, int64_t end,
+    const char *target, const char *indent, const char *guard, int64_t level
+) {
+    Buffer out;
+    if (level < 2 && (level == 1 || arithmetic_expression_end(source, start) == end)) {
+        int64_t stop = level == 0 ? product_end(source, start) : unary_end(source, start);
+        if (stop <= start || stop > end) return lower_error("E2S12", "invalid Int expression", start);
+        char *first = emit_condition_int_steps(source, hir, start, stop, target, indent, guard, level + 1);
+        if (stop == end || strncmp(first, "error[", 6) == 0) return first;
+        buffer_init(&out);
+        buffer_append(&out, first);
+        free(first);
+        while (stop < end) {
+            int64_t op = skip_trivia(source, stop);
+            const char *operation = condition_int_operation(source, op);
+            int64_t right = skip_trivia(source, token_end(source, op));
+            stop = level == 0 ? product_end(source, right) : unary_end(source, right);
+            if (operation == NULL || stop <= right || stop > end) {
+                free(out.data);
+                return lower_error("E2S12", "invalid Int expression", op);
+            }
+            char operand[48];
+            (void)snprintf(operand, sizeof(operand), "kofun_operand_%" PRId64, op);
+            char *steps = emit_condition_int_steps(source, hir, right, stop, operand, indent, guard, level + 1);
+            if (strncmp(steps, "error[", 6) == 0) { free(out.data); return steps; }
+            buffer_format(&out, "%s%s%s = %s(%s, %s);\n%s", steps, indent, target, operation, target, operand, guard);
+            free(steps);
+        }
+        return out.data;
+    }
+    int64_t next = skip_trivia(source, token_end(source, start));
+    if (token_equal(source, start, "(") && balanced_end(source, start, "(", ")") == end) {
+        int64_t inner = expression_end(source, next);
+        if (inner > next && inner < end) {
+            return emit_condition_int_steps(source, hir, next, inner, target, indent, guard, 0);
+        }
+    }
+    if (level == 2 && (token_equal(source, start, "-") || token_equal(source, start, "+"))) {
+        char *value = emit_condition_int_steps(source, hir, next, end, target, indent, guard, 2);
+        if (strncmp(value, "error[", 6) == 0 || token_equal(source, start, "+")) return value;
+        buffer_init(&out);
+        buffer_format(&out, "%s%s%s = kofun_neg(%s);\n%s", value, indent, target, target, guard);
+        free(value);
+        return out.data;
+    }
+    if (condition_int_call(source, hir, start, end)) {
+        int64_t argument = skip_trivia(source, token_end(source, next));
+        Buffer arguments;
+        buffer_init(&arguments);
+        buffer_init(&out);
+        while (argument < end && !token_equal(source, argument, ")")) {
+            int64_t bound = argument_end(source, argument);
+            if (bound <= argument || bound >= end) {
+                free(arguments.data);
+                free(out.data);
+                return lower_error("E2S12", "invalid Int expression", argument);
+            }
+            char local[48];
+            (void)snprintf(local, sizeof(local), "kofun_argument_%" PRId64, argument);
+            char *steps = emit_condition_int_steps(source, hir, argument, bound, local, indent, guard, 0);
+            if (strncmp(steps, "error[", 6) == 0) {
+                free(out.data);
+                free(arguments.data);
+                return steps;
+            }
+            buffer_append(&out, steps);
+            free(steps);
+            if (arguments.length > 0) buffer_append(&arguments, ", ");
+            buffer_append(&arguments, local);
+            argument = skip_trivia(source, bound);
+            if (token_equal(source, argument, ",")) {
+                argument = skip_trivia(source, token_end(source, argument));
+            }
+        }
+        char *name = token_copy(source, start);
+        char *c_name = c_identifier_name(name);
+        buffer_format(&out, "%sint64_t %s = kofun_fn_%s(%s);\n%s", indent, target, c_name, arguments.data, guard);
+        free(name);
+        free(c_name);
+        free(arguments.data);
+        return out.data;
+    }
+    /* A factor has a tighter end than the containing product. Re-entering
+     * emit_expression here would consume the remaining factors twice. */
+    char *leaf = level == 2 ? emit_unary(source, hir, start, end)
+                            : emit_expression(source, hir, start, end);
+    if (strncmp(leaf, "error[", 6) == 0) return leaf;
+    buffer_init(&out);
+    buffer_format(&out, "%sint64_t %s = %s;\n%s", indent, target, leaf, guard);
+    free(leaf);
+    return out.data;
+}
+
+static char *emit_condition_int_operand(
+    const char *source, const char *hir, int64_t start, int64_t end,
+    const char *value, const char *target, const char *indent, const char *guard
+) {
+    if (condition_needs_steps(source, start, end)) {
+        return emit_condition_int_steps(source, hir, start, end, target, indent, guard, 0);
+    }
+    Buffer out;
+    buffer_init(&out);
+    buffer_format(&out, "%sint64_t %s = %s;\n%s", indent, target, value, guard);
+    return out.data;
+}
+
 static char *emit_condition_into(
     const char *source,
     const char *hir,
@@ -17849,6 +19057,64 @@ static char *emit_condition_into(
     const char *indent
 ) {
     int64_t cursor = skip_trivia(source, start);
+    if (token_equal(source, cursor, "(") && balanced_end(source, cursor, "(", ")") == end) {
+        int64_t inner = skip_trivia(source, token_end(source, cursor));
+        int64_t close = condition_end(source, inner);
+        if (close < 0 || token_end(source, skip_trivia(source, close)) != end) {
+            return lower_error("E2S23", "expected grouped Bool condition", cursor);
+        }
+        return emit_condition_into(source, hir, inner, close, target, failure_result, indent);
+    }
+    /* Split at || first, then &&. Every operand is checked before returning
+     * the C. Only the first executes unconditionally. The blocks keep each
+     * comparison's temporaries private, even for nested conditions. */
+    int64_t bound = condition_span(source, cursor, 0, 0);
+    if (bound >= 0 && bound < end) {
+        int64_t transfer = condition_take_at(source, hir, cursor, end);
+        if (transfer >= 0) {
+            return lower_error("E2S123", "cannot take a binding in a short-circuit condition", transfer);
+        }
+        int64_t level = 0;
+        int64_t conjunction = condition_span(source, cursor, 1, 0);
+        if (conjunction < end) {
+            level = 1;
+            bound = conjunction;
+        }
+        char local[48];
+        (void)snprintf(local, sizeof(local), "kofun_logic_%" PRId64, bound);
+        Buffer nested, out;
+        buffer_init(&nested);
+        buffer_format(&nested, "%s    ", indent);
+        buffer_init(&out);
+        buffer_format(&out, "%sbool %s;\n", indent, target);
+        int64_t part = cursor;
+        while (part < end && bound > part && bound <= end) {
+            char *value = emit_condition_into(
+                source, hir, part, bound, local, failure_result, nested.data
+            );
+            if (strncmp(value, "error[", 6) == 0) {
+                free(out.data);
+                free(nested.data);
+                return value;
+            }
+            buffer_append(&out, indent);
+            if (part != cursor) {
+                buffer_format(&out, "if (%s%s) ", level == 1 ? "!" : "", target);
+            }
+            buffer_format(&out, "{\n%s%s%s = %s;\n%s}\n", value, nested.data, target, local, indent);
+            free(value);
+            if (bound == end) {
+                free(nested.data);
+                return out.data;
+            }
+            int64_t op = skip_trivia(source, bound);
+            part = skip_trivia(source, token_end(source, op));
+            bound = condition_span(source, part, level, 0);
+        }
+        free(out.data);
+        free(nested.data);
+        return lower_error("E2S23", "expected Bool operand", part);
+    }
     if (
         token_equal(source, cursor, "true") ||
         token_equal(source, cursor, "false")
@@ -17899,9 +19165,31 @@ static char *emit_condition_into(
         operator_start >= end ||
         !comparison_operator(source, operator_start)
     ) {
+        if (left_end == token_end(source, cursor) && !bool_binding_at(source, hir, cursor)) {
+            return lower_error("E2S23", "expected a Bool binding", cursor);
+        }
         char *value = emit_expression(source, hir, cursor, left_end);
         /* A rejected bare condition became the condition's C text. */
         if (strncmp(value, "error[", 6) == 0) return value;
+        /* A match guard can see a payload before the arm's opening brace.
+         * Use the resolved use, not the enclosing block's scope. */
+        int64_t dot = skip_trivia(source, token_end(source, cursor));
+        if (dot < left_end && token_equal(source, dot, ".")) {
+            int64_t field = skip_trivia(source, token_end(source, dot));
+            char *id = hir_use_binding_id(hir, cursor);
+            char *owner = hir_binding_field(hir, id, 5);
+            char *name = token_copy(source, field);
+            char *actual = record_field_type_named(source, owner, name);
+            bool predicate = token_end(source, field) == left_end && strcmp(actual, "Bool") == 0;
+            free(id);
+            free(owner);
+            free(name);
+            free(actual);
+            if (!predicate) {
+                free(value);
+                return lower_error("E2S23", "expected Bool operand", cursor);
+            }
+        }
         Buffer output;
         buffer_init(&output);
         buffer_format(
@@ -17912,6 +19200,21 @@ static char *emit_condition_into(
             value
         );
         free(value);
+        int64_t member = skip_trivia(source, token_end(source, cursor));
+        if (member < left_end && token_equal(source, member, "(")) {
+            char *binding = hir_use_binding_id(hir, cursor);
+            bool shadowed = binding[0] != '\0';
+            free(binding);
+            if (shadowed) {
+                free(output.data);
+                return lower_error(
+                    "E2S23", "expected a direct Bool call", cursor
+                );
+            }
+            /* A failed call may have returned false as its sentinel. */
+            buffer_format(&output, "%sif (kofun_failed) return %s;\n",
+                          indent, failure_result);
+        }
         return output.data;
     }
     int64_t right_start = skip_trivia(
@@ -17961,82 +19264,60 @@ static char *emit_condition_into(
         function_open,
         cursor
     );
+    /* Each side can fail. Stop before evaluating the other operand or
+     * treating a failure sentinel as a legitimate comparison value. */
+    const char *scalar = "int64_t ";
+    const char *compare = NULL;
     if (primary_is_text(source, hir, cursor)) {
-        const char *comparison = "== 0";
-        if (strcmp(operator_text, "!=") == 0) comparison = "!= 0";
-        else if (strcmp(operator_text, "<") == 0) comparison = "< 0";
-        else if (strcmp(operator_text, "<=") == 0) comparison = "<= 0";
-        else if (strcmp(operator_text, ">") == 0) comparison = "> 0";
-        else if (strcmp(operator_text, ">=") == 0) comparison = ">= 0";
-        buffer_format(
-            &output,
-            "%sconst char *kofun_condition_left = %s;\n"
-            "%sconst char *kofun_condition_right = %s;\n"
-            "%sbool %s = strcmp(kofun_condition_left, "
-            "kofun_condition_right) %s;\n",
-            indent,
-            left,
-            indent,
-            right,
-            indent,
-            target,
-            comparison
-        );
+        scalar = "const char *";
+        compare = "strcmp";
     } else if (strcmp(type, "Decimal") == 0) {
-        const char *comparison = "== 0";
-        if (strcmp(operator_text, "!=") == 0) comparison = "!= 0";
-        else if (strcmp(operator_text, "<") == 0) comparison = "< 0";
-        else if (strcmp(operator_text, "<=") == 0) comparison = "<= 0";
-        else if (strcmp(operator_text, ">") == 0) comparison = "> 0";
-        else if (strcmp(operator_text, ">=") == 0) comparison = ">= 0";
-        buffer_format(
-            &output,
-            "%sKofunDecimal *kofun_condition_left = %s;\n"
-            "%sKofunDecimal *kofun_condition_right = %s;\n"
-            "%sbool %s = kofun_decimal_compare("
-            "kofun_condition_left, kofun_condition_right) %s;\n",
-            indent,
-            left,
-            indent,
-            right,
-            indent,
-            target,
-            comparison
-        );
+        scalar = "KofunDecimal *";
+        compare = "kofun_decimal_compare";
     } else if (strcmp(type, "Float") == 0) {
-        buffer_format(
-            &output,
-            "%sdouble kofun_condition_left = %s;\n"
-            "%sdouble kofun_condition_right = %s;\n"
-            "%sbool %s = kofun_condition_left %s kofun_condition_right;\n",
-            indent,
-            left,
-            indent,
-            right,
-            indent,
-            target,
-            operator_text
+        scalar = "double ";
+    }
+    if (strcmp(scalar, "int64_t ") == 0) {
+        Buffer guard;
+        buffer_init(&guard);
+        buffer_format(&guard, "%sif (kofun_failed) return %s;\n", indent, failure_result);
+        char *lhs = emit_condition_int_operand(
+            source, hir, cursor, left_end, left, "kofun_condition_left", indent, guard.data
         );
+        char *rhs = emit_condition_int_operand(
+            source, hir, right_start, end, right, "kofun_condition_right", indent, guard.data
+        );
+        free(guard.data);
+        if (strncmp(lhs, "error[", 6) == 0 || strncmp(rhs, "error[", 6) == 0) {
+            free(output.data);
+            free(left);
+            free(right);
+            free(operator_text);
+            if (strncmp(lhs, "error[", 6) == 0) { free(rhs); return lhs; }
+            free(lhs);
+            return rhs;
+        }
+        buffer_format(&output, "%s%s%sbool %s = kofun_condition_left %s kofun_condition_right;\n",
+                      lhs, rhs, indent, target, operator_text);
+        free(lhs);
+        free(rhs);
     } else {
         buffer_format(
             &output,
-            "%sint64_t kofun_condition_left = %s;\n"
+            "%s%skofun_condition_left = %s;\n"
             "%sif (kofun_failed) return %s;\n"
-            "%sint64_t kofun_condition_right = %s;\n"
+            "%s%skofun_condition_right = %s;\n"
             "%sif (kofun_failed) return %s;\n"
-            "%sbool %s = kofun_condition_left %s kofun_condition_right;\n",
-            indent,
-            left,
-            indent,
-            failure_result,
-            indent,
-            right,
-            indent,
-            failure_result,
-            indent,
-            target,
-            operator_text
+            "%sbool %s = ",
+            indent, scalar, left, indent, failure_result,
+            indent, scalar, right, indent, failure_result, indent, target
         );
+        if (compare != NULL) {
+            buffer_format(&output, "%s(kofun_condition_left, kofun_condition_right) %s 0;\n",
+                          compare, operator_text);
+        } else {
+            buffer_format(&output, "kofun_condition_left %s kofun_condition_right;\n", operator_text);
+        }
     }
     free(left);
     free(operator_text);
@@ -18654,6 +19935,10 @@ static char *emit_value_into(
     if (!token_equal(source, cursor, "if")) {
         char *value = emit_expression(source, hir, cursor, end);
         if (strncmp(value, "error[", 6) == 0) return value;
+        if (bounded_bool_value(source, hir, enclosing_function_open(source, cursor), cursor, end)) {
+            free(value);
+            return lower_error("E2S15", "expected an Int result, got Bool", cursor);
+        }
         Buffer emitted;
         buffer_init(&emitted);
         buffer_format(
@@ -18967,8 +20252,10 @@ static int64_t core_body_open(
          * that is decided at the `return` itself under its own reason. */
         bool supported_result =
             strcmp(result_type, "Int") == 0 ||
+            (!is_main && strcmp(result_type, "Bool") == 0) ||
             strcmp(result_type, "Text") == 0 ||
             strcmp(result_type, "Bytes") == 0 ||
+            (strcmp(result_type, "Fixed") == 0 && annotation_type_end(source, cursor) > token_end(source, cursor)) ||
             fixed_result_supported ||
             enum_constructor_count(source, result_type) >= 0 ||
             record_declaration_start(source, result_type) >= 0;
@@ -20723,12 +22010,6 @@ static int64_t scope_depth_for_open(
     return -1;
 }
 
-/*
- * Result types of the 17 profile builtins for `let` initializer typing.
- * The scope-HIR type vocabulary stays the existing single tokens
- * (Int/Bool/Text/List/Void); List[Text] element typing belongs to the
- * selfhost-HIR emitter. Returns NULL for a non-builtin name.
- */
 static int64_t grouped_char_list_index(
     const char *source, const char *hir, int64_t start, int64_t end
 ) {
@@ -20757,12 +22038,13 @@ static int64_t grouped_char_list_index(
     return list ? after : -1;
 }
 
+/* Core distinguishes whole text elements from the byte view of chars. */
 static const char *builtin_return_type(const char *name) {
     static const struct {
         const char *name;
         const char *result;
     } builtins[] = {
-        {"args", "List"},
+        {"args", "List[Text]"},
         {"chars", "List"},
         {"contains", "Bool"},
         {"fail", "Void"},
@@ -21133,13 +22415,14 @@ static bool function_result_is_record(
     return result;
 }
 
-/* The bounded `Result[Fixed[S], DecimalError]` specialization (#1250). */
-static bool function_result_is_fixed_result(
+/* Both an owned Fixed and its bounded Result select a scale-indexed C result. */
+static bool function_result_uses_fixed_carrier(
     const char *source,
     const char *name
 ) {
     char *type = function_return_type(source, name);
-    bool result = strncmp(type, "Result[Fixed[", 13) == 0;
+    bool result = strncmp(type, "Result[Fixed[", 13) == 0 ||
+        strncmp(type, "Fixed[", 6) == 0;
     free(type);
     return result;
 }
@@ -21195,6 +22478,46 @@ static char *initializer_type(
     );
 }
 
+static int64_t fixed_match_next(const char *source, int64_t at);
+
+static char *fixed_clone_type(
+    const char *source, const char *hir, int64_t function_open, int64_t at, bool propagate
+) {
+    if (!fixed_conversion_head(source, at)) return owned_text("");
+    int64_t member = fixed_match_next(source, fixed_match_next(source, at));
+    if (!token_equal(source, member, "clone")) return owned_text("");
+    int64_t open = fixed_match_next(source, member);
+    if (!token_equal(source, open, "(")) return owned_text("");
+    int64_t arg = fixed_match_next(source, open);
+    int64_t block = parent_block_open(source, function_open, arg);
+    char *scope = hir_scope_id_for_open(hir, block);
+    char *name = token_copy(source, arg);
+    char *binding = hir_resolve_binding(hir, scope, arg, name);
+    char *type = hir_binding_field(hir, binding, 5);
+    free(scope);
+    free(name);
+    free(binding);
+    int64_t dot = fixed_match_next(source, arg);
+    if (token_equal(source, dot, ".")) {
+        char *field = token_copy(source, fixed_match_next(source, dot));
+        char *actual = record_field_type_named(source, type, field);
+        free(field);
+        free(type);
+        type = actual;
+    }
+    if (strncmp(type, "Fixed[", 6) != 0) {
+        free(type);
+        return owned_text("");
+    }
+    int64_t end = balanced_end(source, open, "(", ")");
+    if (propagate && end >= 0 && token_equal(source, skip_trivia(source, end), "?")) return type;
+    Buffer result;
+    buffer_init(&result);
+    buffer_format(&result, "Result[%s, DecimalError]", type);
+    free(type);
+    return result.data;
+}
+
 /* Bounded classification keeps operators after one subexpression from
  * changing that subexpression's type. */
 static char *initializer_type_bounded(
@@ -21205,6 +22528,11 @@ static char *initializer_type_bounded(
     int64_t bounded_end
 ) {
     int64_t length = source_length(source);
+    if (fixed_conversion_head(source, initializer)) {
+        char *clone = fixed_clone_type(source, hir, function_open, initializer, true);
+        if (clone[0] != '\0') return clone;
+        free(clone);
+    }
     int64_t end = expression_end(source, initializer);
     if (bounded_end >= 0) {
         end = bounded_end;
@@ -21300,7 +22628,7 @@ static char *initializer_type_bounded(
         walk = skip_trivia(source, previous_end);
     }
     if (optional_coalescing) return owned_text("Int");
-    if (chars_constructor_index(source, hir, initializer, end) >= 0 ||
+    if (text_list_constructor_index(source, hir, initializer, end) >= 0 ||
         grouped_char_list_index(source, hir, initializer, end) >= 0) return owned_text("Text");
     int64_t cursor = skip_trivia(source, initializer);
     while (
@@ -21321,6 +22649,12 @@ static char *initializer_type_bounded(
                 function_open,
                 first
             );
+            /* #1803. A literal whose first element is Text is the real
+             * `List[Text]`, distinct from the `List` view `chars` produces. */
+            if (strcmp(element_type, "Text") == 0) {
+                free(element_type);
+                return owned_text("List[Text]");
+            }
             if (record_declaration_start(source, element_type) >= 0) {
                 Buffer text;
                 buffer_init(&text);
@@ -21458,6 +22792,13 @@ static char *initializer_type_bounded(
                     free(field);
                     if (field_type[0] != '\0') {
                         free(type);
+                        if (strcmp(field_type, "List[Int]") == 0) {
+                            int64_t index = skip_trivia(source, token_end(source, field_cursor));
+                            if (index < end && token_equal(source, index, "[")) {
+                                free(field_type);
+                                return owned_text("Int");
+                            }
+                        }
                         return field_type;
                     }
                     free(field_type);
@@ -22291,7 +23632,7 @@ static char *fixed_expected_result_type(
     if (!token_equal(source, operand, "match")) {
         if (!fixed_conversion_head(source, operand)) return owned_text("");
         int64_t member = fixed_match_next(source, fixed_match_next(source, operand));
-        if (!token_equal(source, member, "from_decimal")) return owned_text("");
+        if (!token_equal(source, member, "from_decimal") && !token_equal(source, member, "clone")) return owned_text("");
     }
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, token_end(source, function_open));
@@ -22360,6 +23701,9 @@ static char *propagation_operand_type(
     if (fixed_result[0] != '\0') return fixed_result;
     free(fixed_result);
     if (fixed_conversion_head(source, operand)) {
+        char *clone = fixed_clone_type(source, hir, function_open, operand, false);
+        if (clone[0] != '\0') return clone;
+        free(clone);
         return owned_text("Fixed.unconstrained");
     }
     int64_t after_head = token_end(source, operand);
@@ -22761,6 +24105,21 @@ static char *validate_pure_callable_arguments(
     const char *source, const char *hir
 );
 
+static char *unknown_lexical_binding(const char *source, int64_t cursor) {
+    char *name = token_copy(source, cursor);
+    Buffer message;
+    buffer_init(&message);
+    buffer_format(
+        &message, "error[E2S35]: unknown lexical binding `%s` at byte %" PRId64,
+        name, cursor
+    );
+    free(name);
+    stage2_diagnostic_set(
+        "E2S35", cursor, token_end(source, cursor), true, message.data
+    );
+    return message.data;
+}
+
 static char *build_scope_hir_analysis_mode(
     const char *source,
     bool preserve_pattern_candidates,
@@ -22777,6 +24136,7 @@ static char *build_scope_hir_analysis_mode(
     Buffer hir;
     buffer_init(&hir);
     buffer_append(&hir, "kofun-scope-hir/v1\n");
+    int64_t unbound_print = -1;
     stage2_scope_prefix_observe(&hir);
     int64_t next_scope_id = 0;
     if (scoped_analysis) {
@@ -23439,13 +24799,15 @@ static char *build_scope_hir_analysis_mode(
                     free(value_result);
                 } else {
                     visible_start = expression_end(source, initializer);
+                    visible_start = local_initializer_end(source, initializer, visible_start);
                     if (!annotated) {
                         free(binding_type);
-                        binding_type = initializer_type(
+                        binding_type = initializer_type_bounded(
                             source,
                             hir.data,
                             function_open,
-                            initializer
+                            initializer,
+                            visible_start
                         );
                     }
                 }
@@ -23948,13 +25310,16 @@ static char *build_scope_hir_analysis_mode(
                         }
                         buffer_format(
                             &hir,
-                            "binding|%" PRId64 "|%s|%s|immutable|%s|copy|"
+                            "binding|%" PRId64 "|%s|%s|immutable|%s|%s|"
                             "initialized|%" PRId64 "|%" PRId64 "|%" PRId64
                             "\n",
                             next_binding_id++,
                             scope_id,
                             name_text,
                             pattern_binding_type,
+                            strncmp(pattern_binding_type, "Fixed[", 6) == 0 &&
+                                !token_equal(source, fixed_match_next(source, cursor), "take")
+                                ? "read" : "copy",
                             binding_start,
                             token_end(source, binding_start),
                             token_end(source, binding_start)
@@ -24022,9 +25387,11 @@ static char *build_scope_hir_analysis_mode(
          */
         int64_t use_count = 0, fixed_arms = -1, fixed_arms_end = -1;
         bool unresolved_assignment = false;
+        previous = function_open;
         cursor = skip_trivia(source, token_end(source, function_open));
         while (cursor < function_close) {
             if (cursor == fixed_arms) {
+                previous = fixed_arms_end - 1; /* closing brace */
                 cursor = skip_trivia(source, fixed_arms_end);
                 continue;
             }
@@ -24064,8 +25431,7 @@ static char *build_scope_hir_analysis_mode(
                     buffer_init(&message);
                     buffer_format(
                         &message,
-                        "error[E2S154]: scoped parallelism `par` is specified "
-                        "but not implemented at byte %" PRId64,
+                        "error[E2S154]: executable par requires fn main() -> Int at byte %" PRId64,
                         cursor
                     );
                     stage2_diagnostic_set(
@@ -24083,6 +25449,9 @@ static char *build_scope_hir_analysis_mode(
                 int64_t closing_bar = skip_trivia(source, token_end(source, name));
                 cursor = skip_trivia(source, token_end(source, closing_bar));
             }
+            /* Save the original token before a use can advance the cursor. */
+            int64_t preceding = previous;
+            previous = cursor;
             if (strcmp(token_kind(source, cursor), "identifier") == 0) {
                 char *name = token_copy(source, cursor);
                 bool declaration_token = enum_declaration_syntax_token(
@@ -24106,6 +25475,11 @@ static char *build_scope_hir_analysis_mode(
                     cursor
                 );
                 bool lambda_token = lambda_declaration_syntax_token_mode(source, function_open, cursor, scoped_analysis);
+                /* A print statement owns its syntax errors (E2S13). A value
+                 * named print goes through ordinary lexical resolution. */
+                bool print_head = strcmp(name, "print") == 0 &&
+                    (token_equal(source, skip_trivia(source, token_end(source, cursor)), "(") ||
+                     bytes_private_result_statement_boundary(source, preceding, cursor));
                 if (
                     !declaration_token && !record_token &&
                     !initializer_token &&
@@ -24122,7 +25496,7 @@ static char *build_scope_hir_analysis_mode(
                      * binding would make the only spelling of absence an
                      * error. Everywhere else it stays exactly what it was. */
                     !optional_int_null_context(source, cursor) &&
-                    !token_equal(source, cursor, "print") &&
+                    !print_head &&
                     !token_equal(source, cursor, "_")
                 ) {
                     int64_t scope_open = lambda_scope_open_mode(source, function_open, cursor, scoped_analysis);
@@ -24382,36 +25756,17 @@ static char *build_scope_hir_analysis_mode(
                                 hir.data,
                                 cursor
                             );
-                            if (bit_error != NULL) {
+                            if (bit_error != NULL || strcmp(name, "print") != 0) {
                                 free(name);
                                 free(scope_id);
                                 free(binding_id);
                                 free(owner);
                                 free(hir.data);
-                                return bit_error;
+                                if (bit_error != NULL) return bit_error;
+                                return unknown_lexical_binding(source, cursor);
                             }
-                            Buffer message;
-                            buffer_init(&message);
-                            buffer_format(
-                                &message,
-                                "error[E2S35]: unknown lexical binding `%s` "
-                                "at byte %" PRId64,
-                                name,
-                                cursor
-                            );
-                            stage2_diagnostic_set(
-                                "E2S35",
-                                cursor,
-                                token_end(source, cursor),
-                                true,
-                                message.data
-                            );
-                            free(name);
-                            free(scope_id);
-                            free(binding_id);
-                            free(owner);
-                            free(hir.data);
-                            return message.data;
+                            /* Preserve E2S218 for print in a pure callable slot. */
+                            if (unbound_print < 0) unbound_print = cursor;
                         }
                         free(owner);
                     }
@@ -24470,6 +25825,10 @@ static char *build_scope_hir_analysis_mode(
         return argument_check;
     }
     free(argument_check);
+    if (unbound_print >= 0) {
+        free(hir.data);
+        return unknown_lexical_binding(source, unbound_print);
+    }
     return hir.data;
 }
 
@@ -24800,6 +26159,68 @@ typedef struct {
      * `}` emits this list rather than that one. */
     Buffer fixed_release;
 } LowerBodyWorkspace;
+
+/* A terminal chain owes a Bool result on every arm, including a final else. */
+static bool final_bool_if(const char *source, int64_t start) {
+    int64_t link = start;
+    while (token_equal(source, link, "if")) {
+        int64_t close = if_then_branch_end(source, link);
+        if (close < 0) return false;
+        int64_t otherwise = skip_trivia(source, close);
+        if (!token_equal(source, otherwise, "else")) return false;
+        link = skip_trivia(source, token_end(source, otherwise));
+    }
+    if (!token_equal(source, link, "{")) return false;
+    int64_t end = balanced_end(source, link, "{", "}");
+    return end >= 0 && token_equal(source, skip_trivia(source, end), "}");
+}
+
+/* #1834. Include the comparison, then check the bounded type. Neither an
+ * Int expression nor an empty return may silently become false. */
+static int64_t bool_result_end(
+    const char *source, const char *hir, int64_t function_open, int64_t start
+) {
+    if (start >= source_length(source) || token_equal(source, start, "}")) return -1;
+    int64_t end = condition_end(source, start);
+    return end >= 0 && bounded_bool_value(source, hir, function_open, start, end)
+        ? end : -1;
+}
+
+/* #1847. Compute a checked predicate in a private block. Its temporaries
+ * cannot collide with another initializer, and a failed update never stores
+ * the false sentinel. Keep the destination in its enclosing lexical scope. */
+static char *emit_bool_store(
+    const char *source, const char *hir, const char *id,
+    int64_t start, int64_t end, bool declare, const char *failure_result
+) {
+    if (end < 0) {
+        return lower_error("E2S15", declare ? "initializer type mismatch" :
+                           "assignment type mismatch", start);
+    }
+    int64_t left_end = expression_end(source, start);
+    if (left_end >= 0 && left_end < end && primary_is_text(source, hir, start)) {
+        int64_t at = skip_trivia(source, left_end);
+        if (comparison_operator(source, at) &&
+            !token_equal(source, at, "==") && !token_equal(source, at, "!=")) {
+            return lower_error("E2S15", "ordered Text comparison", at);
+        }
+    }
+    char *value = emit_condition_into(
+        source, hir, start, end, "kofun_value", failure_result, "        "
+    );
+    if (strncmp(value, "error[", 6) == 0) return value;
+    Buffer out;
+    buffer_init(&out);
+    if (declare) buffer_format(&out, "    bool k_b%s;\n", id);
+    buffer_format(&out,
+        "    {\n%s"
+        "        if (kofun_failed) return %s;\n"
+        "        k_b%s = kofun_value;\n"
+        "    }\n", value, failure_result, id);
+    free(value);
+    if (declare) buffer_format(&out, "    (void)k_b%s;\n", id);
+    return out.data;
+}
 
 static char *lower_body_with_workspace(
     const char *source,
@@ -26182,6 +27603,36 @@ static char *lower_match_error(
     return lower_error(code, message, cursor);
 }
 
+/* A literal needs the field's by-value carrier. A pipeline or direct call
+ * already returns that carrier and keeps its argument evaluation order.
+ * A local callable that shadows the function does not inherit its result. */
+static char *emit_record_list_value(
+    const char *source,
+    const char *hir,
+    int64_t start,
+    int64_t end
+) {
+    if (pipeline_last_pipe(source, start, end) >= 0) {
+        return emit_expression(source, hir, start, end);
+    }
+    if (token_equal(source, start, "[")) {
+        int64_t close = balanced_end(source, start, "[", "]");
+        int64_t suffix = close < 0 ? start : skip_trivia(source, close);
+        if (suffix < end) {
+            return lower_error("E2S32", "expected a whole List[Int] record field value", suffix);
+        }
+    } else if (strcmp(token_kind(source, start), "identifier") == 0) {
+        int64_t open = skip_trivia(source, token_end(source, start));
+        if (open < end && token_equal(source, open, "(")) {
+            char *binding = hir_use_binding_id(hir, start);
+            bool direct = binding[0] == '\0';
+            free(binding);
+            if (direct) return emit_expression(source, hir, start, end);
+        }
+    }
+    return emit_list_int_value(source, hir, start, end, true);
+}
+
 /*
  * Lower one labelled record construction into a zeroed declaration followed
  * by declaration-safe field assignments in the exact written order.  C does
@@ -26340,13 +27791,20 @@ static char *lower_record_binding(
                 value
             );
         }
+        bool list_field = strcmp(expected, "List[Int]") == 0;
+        int64_t field_start = value, field_end = end;
+        if (list_field) {
+            field_start = optional_int_coalescing_transparent_bound(source, value, end, true);
+            field_end = optional_int_coalescing_transparent_bound(source, value, end, false);
+        }
         char *actual = initializer_type(
             source,
             hir,
             function_open,
-            value
+            field_start
         );
-        if (strcmp(actual, expected) != 0) {
+        bool fixed = strncmp(expected, "Fixed[", 6) == 0;
+        if (!fixed && strcmp(actual, expected) != 0) {
             Buffer message;
             buffer_init(&message);
             buffer_format(
@@ -26366,11 +27824,19 @@ static char *lower_record_binding(
             return error;
         }
         free(actual);
-        char *field_value =
+        char *field_value = fixed ? fixed_crossing(source, hir, value, end, expected, "take") :
+            list_field ? emit_record_list_value(source, hir, field_start, field_end) :
             token_equal(source, value, "true") ||
             token_equal(source, value, "false")
                 ? token_copy(source, value)
                 : emit_expression(source, hir, value, end);
+        if (strncmp(field_value, "error[", 6) == 0) {
+            free(expected);
+            free(field);
+            free(covered.data);
+            free(emitted.data);
+            return field_value;
+        }
         char *c_field = record_c_field_name(field);
         buffer_format(
             &emitted,
@@ -26912,6 +28378,19 @@ static char *bytes_parameter_releases(
             out = grown;
             free(binding_id);
         }
+        if (strcmp(parameter_ownership_mode(source, cursor), "take") == 0) {
+            char *type = annotation_type_text(source, type_cursor);
+            char *id = hir_definition_id_at(hir, name_at);
+            if (strncmp(type, "Fixed[", 6) == 0) {
+                buffer_format(&out, "kofun_fixed_drop(&k_b%s.value)%s", id, comma_form ? ", " : "; ");
+            } else if (record_has_fixed_field(source, type)) {
+                char *carrier = record_c_type_name(type);
+                buffer_format(&out, "%s_drop(&k_b%s)%s", carrier, id, comma_form ? ", " : "; ");
+                free(carrier);
+            }
+            free(id);
+            free(type);
+        }
         int64_t separator = skip_trivia(source, type_cursor);
         while (
             separator < parameters_end &&
@@ -27015,6 +28494,28 @@ static char *fixed_from_decimal_call(
         );
     }
     int64_t member = skip_trivia(source, token_end(source, dot));
+    if (token_equal(source, member, "clone")) {
+        int64_t open = fixed_match_next(source, member);
+        if (!token_equal(source, open, "(") || call_arity(source, open) != 1)
+            return lower_error("E2S17", "`Fixed.clone` expects one argument", member);
+        int64_t arg = fixed_match_next(source, open);
+        int64_t end = argument_end(source, arg);
+        int64_t close = end < 0 ? -1 : skip_trivia(source, end);
+        if (end < 0 || !token_equal(source, close, ")"))
+            return lower_error("E2S17", "`Fixed.clone` expects one argument", member);
+        Buffer expected;
+        buffer_init(&expected);
+        buffer_format(&expected, "Fixed[%s]", scale);
+        char *borrow = fixed_crossing(source, hir, arg, end, expected.data, "read");
+        free(expected.data);
+        if (strncmp(borrow, "error[", 6) == 0) return borrow;
+        Buffer call;
+        buffer_init(&call);
+        buffer_format(&call, "kofun_fixed_clone__%s(%s)", scale, borrow);
+        free(borrow);
+        *call_end = token_end(source, close);
+        return call.data;
+    }
     if (!token_equal(source, member, "from_decimal")) {
         return lower_error(
             "E407",
@@ -27247,6 +28748,10 @@ static char *fixed_arith_binary_pack(
  *
  * `annotation_start` is the type's first token; `next_cursor` receives the
  * byte after the whole statement. */
+static bool bytes_local_transfer(
+    const char *source, const char *hir, const char *binding,
+    int64_t open, int64_t value_end
+);
 static bool fixed_ok_move_position(
     const char *source, const char *hir, const char *binding, int64_t payload
 );
@@ -27264,7 +28769,8 @@ static char *lower_fixed_let_statement(
     int64_t *next_cursor
 ) {
     int64_t length = source_length(source);
-    int64_t type_end = annotation_type_end(source, annotation_start);
+    int64_t type_end = token_equal(source, annotation_start, "=")
+        ? annotation_start : annotation_type_end(source, annotation_start);
     int64_t equals = skip_trivia(source, type_end);
     if (equals >= length || !token_equal(source, equals, "=")) {
         return lower_error("E2S11", "expected `=`", equals);
@@ -27303,7 +28809,8 @@ static char *lower_fixed_let_statement(
         free(emitted.data);
         return owned_text("N");
     }
-    if (mutable) {
+    if (mutable && result_annotation) {
+        free(emitted.data);
         return lower_error(
             "E2S144",
             "mutable Fixed and Result bindings are outside this lowering slice",
@@ -27494,8 +29001,8 @@ static char *lower_fixed_let_statement(
             buffer_format(
                 &emitted,
                 "    KofunDecimal %s;\n"
-                "    KofunDecimalStatus %s_status = %s(&k_b%s.value, "
-                "&k_b%s.value, &%s);\n"
+                "    KofunDecimalStatus %s_status = %s(&k_b%s%svalue, "
+                "&k_b%s%svalue, &%s);\n"
                 "    if (%s_status != KOFUN_DECIMAL_OK) { "
                 "kofun_decimal_free(&%s); %sreturn kofun_fixed_err__%s("
                 "(int32_t)%s_status); }\n"
@@ -27503,8 +29010,8 @@ static char *lower_fixed_let_statement(
                 temporary.data,
                 temporary.data,
                 operation,
-                left_id,
-                right_id,
+                left_id, fixed_borrow(hir, left_id) ? "->" : ".",
+                right_id, fixed_borrow(hir, right_id) ? "->" : ".",
                 temporary.data,
                 temporary.data,
                 temporary.data,
@@ -27542,6 +29049,21 @@ static char *lower_fixed_let_statement(
         free(arith_pack);
     }
     if (fixed_annotation && !token_equal(source, value_start, "Fixed") && !has_question) {
+        if (token_equal(source, operand_open, "(")) {
+            char *value = fixed_crossing(source, hir, value_start, operand_end, annotation, "take");
+            if (strncmp(value, "error[", 6) == 0) {
+                free(emitted.data);
+                return value;
+            }
+            char *carrier = fixed_c_type_name(annotation);
+            buffer_format(&emitted, "    %s k_b%s = %s;\n", carrier, binding_id, value);
+            free(carrier);
+            free(value);
+            buffer_format(&workspace->release_cleanup, "kofun_fixed_drop(&k_b%s.value); ", binding_id);
+            buffer_format(&workspace->release_comma, "kofun_fixed_drop(&k_b%s.value), ", binding_id);
+            *next_cursor = operand_end;
+            return emitted.data;
+        }
         if (token_kind(source, value_start) != NULL &&
             strcmp(token_kind(source, value_start), "decimal") == 0) {
             free(emitted.data);
@@ -27999,14 +29521,8 @@ static char *lower_fixed_result_match(
 ) {
     int64_t length = source_length(source);
     int64_t take = skip_trivia(source, token_end(source, match_start));
-    if (take >= length || !token_equal(source, take, "take")) {
-        return lower_error(
-            "E2S15",
-            "a Fixed Result match requires `match take <binding>`",
-            take
-        );
-    }
-    int64_t scrutinee = skip_trivia(source, token_end(source, take));
+    bool consuming = token_equal(source, take, "take");
+    int64_t scrutinee = consuming ? fixed_match_next(source, take) : take;
     char *binding_id = hir_use_binding_id(hir, scrutinee);
     char *binding_type = hir_binding_field(hir, binding_id, 5);
     if (strncmp(binding_type, "Result[Fixed[", 13) != 0) {
@@ -28040,6 +29556,35 @@ static char *lower_fixed_result_match(
     }
     /* Two arms, Ok first and Err second, each with one payload binding and an
      * unguarded block body. */
+    if (!consuming) {
+        for (int64_t scan = fixed_match_next(source, arms_open); scan < match_end;
+             scan = fixed_match_next(source, scan)) {
+            char *use = hir_use_binding_id(hir, scan);
+            bool same = strcmp(use, binding_id) == 0;
+            free(use);
+            if (same) {
+                int64_t after = fixed_match_next(source, scan);
+                if (!token_equal(source, after, "{")) {
+                    free(scale);
+                    free(result_type);
+                    free(binding_id);
+                    return lower_error("E2S122", "cannot consume a Result while its payload is borrowed", scan);
+                }
+            }
+            if (token_equal(source, scan, "take")) {
+                int64_t target = fixed_match_next(source, scan);
+                char *moved = hir_use_binding_id(hir, target);
+                bool conflict = strcmp(moved, binding_id) == 0;
+                free(moved);
+                if (conflict) {
+                    free(scale);
+                    free(result_type);
+                    free(binding_id);
+                    return lower_error("E2S122", "cannot consume a Result while its payload is borrowed", target);
+                }
+            }
+        }
+    }
     int64_t arm = skip_trivia(source, token_end(source, arms_open));
     char *ok_name = owned_text("");
     char *err_name = owned_text("");
@@ -28202,8 +29747,8 @@ static char *lower_fixed_result_match(
         is_main,
         false,
         function_open,
-        ok_cleanup.data,
-        ok_comma.data
+        consuming ? ok_cleanup.data : workspace->release_cleanup.data,
+        consuming ? ok_comma.data : workspace->release_comma.data
     );
     free(ok_comma.data);
     free(ok_cleanup.data);
@@ -28236,7 +29781,20 @@ static char *lower_fixed_result_match(
     }
     Buffer emitted;
     buffer_init(&emitted);
-    buffer_format(
+    if (!consuming) {
+        buffer_format(&emitted,
+            "    if (k_b%s.ok) {\n"
+            "        const KofunFixed__%s *k_b%s = &k_b%s.payload;\n"
+            "        (void)k_b%s;\n"
+            "%s"
+            "    } else {\n"
+            "        KofunDecimalError k_b%s = { k_b%s.code };\n"
+            "        (void)k_b%s;\n"
+            "%s"
+            "    }\n",
+            binding_id, scale, ok_name, binding_id, ok_name, ok_body,
+            err_name, binding_id, err_name, err_body);
+    } else buffer_format(
         &emitted,
         "    {\n"
         "        %s kofun_match_value = k_b%s;\n"
@@ -28305,6 +29863,10 @@ static const char *inferred_local_c_type(
         c_type = "KofunCharList";
     } else if (strcmp(binding_type, "List[Int]") == 0) {
         c_type = "KofunIntListValue";
+    } else if (strcmp(binding_type, "List[Text]") == 0) {
+        /* #1803. The string list owns its element pointers, unlike the
+         * `chars` view, so it gets its own by-value carrier. */
+        c_type = "KofunTextList";
     } else if (strncmp(binding_type, "List[", 5) == 0) {
         size_t inner = strlen(binding_type) - 6;
         char *element = malloc(inner + 1);
@@ -28431,10 +29993,17 @@ static char *lower_body_with_workspace(
     bool returns_optional_int =
         optional_int_result_containing(source, function_open);
     bool returns_text = strcmp(body_result_type, "Text") == 0;
+    bool returns_bool = strcmp(body_result_type, "Bool") == 0;
     bool returns_list_int = strcmp(body_result_type, "List[Int]") == 0;
     bool returns_bytes = strcmp(body_result_type, "Bytes") == 0;
     bool returns_fixed_result =
         strncmp(body_result_type, "Result[Fixed[", 13) == 0;
+    bool returns_fixed = strncmp(body_result_type, "Fixed[", 6) == 0;
+    if (returns_fixed) {
+        char *c_type = fixed_c_type_name(body_result_type);
+        buffer_format(&workspace->failure_record, "((%s){0})", c_type);
+        free(c_type);
+    }
     if (returns_record) {
         char *c_type = record_c_type_name(body_result_type);
         buffer_format(&workspace->failure_record, "((%s){0})", c_type);
@@ -28457,7 +30026,7 @@ static char *lower_body_with_workspace(
         failure_result = "1";
     } else if (returns_enum) {
         failure_result = "KOFUN_ENUM_ZERO";
-    } else if (returns_record || returns_fixed_result) {
+    } else if (returns_record || returns_fixed_result || returns_fixed) {
         failure_result = workspace->failure_record.data;
     } else if (returns_optional_int) {
         failure_result = "KOFUN_OPTIONAL_INT_NONE";
@@ -28510,6 +30079,42 @@ static char *lower_body_with_workspace(
         if (returned) {
             free(emitted.data);
             return lower_error("E2S14", "statement follows `return`", cursor);
+        }
+        if (returns_bool && (token_equal(source, cursor, "return") ||
+            (append_default && (token_equal(source, cursor, "true") ||
+             token_equal(source, cursor, "false") ||
+             strcmp(token_kind(source, cursor), "identifier") == 0 ||
+             token_equal(source, cursor, "("))))) {
+            bool explicit_return = token_equal(source, cursor, "return");
+            int64_t start = cursor;
+            if (explicit_return) {
+                start = skip_trivia(source, token_end(source, cursor));
+                if (newline_between(source, token_end(source, cursor), start)) {
+                    free(emitted.data);
+                    return lower_error("E2S15", "expected a Bool result", cursor);
+                }
+            }
+            int64_t end = bool_result_end(source, hir, function_open, start);
+            if (explicit_return && end < 0) {
+                free(emitted.data);
+                return lower_error("E2S15", "expected a Bool result", start);
+            }
+            if (end >= 0 && (explicit_return ||
+                token_equal(source, skip_trivia(source, end), "}"))) {
+                char *value = emit_condition_into(
+                    source, hir, start, end, "kofun_result", failure_result, "        "
+                );
+                if (strncmp(value, "error[", 6) == 0) {
+                    free(emitted.data);
+                    return value;
+                }
+                buffer_format(&emitted, "    {\n%s        %sreturn kofun_result;\n    }\n",
+                              value, bytes_cleanup);
+                free(value);
+                cursor = skip_trivia(source, end);
+                returned = true;
+                continue;
+            }
         }
         /* See sh_parse_primary: refuse `par` before the dispatch below can
          * read the scope token as an ordinary binding and blame it instead. */
@@ -28645,7 +30250,10 @@ static char *lower_body_with_workspace(
             bool annotated = false;
             cursor = skip_trivia(source, token_end(source, cursor));
             char *local_type = hir_binding_field(hir, binding_id, 5);
+            bool inferred_fixed = token_equal(source, cursor, "=") &&
+                (strncmp(local_type, "Fixed[", 6) == 0 || strncmp(local_type, "Result[Fixed[", 13) == 0);
             bool error_binding = strcmp(local_type, "DecimalError") == 0;
+            bool bool_local = strcmp(local_type, "Bool") == 0;
             free(local_type);
             if (error_binding) {
                 int64_t equals = token_equal(source, cursor, ":") ?
@@ -28669,15 +30277,10 @@ static char *lower_body_with_workspace(
                 cursor = fixed_match_next(source, value);
                 continue;
             }
-            if (cursor < length && token_equal(source, cursor, ":")) {
-                int64_t fixed_annotation_start = skip_trivia(
-                    source,
-                    token_end(source, cursor)
-                );
-                char *fixed_annotation = annotation_type_text(
-                    source,
-                    fixed_annotation_start
-                );
+            if (inferred_fixed || (cursor < length && token_equal(source, cursor, ":"))) {
+                int64_t fixed_annotation_start = inferred_fixed ? cursor : fixed_match_next(source, cursor);
+                char *fixed_annotation = inferred_fixed ? hir_binding_field(hir, binding_id, 5) :
+                    annotation_type_text(source, fixed_annotation_start);
                 if (
                     strncmp(fixed_annotation, "Fixed[", 6) == 0 ||
                     strncmp(fixed_annotation, "Result[Fixed[", 13) == 0 ||
@@ -28808,7 +30411,8 @@ static char *lower_body_with_workspace(
                 }
                 if (
                     !optional_int && !list_int && !list_record &&
-                    strcmp(declared_type, "Int") != 0
+                    strcmp(declared_type, "Int") != 0 &&
+                    strcmp(declared_type, "Bool") != 0
                 ) {
                     if (
                         strcmp(declared_type, "Text") == 0 ||
@@ -28893,6 +30497,8 @@ static char *lower_body_with_workspace(
                 );
                 if (enum_constructor_count(source, inferred_type) >= 0) {
                     enum_type = inferred_type;
+                } else if (record_has_fixed_field(source, inferred_type)) {
+                    record_type = inferred_type;
                 } else {
                     free(inferred_type);
                 }
@@ -28984,6 +30590,22 @@ static char *lower_body_with_workspace(
                 continue;
             }
             if (record_type != NULL) {
+                if (record_has_fixed_field(source, record_type)) {
+                    char *carrier = record_c_type_name(record_type);
+                    buffer_format(&workspace->release_cleanup, "%s_drop(&k_b%s); ", carrier, binding_id);
+                    buffer_format(&workspace->release_comma, "%s_drop(&k_b%s), ", carrier, binding_id);
+                    Buffer release;
+                    buffer_init(&release);
+                    buffer_format(&release, "    %s_drop(&k_b%s);\n%s", carrier, binding_id,
+                        workspace->fixed_release.data);
+                    free(workspace->fixed_release.data);
+                    workspace->fixed_release = release;
+                    free(carrier);
+                    workspace->failure_with_release_text.length = 0;
+                    workspace->failure_with_release_text.data[0] = '\0';
+                    buffer_format(&workspace->failure_with_release_text, "(%s%s)", bytes_comma, failure_base);
+                    failure_result = failure_with_release;
+                }
                 if (mutable) {
                     free(record_type);
                     free(enum_type);
@@ -29357,12 +30979,21 @@ static char *lower_body_with_workspace(
                                 payload_start
                             );
                         }
-                        char *payload = emit_expression(
+                        char *payload = enum_int_payload_value(
                             source,
                             hir,
                             payload_start,
                             payload_end
                         );
+                        if (strncmp(payload, "error[", 6) == 0) {
+                            free(payload_record);
+                            free(constructor);
+                            free(enum_type);
+                            free(binding_id);
+                            free(name);
+                            free(emitted.data);
+                            return payload;
+                        }
                         char *payload_braces = enum_value_braces(
                             source,
                             tag,
@@ -29403,6 +31034,22 @@ static char *lower_body_with_workspace(
                 free(name);
                 free(binding_id);
                 cursor = skip_trivia(source, constructor_end);
+                continue;
+            }
+            if (bool_local) {
+                int64_t end = bool_result_end(source, hir, function_open, value_start);
+                char *store = emit_bool_store(
+                    source, hir, binding_id, value_start, end, true, failure_result
+                );
+                free(binding_id);
+                free(name);
+                if (strncmp(store, "error[", 6) == 0) {
+                    free(emitted.data);
+                    return store;
+                }
+                buffer_append(&emitted, store);
+                free(store);
+                cursor = skip_trivia(source, end);
                 continue;
             }
             /*
@@ -29473,6 +31120,9 @@ static char *lower_body_with_workspace(
                 free(binding_id);
                 free(name);
                 free(emitted.data);
+                if (token_equal(source, value_start, "true") || token_equal(source, value_start, "false")) {
+                    return lower_error("E2S15", "initializer type mismatch", value_start);
+                }
                 return lower_error("E2S12", "invalid Int expression", value_start);
             }
             char *value = emit_expression(source, hir, value_start, value_end);
@@ -29516,21 +31166,6 @@ static char *lower_body_with_workspace(
                     empty_record_list = true;
                 }
             }
-            /* #1315, first slice. The carrier, its frozen field order, and the
-             * nine status tags are in place, but the cleanup funnel is not:
-             * every `return`, every fallthrough, and every
-             * `if (kofun_failed) return ...` guard is an exit that would have
-             * to reclaim still-live storage in reverse creation order.
-             * Binding one today would emit a `KofunBytesValue` that nothing
-             * ever frees.
-             *
-             * `backend limitation` is one of the nine REASON values this issue
-             * defines, and it is the honest one for a shape the backend cannot
-             * yet lower. It is refused here rather than left to leak, and the
-             * refusal is what the following slice replaces. */
-            /* #1315. A nested block's owner would have to be reclaimed at
-             * the block's end rather than the body's, and the funnel keys on
-             * the function body. Refusing is honest until it does. */
             bool managed_record = record_has_bytes_field(source, binding_type);
             bool managed_list = list_record_has_managed_element(
                 source,
@@ -29602,7 +31237,8 @@ static char *lower_body_with_workspace(
                 return refusal;
                 }
             }
-            if (strcmp(binding_type, "Bytes") == 0 && open != function_open) {
+            if (strcmp(binding_type, "Bytes") == 0 && open != function_open &&
+                !bytes_local_transfer(source, hir, binding_id, open, value_end)) {
                 Buffer message;
                 char *refusal;
                 buffer_init(&message);
@@ -29620,17 +31256,19 @@ static char *lower_body_with_workspace(
                  * the right stderr and an ETS04 capture failure. */
                 refusal = lower_error("E2S170", message.data, value_start);
                 free(message.data);
+                free(value);
                 free(binding_type);
                 free(binding_id);
                 free(name);
                 free(emitted.data);
                 return refusal;
             }
-            char *actual_type = initializer_type(
+            char *actual_type = initializer_type_bounded(
                 source,
                 hir,
                 function_open,
-                value_start
+                value_start,
+                local_initializer_end(source, value_start, value_end)
             );
             if (
                 strcmp(actual_type, binding_type) != 0 &&
@@ -29804,7 +31442,9 @@ static char *lower_body_with_workspace(
                 );
                 continue;
             }
-            int64_t value_end = expression_end(source, value_start);
+            bool literal = (token_equal(source, value_start, "true") ||
+                token_equal(source, value_start, "false")) && gf_checked(hir);
+            int64_t value_end = literal ? token_end(source, value_start) : expression_end(source, value_start);
             if (value_end < 0) {
                 free(emitted.data);
                 return lower_error("E2S12", "invalid Int expression", value_start);
@@ -29814,7 +31454,8 @@ static char *lower_body_with_workspace(
                 free(emitted.data);
                 return lower_error("E2S13", "expected `)`", call_close);
             }
-            char *value = emit_expression(source, hir, value_start, value_end);
+            char *value = literal ? token_copy(source, value_start) :
+                emit_expression(source, hir, value_start, value_end);
             /* `print` formatted this straight into the emitted C without the
              * `error[` check every other statement performs, so a rejected
              * argument reached the output instead of the caller. */
@@ -29822,13 +31463,28 @@ static char *lower_body_with_workspace(
                 free(emitted.data);
                 return value;
             }
-            char *value_type = initializer_type(
+            char *value_type = initializer_type_bounded(
                 source,
                 hir,
                 function_open,
-                value_start
+                value_start,
+                value_end
             );
-            if (strcmp(value_type, "List") == 0) {
+            if (strcmp(value_type, "Bool") == 0 && gf_checked(hir)) {
+                Buffer text;
+                buffer_init(&text);
+                buffer_format(&text, "(%s) ? \"true\" : \"false\"", value);
+                free(value);
+                value = text.data;
+                free(value_type);
+                value_type = owned_text("Text");
+            } else if (strcmp(value_type, "Bool") == 0 && bool_binding_at(source, hir, value_start)) {
+                free(value);
+                free(value_type);
+                free(emitted.data);
+                return lower_error("E2S15", "cannot print a Bool binding", value_start);
+            }
+            if (strcmp(value_type, "List") == 0 || strcmp(value_type, "List[Text]") == 0) {
                 free(value);
                 free(value_type);
                 free(emitted.data);
@@ -29838,7 +31494,7 @@ static char *lower_body_with_workspace(
             free(value_type);
             free(value);
             cursor = skip_trivia(source, token_end(source, call_close));
-        } else if (token_equal(source, cursor, "if") &&
+        } else if (token_equal(source, cursor, "if") && !returns_bool &&
                    final_result_if(
                        source,
                        cursor,
@@ -29915,6 +31571,8 @@ static char *lower_body_with_workspace(
              * `else {` that stays open until the chain ends, and the opened
              * braces are closed together afterwards. chain_depth counts them.
              */
+            /* A final Bool conditional owes a typed result on both paths. */
+            bool bool_branches = returns_bool && append_default && final_bool_if(source, cursor);
             int64_t chain_depth = 0;
             int64_t chain_open = cursor;
             bool chaining = true;
@@ -29968,7 +31626,7 @@ static char *lower_body_with_workspace(
                     hir,
                     branch_open,
                     is_main,
-                    false,
+                    bool_branches,
                     function_open,
                     bytes_cleanup,
                     bytes_comma
@@ -30056,7 +31714,7 @@ static char *lower_body_with_workspace(
                             hir,
                             else_open,
                             is_main,
-                            false,
+                            bool_branches,
                             function_open,
                             bytes_cleanup,
                             bytes_comma
@@ -30097,6 +31755,7 @@ static char *lower_body_with_workspace(
                 }
             }
             buffer_append(&emitted, "\n    }\n");
+            if (bool_branches) returned = true;
         } else if (token_equal(source, cursor, "while")) {
             /*
              * #1128. Structurally `if` without the else, but the condition
@@ -30232,7 +31891,12 @@ static char *lower_body_with_workspace(
                 source,
                 token_end(source, value_start)
             );
-            if (token_equal(source, value_start, "take")) {
+            char *plain_binding = hir_use_binding_id(hir, value_start);
+            char *plain_type = hir_binding_field(hir, plain_binding, 5);
+            bool plain_fixed_result = strncmp(plain_type, "Result[Fixed[", 13) == 0;
+            free(plain_type);
+            free(plain_binding);
+            if (token_equal(source, value_start, "take") || plain_fixed_result) {
                 int64_t next_cursor = -1;
                 char *fixed_match = lower_fixed_result_match(
                     source,
@@ -30257,21 +31921,6 @@ static char *lower_body_with_workspace(
                 direct_end < length &&
                 token_equal(source, direct_end, "{")
             ) {
-                char *plain_binding = hir_use_binding_id(hir, value_start);
-                char *plain_type = hir_binding_field(hir, plain_binding, 5);
-                bool plain_fixed_result =
-                    strncmp(plain_type, "Result[Fixed[", 13) == 0;
-                free(plain_type);
-                free(plain_binding);
-                if (plain_fixed_result) {
-                    free(emitted.data);
-                    return lower_error(
-                        "E2S222",
-                        "a match over Result[Fixed[S], DecimalError] must be "
-                        "`match take`, which moves the whole payload",
-                        value_start
-                    );
-                }
                 char *value_name = token_copy(source, value_start);
                 char *enum_binding = hir_use_binding_id(hir, value_start);
                 char *enum_type = hir_binding_field(
@@ -30729,6 +32378,25 @@ static char *lower_body_with_workspace(
                 free(transfer);
                 free(returned);
                 cursor = skip_trivia(source, value_end);
+            } else if (returns_fixed) {
+                int64_t end = expression_end(source, value_start);
+                char *type = function_return_type_containing(source, function_open);
+                char *value = fixed_crossing(source, hir, value_start, end, type, "take");
+                char *carrier = fixed_c_type_name(type);
+                free(type);
+                if (strncmp(value, "error[", 6) == 0) {
+                    free(carrier);
+                    free(emitted.data);
+                    return value;
+                }
+                buffer_format(&emitted,
+                    "    {\n"
+                    "        %s kofun_result = %s;\n"
+                    "        %sreturn kofun_result;\n"
+                    "    }\n", carrier, value, bytes_cleanup);
+                free(carrier);
+                free(value);
+                cursor = skip_trivia(source, end);
             } else if (returns_fixed_result) {
                 char *return_type = function_return_type_containing(
                     source,
@@ -31253,6 +32921,12 @@ static char *lower_body_with_workspace(
                     free(emitted.data);
                     return value;
                 }
+                if (is_main && bounded_bool_value(
+                        source, hir, function_open, value_start, value_end)) {
+                    free(value);
+                    free(emitted.data);
+                    return lower_error("E2S15", "expected an Int result, got Bool", value_start);
+                }
                 buffer_format(
                     &emitted,
                     "    {\n"
@@ -31482,6 +33156,40 @@ static char *lower_body_with_workspace(
                     return error;
                 }
                 char *mutability = hir_binding_field(hir, binding_id, 4);
+                char *target_type = hir_binding_field(hir, binding_id, 5);
+                char *target_mode = hir_binding_field(hir, binding_id, 6);
+                if (strncmp(target_type, "Fixed[", 6) == 0 &&
+                    (strcmp(mutability, "mutable") == 0 || strcmp(target_mode, "edit") == 0)) {
+                    int64_t value_at = fixed_match_next(source, equals);
+                    int64_t end = expression_end(source, value_at);
+                    char *value = fixed_crossing(source, hir, value_at, end, target_type, "take");
+                    char *carrier = fixed_c_type_name(target_type);
+                    const char *address = strcmp(target_mode, "edit") == 0 ? "" : "&";
+                    if (strncmp(value, "error[", 6) != 0) {
+                        buffer_format(&emitted,
+                            "    {\n"
+                            "        %s kofun_replacement = %s;\n"
+                            "        %s *kofun_dest = %sk_b%s;\n"
+                            "        kofun_fixed_drop(&kofun_dest->value);\n"
+                            "        *kofun_dest = kofun_replacement;\n"
+                            "    }\n", carrier, value, carrier, address, binding_id);
+                    }
+                    free(carrier);
+                    free(target_mode);
+                    free(target_type);
+                    free(mutability);
+                    free(binding_id);
+                    free(name);
+                    if (strncmp(value, "error[", 6) == 0) {
+                        free(emitted.data);
+                        return value;
+                    }
+                    free(value);
+                    cursor = skip_trivia(source, end);
+                    continue;
+                }
+                free(target_type);
+                free(target_mode);
                 if (strcmp(mutability, "mutable") != 0) {
                     char *error = assignment_error(
                         "cannot assign to immutable binding",
@@ -31499,6 +33207,23 @@ static char *lower_body_with_workspace(
                     source,
                     token_end(source, equals)
                 );
+                if (hir_binding_is_bool(hir, binding_id)) {
+                    int64_t end = bool_result_end(source, hir, function_open, value_start);
+                    char *store = emit_bool_store(
+                        source, hir, binding_id, value_start, end, false, failure_result
+                    );
+                    free(mutability);
+                    free(binding_id);
+                    free(name);
+                    if (strncmp(store, "error[", 6) == 0) {
+                        free(emitted.data);
+                        return store;
+                    }
+                    buffer_append(&emitted, store);
+                    free(store);
+                    cursor = skip_trivia(source, end);
+                    continue;
+                }
                 if (value_control(source, value_start)) {
                     int64_t value_end = -1;
                     char *result = parse_value_control(
@@ -31555,6 +33280,9 @@ static char *lower_body_with_workspace(
                     free(binding_id);
                     free(name);
                     free(emitted.data);
+                    if (token_equal(source, value_start, "true") || token_equal(source, value_start, "false")) {
+                        return lower_error("E2S15", "assignment type mismatch", value_start);
+                    }
                     return lower_error(
                         "E2S12",
                         "invalid Int expression",
@@ -31572,34 +33300,27 @@ static char *lower_body_with_workspace(
                  */
                 char *binding_type = hir_binding_field(hir, binding_id, 5);
                 /*
-                 * Scoped to `List[Int]` on purpose. The carrier below is a
-                 * struct, so a value of another type cannot go in it, and that
-                 * is the whole question this change raises. Checking every
+                 * Check list identity and keep Bool out of Int. Checking every
                  * assignment instead would restate rules that other slices
                  * own — narrowing makes `seen = x + 1` legal for `seen: Int`
                  * and `x: Int?`, and a general check refused it.
                  */
+                bool mismatch = false;
                 if (strcmp(binding_type, "List[Int]") == 0) {
-                    char *actual_type = initializer_type(
-                        source,
-                        hir,
-                        function_open,
-                        value_start
-                    );
-                    bool matches = strcmp(actual_type, "List[Int]") == 0;
+                    char *actual_type = initializer_type(source, hir, function_open, value_start);
+                    mismatch = strcmp(actual_type, "List[Int]") != 0;
                     free(actual_type);
-                    if (!matches) {
-                        free(binding_type);
-                        free(mutability);
-                        free(binding_id);
-                        free(name);
-                        free(emitted.data);
-                        return lower_error(
-                            "E2S15",
-                            "assignment type mismatch",
-                            value_start
-                        );
-                    }
+                } else if (strcmp(binding_type, "Int") == 0) {
+                    mismatch = bounded_bool_value(source, hir, function_open, value_start,
+                        local_initializer_end(source, value_start, value_end));
+                }
+                if (mismatch) {
+                    free(binding_type);
+                    free(mutability);
+                    free(binding_id);
+                    free(name);
+                    free(emitted.data);
+                    return lower_error("E2S15", "assignment type mismatch", value_start);
                 }
                 const char *replacement_type = "int64_t";
                 char *value = NULL;
@@ -31685,6 +33406,18 @@ static char *lower_body_with_workspace(
                 if (!is_main && append_default && !returns_enum &&
                     !returns_record && !returns_list_int &&
                     after < length && token_equal(source, after, "}")) {
+                    if (returns_bool) {
+                        free(value);
+                        free(name);
+                        free(emitted.data);
+                        return lower_error("E2S15", "expected a Bool result", cursor);
+                    }
+                    if (bounded_bool_value(source, hir, function_open, cursor, value_end)) {
+                        free(value);
+                        free(name);
+                        free(emitted.data);
+                        return lower_error("E2S15", "Bool result requires a Bool function", cursor);
+                    }
                     buffer_format(
                         &emitted,
                         "    {\n"
@@ -31736,6 +33469,11 @@ static char *lower_body_with_workspace(
     }
     if (!returned && append_default && !is_main) {
         free(emitted.data);
+        if (returns_bool) {
+            return lower_error(
+                "E2S19", "Core function may complete without returning Bool", open
+            );
+        }
         return lower_error(
             "E2S19",
             returns_enum ?
@@ -31764,17 +33502,18 @@ static char *lower_body_with_workspace(
     return emitted.data;
 }
 
-/*
- * Lifts every lambda binding to a top-level `kofun_lambda_<binding>` and
- * appends its prototype and body to the module being built.
- *
- * Lifting rather than a function value is what keeps this inside the frozen
- * profile: Stage 2 lowers every value to `int64_t` and has no function type,
- * no function pointer and no indirect call, so a lambda that stayed a value
- * would need all three. A lifted lambda is an ordinary Core function, and its
- * body lowers through the same expression emitter as any other, because the
- * scope HIR already binds the parameters.
- */
+/* Both lifted expression forms still have an Int result ABI. */
+static char *emit_lambda_result(
+    const char *source, const char *hir, int64_t start, int64_t end
+) {
+    if (bounded_bool_value(source, hir, enclosing_function_open(source, start), start, end)) {
+        return lower_error("E2S15", "expected an Int result, got Bool", start);
+    }
+    return emit_expression(source, hir, start, end);
+}
+
+/* Lift each lambda binding to a top-level function. The scope HIR
+ * already binds its parameters, so the ordinary expression emitter applies. */
 static char *emit_lifted_lambdas(
     const char *source,
     const char *hir,
@@ -31866,7 +33605,7 @@ static char *emit_lifted_lambdas(
         int64_t arrow = skip_trivia(source, close);
         int64_t body_start = skip_trivia(source, token_end(source, arrow));
         int64_t body_end = lambda_parameters_end(source, -1, open);
-        char *value = emit_expression(source, hir, body_start, body_end);
+        char *value = emit_lambda_result(source, hir, body_start, body_end);
         if (strncmp(value, "error[", 6) == 0) {
             free(signature.data);
             free(binding_id);
@@ -32026,7 +33765,7 @@ static char *emit_lifted_argument_lambdas(
                     "",
                     ""
                 )
-                : emit_expression(
+                : emit_lambda_result(
                     source,
                     hir,
                     skip_trivia(source, token_end(source, body_token)),
@@ -32309,6 +34048,8 @@ static const char *decimal_rounding_c_name(const char *name) {
  * than calling them unknown.
  */
 static const char *numeric_conversion_result(const char *conversion) {
+    /* #1871. A conversion without a member row is unknown. */
+    if (!member_builtin_known(conversion)) return "";
     if (
         strcmp(conversion, "Decimal.from_int") == 0 ||
         strcmp(conversion, "Decimal.from_float") == 0 ||
@@ -32479,6 +34220,11 @@ static bool text_operand(
     char *name = token_copy(source, cursor);
     int64_t open = skip_trivia(source, token_end(source, cursor));
     if (open < length && token_equal(source, open, "(")) {
+        if (strcmp(name, "args") == 0 &&
+            text_list_constructor_index(source, hir, start, primary_end(source, start)) >= 0) {
+            free(name);
+            return true;
+        }
         char *declared = function_return_type(source, name);
         const char *builtin = builtin_return_type(name);
         result = strcmp(declared, "Text") == 0 ||
@@ -32495,7 +34241,8 @@ static bool text_operand(
     char *binding_type = binding_id[0] == '\0'
         ? owned_text("")
         : hir_binding_field(hir, binding_id, 5);
-    result = strcmp(binding_type, "Text") == 0;
+    result = strcmp(binding_type, "Text") == 0 ||
+        (strcmp(binding_type, "List[Text]") == 0 && token_equal(source, open, "["));
     if (!result && token_equal(source, open, ".")) {
         int64_t field_cursor = skip_trivia(source, token_end(source, open));
         char *field = token_copy(source, field_cursor);
@@ -32512,6 +34259,84 @@ static bool text_operand(
     free(binding_id);
     free(name);
     return result;
+}
+
+static char *mixed_numeric_error(
+    const char *source,
+    int64_t cursor,
+    const char *left_type,
+    const char *right_type
+) {
+    char *operator_text = token_copy(source, cursor);
+    const char *remedy = numeric_conversion_between(left_type, right_type);
+    Buffer message;
+    buffer_init(&message);
+    buffer_format(
+        &message,
+        "error[E2S100]: operator `%s` mixes %s and %s at byte %" PRId64 "; ",
+        operator_text, left_type, right_type, cursor
+    );
+    if (remedy[0] != '\0') {
+        buffer_format(&message, "write %s(...)", remedy);
+    } else {
+        buffer_append(&message, "no conversion between them exists");
+    }
+    free(operator_text);
+    stage2_diagnostic_set("E2S100", cursor, token_end(source, cursor), true, message.data);
+    return message.data;
+}
+
+/* #1883. An exact conversion is one operand in its enclosing expression.
+ * Check the arithmetic inside it separately. A call such as len(s) is one
+ * value here too, so its argument cannot stand in for its result. */
+static char *decimal_from_int_argument_type(
+    const char *source,
+    const char *hir,
+    int64_t function_open,
+    int64_t start,
+    int64_t end
+) {
+    while (start < end &&
+           (token_equal(source, start, "+") || token_equal(source, start, "-"))) {
+        start = skip_trivia(source, token_end(source, start));
+    }
+    int64_t inner = optional_int_coalescing_transparent_bound(source, start, end, true);
+    if (inner != start) {
+        end = optional_int_coalescing_transparent_bound(source, start, end, false);
+        return decimal_from_int_argument_type(source, hir, function_open, inner, end);
+    }
+    int64_t cursor = start;
+    int64_t op = -1;
+    const char *left = "";
+    bool all_int = true;
+    while (cursor < end) {
+        int64_t bound = unary_end(source, cursor);
+        if (bound <= cursor || bound > end || (cursor == start && bound == end)) break;
+        char *type = decimal_from_int_argument_type(
+            source, hir, function_open, cursor, bound
+        );
+        if (strncmp(type, "error[", 6) == 0) return type;
+        const char *right = numeric_name(type);
+        free(type);
+        if (left[0] != '\0' && right[0] != '\0' && strcmp(left, right) != 0) {
+            return mixed_numeric_error(source, op, left, right);
+        }
+        /* Keep the type of a whole operand such as (x ?? 7). */
+        all_int = all_int && strcmp(right, "Int") == 0;
+        if (bound == end && all_int) return owned_text("Int");
+        op = skip_trivia(source, bound);
+        if (op >= end) break;
+        if (token_equal(source, op, "??")) {
+            /* Check the fallback's arithmetic independently of the optional. */
+            left = "";
+        } else if (arithmetic_operator_at(source, op)) {
+            left = right;
+        } else {
+            break;
+        }
+        cursor = skip_trivia(source, token_end(source, op));
+    }
+    return initializer_type_bounded(source, hir, function_open, start, end);
 }
 
 /*
@@ -32583,47 +34408,7 @@ static char *validate_numeric_operand_types(
                         left_type[0] != '\0' && right_type[0] != '\0' &&
                         strcmp(left_type, right_type) != 0
                     ) {
-                        char *operator_text = token_copy(source, cursor);
-                        const char *remedy = numeric_conversion_between(
-                            left_type,
-                            right_type
-                        );
-                        char advice[80];
-                        if (remedy[0] != '\0') {
-                            snprintf(
-                                advice,
-                                sizeof advice,
-                                "write %s(...)",
-                                remedy
-                            );
-                        } else {
-                            snprintf(
-                                advice,
-                                sizeof advice,
-                                "no conversion between them exists"
-                            );
-                        }
-                        Buffer message;
-                        buffer_init(&message);
-                        buffer_format(
-                            &message,
-                            "error[E2S100]: operator `%s` mixes %s and %s "
-                            "at byte %" PRId64 "; %s",
-                            operator_text,
-                            left_type,
-                            right_type,
-                            cursor,
-                            advice
-                        );
-                        free(operator_text);
-                        stage2_diagnostic_set(
-                            "E2S100",
-                            cursor,
-                            token_end(source, cursor),
-                            true,
-                            message.data
-                        );
-                        return message.data;
+                        return mixed_numeric_error(source, cursor, left_type, right_type);
                     }
                     last_primary = right;
                 } else {
@@ -33436,21 +35221,25 @@ static char *validate_numeric_conversions(
                                 cursor
                             );
                             code = "E2S17";
-                        } else {
+                        } else if (actual == 1) {
                             int64_t argument = skip_trivia(
                                 source,
                                 token_end(source, open)
                             );
-                            const char *argument_type = numeric_primary_type(
-                                source,
-                                hir,
-                                function_open,
-                                argument
+                            /* #1883. A non-numeric argument has a type too.
+                             * Bound the query to this argument so a comparison
+                             * in the next statement cannot turn it into Bool. */
+                            int64_t end = argument_end(source, argument);
+                            if (end < 0) end = token_end(source, argument);
+                            char *argument_type = decimal_from_int_argument_type(
+                                source, hir, function_open, argument, end
                             );
-                            if (
-                                argument_type[0] != '\0' &&
-                                strcmp(argument_type, "Int") != 0
-                            ) {
+                            if (strncmp(argument_type, "error[", 6) == 0) {
+                                free(conversion);
+                                free(message.data);
+                                return argument_type;
+                            }
+                            if (strcmp(argument_type, "Int") != 0) {
                                 buffer_format(
                                     &message,
                                     "error[E2S15]: builtin `%s` expects Int "
@@ -33464,6 +35253,7 @@ static char *validate_numeric_conversions(
                             } else if (valid_conversion < 0) {
                                 valid_conversion = cursor;
                             }
+                            free(argument_type);
                         }
                     }
                     free(conversion);
@@ -33740,6 +35530,35 @@ static bool source_uses_bytes(const char *source, const char *hir) {
     return false;
 }
 
+/* #1803. Whether a source can reach the text-list carrier. The prelude is
+ * emitted only for a source that does, so a program with no text list keeps
+ * byte-for-byte what it emitted before. */
+static bool source_uses_text_list(const char *source, const char *hir) {
+    int64_t line = hir_record_start(hir, "binding", 0);
+    while (line >= 0) {
+        char *type = hir_field(hir, line, 5);
+        bool text_list = strcmp(type, "List[Text]") == 0;
+        free(type);
+        if (text_list) return true;
+        line = hir_record_start(hir, "binding", line + 1);
+    }
+    int64_t length = source_length(source);
+    int64_t cursor = skip_trivia(source, 0);
+    while (cursor < length) {
+        if (token_equal(source, cursor, "[")) {
+            int64_t first = skip_trivia(source, token_end(source, cursor));
+            if (
+                first < length &&
+                strcmp(token_kind(source, first), "string") == 0
+            ) {
+                return true;
+            }
+        }
+        cursor = skip_trivia(source, token_end(source, cursor));
+    }
+    return false;
+}
+
 static bool source_calls_builtin(const char *source, const char *hir, const char *name) {
     if (strstr(source, name) == NULL) return false;
     int64_t length = source_length(source);
@@ -33823,7 +35642,10 @@ static char *emit_record_c_declaration(
                  * by coincidence for 1- and 8-byte scalars, and the
                  * coincidence ends at #1183.
                  */
+                char *fixed_type = strncmp(field_type, "Fixed[", 6) == 0
+                    ? fixed_c_type_name(field_type) : NULL;
                 const char *c_field_type =
+                    fixed_type != NULL ? fixed_type :
                     strcmp(field_type, "Bool") == 0 ? "bool" :
                     strcmp(field_type, "Text") == 0 ? "const char *" :
                     strcmp(field_type, "List[Int]") == 0
@@ -33842,7 +35664,8 @@ static char *emit_record_c_declaration(
                 int64_t field_size =
                     strcmp(field_type, "Bool") == 0 ? 1 :
                     strcmp(field_type, "List[Int]") == 0 ? 520 :
-                    strcmp(field_type, "Bytes") == 0 ? 24 : 8;
+                    strcmp(field_type, "Bytes") == 0 ? 24 :
+                    strncmp(field_type, "Fixed[", 6) == 0 ? 32 : 8;
                 int64_t field_alignment =
                     strcmp(field_type, "Bool") == 0 ? 1 : 8;
                 int64_t offset = record_align_up(
@@ -33859,11 +35682,34 @@ static char *emit_record_c_declaration(
                     c_field_type,
                     c_field
                 );
+                free(fixed_type);
                 free(c_field);
                 free(field_type);
                 free(field);
             }
             buffer_format(&declarations, "} %s;\n", c_type);
+            if (record_has_fixed_field(source, record_type)) {
+                buffer_format(&declarations,
+                    "static inline %s %s_move(%s *source) {\n"
+                    "    %s moved = *source;\n"
+                    "    *source = (%s){0};\n"
+                    "    return moved;\n"
+                    "}\n"
+                    "static inline void %s_drop(%s *owner) {\n",
+                    c_type, c_type, c_type, c_type, c_type, c_type, c_type);
+                for (int64_t i = fields; i > 0; --i) {
+                    char *type = record_field_text(source, record_type, i - 1, true);
+                    if (strncmp(type, "Fixed[", 6) == 0) {
+                        char *name = record_field_text(source, record_type, i - 1, false);
+                        char *member = record_c_field_name(name);
+                        buffer_format(&declarations, "    kofun_fixed_drop(&owner->%s.value);\n", member);
+                        free(member);
+                        free(name);
+                    }
+                    free(type);
+                }
+                buffer_append(&declarations, "}\n");
+            }
             extent = record_align_up(extent, record_alignment);
             int64_t running = 0;
             for (int64_t index = 0; index < fields; ++index) {
@@ -33890,7 +35736,8 @@ static char *emit_record_c_declaration(
                 int64_t field_size =
                     strcmp(field_type, "Bool") == 0 ? 1 :
                     strcmp(field_type, "List[Int]") == 0 ? 520 :
-                    strcmp(field_type, "Bytes") == 0 ? 24 : 8;
+                    strcmp(field_type, "Bytes") == 0 ? 24 :
+                    strncmp(field_type, "Fixed[", 6) == 0 ? 32 : 8;
                 int64_t field_alignment =
                     strcmp(field_type, "Bool") == 0 ? 1 : 8;
                 int64_t offset = record_align_up(running, field_alignment);
@@ -34436,7 +36283,8 @@ static bool move_straight_line_from(
             /* Only the right operand is conditional, not a subsequent
              * statement or a later argument after that operand ends. */
             int64_t right = skip_trivia(source, token_end(source, cursor));
-            int64_t end = expression_end(source, right);
+            int64_t end = token_equal(source, cursor, "??")
+                ? expression_end(source, right) : condition_end(source, right);
             if (end < 0 || target < end) return false;
         }
         if (token_equal(source, cursor, "{")) {
@@ -34474,7 +36322,7 @@ static bool move_positional_binding(const char *source, const char *hir, int64_t
     char *binding = hir_use_binding_id(hir, cursor);
     bool admitted = move_positional_owner(source, hir, binding);
     free(binding);
-    return admitted && move_straight_line_position(source, cursor);
+    return admitted;
 }
 
 /* #1737. `stage2_list_append(list, element)` moves the element record into the
@@ -34482,8 +36330,8 @@ static bool move_positional_binding(const char *source, const char *hir, int64_t
  * like a bare binding in a `take` slot. The builtin has no declaration for the
  * slot walk to read a mode from, so the position is recognised here, with the
  * same argument grammar the emitter requires: a bare list binding, a comma,
- * then a bare element binding. The type bound and the straight-line scope are
- * the positional ones, so a loop or branch body is not inferred to move. */
+ * then a bare element binding. Both slots use the same declaration-scope
+ * check in move_call_binding. */
 static bool move_append_element(const char *source, const char *hir, int64_t cursor) {
     char *position = call_argument_parameter_property(source, cursor, "callee");
     if (position[0] == '\0') { free(position); return false; }
@@ -34509,7 +36357,7 @@ static bool move_append_element(const char *source, const char *hir, int64_t cur
     char *binding = hir_use_binding_id(hir, cursor);
     bool owner = move_positional_owner(source, hir, binding);
     free(binding);
-    return owner && move_straight_line_position(source, cursor);
+    return owner;
 }
 
 /* All move spellings invalidate one resolved BindingId, never a display name.
@@ -34661,7 +36509,7 @@ static char *fixed_owner_copy_error(
     char *value_type = hir_binding_field(hir, value_id, 5);
     free(value_id);
     bool owner = strncmp(value_type, "Fixed[", 6) == 0 ||
-        strncmp(value_type, "Result[Fixed[", 13) == 0;
+        strncmp(value_type, "Result[Fixed[", 13) == 0 || record_has_fixed_field(source, value_type);
     if (owner && annotated) {
         char *name_id = hir_definition_id_at(hir, name);
         char *name_type = hir_binding_field(hir, name_id, 5);
@@ -34680,6 +36528,56 @@ static char *fixed_owner_copy_error(
     return error;
 }
 
+static bool fixed_transfer_at(const char *source, const char *hir, int64_t at);
+
+static char *fixed_owner_access_error(
+    const char *source, const char *hir, const char *id,
+    int64_t before, int64_t previous, int64_t at
+) {
+    int64_t next = fixed_match_next(source, at);
+    if (token_equal(source, next, ".")) {
+        char *member = fixed_place_type(source, hir, at);
+        bool field = strncmp(member, "Fixed[", 6) == 0;
+        free(member);
+        if (field) {
+            char *expected = call_argument_expected_type(source, at);
+            bool parameter = strncmp(expected, "Fixed[", 6) == 0;
+            free(expected);
+            bool observer = previous >= 0 && token_equal(source, previous, "(") && before >= 0 &&
+                (token_equal(source, before, "clone") || token_equal(source, before, "from_fixed") ||
+                 token_equal(source, before, "format"));
+            if (!observer && !parameter)
+                return lower_error("E2S122", "a Fixed field can only be borrowed for reading", at);
+        }
+    }
+    int64_t body = enclosing_function_open(source, at);
+    if (body >= 0 && lambda_scope_open_mode(source, body, at, true) >= 0)
+        return lower_error("E2S15", "a Fixed owner cannot be captured by a closure or task", at);
+    if (previous >= 0 && (token_equal(source, previous, "take") ||
+        (token_equal(source, previous, "(") && before >= 0 && token_equal(source, before, "Ok"))) &&
+        fixed_borrow(hir, id))
+        return lower_error("E2S122", "cannot move a borrowed Fixed owner", at);
+    if (fixed_transfer_at(source, hir, at) && previous >= 0 &&
+        !token_equal(source, previous, "return") && !fixed_ok_move_position(source, hir, id, at))
+        return lower_error("E2S123", "cannot move an enclosing Fixed owner from a conditional or repeated scope", at);
+    char *mode = call_argument_expected_mode(source, at);
+    bool exclusive = strcmp(mode, "take") == 0 || strcmp(mode, "edit") == 0;
+    free(mode);
+    if (!exclusive) return NULL;
+    char *position = call_argument_parameter_property(source, at, "callee");
+    int64_t call = position[0] == '\0' ? -1 : decimal_value(position);
+    free(position);
+    if (call < 0) return NULL;
+    int64_t open = fixed_match_next(source, call);
+    int64_t end = balanced_end(source, open, "(", ")");
+    for (int64_t other = fixed_match_next(source, open); other < end;
+         other = fixed_match_next(source, other)) {
+        if (other != at && move_same_binding(hir, at, other))
+            return lower_error("E2S122", "an exclusive Fixed argument cannot overlap another use", other > at ? other : at);
+    }
+    return NULL;
+}
+
 static char *validate_fixed_value_positions(const char *source, const char *hir) {
     if (strstr(source, "Fixed") == NULL) return owned_text("");
     int64_t length = source_length(source);
@@ -34688,7 +36586,11 @@ static char *validate_fixed_value_positions(const char *source, const char *hir)
         int64_t next = skip_trivia(source, token_end(source, cursor));
         if (fixed_conversion_head(source, cursor)) {
             int64_t member = skip_trivia(source, token_end(source, next));
-            if (!token_equal(source, member, "from_decimal"))
+            char *member_name = token_copy(source, member);
+            /* #1871. The Fixed members are the table's `Fixed.` rows. */
+            bool known = member_builtin_named("Fixed", member_name);
+            free(member_name);
+            if (!known)
                 return lower_error("E2S15", "unsupported Fixed member in the Stage 2 carrier profile", member);
             if (previous >= 0 && (token_equal(source, previous, "(") ||
                 token_equal(source, previous, ",") || token_equal(source, previous, ":")))
@@ -34713,6 +36615,14 @@ static char *validate_fixed_value_positions(const char *source, const char *hir)
             char *type = hir_binding_field(hir, binding, 5);
             bool fixed = strncmp(type, "Fixed[", 6) == 0 || strncmp(type, "Result[Fixed[", 13) == 0 ||
                 strcmp(type, "DecimalError") == 0;
+            if (value == cursor && (fixed || record_has_fixed_field(source, type))) {
+                char *error = fixed_owner_access_error(source, hir, binding, before, previous, value);
+                if (error != NULL) {
+                    free(type);
+                    free(binding);
+                    return error;
+                }
+            }
             if (fixed) {
                 char *after = token_copy(source, value_end);
                 char *prior = previous >= 0 ? token_copy(source, previous) : owned_text("");
@@ -34831,7 +36741,7 @@ static char *validate_fixed_value_positions(const char *source, const char *hir)
                 if (previous >= 0 && (token_equal(source, previous, "(") ||
                     token_equal(source, previous, ",") || token_equal(source, previous, ":"))) {
                     char *expected = call_argument_expected_type(source, cursor);
-                    bool has_parameter = expected[0] != '\0';
+                    bool has_parameter = expected[0] != '\0' && strncmp(expected, "Fixed[", 6) != 0;
                     free(expected);
                     if (has_parameter) {
                         free(binding);
@@ -34865,12 +36775,54 @@ static char *validate_fixed_owner_copies(const char *source, const char *hir) {
     return owned_text("");
 }
 
-static bool move_call_binding(
+static bool fixed_transfer_at(const char *source, const char *hir, int64_t at) {
+    if (strstr(source, "Fixed") == NULL) return false;
+    char *id = hir_use_binding_id(hir, at);
+    char *type = hir_binding_field(hir, id, 5);
+    bool owner = strncmp(type, "Fixed[", 6) == 0 || record_has_fixed_field(source, type);
+    free(type);
+    free(id);
+    if (!owner || expression_end(source, at) != token_end(source, at)) return false;
+    char *mode = call_argument_expected_mode(source, at);
+    bool take = strcmp(mode, "take") == 0;
+    free(mode);
+    if (take) return true;
+    int64_t before = -1, previous = -1;
+    for (int64_t scan = enclosing_function_open(source, at);
+         scan >= 0 && scan < at; scan = fixed_match_next(source, scan)) {
+        before = previous;
+        previous = scan;
+    }
+    if (previous < 0) return false;
+    if (token_equal(source, previous, "return")) return true;
+    if (token_equal(source, previous, "=") && before >= 0) {
+        char *target = hir_use_binding_id(hir, before);
+        char *target_type = hir_binding_field(hir, target, 5);
+        bool assignment = strncmp(target_type, "Fixed[", 6) == 0;
+        free(target_type);
+        free(target);
+        return assignment;
+    }
+    if (!token_equal(source, previous, ":")) return false;
+    char *position = call_argument_parameter_property(source, at, "callee");
+    bool construction = false;
+    if (position[0] != '\0') {
+        char *name = token_copy(source, decimal_value(position));
+        construction = record_has_fixed_field(source, name);
+        free(name);
+    }
+    free(position);
+    return construction;
+}
+
+/* A call argument can be a move (1), an unrelated use (0), or a refused
+ * transfer (-1). A refused transfer must never look like a borrow. */
+static int64_t move_call_binding(
     const char *source,
     const char *hir,
     int64_t cursor
 ) {
-    if (strcmp(token_kind(source, cursor), "identifier") != 0) return false;
+    if (strcmp(token_kind(source, cursor), "identifier") != 0) return 0;
     char *binding = hir_use_binding_id(hir, cursor);
     bool resolved = binding[0] != '\0';
     int64_t after = fixed_match_next(source, cursor);
@@ -34894,25 +36846,70 @@ static bool move_call_binding(
         free(type);
         if (propagated) {
             free(binding);
-            return true;
+            return 1;
         }
     }
     free(binding);
-    if (!resolved) return false;
+    if (!resolved) return 0;
+    if (fixed_transfer_at(source, hir, cursor)) return 1;
     /* Existing labelled and pipeline rules retain their type scope. Ordinary
      * positional calls add only the #1540 direct, bare, owning v1 slice, and
      * a list append's element is that same slice (#1737). */
-    if (pipeline_subject_take(source, cursor)) return true;
-    if (move_append_element(source, hir, cursor)) return true;
-    char *mode = call_argument_expected_mode(source, cursor);
-    bool taken = strcmp(mode, "take") == 0;
-    free(mode);
-    if (!taken) return false;
-    char *labelled = call_argument_labelled(source, cursor);
-    bool written_with_label = strcmp(labelled, "yes") == 0;
-    free(labelled);
-    if (expression_end(source, cursor) != token_end(source, cursor)) return false;
-    return written_with_label || move_positional_binding(source, hir, cursor);
+    if (pipeline_subject_take(source, cursor)) return 1;
+    if (!move_append_element(source, hir, cursor)) {
+        char *mode = call_argument_expected_mode(source, cursor);
+        bool taken = strcmp(mode, "take") == 0;
+        free(mode);
+        if (!taken) return 0;
+        if (expression_end(source, cursor) != token_end(source, cursor)) return 0;
+        char *labelled = call_argument_labelled(source, cursor);
+        bool written_with_label = strcmp(labelled, "yes") == 0;
+        free(labelled);
+        if (written_with_label) return 1;
+        if (!move_positional_binding(source, hir, cursor)) return 0;
+    }
+    char *owner = hir_use_binding_id(hir, cursor);
+    bool local = fixed_ok_move_position(source, hir, owner, cursor);
+    free(owner);
+    return local ? 1 : -1;
+}
+
+/* #1830. Earlier exits use the function cleanup. Block fallthrough must
+ * have no storage left to release. Require a positional transfer of this
+ * BindingId and allow only nonescaping setup before it. */
+static bool bytes_local_transfer(
+    const char *source, const char *hir, const char *binding,
+    int64_t open, int64_t value_end
+) {
+    int64_t close = balanced_end(source, open, "{", "}");
+    int64_t cursor = skip_trivia(source, value_end);
+    while (cursor < close) {
+        if (token_equal(source, cursor, "fn") || token_equal(source, cursor, "=>") ||
+            token_equal(source, cursor, "break") || token_equal(source, cursor, "continue")) {
+            return false;
+        }
+        char *use = hir_use_binding_id(hir, cursor);
+        bool same = strcmp(use, binding) == 0;
+        free(use);
+        if (same) {
+            char *position = call_argument_parameter_property(source, cursor, "callee");
+            int64_t call = decimal_value(position);
+            bool setup = position[0] != '\0' &&
+                token_equal(source, call, "stage2_bytes_assign_zeroed") &&
+                function_start_named(source, "stage2_bytes_assign_zeroed") < 0;
+            free(position);
+            if (!setup) {
+                char *label = call_argument_labelled(source, cursor);
+                char *mode = call_argument_expected_mode(source, cursor);
+                bool positional = strcmp(label, "no") == 0 && strcmp(mode, "take") == 0;
+                free(label);
+                free(mode);
+                return positional && move_call_binding(source, hir, cursor) > 0;
+            }
+        }
+        cursor = skip_trivia(source, token_end(source, cursor));
+    }
+    return false;
 }
 
 /* A local can move on the straight-line path through its own body. A
@@ -35000,19 +36997,37 @@ static void move_finding_keep(MoveFinding *best, MoveFinding candidate) {
     *best = candidate;
 }
 
+/* E354 applies to a resolved authority parameter. A local value with
+ * the same spelling still uses the ordinary move diagnostic. */
+static bool moved_authority_parameter(const char *hir, int64_t target) {
+    char *id = hir_use_binding_id(hir, target);
+    if (!*id) {
+        free(id);
+        return false;
+    }
+    char *type = hir_binding_field(hir, id, 5);
+    bool authority = authority_type_is_owned(type);
+    if (authority) {
+        char *scope = hir_binding_field(hir, id, 2);
+        char *kind = hir_scope_field(hir, scope, 3);
+        authority = strcmp(kind, "parameters") == 0;
+        free(kind);
+        free(scope);
+    }
+    free(type);
+    free(id);
+    return authority;
+}
+
 /*
  * Whole-binding move analysis for the compiler a user actually runs (#946).
  *
  * The bounded slice this issue scopes: `take <binding>` or a bare binding in a
  * resolved `take` parameter slot, the move's own span recorded, and any later
  * mention of that binding refused with the use site primary and the move site
- * attached. Loops, branches, and optimization-inferred moves stay out — this
- * walk follows only source-order semantic `take` facts and never guesses
- * control flow.
- *
- * Conservative in the other direction too: a binding moved on one path and used
- * on another is not proved safe here, it is simply not this slice's subject.
- * `compiler.ensure_move` remains the way to demand the guarantee.
+ * attached. A positional transfer must be straight-line from its declaration
+ * body. Refuse a transfer from an enclosing body even without a later use.
+ * This walk does not infer path-sensitive liveness.
  *
  * Three of the standalone record frontend's four ownership refusals are
  * reproduced here, with its exact wording: partial move, second move, and
@@ -35038,7 +37053,34 @@ static char *validate_move_uses(const char *source, const char *hir) {
         int64_t scan = skip_trivia(source, token_end(source, body));
         while (scan < function_close) {
             bool explicit_move = move_statement_head(source, scan);
-            bool call_move = move_call_binding(source, hir, scan);
+            int64_t call_move = move_call_binding(source, hir, scan);
+            if (call_move < 0) {
+                char *binding = hir_use_binding_id(hir, scan);
+                char *start = hir_binding_field(hir, binding, 8);
+                char *end = hir_binding_field(hir, binding, 9);
+                char *name = token_copy(source, scan);
+                int64_t after = token_end(source, scan);
+                Buffer error;
+                buffer_init(&error);
+                buffer_format(
+                    &error,
+                    "error[E2S123]: cannot move enclosing binding `%s` by `take` "
+                    "at bytes %" PRId64 "..%" PRId64 "; declared at bytes %s..%s",
+                    name, scan, after, start, end
+                );
+                move_finding_keep(&best, (MoveFinding){
+                    .present = true, .code = "E2S123",
+                    .primary_start = scan, .primary_end = after,
+                    .related_start = decimal_value(start), .related_end = decimal_value(end),
+                    .related_label = "binding declared here", .message = error.data
+                });
+                free(name);
+                free(end);
+                free(start);
+                free(binding);
+                scan = skip_trivia(source, after);
+                continue;
+            }
             /* #1755. An `Ok(owner)` transfer spans `Ok(...)`, as a `take`
              * statement spans the statement, and is named for what it is. */
             int64_t ok_move = move_fixed_ok_payload(source, hir, scan);
@@ -35085,7 +37127,7 @@ static char *validate_move_uses(const char *source, const char *hir) {
                 int64_t use = skip_trivia(source, move_end);
                 while (use < function_close) {
                     bool explicit_second = move_statement_head(source, use);
-                    bool call_second = move_call_binding(source, hir, use);
+                    bool call_second = move_call_binding(source, hir, use) > 0;
                     int64_t ok_second = move_fixed_ok_payload(source, hir, use);
                     if (explicit_second || call_second || ok_second >= 0) {
                         int64_t again = explicit_second
@@ -35112,24 +37154,48 @@ static char *validate_move_uses(const char *source, const char *hir) {
                             Buffer error;
                             memset(&candidate, 0, sizeof(candidate));
                             buffer_init(&error);
-                            buffer_format(
-                                &error,
-                                "error[E2S123]: `%s` was already moved %s "
-                                "at bytes %" PRId64 "..%" PRId64
-                                "; first moved %s at bytes %" PRId64
-                                "..%" PRId64,
-                                moved, again_how, use, again_end,
-                                moved_how, move_start, move_end
-                            );
+                            if (strcmp(moved_how, "by `take`") == 0 &&
+                                strcmp(again_how, "by `take`") == 0 &&
+                                moved_authority_parameter(hir, target)) {
+                                /* #1836. An authority a `take` already
+                                 * transferred cannot be transferred again: the
+                                 * later take is the consuming site, and the
+                                 * first transfer is the line to read. RFC-0002
+                                 * gives this refusal its own code so a
+                                 * downstream gate can ask for it by name. */
+                                buffer_format(
+                                    &error,
+                                    "error[E354]: `%s` is an environment "
+                                    "authority already transferred by "
+                                    "`take` at bytes %" PRId64 "..%" PRId64
+                                    "; first transferred by `take` at bytes %"
+                                    PRId64 "..%" PRId64,
+                                    moved, use, again_end,
+                                    move_start, move_end
+                                );
+                                candidate.code = "E354";
+                                candidate.related_label =
+                                    "first transferred by `take`";
+                            } else {
+                                buffer_format(
+                                    &error,
+                                    "error[E2S123]: `%s` was already moved %s "
+                                    "at bytes %" PRId64 "..%" PRId64
+                                    "; first moved %s at bytes %" PRId64
+                                    "..%" PRId64,
+                                    moved, again_how, use, again_end,
+                                    moved_how, move_start, move_end
+                                );
+                                candidate.code = "E2S123";
+                                candidate.related_label = ok_move >= 0 ?
+                                    "first moved into `Ok`" :
+                                    "first moved by `take`";
+                            }
                             candidate.present = true;
-                            candidate.code = "E2S123";
                             candidate.primary_start = use;
                             candidate.primary_end = again_end;
                             candidate.related_start = move_start;
                             candidate.related_end = move_end;
-                            candidate.related_label = ok_move >= 0 ?
-                                "first moved into `Ok`" :
-                                "first moved by `take`";
                             candidate.message = error.data;
                             move_finding_keep(&best, candidate);
                             break;
@@ -35144,23 +37210,41 @@ static char *validate_move_uses(const char *source, const char *hir) {
                         Buffer error;
                         memset(&candidate, 0, sizeof(candidate));
                         buffer_init(&error);
-                        buffer_format(
-                            &error,
-                            "error[E2S123]: `%s` was moved %s and "
-                            "cannot be used again at bytes %" PRId64
-                            "..%" PRId64 "; moved %s at bytes %"
-                            PRId64 "..%" PRId64,
-                            moved, moved_how, use, token_end(source, use),
-                            moved_how, move_start, move_end
-                        );
+                        if (strcmp(moved_how, "by `take`") == 0 &&
+                            moved_authority_parameter(hir, target)) {
+                            /* #1836. The later use is the site that needed an
+                             * authority that a `take` already transferred. */
+                            buffer_format(
+                                &error,
+                                "error[E354]: `%s` is an environment "
+                                "authority already transferred by `take` at "
+                                "bytes %" PRId64 "..%" PRId64 "; this use at "
+                                "bytes %" PRId64 "..%" PRId64 " has no "
+                                "authority left",
+                                moved, move_start, move_end,
+                                use, token_end(source, use)
+                            );
+                            candidate.code = "E354";
+                            candidate.related_label = "transferred by `take`";
+                        } else {
+                            buffer_format(
+                                &error,
+                                "error[E2S123]: `%s` was moved %s and "
+                                "cannot be used again at bytes %" PRId64
+                                "..%" PRId64 "; moved %s at bytes %"
+                                PRId64 "..%" PRId64,
+                                moved, moved_how, use, token_end(source, use),
+                                moved_how, move_start, move_end
+                            );
+                            candidate.code = "E2S123";
+                            candidate.related_label = ok_move >= 0 ?
+                                "moved into `Ok`" : "moved by `take`";
+                        }
                         candidate.present = true;
-                        candidate.code = "E2S123";
                         candidate.primary_start = use;
                         candidate.primary_end = token_end(source, use);
                         candidate.related_start = move_start;
                         candidate.related_end = move_end;
-                        candidate.related_label = ok_move >= 0 ?
-                            "moved into `Ok`" : "moved by `take`";
                         candidate.message = error.data;
                         move_finding_keep(&best, candidate);
                         break;
@@ -35875,6 +37959,125 @@ typedef struct {
     int64_t record_result_count;
 } LowerCWorkspace;
 
+/*
+ * #1890. These builtins are recognised by spelling in more than one place, so a
+ * call through the program's own binding of the same name was lowered as the
+ * builtin, or into C that does not build. Such a call is refused until each
+ * place asks which binding is meant.
+ */
+static bool builtin_name_not_bindable(const char *name) {
+    static const char *const names[] = {
+        "len",
+        "print",
+        "to_text",
+        "text_slice",
+    };
+    for (size_t index = 0; index < sizeof(names) / sizeof(names[0]); ++index) {
+        if (strcmp(name, names[index]) == 0) return true;
+    }
+    return false;
+}
+
+/*
+ * #1890. The builtin names that some binding in the unit shares, as
+ * `|name|name|`. Almost every unit has none, and then no call is examined:
+ * finding the scope of a call walks the source from its function.
+ */
+static char *builtin_named_bindings(const char *hir) {
+    Buffer names;
+    buffer_init(&names);
+    buffer_append(&names, "|");
+    int64_t line = hir_record_start(hir, "binding", 0);
+    while (line >= 0) {
+        char *name = hir_field(hir, line, 3);
+        if (strcmp(name, "print") == 0 || builtin_arity(name) >= 0) {
+            buffer_append(&names, name);
+            buffer_append(&names, "|");
+        }
+        free(name);
+        line = hir_record_start(hir, "binding", line + 1);
+    }
+    return names.data;
+}
+
+/* Both the ordinary scope HIR and the generic body checker can resolve a
+ * builtin spelling to a value. File the error under the original callee
+ * token so the semantic producer can attach the same diagnostic to it. */
+static char *bound_builtin_error(
+    const char *source, int64_t cursor, const char *name, bool callable
+) {
+    Buffer error;
+    int64_t end = token_end(source, cursor);
+    buffer_init(&error);
+    buffer_format(
+        &error,
+        callable
+            ? "error[E2S16]: a call through a local binding named `%s` is not supported; rename the binding at byte %" PRId64
+            : "error[E2S16]: `%s` is a local binding that is not callable at byte %" PRId64,
+        name,
+        cursor
+    );
+    stage2_diagnostic_set("E2S16", cursor, end, true, error.data);
+    stage2_diagnostic_affected(STAGE2_DIAGNOSTIC_AFFECTED_CALL, cursor, end);
+    return error.data;
+}
+
+/*
+ * #1890. A call spelled like a builtin whose callee is a binding in scope. A
+ * statement `print(...)` has no use row in the scope HIR, so the binding is
+ * also looked up from the scope that holds the call.
+ */
+static char *validate_builtin_named_calls(const char *source, const char *hir) {
+    char *bound = builtin_named_bindings(hir);
+    int64_t length = source_length(source);
+    int64_t cursor = strcmp(bound, "|") == 0 ? length : skip_trivia(source, 0);
+    char *previous = owned_text("");
+    while (cursor < length) {
+        char *name = token_copy(source, cursor);
+        int64_t open = skip_trivia(source, token_end(source, cursor));
+        Buffer key;
+        buffer_init(&key);
+        buffer_format(&key, "|%s|", name);
+        bool shared = strstr(bound, key.data) != NULL;
+        free(key.data);
+        if (shared && strcmp(token_kind(source, cursor), "identifier") == 0 &&
+            strcmp(previous, "fn") != 0 && strcmp(previous, ".") != 0 &&
+            open < length && token_equal(source, open, "(")) {
+            char *binding = hir_use_binding_id(hir, cursor);
+            int64_t function_open = enclosing_function_open(source, cursor);
+            if (binding[0] == '\0' && function_open >= 0) {
+                char *scope = hir_scope_id_for_open(
+                    hir,
+                    parent_block_open(source, function_open, cursor)
+                );
+                free(binding);
+                binding = hir_resolve_binding(hir, scope, cursor, name);
+                free(scope);
+            }
+            if (binding[0] != '\0') {
+                bool callable =
+                    lambda_binding_open(source, hir, binding) >= 0 ||
+                    callable_parameter_type_start(source, hir, binding) >= 0;
+                if (!callable || builtin_name_not_bindable(name)) {
+                    char *error = bound_builtin_error(source, cursor, name, callable);
+                    free(binding);
+                    free(name);
+                    free(previous);
+                    free(bound);
+                    return error;
+                }
+            }
+            free(binding);
+        }
+        free(previous);
+        previous = name;
+        cursor = skip_trivia(source, token_end(source, cursor));
+    }
+    free(previous);
+    free(bound);
+    return owned_text("");
+}
+
 static char *lower_c_body(
     const char *source,
     const char *hir,
@@ -35887,6 +38090,11 @@ static char *lower_c_body(
     char *fixed_names_check = validate_fixed_result_names(source);
     if (fixed_names_check[0] != '\0') return fixed_names_check;
     free(fixed_names_check);
+    /* #1890. Before the validators that type a builtin call by its spelling,
+     * so the refusal names the binding and not the builtin's argument. */
+    char *builtin_named_check = validate_builtin_named_calls(source, hir);
+    if (builtin_named_check[0] != '\0') return builtin_named_check;
+    free(builtin_named_check);
     bool fractional_values = source_uses_fractional_values(source);
     bool uses_fixed = false;
     if (strstr(source, "Fixed") != NULL) {
@@ -35898,21 +38106,19 @@ static char *lower_c_body(
      * only for a source that can reach them. `calloc`/`free` in every program
      * is degradation the call-arguments gate correctly refuses. */
     bool uses_bytes = source_uses_bytes(source, hir);
-    /* #1666. The bounded C11 command surface is emitted only for a source
-     * that can reach it, the way the Bytes carrier is: a program that never
-     * spells `stage2_command_` keeps `int main(void)` and carries no argument
-     * globals, so a program using neither surface is byte-for-byte what it
-     * was before. The test is the same raw-source substring test in both
-     * halves of the pair, so the two cannot disagree about whether to emit
-     * the surface. */
+    /* The bounded command family and the resolved args builtin can coexist.
+     * Neither comments nor user functions named args require process state. */
+    bool uses_args = source_calls_builtin(source, hir, "args");
     bool uses_command = strstr(source, "stage2_command_") != NULL;
-    /* #1667. The bounded chunked-read surface is emitted only for a source
-     * that can reach it, the way the Bytes and command surfaces are. The test
-     * is the same raw-source substring test in both halves of the pair. */
-    bool uses_stream = strstr(source, "stage2_bytes_stream_") != NULL;
-    /* #1696. The checked origin construction is emitted only for a source that
-     * can reach it, by the same raw-source substring test as the Kofun half. */
-    bool uses_http_origin = strstr(source, "stage2_http_origin") != NULL;
+    /* #1667, #1890. The bounded chunked-read surface is emitted only for a
+     * source that calls it. A comment, a string or a binding of the same name
+     * selected it too, and without the Bytes carrier that C does not build. */
+    bool uses_stream =
+        source_calls_builtin(source, hir, "stage2_bytes_stream_open") ||
+        source_calls_builtin(source, hir, "stage2_bytes_stream_stdin") ||
+        source_calls_builtin(source, hir, "stage2_bytes_stream_read");
+    /* #1696, #1890. The same test for the checked origin construction. */
+    bool uses_http_origin = source_calls_builtin(source, hir, "stage2_http_origin");
     /* #1780. `is_xid_continue` needs the pinned Unicode tables; emit the same
      * include the self-host path uses, and only for a source that spells it. */
     bool uses_xid_continue = strstr(source, "is_xid_continue") != NULL;
@@ -36140,7 +38346,9 @@ static char *lower_c_body(
         bool is_main = strcmp(name, "main") == 0;
         char *c_result_record = NULL;
         const char *c_result = "int64_t";
-        if (optional_int_result(source, name)) {
+        if (function_result_is_bool(source, name)) {
+            c_result = "bool";
+        } else if (optional_int_result(source, name)) {
             c_result = OPTIONAL_INT_C_TYPE;
         } else if (function_result_is_enum(source, name)) {
             c_result = "KofunEnumValue";
@@ -36150,9 +38358,10 @@ static char *lower_c_body(
             c_result = "KofunIntListValue";
         } else if (function_result_is_bytes(source, name)) {
             c_result = "KofunBytesValue";
-        } else if (function_result_is_fixed_result(source, name)) {
+        } else if (function_result_uses_fixed_carrier(source, name)) {
             char *result_type = function_return_type(source, name);
-            c_result_record = fixed_result_c_type_name(result_type);
+            c_result_record = strncmp(result_type, "Fixed[", 6) == 0
+                ? fixed_c_type_name(result_type) : fixed_result_c_type_name(result_type);
             free(result_type);
             workspace->record_result_types[
                 workspace->record_result_count++
@@ -36275,7 +38484,7 @@ static char *lower_c_body(
         if (is_main) {
             buffer_append(
                 &bodies,
-                uses_command
+                uses_command || uses_args
                     ? "int main(int argc, char **argv) {\n"
                     : "int main(void) {\n"
             );
@@ -36302,6 +38511,14 @@ static char *lower_c_body(
                     &bodies,
                     "    kofun_command_argc = (int64_t)argc;\n"
                     "    kofun_command_argv = argv;\n"
+                );
+            }
+            if (uses_args) {
+                buffer_append(&bodies,
+                    "    if (argc > 0) {\n"
+                    "        kofun_program_args.length = (uint64_t)(argc - 1);\n"
+                    "        kofun_program_args.arguments = argv + 1;\n"
+                    "    }\n"
                 );
             }
             {
@@ -36844,8 +39061,13 @@ static char *lower_c_body(
     }
     buffer_append(
         &output,
-        "static inline int64_t kofun_unicode_scalar_at(const char *text, int64_t offset) {\n"
-        "    size_t length = strlen(text);\n"
+        "static inline size_t kofun_text_length(const char *text, size_t *known) {\n"
+        "    if (known == NULL) return strlen(text);\n"
+        "    if (*known == SIZE_MAX) *known = strlen(text);\n"
+        "    return *known;\n"
+        "}\n"
+        "static inline int64_t kofun_unicode_scalar_at(const char *text, int64_t offset, size_t *known) {\n"
+        "    size_t length = kofun_text_length(text, known);\n"
         "    if (offset < 0 || (uint64_t)offset > length) {\n"
         "        kofun_error(\"error[E2S35]: stage2_unicode_scalar_at: index\"); return 0;\n"
         "    }\n"
@@ -36990,6 +39212,36 @@ static char *lower_c_body(
             "    return slot;\n"
             "}\n"
         );
+    }
+    if (uses_args || source_uses_text_list(source, hir)) {
+        /* argv and its strings live until program termination. Borrow that
+         * vector without applying literal capacity or command I/O limits. */
+        buffer_append(&output, "typedef struct { uint64_t length; const char *elements[64]; ");
+        if (uses_args) buffer_append(&output, "char *const *arguments; ");
+        buffer_append(&output,
+            "} KofunTextList;\n"
+            "static inline int64_t kofun_text_list_len(KofunTextList list) {\n"
+            "    return (int64_t)list.length;\n"
+            "}\n"
+            "static inline const char *kofun_text_list_index(KofunTextList list, int64_t index) {\n"
+            "    if (index < 0 || (uint64_t)index >= list.length) {\n"
+            "        kofun_error(\"error[R010]: List[Text] index out of bounds\");\n"
+            "        return \"\";\n"
+            "    }\n"
+        );
+        if (uses_args) {
+            buffer_append(&output, "    if (list.arguments != NULL) return list.arguments[index];\n");
+        }
+        buffer_append(&output,
+            "    return list.elements[index];\n"
+            "}\n"
+        );
+        if (uses_args) {
+            buffer_append(&output,
+                "static KofunTextList kofun_program_args;\n"
+                "static inline KofunTextList kofun_args(void) { return kofun_program_args; }\n"
+            );
+        }
     }
     if (source_calls_builtin(source, hir, "read_text")) {
         buffer_append(&output,
@@ -37352,6 +39604,7 @@ static char *lower_c_body(
     char *widened_enum_typedef = enum_widened_typedef(source);
     buffer_append(&output, widened_enum_typedef);
     free(widened_enum_typedef);
+    emit_long_text_declarations(&output, source, prototypes.data, bodies.data);
     buffer_append(&output, prototypes.data);
     buffer_append(&output, "\n");
     buffer_append(&output, bodies.data);
@@ -37363,7 +39616,11 @@ static char *lower_c_body(
 static char *lower_c(const char *source, const char *hir) {
     LowerCWorkspace workspace;
     memset(&workspace, 0, sizeof(workspace));
+    FunctionEndCache cache = {.source = source};
+    FunctionEndCache *previous = function_end_cache;
+    function_end_cache = &cache;
     char *result = lower_c_body(source, hir, &workspace);
+    function_end_cache = previous;
     for (int64_t index = 0; index < workspace.record_result_count; ++index) {
         free(workspace.record_result_types[index]);
     }
@@ -37455,8 +39712,12 @@ static char *authority_binding_misuse(
                 strcmp(following, "!=") == 0 ||
                 strcmp(previous, "==") == 0 ||
                 strcmp(previous, "!=") == 0;
+            /* #1837. A pipeline binds the result of the call. Let the
+             * existing slot and arity checks diagnose its subject. */
             bool copied = strcmp(previous, "=") == 0 &&
-                          strcmp(following, ".") != 0;
+                          strcmp(following, ".") != 0 &&
+                          (strcmp(following, "|>") != 0 || !authority_type_is_owned(authority) ||
+                           direct_let_pipeline_stage(source, cursor) < 0);
             free(following);
             if (compared || copied) {
                 Buffer message;
@@ -37507,6 +39768,29 @@ static char *authority_binding_misuse(
     return owned_text("ok");
 }
 
+static const char *effect_host_root(int64_t index);
+
+/*
+ * #1831. Whether the identifier at `cursor` is a host root other than `print`
+ * that no top-level function of the unit declares. An unbound root used as
+ * a value fails lexical resolution (E2S35). The earlier pure boundary keeps
+ * the `print` value edge for diagnostic precedence (#1869). A declared
+ * function with a root's name keeps the edge to that declaration.
+ */
+static bool names_other_root_value(const char *source, int64_t cursor) {
+    char *text = token_copy(source, cursor);
+    bool other = false;
+    for (int64_t index = 0; effect_host_root(index)[0] != '\0'; ++index) {
+        if (strcmp(text, effect_host_root(index)) == 0) {
+            other = strcmp(text, "print") != 0 &&
+                function_start_named(source, text) < 0;
+            break;
+        }
+    }
+    free(text);
+    return other;
+}
+
 /*
  * #1711. Whether the identifier at `cursor` names a function as a value.
  *
@@ -37525,15 +39809,17 @@ static char *authority_binding_misuse(
  * different set of names than the compiler accepts. `semantic_producer.c`
  * includes this file and asks this function for its published edges, so the
  * boundary and the `effect` fact agree by construction. Every caller has
- * already matched the token to an identifier naming a function. The `,`/`)`
- * test is only the cheap exit: `call_argument_position` rescans from byte
- * zero, and an ordinary argument such as `x` in `f(x)` has the same shape.
+ * already matched the token to an identifier naming a function, except a host
+ * root, which `names_other_root_value` takes out first. The `,`/`)` test is
+ * only the cheap exit: `call_argument_position` rescans from byte zero, and an
+ * ordinary argument such as `x` in `f(x)` has the same shape.
  */
 static bool names_function_value(const char *source, int64_t cursor) {
     int64_t after = skip_trivia(source, token_end(source, cursor));
     if (!token_equal(source, after, ",") && !token_equal(source, after, ")")) {
         return false;
     }
+    if (names_other_root_value(source, cursor)) return false;
     return call_argument_position(source, cursor);
 }
 
@@ -37565,6 +39851,94 @@ static bool function_calls_name(
             strcmp(previous, "fn") != 0 &&
             strcmp(previous, ".") != 0 &&
             strcmp(token_kind(source, cursor), "identifier") == 0) {
+            int64_t after = skip_trivia(source, token_end(source, cursor));
+            if (after < body_end && token_equal(source, after, "(")) found = true;
+            if (!found && names_function_value(source, cursor)) found = true;
+        }
+        free(previous);
+        previous = text;
+        cursor = skip_trivia(source, token_end(source, cursor));
+    }
+    free(previous);
+    return found;
+}
+
+/*
+ * #1871. The `Receiver.member` path of a static member call at `cursor`, or ""
+ * when the identifier there does not start one.
+ *
+ * A root spelled as a member has a static receiver: a type or namespace name,
+ * never a value (`spec/effects/pure-io-v1.md`, "Member builtins"). So the
+ * receiver token itself decides the path, and the scan needs no receiver type.
+ * The caller owns the result.
+ */
+static char *static_member_call_path(
+    const char *source,
+    int64_t cursor,
+    int64_t end
+) {
+    int64_t dot = skip_trivia(source, token_end(source, cursor));
+    if (dot >= end || !token_equal(source, dot, ".")) return owned_text("");
+    int64_t member = skip_trivia(source, token_end(source, dot));
+    if (member >= end || strcmp(token_kind(source, member), "identifier") != 0) {
+        return owned_text("");
+    }
+    int64_t open = skip_trivia(source, token_end(source, member));
+    if (open >= end || !token_equal(source, open, "(")) return owned_text("");
+    char *receiver = token_copy(source, cursor);
+    char *name = token_copy(source, member);
+    Buffer path;
+    buffer_init(&path);
+    buffer_format(&path, "%s.%s", receiver, name);
+    free(receiver);
+    free(name);
+    return path.data;
+}
+
+/*
+ * #1870. Whether the root spelling at `cursor` is a use of the program's own
+ * binding, as `effect_roots_resolved` recorded it in the root set.
+ *
+ * A root is charged where the builtin is called, and the lowerer calls the
+ * builtin only when scope HIR resolves the spelling to no lexical binding
+ * (`call_resolves_to_builtin`). A callable parameter or a local function value
+ * spelled `args` is therefore the program's own callable, and charging it as
+ * the root refused a `pure fn` that reads nothing. The marks are byte offsets,
+ * so one occurrence is classified once and every query below agrees on it.
+ */
+static bool lexical_root_use(const char *roots, int64_t cursor) {
+    char key[40];
+    snprintf(key, sizeof(key), "|@%lld|", (long long)cursor);
+    return strstr(roots, key) != NULL;
+}
+
+/* `function_calls_name` for a root, skipping the lexical uses `roots` marks. */
+static bool function_calls_root(
+    const char *source,
+    int64_t body_start,
+    int64_t body_end,
+    const char *root,
+    const char *roots
+) {
+    int64_t cursor = skip_trivia(source, body_start);
+    char *previous = owned_text("");
+    bool found = false;
+    /* #1871. A member root is charged where its static receiver is called. */
+    bool member_root = strchr(root, '.') != NULL;
+    while (cursor < body_end && !found) {
+        char *text = token_copy(source, cursor);
+        if (member_root) {
+            if (strcmp(previous, ".") != 0 &&
+                strcmp(token_kind(source, cursor), "identifier") == 0) {
+                char *path = static_member_call_path(source, cursor, body_end);
+                found = strcmp(path, root) == 0;
+                free(path);
+            }
+        } else if (strcmp(text, root) == 0 &&
+            strcmp(previous, "fn") != 0 &&
+            strcmp(previous, ".") != 0 &&
+            strcmp(token_kind(source, cursor), "identifier") == 0 &&
+            !lexical_root_use(roots, cursor)) {
             int64_t after = skip_trivia(source, token_end(source, cursor));
             if (after < body_end && token_equal(source, after, "(")) found = true;
             if (!found && names_function_value(source, cursor)) found = true;
@@ -37643,10 +40017,30 @@ static char *first_io_callee(
         Buffer key;
         buffer_init(&key);
         buffer_format(&key, "|%s|", text);
+        /* #1871. A member root in the set is reached by its static call. */
+        if (strcmp(previous, ".") != 0 &&
+            strcmp(token_kind(source, cursor), "identifier") == 0 &&
+            strstr(io_set, ".") != NULL) {
+            char *path = static_member_call_path(source, cursor, body_end);
+            Buffer member_key;
+            buffer_init(&member_key);
+            buffer_format(&member_key, "|%s|", path);
+            bool reached = path[0] != '\0' &&
+                strstr(io_set, member_key.data) != NULL;
+            free(member_key.data);
+            if (reached) {
+                free(key.data);
+                free(previous);
+                free(text);
+                return path;
+            }
+            free(path);
+        }
         if (strcmp(previous, "fn") != 0 &&
             strcmp(previous, ".") != 0 &&
             strcmp(token_kind(source, cursor), "identifier") == 0 &&
-            strstr(io_set, key.data) != NULL) {
+            strstr(io_set, key.data) != NULL &&
+            !lexical_root_use(io_set, cursor)) {
             int64_t after = skip_trivia(source, token_end(source, cursor));
             if ((after < body_end && token_equal(source, after, "(")) ||
                 names_function_value(source, cursor)) {
@@ -37664,11 +40058,185 @@ static char *first_io_callee(
     return owned_text("");
 }
 
+/*
+ * #1831. The host roots: every builtin whose lowering reads or changes
+ * something outside the program's own memory. `spec/effects/host-roots-v1.tsv`
+ * classifies every builtin, and `task pure-boundary` fails when a builtin has
+ * no row or when the rows and this table name different roots. It does not
+ * decide whether a row's class is right: that is a reading of the row's basis.
+ *
+ * The order is the order a diagnostic prefers: `print` is first, so a function
+ * that reaches `print` and another root is explained exactly as it was while
+ * `print` was the only one.
+ */
+/* host-roots:begin */
+static const char *const effect_host_root_table[] = {
+    "print",
+    "write_text",
+    "read_text",
+    "args",
+    "stage2_bytes_read_file",
+    "stage2_bytes_stream_open",
+    "stage2_bytes_stream_stdin",
+    "stage2_bytes_stream_read",
+    "stage2_command_operand_count",
+    "stage2_command_operand_text",
+    "stage2_command_stderr",
+    "stage2_same_file",
+};
+/* host-roots:end */
+
+static const char *effect_host_root(int64_t index) {
+    int64_t count = (int64_t)(sizeof(effect_host_root_table) /
+        sizeof(effect_host_root_table[0]));
+    return index >= 0 && index < count ? effect_host_root_table[index] : "";
+}
+
+/*
+ * The roots this unit can reach, as `|name|name|` in table order. A unit that
+ * declares a top-level function with a root's name calls that function and not
+ * the builtin -- `call_resolves_to_builtin` decides lowering the same way -- so
+ * the name is charged through the declaration's own summary. A name the source
+ * never spells cannot be called, and leaving it out keeps a program that only
+ * prints on the one-root path it always had.
+ */
+static char *effect_host_roots(const char *source) {
+    Buffer roots;
+    buffer_init(&roots);
+    buffer_append(&roots, "|");
+    for (int64_t index = 0; effect_host_root(index)[0] != '\0'; ++index) {
+        const char *name = effect_host_root(index);
+        /* #1871. A member root is spelled by its member; a top-level function
+         * cannot carry a dotted name. */
+        const char *dot = strchr(name, '.');
+        const char *spelled = dot == NULL ? name : dot + 1;
+        if (strstr(source, spelled) != NULL &&
+            function_start_named(source, name) < 0) {
+            buffer_append(&roots, name);
+            buffer_append(&roots, "|");
+        }
+    }
+    return roots.data;
+}
+
+/*
+ * #1870. The lexical-use marks of a root set, as `@offset|@offset|`, or "".
+ * `root_through_callee` asks about one root at a time and keeps the marks.
+ */
+static const char *effect_lexical_root_uses(const char *roots) {
+    const char *marks = strstr(roots, "|@");
+    return marks == NULL ? "" : marks + 1;
+}
+
+/*
+ * #1870. `roots` with every lexical use of a root's spelling marked, read from
+ * scope HIR. A use is an identifier that HIR resolves to a binding: a callable
+ * parameter, a `let`-bound lambda, or any other local. A record field label or
+ * a name after a dot is not a use, so a real `args()` beside `Item(args: 1)`
+ * stays the root.
+ */
+static char *effect_roots_resolved(
+    const char *source,
+    const char *hir,
+    const char *roots
+) {
+    int64_t length = source_length(source);
+    int64_t cursor = skip_trivia(source, 0);
+    char *previous = owned_text("");
+    Buffer resolved;
+    buffer_init(&resolved);
+    buffer_append(&resolved, roots);
+    while (cursor < length) {
+        char *text = token_copy(source, cursor);
+        if (strcmp(previous, "fn") != 0 &&
+            strcmp(previous, ".") != 0 &&
+            strcmp(token_kind(source, cursor), "identifier") == 0) {
+            Buffer key;
+            buffer_init(&key);
+            buffer_format(&key, "|%s|", text);
+            if (strstr(roots, key.data) != NULL) {
+                char *binding = hir_use_binding_id(hir, cursor);
+                bool lexical_spelling = binding[0] != '\0';
+                if (lexical_spelling) {
+                    buffer_format(&resolved, "@%lld|", (long long)cursor);
+                }
+                free(binding);
+            }
+            free(key.data);
+        }
+        free(previous);
+        previous = text;
+        int64_t next = skip_trivia(source, token_end(source, cursor));
+        if (next <= cursor) break;
+        cursor = next;
+    }
+    free(previous);
+    return resolved.data;
+}
+
+/*
+ * #1870. Whether a root's spelling appears anywhere but as a direct call. Only
+ * then can a lexical binding carry it, so only then does the boundary build
+ * scope HIR. A unit that only calls `print(...)` keeps the scan it had.
+ */
+static bool effect_root_spelling_outside_call(
+    const char *source,
+    const char *roots
+) {
+    int64_t length = source_length(source);
+    int64_t cursor = skip_trivia(source, 0);
+    char *previous = owned_text("");
+    bool found = false;
+    while (cursor < length && !found) {
+        char *text = token_copy(source, cursor);
+        if (strcmp(previous, ".") != 0 &&
+            strcmp(token_kind(source, cursor), "identifier") == 0) {
+            Buffer key;
+            buffer_init(&key);
+            buffer_format(&key, "|%s|", text);
+            if (strstr(roots, key.data) != NULL) {
+                int64_t after = skip_trivia(source, token_end(source, cursor));
+                found = after >= length || !token_equal(source, after, "(");
+            }
+            free(key.data);
+        }
+        free(previous);
+        previous = text;
+        int64_t next = skip_trivia(source, token_end(source, cursor));
+        if (next <= cursor) break;
+        cursor = next;
+    }
+    free(previous);
+    return found;
+}
+
+/* The first root, in table order, this range calls or names as a value. */
+static const char *first_host_root(
+    const char *source,
+    int64_t start,
+    int64_t end,
+    const char *roots
+) {
+    for (int64_t index = 0; effect_host_root(index)[0] != '\0'; ++index) {
+        const char *name = effect_host_root(index);
+        Buffer key;
+        bool active;
+        buffer_init(&key);
+        buffer_format(&key, "|%s|", name);
+        active = strstr(roots, key.data) != NULL;
+        free(key.data);
+        if (active && function_calls_root(source, start, end, name, roots)) {
+            return name;
+        }
+    }
+    return "";
+}
+
 /* One round of the io set, held as `|name|name|`. */
 static char *io_functions_round(
     const char *source,
     const char *known,
-    const char *root
+    const char *roots
 ) {
     int64_t length = source_length(source);
     Buffer found;
@@ -37686,8 +40254,10 @@ static char *io_functions_round(
         buffer_init(&key);
         buffer_format(&key, "|%s|", name);
         if (strstr(found.data, key.data) == NULL) {
-            bool reaches = function_calls_name(
-                source, parameters_close, function_close, root);
+            char *rooted = first_io_callee(
+                source, parameters_close, function_close, roots);
+            bool reaches = rooted[0] != '\0';
+            free(rooted);
             if (!reaches) {
                 int64_t probe = next_function_start(source, 0);
                 while (probe < length && !reaches) {
@@ -37721,17 +40291,55 @@ static char *io_functions_round(
 }
 
 /* Keep argument refusals and the declaration boundary on the same summary. */
-static char *inferred_io_functions(const char *source, const char *root) {
+static char *inferred_io_functions(const char *source, const char *roots) {
     int64_t bound = source_function_count(source);
     char *known = owned_text("|");
     for (int64_t round = 0; round <= bound; ++round) {
-        char *next = io_functions_round(source, known, root);
+        char *next = io_functions_round(source, known, roots);
         bool settled = strcmp(known, next) == 0;
         free(known);
         known = next;
         if (settled) break;
     }
     return known;
+}
+
+/*
+ * #1831. The first root, in table order, that some call in this range carries,
+ * and through `*callee` the first call in the range that carries it. One root
+ * at a time, so the root a diagnostic names is one the named callee reaches.
+ * Only a refusal asks this; the verdict itself is the one fixed point over
+ * every root.
+ */
+static const char *root_through_callee(
+    const char *source,
+    int64_t start,
+    int64_t end,
+    const char *roots,
+    char **callee
+) {
+    *callee = owned_text("");
+    for (int64_t index = 0; effect_host_root(index)[0] != '\0'; ++index) {
+        const char *name = effect_host_root(index);
+        Buffer key;
+        buffer_init(&key);
+        buffer_format(&key, "|%s|", name);
+        if (strstr(roots, key.data) != NULL) {
+            buffer_append(&key, effect_lexical_root_uses(roots));
+            char *carriers = inferred_io_functions(source, key.data);
+            char *found = first_io_callee(source, start, end, carriers);
+            free(carriers);
+            if (found[0] != '\0') {
+                free(key.data);
+                free(*callee);
+                *callee = found;
+                return name;
+            }
+            free(found);
+        }
+        free(key.data);
+    }
+    return "";
 }
 
 static int64_t pure_argument_parameter(
@@ -37759,7 +40367,7 @@ static int64_t pure_argument_parameter(
 }
 
 static void check_pure_argument(
-    const char *source, const char *hir, const char *io_set,
+    const char *source, const char *hir, const char *io_set, const char *roots,
     const char *callee, int64_t parameter, int64_t parameters_end,
     int64_t argument, int64_t end, MoveFinding *best
 ) {
@@ -37802,11 +40410,27 @@ static void check_pure_argument(
         char *target = token_copy(source, name_at);
         Buffer message;
         buffer_init(&message);
-        bool root = bare && binding[0] == '\0' && strcmp(name, "print") == 0;
+        Buffer root_key;
+        buffer_init(&root_key);
+        buffer_format(&root_key, "|%s|", name);
+        bool root = bare && binding[0] == '\0' &&
+            strstr(roots, root_key.data) != NULL;
+        free(root_key.data);
         if (root || (start >= 0 && stop > start)) {
-            bool direct = root || function_calls_name(source, start, stop, "print");
-            char *hop = direct ? owned_text("")
-                : first_io_callee(source, start, stop, io_set);
+            const char *reached = root ? name
+                : first_host_root(source, start, stop, roots);
+            bool direct = reached[0] != '\0';
+            char *hop = owned_text("");
+            if (!direct) {
+                char *carried = first_io_callee(source, start, stop, io_set);
+                bool carries = carried[0] != '\0';
+                free(carried);
+                if (carries) {
+                    free(hop);
+                    reached = root_through_callee(
+                        source, start, stop, roots, &hop);
+                }
+            }
             if (direct || hop[0] != '\0') {
                 candidate.code = "E2S218";
                 if (lambda >= 0) {
@@ -37815,8 +40439,8 @@ static void check_pure_argument(
                     buffer_format(&message, "argument `%s`", name);
                 }
                 buffer_format(&message,
-                    " to `pure` parameter `%s` of `%s` reaches `print`",
-                    target, callee);
+                    " to `pure` parameter `%s` of `%s` reaches `%s`",
+                    target, callee, reached);
                 if (direct) buffer_append(&message, " directly");
                 else buffer_format(&message, " through `%s`", hop);
             }
@@ -37859,7 +40483,10 @@ static void check_pure_argument(
 
 static char *validate_pure_callable_arguments(const char *source, const char *hir) {
     if (strstr(hir, "|Fn[pure]|") == NULL) return owned_text("");
-    char *io_set = inferred_io_functions(source, "print");
+    char *spelled = effect_host_roots(source);
+    char *roots = effect_roots_resolved(source, hir, spelled);
+    free(spelled);
+    char *io_set = inferred_io_functions(source, roots);
     MoveFinding best = {0};
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, 0);
@@ -37883,7 +40510,7 @@ static char *validate_pure_callable_arguments(const char *source, const char *hi
                 if (subject >= 0) {
                     int64_t parameter = pure_argument_parameter(
                         source, parameters, parameters_end, 0);
-                    check_pure_argument(source, hir, io_set, callee, parameter,
+                    check_pure_argument(source, hir, io_set, roots, callee, parameter,
                         parameters_end, subject, coalescing_expression_end(source, subject),
                         &best);
                 }
@@ -37894,7 +40521,7 @@ static char *validate_pure_callable_arguments(const char *source, const char *hi
                     int64_t slot = labelled_argument_slot(source, callee, argument, index);
                     int64_t parameter = pure_argument_parameter(
                         source, parameters, parameters_end, slot);
-                    check_pure_argument(source, hir, io_set, callee, parameter,
+                    check_pure_argument(source, hir, io_set, roots, callee, parameter,
                         parameters_end, labelled_argument_value(source, argument), end,
                         &best);
                     int64_t separator = skip_trivia(source, end);
@@ -37907,7 +40534,7 @@ static char *validate_pure_callable_arguments(const char *source, const char *hi
                     int64_t slot = parameter_count(source, declaration) - 1;
                     int64_t parameter = pure_argument_parameter(
                         source, parameters, parameters_end, slot);
-                    check_pure_argument(source, hir, io_set, callee, parameter,
+                    check_pure_argument(source, hir, io_set, roots, callee, parameter,
                         parameters_end, skip_trivia(source, close),
                         lambda_parameters_end(source, -1, trailing), &best);
                 }
@@ -37920,6 +40547,7 @@ static char *validate_pure_callable_arguments(const char *source, const char *hi
         cursor = next;
     }
     free(io_set);
+    free(roots);
     if (!best.present) return owned_text("");
     stage2_diagnostic_set(best.code, best.primary_start, best.primary_end, true, best.message);
     stage2_diagnostic_related(best.related_start, best.related_end, best.related_label);
@@ -37939,7 +40567,7 @@ static bool has_pure_callable_requirement(const char *source) {
 }
 
 /*
- * #1245 criterion 8. The one checked function-boundary query. The io root and
+ * #1245 criterion 8. The one checked function-boundary query. The root set and
  * the diagnostic code are parameters because the environment integration child
  * asks this same question about its own root when it emits E356; a second copy
  * of the fixed point over there is exactly the duplicated inference the
@@ -37947,7 +40575,7 @@ static bool has_pure_callable_requirement(const char *source) {
  */
 static char *pure_boundary_violation(
     const char *source,
-    const char *root,
+    const char *roots,
     const char *code
 ) {
     char *annotated = annotated_pure_declarations(source);
@@ -37959,7 +40587,7 @@ static char *pure_boundary_violation(
         return owned_text("ok");
     }
     length = source_length(source);
-    char *io_set = inferred_io_functions(source, root);
+    char *io_set = inferred_io_functions(source, roots);
     function_start = next_function_start(source, 0);
     while (function_start < length) {
         int64_t function_close = function_end(source, function_start);
@@ -37982,16 +40610,19 @@ static char *pure_boundary_violation(
         if (annotated_here && strstr(io_set, key.data) != NULL) {
             /*
              * Name the first forcing thing, not merely that it is io: the root
-             * when the body reaches it directly, otherwise the first call in
-             * the body that carries it.
+             * when the body reaches it directly, otherwise a root the body
+             * reaches and the first call in the body that carries it.
              */
-            bool direct = function_calls_name(
-                source, parameters_close, function_close, root);
-            char *callee = direct
-                ? owned_text("")
-                : first_io_callee(
-                      source, parameters_close, function_close, io_set);
+            const char *root = first_host_root(
+                source, parameters_close, function_close, roots);
+            bool direct = root[0] != '\0';
+            char *callee = owned_text("");
             Buffer message;
+            if (!direct) {
+                free(callee);
+                root = root_through_callee(
+                    source, parameters_close, function_close, roots, &callee);
+            }
             char *error;
             buffer_init(&message);
             if (direct) {
@@ -38044,7 +40675,33 @@ static char *pure_boundary_violation(
  * them.
  */
 static char *validate_pure_annotations(const char *source) {
-    char *boundary = pure_boundary_violation(source, "print", "E2S176");
+    /* No annotation, no root lookup: the cheap exit stays ahead of both. */
+    char *annotated = annotated_pure_declarations(source);
+    bool unannotated = strcmp(annotated, "|") == 0;
+    free(annotated);
+    if (unannotated) return owned_text("ok");
+    char *roots = effect_host_roots(source);
+    /* #1870. A root spelled by a binding is resolved before it is charged. A
+     * unit whose HIR cannot be built keeps the spelling answer, so a malformed
+     * program reports exactly what it reported before. */
+    if (effect_root_spelling_outside_call(source, roots)) {
+        Stage2StructuredDiagnostic kept;
+        if (stage2_active_authority_context != NULL) {
+            kept = stage2_active_authority_context->diagnostic;
+        }
+        char *scope = build_scope_hir(source);
+        if (stage2_active_authority_context != NULL) {
+            stage2_active_authority_context->diagnostic = kept;
+        }
+        if (strncmp(scope, "error[", 6) != 0) {
+            char *resolved = effect_roots_resolved(source, scope, roots);
+            free(roots);
+            roots = resolved;
+        }
+        free(scope);
+    }
+    char *boundary = pure_boundary_violation(source, roots, "E2S176");
+    free(roots);
     if (strncmp(boundary, "error[", 6) != 0 ||
         !has_pure_callable_requirement(source)) {
         return boundary;
@@ -38083,10 +40740,11 @@ static bool discarded_arguments_are_pure(
     const char *hir,
     int64_t start,
     int64_t end,
-    const char *io_set
+    const char *io_set,
+    const char *roots
 ) {
     char *callee;
-    if (function_calls_name(source, start, end, "print")) return false;
+    if (first_host_root(source, start, end, roots)[0] != '\0') return false;
     callee = first_io_callee(source, start, end, io_set);
     bool has_io = callee[0] != '\0';
     free(callee);
@@ -38116,6 +40774,7 @@ static char *discarded_pure_call_error(
     char *result;
     int64_t count;
     char *io_set;
+    char *roots;
     bool refused;
     if (strcmp(token_kind(source, cursor), "identifier") != 0) {
         return owned_text("");
@@ -38155,7 +40814,12 @@ static char *discarded_pure_call_error(
             return owned_text("");
         }
     }
-    io_set = inferred_io_functions(source, "print");
+    {
+        char *spelled = effect_host_roots(source);
+        roots = effect_roots_resolved(source, hir, spelled);
+        free(spelled);
+    }
+    io_set = inferred_io_functions(source, roots);
     {
         Buffer key;
         buffer_init(&key);
@@ -38164,9 +40828,10 @@ static char *discarded_pure_call_error(
         free(key.data);
     }
     if (refused) {
-        refused = discarded_arguments_are_pure(source, hir, token_end(source, open), value_end, io_set);
+        refused = discarded_arguments_are_pure(source, hir, token_end(source, open), value_end, io_set, roots);
     }
     free(io_set);
+    free(roots);
     if (!refused) {
         free(name);
         return owned_text("");
@@ -38350,6 +41015,10 @@ static bool unsupported_lowering_error(const char *diagnostic) {
            ) == 0;
 }
 
+#include "scoped_c11.h"
+
+static char *gf_specialize(const char *source);
+
 #ifdef KOFUN_STAGE2_AUTHORITY_API
 static void stage2_diagnostic_reset(Stage2AuthorityContext *context) {
     if (context != NULL) memset(context, 0, sizeof(*context));
@@ -38406,6 +41075,29 @@ static bool stage2_compile_outcome(
          */
         result->declaration_observations = declarations.data;
     }
+    if (strncmp(result->program_ir, "error[E2S175]", 13) == 0) {
+        /* Project failures in the user's coordinates. Never give the sidecar
+         * offsets or invented names from a concrete Core instance. A successful
+         * template still needs a source-level projection before tooling can
+         * claim a complete scope graph for it. */
+        char *checked = gf_specialize(source);
+        if (strncmp(checked, "error[", 6) == 0) {
+            free(result->program_ir);
+            result->program_ir = checked;
+        } else {
+            free(checked);
+            if (context != NULL) {
+                int64_t at = context->diagnostic.start;
+                Buffer message;
+                buffer_init(&message);
+                buffer_format(&message, "error[E2S175]: typed sidecars cannot project "
+                    "generic function declarations at byte %" PRId64, at);
+                free(result->program_ir);
+                result->program_ir = message.data;
+                stage2_diagnostic_set("E2S175", at, context->diagnostic.end, true, message.data);
+            }
+        }
+    }
     if (strncmp(result->program_ir, "error[", 6) == 0) {
         result->diagnostic = result->program_ir;
         result->program_ir = result->parse_prefix_ir;
@@ -38449,6 +41141,18 @@ static bool stage2_compile_outcome(
         goto done;
     }
     free(pure_check);
+
+    lowered = lower_scoped_program(source);
+    if (lowered != NULL) {
+        if (strncmp(lowered, "error[", 6) == 0) {
+            result->diagnostic = lowered;
+            result->exit_class = 1u;
+        } else {
+            free(lowered);
+            result->exit_class = 0u;
+        }
+        goto done;
+    }
 
     pattern_check = validate_executable_patterns(source);
     if (strncmp(pattern_check, "error[", 6) == 0) {
@@ -38740,6 +41444,544 @@ invalid:
     return owned_text("error[E2S224]: undeclared or invalid include name");
 }
 
+/*
+ * Explicit generic functions (#1878). Work on the original token ranges until
+ * every body, including an unused template, has been checked. A parameter's
+ * identity is its declaring function and ordinal, never its spelling. Only
+ * type sites and resolved applications are substituted when replaying a
+ * checked template into the ordinary Core pipeline.
+ */
+enum {
+    GF_TOKENS = 8192, GF_DECLS = 128, GF_ARITY = 8, GF_CALLS = 512,
+    GF_BINDINGS = 512, GF_DEPTH = 64,
+    GF_BAD = 0, GF_INT, GF_BOOL, GF_TEXT, GF_VOID, GF_PARAMETER
+};
+typedef struct {
+    int64_t start, end;
+    char *word;
+    int type_slot; /* A resolved type reference in a template, or zero. */
+    int application; /* One-based index into the call table. */
+} GfToken;
+
+typedef struct { int name, type; } GfBinding;
+typedef struct {
+    int first, name, binder_end, body, last;
+    int binders[GF_ARITY], arity, parameters, count, result;
+    unsigned signature;
+} GfDecl;
+
+typedef struct {
+    int caller, callee, first, bracket, last, arguments[GF_ARITY];
+    char *symbol;
+} GfCall;
+
+typedef struct {
+    const char *source;
+    GfToken t[GF_TOKENS + 1];
+    GfDecl decl[GF_DECLS];
+    GfBinding params[GF_BINDINGS], locals[GF_BINDINGS];
+    GfCall calls[GF_CALLS];
+    int nt, nd, np, nl, nc, nb;
+    int owner, at;
+    char *error;
+} GfProgram;
+
+static bool gf_error(GfProgram *p, const char *code, int first, int last, const char *format, ...) {
+    if (p->error == NULL) {
+        char message[4096];
+        va_list args;
+        va_start(args, format);
+        vsnprintf(message, sizeof(message), format, args);
+        va_end(args);
+        Buffer b;
+        buffer_init(&b);
+        buffer_format(&b, "error[%s]: %s at bytes %" PRId64 "..%" PRId64,
+            code, message, p->t[first].start, p->t[last].end);
+        /* The semantic-event fallback has 160 bytes, including its NUL.
+         * A long identifier must never push an original range off the end. */
+        const char *related = strstr(message, " at bytes ");
+        if (b.length >= sizeof(((Stage2StructuredDiagnostic *)0)->fallback)) {
+            b.length = 0;
+            buffer_format(&b, "error[%s]: invalid generic function", code);
+            if (related != NULL) {
+                size_t length = strspn(related + 10, "0123456789.");
+                buffer_format(&b, "; declaration at bytes %.*s", (int)length, related + 10);
+            }
+            buffer_format(&b, " at bytes %" PRId64 "..%" PRId64, p->t[first].start, p->t[last].end);
+        }
+        p->error = b.data;
+        stage2_diagnostic_set(code, p->t[first].start, p->t[last].end, true, p->error);
+    }
+    return false;
+}
+
+static bool gf_is(const GfProgram *p, const char *word) {
+    return strcmp(p->t[p->at].word, word) == 0;
+}
+
+static bool gf_take(GfProgram *p, const char *word) {
+    if (!gf_is(p, word)) return false;
+    p->at++;
+    return true;
+}
+
+static bool gf_expect(GfProgram *p, const char *word) {
+    return gf_take(p, word) || gf_error(p, "E2S84", p->at, p->at, "expected `%s`", word);
+}
+
+static bool gf_identifier(GfProgram *p) {
+    if (p->at < p->nt && strcmp(token_kind(p->source, p->t[p->at].start), "identifier") == 0)
+        return true;
+    return gf_error(p, "E2S84", p->at, p->at, "expected an identifier");
+}
+
+static int gf_find(const GfProgram *p, const char *name) {
+    for (int i = 0; i < p->nd; i++)
+        if (strcmp(p->t[p->decl[i].name].word, name) == 0) return i;
+    return -1;
+}
+
+static int gf_slot(const GfProgram *p, const char *name) {
+    const GfDecl *d = &p->decl[p->owner];
+    for (int i = 0; i < d->arity; i++)
+        if (strcmp(p->t[d->binders[i]].word, name) == 0) return i;
+    return -1;
+}
+
+static const char *gf_display(const GfProgram *p, int type) {
+    static const char *const names[] = {"", "Int", "Bool", "Text", "Void"};
+    if (type < GF_PARAMETER) return names[type];
+    int key = type - GF_PARAMETER;
+    return p->t[p->decl[key / GF_ARITY].binders[key % GF_ARITY]].word;
+}
+
+static int gf_type(GfProgram *p, bool signature, bool result) {
+    GfDecl *d = &p->decl[p->owner];
+    if (!gf_identifier(p)) return GF_BAD;
+    int i = p->at++;
+    const char *name = p->t[i].word;
+    for (int k = GF_INT; k <= GF_VOID; k++) {
+        if (strcmp(name, gf_display(p, k)) != 0) continue;
+        if (k != GF_VOID || result) return k;
+        return gf_error(p, "E2S80", i, i, "`Void` is not valid in this generic value type position");
+    }
+    int ord = gf_slot(p, name);
+    if (ord < 0) return gf_error(p, "E2S80", i, i,
+        "unknown type `%s` in `%s`; declare it in `%s[...]` or use `Int`, `Bool`, or `Text`",
+        name, p->t[d->name].word, p->t[d->name].word);
+    if (signature) d->signature |= 1u << ord;
+    p->t[i].type_slot = ord + 1;
+    return GF_PARAMETER + p->owner * GF_ARITY + ord;
+}
+
+static bool gf_more(GfProgram *p, const char *close, const char *list) {
+    if (gf_is(p, close)) return true;
+    if (!gf_expect(p, ",")) return false;
+    return !gf_is(p, close) || gf_error(p, "E2S84", p->at, p->at,
+        "trailing comma is unsupported in %s", list);
+}
+
+static bool gf_header(GfProgram *p) {
+    if (p->nd == GF_DECLS) return gf_error(p, "E2S84", p->at, p->at, "function count exceeds 128");
+    p->owner = p->nd;
+    GfDecl *d = &p->decl[p->nd];
+    d->first = p->at;
+    if (!gf_expect(p, "fn") || !gf_identifier(p)) return false;
+    d->name = p->at++;
+    const char *name = p->t[d->name].word;
+    int prev = gf_find(p, name);
+    if (prev >= 0) return gf_error(p, "E2S84", d->name, d->name,
+        "duplicate function `%s`; first declared at bytes %" PRId64 "..%" PRId64,
+        name, p->t[p->decl[prev].first].start, p->t[p->decl[prev].last].end);
+    if (gf_take(p, "[")) {
+        if (gf_is(p, "]")) return gf_error(p, "E2S80", p->at - 1, p->at,
+            "generic function `%s` must declare at least one type parameter", name);
+        while (!gf_take(p, "]")) {
+            if (!gf_identifier(p)) return false;
+            int i = p->at++;
+            if (gf_is(p, ":")) return gf_error(p, "E2S83", p->at, p->at,
+                "generic bounds are unsupported in this frontend slice; remove the bound or track bounded generics in #332");
+            if (d->arity == GF_ARITY || p->nb == 256) return gf_error(p, "E2S84", i, i,
+                "type parameter count exceeds the per-function limit 8; reduce the declaration to at most 8 parameters");
+            int prior = gf_slot(p, p->t[i].word);
+            if (prior >= 0) {
+                GfToken first = p->t[d->binders[prior]];
+                return gf_error(p, "E2S80", i, i, "duplicate type parameter `%s` in `%s`; "
+                    "first declared at bytes %" PRId64 "..%" PRId64 "; rename or remove the second parameter",
+                    first.word, name, first.start, first.end);
+            }
+            d->binders[d->arity++] = i;
+            p->nb++;
+            if (!gf_more(p, "]", "type parameter lists")) return false;
+        }
+        d->binder_end = p->at - 1;
+    }
+    d->parameters = p->np;
+    if (!gf_expect(p, "(")) return false;
+    while (!gf_take(p, ")")) {
+        if (d->arity && (gf_is(p, "read") || gf_is(p, "edit") || gf_is(p, "take")) &&
+            strcmp(p->t[p->at + 1].word, ":") != 0) {
+            Buffer b;
+            buffer_init(&b);
+            GfToken mode = p->t[p->at];
+            buffer_format(&b, "error[E2S175]: generic parameters do not support "
+                "ownership mode `%s` at byte %" PRId64, mode.word, mode.start);
+            p->error = b.data;
+            stage2_diagnostic_set("E2S175", mode.start, mode.end, true, p->error);
+            return false;
+        }
+        if (!gf_identifier(p)) return false;
+        int i = p->at++;
+        if (!gf_expect(p, ":")) return false;
+        int type = gf_type(p, true, false);
+        if (!type) return false;
+        if (p->np == GF_BINDINGS || d->count == GF_ARITY) return gf_error(p, "E2S84", i, i, "value parameter count exceeds the per-function limit 8");
+        for (int j = d->parameters; j < p->np; j++)
+            if (strcmp(p->t[p->params[j].name].word, p->t[i].word) == 0)
+                return gf_error(p, "E2S84", i, i, "duplicate value parameter `%s` in `%s`", p->t[i].word, name);
+        p->params[p->np++] = (GfBinding){i, type};
+        d->count++;
+        if (!gf_more(p, ")", "value parameter lists")) return false;
+    }
+    d->result = gf_take(p, "->") ? gf_type(p, true, true) : GF_VOID;
+    if (!d->result || !gf_expect(p, "{")) return false;
+    d->body = p->at;
+    int depth = 1;
+    while (p->at < p->nt && depth) {
+        if (gf_is(p, "{")) depth++;
+        if (gf_is(p, "}")) depth--;
+        p->at++;
+    }
+    if (depth) return gf_error(p, "E2S84", d->first, p->nt, "unterminated function body");
+    d->last = p->at - 1;
+    for (int j = 0; j < d->arity; j++) {
+        if (d->signature & (1u << j)) continue;
+        int i = d->binders[j];
+        return gf_error(p, "E2S80", i, i,
+            "type parameter `%s` in `%s` is unconstrained; use it in a value parameter or result type", p->t[i].word, name);
+    }
+    p->nd++;
+    return true;
+}
+
+static int gf_value(const GfProgram *p, const char *name) {
+    const GfDecl *d = &p->decl[p->owner];
+    for (int i = p->nl - 1; i >= 0 && p->locals[i].name >= d->body; i--)
+        if (strcmp(p->t[p->locals[i].name].word, name) == 0) return p->locals[i].type;
+    for (int i = d->parameters; i < d->parameters + d->count; i++)
+        if (strcmp(p->t[p->params[i].name].word, name) == 0) return p->params[i].type;
+    return GF_BAD;
+}
+
+static int gf_substitute(const GfCall *call, int type) {
+    return type < GF_PARAMETER ? type : call->arguments[(type - GF_PARAMETER) % GF_ARITY];
+}
+
+static int gf_expression(GfProgram *p, int depth);
+
+static int gf_call(GfProgram *p, int first, int depth) {
+    const char *name = p->t[first].word;
+    int callee = gf_find(p, name);
+    if (callee < 0) return gf_error(p, "E2S84", first, first,
+        "unknown function `%s` in bounded generic call", name);
+    GfDecl *d = &p->decl[callee];
+    GfCall call = {.first = first, .caller = p->owner, .callee = callee};
+    const char *plural = d->arity == 1 ? "" : "s";
+    int count = 0;
+    if (gf_take(p, "[")) {
+        while (!gf_take(p, "]")) {
+            if (count == GF_ARITY) return gf_error(p, "E2S84", p->at, p->at, "type argument count exceeds 8");
+            int type = gf_type(p, false, false);
+            if (!type || !gf_more(p, "]", "explicit type arguments")) return GF_BAD;
+            call.arguments[count++] = type;
+        }
+        call.bracket = p->at - 1;
+        if (!d->arity) return gf_error(p, "E2S81", first + 1, call.bracket,
+            "non-generic function `%s` does not accept explicit type arguments", name);
+    } else if (d->arity) {
+        return gf_error(p, "E2S81", first, first,
+            "generic function `%s` requires %d explicit type argument%s; write `%s[...]`",
+            name, d->arity, plural, name);
+    }
+    if (count != d->arity) return gf_error(p, "E2S81", first, call.bracket,
+        "generic function `%s` expects %d explicit type argument%s, found %d; "
+        "declaration at bytes %" PRId64 "..%" PRId64,
+        name, d->arity, plural, count, p->t[d->first].start, p->t[d->last].end);
+    if (callee == p->owner && d->arity) return gf_error(p, "E2S83", first, first,
+        "recursive generic call to `%s` is unsupported in this frontend slice; call a non-recursive generic helper", name);
+    if (!gf_expect(p, "(")) return GF_BAD;
+    count = 0;
+    while (!gf_take(p, ")")) {
+        int arg = p->at;
+        if (count == GF_ARITY) return gf_error(p, "E2S84", arg, arg, "value argument count exceeds 8");
+        int actual = gf_expression(p, depth + 1);
+        if (!actual) return GF_BAD;
+        if (count < d->count) {
+            int expected = gf_substitute(&call, p->params[d->parameters + count].type);
+            if (actual != expected) {
+                Buffer text;
+                buffer_init(&text);
+                if (!d->arity) buffer_append(&text, "-");
+                for (int j = 0; j < d->arity; j++)
+                    buffer_format(&text, "%s%s -> %s", j ? ", " : "",
+                        p->t[d->binders[j]].word, gf_display(p, call.arguments[j]));
+                gf_error(p, "E2S82", arg, p->at - 1,
+                    "argument %d to `%s` has type `%s`; expected `%s` after substitution `%s`; "
+                    "declaration at bytes %" PRId64 "..%" PRId64,
+                    count + 1, name, gf_display(p, actual), gf_display(p, expected), text.data,
+                    p->t[d->first].start, p->t[d->last].end);
+                free(text.data);
+                return GF_BAD;
+            }
+        }
+        count++;
+        if (!gf_more(p, ")", "value arguments")) return GF_BAD;
+    }
+    call.last = p->at - 1;
+    if (count != d->count) return gf_error(p, "E2S82", first, call.last,
+        "function `%s` expects %d value argument%s, found %d after type-argument validation",
+        name, d->count, d->count == 1 ? "" : "s", count);
+    if (p->nc == GF_CALLS) return gf_error(p, "E2S84", first, call.last, "call count exceeds 512");
+    p->calls[p->nc++] = call;
+    p->t[first].application = p->nc;
+    return gf_substitute(&call, d->result);
+}
+
+static int gf_expression(GfProgram *p, int depth) {
+    const GfDecl *d = &p->decl[p->owner];
+    int first = p->at;
+    if (depth > GF_DEPTH) return gf_error(p, "E2S84", first, first, "expression depth exceeds 64");
+    if (first >= d->last) return gf_error(p, "E2S84", first, first, "expected a bounded generic expression");
+    const char *kind = token_kind(p->source, p->t[first].start);
+    const char *name = p->t[first].word;
+    p->at++;
+    if (strcmp(kind, "integer") == 0) return GF_INT;
+    if (strcmp(kind, "string") == 0) return GF_TEXT;
+    if (strcmp(name, "true") == 0 || strcmp(name, "false") == 0) return GF_BOOL;
+    if (strcmp(kind, "identifier") != 0) return gf_error(p, "E2S84", first, first, "unsupported expression token `%s`", name);
+    if (gf_is(p, "[") || gf_is(p, "(")) return gf_call(p, first, depth);
+    int type = gf_value(p, name);
+    if (type) return type;
+    if (gf_slot(p, name) >= 0) return gf_error(p, "E2S80", first, first,
+        "type parameter `%s` in `%s` cannot be used as a runtime value; use a value parameter or local binding instead",
+        name, p->t[d->name].word);
+    return gf_error(p, "E2S84", first, first, "unknown value `%s` in `%s`", name, p->t[d->name].word);
+}
+
+static bool gf_body(GfProgram *p) {
+    const GfDecl *d = &p->decl[p->owner];
+    const char *name = p->t[d->name].word;
+    p->at = d->body;
+    while (p->at < d->last) {
+        int first = p->at, expected;
+        bool local = gf_take(p, "let");
+        if (local) {
+            if (!gf_identifier(p)) return false;
+            first = p->at++;
+            if (!gf_expect(p, ":")) return false;
+            expected = gf_type(p, false, false);
+            if (!expected || !gf_expect(p, "=")) return false;
+        } else if (gf_take(p, "return")) {
+            expected = d->result;
+            if (expected == GF_VOID) return gf_error(p, "E2S82", first, p->at,
+                "function `%s` has no declared value result", name);
+        } else if (gf_take(p, "print")) {
+            if (!gf_expect(p, "(")) return false;
+            /* No callable values in this slice. Check before specialization
+             * moves the call, or drops an uninstantiated body altogether. */
+            if (gf_value(p, "print")) {
+                p->error = bound_builtin_error(p->source, p->t[first].start, "print", false);
+                return false;
+            }
+            int arg = p->at, type = gf_expression(p, 0);
+            if (!type) return false;
+            if (type == GF_VOID) return gf_error(p, "E2S82", arg, p->at - 1, "cannot print a `Void` expression");
+            if (!gf_expect(p, ")")) return false;
+            gf_take(p, ";");
+            continue;
+        } else return gf_error(p, "E2S84", first, first,
+            "unsupported statement `%s` in function `%s`", p->t[first].word, name);
+        int actual = gf_expression(p, 0);
+        if (!actual) return false;
+        if (expected != actual) return gf_error(p, "E2S82", first, p->at - 1,
+            "%s has type `%s`; expected `%s` after explicit generic substitution",
+            local ? "annotated local result" : "returned expression", gf_display(p, actual), gf_display(p, expected));
+        gf_take(p, ";");
+        if (!local) return p->at == d->last || gf_error(p, "E2S84", p->at, p->at,
+            "statement follows the terminal return in `%s`", name);
+        if (gf_value(p, p->t[first].word)) return gf_error(p, "E2S84", first, first,
+            "duplicate local value `%s` in `%s`", p->t[first].word, name);
+        if (p->nl == GF_BINDINGS) return gf_error(p, "E2S84", first, first, "local value count exceeds 512");
+        p->locals[p->nl++] = (GfBinding){first, expected};
+    }
+    return d->result == GF_VOID || gf_error(p, "E2S84", d->first, d->last,
+        "function `%s` with a value result is missing `return`", name);
+}
+
+/* Diagnose a cycle at the edge that closes it before rejecting the more
+ * general (acyclic) case of a generic body requiring another instance. */
+static bool gf_acyclic(GfProgram *p, int origin, int node, bool *seen) {
+    seen[node] = true;
+    for (int i = 0; i < p->nc; i++) {
+        GfCall *c = &p->calls[i];
+        if (c->caller != node) continue;
+        if (c->callee == origin) {
+            const char *name = p->t[p->decl[origin].name].word;
+            return gf_error(p, "E2S83", c->first, c->last,
+                "recursive generic call cycle reaches `%s` through `%s` -> `%s`",
+                name, p->t[p->decl[node].name].word, name);
+        }
+        if (!seen[c->callee] && !gf_acyclic(p, origin, c->callee, seen)) return false;
+    }
+    return true;
+}
+
+static char *gf_symbol(const GfProgram *p, const GfCall *c) {
+    const GfDecl *d = &p->decl[c->callee];
+    const char *name = p->t[d->name].word;
+    Buffer b;
+    buffer_init(&b);
+    buffer_format(&b, "gf_%zu_%s", strlen(name), name);
+    for (int i = 0; i < d->arity; i++) {
+        buffer_append(&b, "_");
+        buffer_append(&b, gf_display(p, c->arguments[i]));
+    }
+    /* The length separates the source name from the canonical type tuple.
+     * Neither a different tuple nor a longer source name can add this suffix. */
+    for (int i = 0; i < p->nt; i++) {
+        if (strcmp(p->t[i].word, b.data) == 0) {
+            buffer_append(&b, "x");
+            i = -1;
+        }
+    }
+    return b.data;
+}
+
+static void gf_copy(Buffer *out, const char *source, int64_t start, int64_t end) {
+    size_t bytes = (size_t)(end - start);
+    buffer_reserve(out, bytes);
+    memcpy(out->data + out->length, source + start, bytes);
+    out->length += bytes;
+    out->data[out->length] = '\0';
+}
+
+static void gf_instance(GfProgram *p, Buffer *out, const GfDecl *d, const GfCall *instance) {
+    int64_t offset = p->t[d->first].start;
+    /* The checked grammar has no expression that observes a Void result.
+     * Core wants an explicit return carrier for helpers. Keep main's usual
+     * implicit success exit, including when its Void annotation is written. */
+    bool unit = d->result == GF_VOID;
+    bool main_entry = strcmp(p->t[d->name].word, "main") == 0;
+    for (int i = d->first; i <= d->last; i++) {
+        GfToken t = p->t[i];
+        const char *replacement = NULL;
+        if (i == d->name && instance) {
+            replacement = instance->symbol;
+            i = d->binder_end;
+        } else if (unit && strcmp(t.word, "->") == 0) {
+            replacement = main_entry ? "" : "-> Int";
+            i++;
+        } else if (unit && !main_entry && i == d->body - 1 &&
+                   strcmp(p->t[i - 1].word, ")") == 0) {
+            replacement = " -> Int {";
+        } else if (unit && !main_entry && i == d->last) {
+            replacement = "\nreturn 0\n}";
+        } else if (t.type_slot && instance) {
+            replacement = gf_display(p, instance->arguments[t.type_slot - 1]);
+        } else if (t.application && p->calls[t.application - 1].symbol) {
+            const GfCall *c = &p->calls[t.application - 1];
+            replacement = c->symbol;
+            i = c->bracket;
+        } else if (strcmp(t.word, ";") == 0) {
+            replacement = "\n";
+        }
+        if (replacement) {
+            gf_copy(out, p->source, offset, t.start);
+            buffer_append(out, replacement);
+            offset = p->t[i].end;
+        }
+    }
+    gf_copy(out, p->source, offset, p->t[d->last].end);
+}
+
+static char *gf_emit(GfProgram *p) {
+    /* Index by source order, including calls nested in a value argument.
+     * Call discovery itself is in evaluation order (inside-out). */
+    int unique[GF_CALLS], count = 0;
+    for (int i = 0; i < p->nt; i++) {
+        if (!p->t[i].application) continue;
+        int call = p->t[i].application - 1;
+        GfCall *c = &p->calls[call];
+        if (!p->decl[c->callee].arity) continue;
+        if (p->decl[c->caller].arity) {
+            gf_error(p, "E2S83", c->first, c->last, "nested generic calls are unsupported");
+            return p->error;
+        }
+        c->symbol = gf_symbol(p, c);
+        int j = 0;
+        while (j < count && strcmp(c->symbol, p->calls[unique[j]].symbol) != 0) j++;
+        if (j == count) unique[count++] = call;
+    }
+    int64_t at = 0;
+    Buffer out;
+    buffer_init(&out);
+    for (int n = 0; n < p->nd; n++) {
+        GfDecl *d = &p->decl[n];
+        gf_copy(&out, p->source, at, p->t[d->first].start);
+        if (!d->arity) gf_instance(p, &out, d, NULL);
+        bool separator = false;
+        for (int j = 0; j < count; j++) {
+            GfCall *c = &p->calls[unique[j]];
+            if (c->callee != n) continue;
+            if (separator) buffer_append(&out, "\n");
+            gf_instance(p, &out, d, c);
+            separator = true;
+        }
+        at = p->t[d->last].end;
+    }
+    buffer_append(&out, p->source + at);
+    return out.data;
+}
+
+static char *gf_check(GfProgram *p) {
+    const char *s = p->source;
+    int64_t length = source_length(s);
+    for (int64_t at = skip_lexical_trivia(s, 0); at < length;) {
+        GfToken *t = &p->t[p->nt];
+        t->start = at;
+        t->end = token_end(s, at);
+        if (p->nt == GF_TOKENS || t->end - at >= 128 || t->end <= at) {
+            gf_error(p, "E2S84", p->nt, p->nt, p->nt == GF_TOKENS
+                ? "token count exceeds 8192" : "identifier or literal exceeds the generic frontend text limit");
+            return p->error;
+        }
+        t->word = token_copy(s, at);
+        p->nt++;
+        at = skip_lexical_trivia(s, t->end);
+    }
+    p->t[p->nt] = (GfToken){.start = length, .end = length, .word = ""};
+    while (p->at < p->nt)
+        if (!gf_header(p)) return p->error;
+    for (p->owner = 0; p->owner < p->nd; p->owner++)
+        if (!gf_body(p)) return p->error;
+    for (int i = 0; i < p->nd; i++) {
+        bool seen[GF_DECLS] = {false};
+        if (p->decl[i].arity && !gf_acyclic(p, i, i, seen)) return p->error;
+    }
+    return gf_emit(p);
+}
+
+static char *gf_specialize(const char *source) {
+    GfProgram *p = allocate(sizeof(*p));
+    memset(p, 0, sizeof(*p));
+    p->source = source;
+    char *result = gf_check(p);
+    for (int i = 0; i < p->nt; i++) free(p->t[i].word);
+    for (int i = 0; i < p->nc; i++) free(p->calls[i].symbol);
+    free(p);
+    return result;
+}
+
 static int compile_file_with_bundle(
     const char *bundle_path,
     const char *input,
@@ -38794,6 +42036,29 @@ static int compile_file_with_bundle(
         return 1;
     }
     char *ir = parse_program(source);
+    bool generics = ends_with(output, ".c") && strncmp(ir, "error[E2S175]", 13) == 0;
+    if (generics) {
+        char *instances = gf_specialize(source);
+        free(ir);
+        free(tokens);
+        free(source);
+        source_length_text = NULL;
+        token_end_memo_source = NULL;
+        source = instances;
+        if (strncmp(source, "error[", 6) == 0) {
+            puts(source);
+            free(source);
+            return 1;
+        }
+        tokens = lex_source(source);
+        if (strncmp(tokens, "error[", 6) == 0) {
+            puts(tokens);
+            free(tokens);
+            free(source);
+            return 1;
+        }
+        ir = parse_program(source);
+    }
     if (strncmp(ir, "error[", 6) == 0) {
         puts(ir);
         free(ir);
@@ -38838,6 +42103,20 @@ static int compile_file_with_bundle(
             return 1;
         }
         free(pure_check);
+        char *scoped = lower_scoped_program(source);
+        if (scoped != NULL) {
+            int status = strncmp(scoped, "error[", 6) == 0 ? 1 : 0;
+            if (status) puts(scoped);
+            else {
+                write_file(output, scoped);
+                puts(output);
+            }
+            free(scoped);
+            free(ir);
+            free(tokens);
+            free(source);
+            return status;
+        }
         char *pattern_check = validate_executable_patterns(source);
         if (strncmp(pattern_check, "error[", 6) == 0) {
             int status = unsupported_lowering_error(pattern_check) ? 3 : 1;
@@ -38875,7 +42154,16 @@ static int compile_file_with_bundle(
             free(source);
             return status;
         }
-        char *c_source = lower_c(source, hir);
+        /* Only the complete bounded checker can grant these Bool operations.
+         * The private marker is never written to the public scope HIR. */
+        Buffer checked = {0};
+        if (generics) {
+            buffer_init(&checked);
+            buffer_append(&checked, hir);
+            buffer_append(&checked, "generic-functions|checked\n");
+        }
+        char *c_source = lower_c(source, generics ? checked.data : hir);
+        free(checked.data);
         if (strncmp(c_source, "error[", 6) == 0) {
             int status = unsupported_lowering_error(c_source) ? 3 : 1;
             puts(c_source);
@@ -39454,7 +42742,8 @@ static ShExpr *sh_parse_primary(Sh *sh, int64_t *cursor) {
             }
             const char *result = "Void";
             if (strcmp(call->text, "print") != 0) {
-                result = builtin_return_type(call->text);
+                /* The selfhost tree retains its single List token. */
+                result = strcmp(call->text, "args") == 0 ? "List" : builtin_return_type(call->text);
             }
             if (strcmp(call->text, "len") == 0) {
                 const char *argument_type = call->arguments[0]->type;
@@ -50086,7 +53375,63 @@ static const char *law_equations(LawReader *r, LawDeclarations *d) {
     return json;
 }
 
-static const char *law_bindings(LawReader *r, LawDeclarations *d) {
+static void law_body_error(LawReader *r, int token, const char *message) {
+    r->error = law_format(r, "error[E2S232]: %s at bytes %d..%d", message,
+                          r->tokens[token].start, r->tokens[token].end);
+    longjmp(r->refusal, 1);
+}
+
+/* The binding has already matched the ground signature. Re-enter that exact
+ * definition to recover its parameter identities. Only Bool constants, local
+ * reads and && have constructors here, so every accepted expression is pure. */
+static const char *law_operation_body(LawReader *r, const LawSymbol *function) {
+    int saved = r->at;
+    const char *type = function->type;
+    if (strcmp(type,"()->Bool") && strcmp(type,"(Bool)->Bool") && strcmp(type,"(Bool,Bool)->Bool")) {
+        law_body_error(r,function->definition,"unsupported law operation signature");
+    }
+    r->at = function->definition + 1;
+    LawParameters params = law_params(r,NULL,NULL);
+    law_take(r,"->");
+    law_take(r,"Bool");
+    int open = r->at;
+    law_take(r,"{");
+    if (!law_is(r,"return")) law_body_error(r,r->at,"expected a single law operation return");
+    int first = ++r->at;
+    const char *operands = "";
+    int count = 0;
+    for (;;) {
+        LawToken token = r->tokens[r->at];
+        const char *node;
+        if (law_is(r,"true") || law_is(r,"false")) {
+            node = law_format(r,"\"kind\":\"literal\",\"value\":%s",token.word);
+        } else {
+            if (!token.identifier) law_body_error(r,r->at,"expected a Bool literal or parameter");
+            if (strcmp(r->tokens[r->at+1].word,"(") == 0) {
+                law_body_error(r,r->at,"calls are unsupported in law operations");
+            }
+            const LawSymbol *local = law_lookup(&params.symbols,token.word);
+            if (!local) law_body_error(r,r->at,"unbound law operation parameter");
+            node = law_format(r,"\"kind\":\"ref\",\"target\":%d",r->tokens[local->definition].start);
+        }
+        operands = law_join(r,operands,law_format(r,"{%s,\"type\":\"Bool\",\"span\":[%d,%d]}",
+                                                  node,token.start,token.end));
+        ++count;
+        ++r->at;
+        if (!law_is(r,"&&")) break;
+        ++r->at;
+    }
+    if (!law_is(r,"}")) law_body_error(r,r->at,"unsupported law operation syntax");
+    const char *expr = count == 1 ? operands : law_format(r,
+        "{\"kind\":\"and\",\"operands\":[%s],\"type\":\"Bool\",\"span\":[%d,%d]}",
+        operands,r->tokens[first].start,r->tokens[r->at-1].end);
+    int end = r->tokens[r->at].end;
+    r->at = saved;
+    return law_format(r,",\"type\":\"%s\",\"parameters\":[%s],\"effects\":[],\"body_span\":[%d,%d],\"return\":%s",
+                      type,params.json,r->tokens[open].start,end,expr);
+}
+
+static const char *law_bindings(LawReader *r, LawDeclarations *d, bool bodies) {
     LawScope seen = {0};
     const char *json = "";
     r->at = d->instance_open + 1;
@@ -50101,9 +53446,10 @@ static const char *law_bindings(LawReader *r, LawDeclarations *d) {
         if (strcmp(operation->type,function->type) != 0) {
             law_error(r,"E2S230","law operation binding has incompatible function signature",r->tokens[target].start);
         }
-        json = law_join(r,json,law_format(r,"{%s,\"operation\":%d,\"function\":%d,\"target_span\":[%d,%d]}",
+        const char *body = bodies ? law_operation_body(r,function) : "";
+        json = law_join(r,json,law_format(r,"{%s,\"operation\":%d,\"function\":%d,\"target_span\":[%d,%d]%s}",
             law_named(r,name),r->tokens[operation->definition].start,r->tokens[function->definition].start,
-            r->tokens[target].start,r->tokens[target].end));
+            r->tokens[target].start,r->tokens[target].end,body));
     }
     for (LawSymbol *needed=d->operations.first; needed; needed=needed->next) {
         if (!law_lookup(&seen,needed->name)) {
@@ -50113,7 +53459,7 @@ static const char *law_bindings(LawReader *r, LawDeclarations *d) {
     return json;
 }
 
-static const char *law_document(LawReader *r, const char *path) {
+static const char *law_document(LawReader *r, const char *path, bool bodies) {
     if (setjmp(r->refusal)) return r->error;
     if (strlen(r->source) > 16384) law_error(r,"E2S228","law declaration source exceeds 16384 bytes",0);
     law_lex(r);
@@ -50123,9 +53469,14 @@ static const char *law_document(LawReader *r, const char *path) {
     law_substitutions(r,&d);
     const char *policy = law_check(r,&d);
     law_operations(r,&d);
-    const char *bindings = law_bindings(r,&d);
+    const char *bindings = law_bindings(r,&d,false);
     const char *equations = law_equations(r,&d);
     char *id = law_keep(r,scoped_hir_file_id(path));
+    if (bodies) {
+        const char *checked = law_bindings(r,&d,true);
+        return law_format(r,"{\"file_id\":\"%s\",\"implementation\":%d,\"bodies\":[%s]}\n",
+                          id,r->tokens[d.instance].start,checked);
+    }
     policy = law_decl_span(r,policy,d.check-2,d.check_end);
     return law_format(r,"{\"schema\":\"kofun.law-declaration-hir/v1\",\"file_id\":\"%s\",\"functions\":[%s],"
         "\"family\":{%s,\"declaration_span\":[%d,%d],\"slots\":[%s],\"operations\":[%s],\"equations\":[%s]},"
@@ -50134,7 +53485,7 @@ static const char *law_document(LawReader *r, const char *path) {
         law_named(r,d.instance),r->tokens[d.instance-1].start,r->tokens[d.instance_end].end,r->tokens[d.family].start,bindings,policy);
 }
 
-static int emit_law_hir_file(const char *input, const char *output, const char *path) {
+static int emit_law_hir_file(const char *input, const char *output, const char *path, bool bodies) {
     Stage2FileIdentity identity = stage2_same_file(input,output);
     if (identity == STAGE2_FILE_LOOKUP_ERROR) { stage2_host_lookup_error(); return 2; }
     if (identity == STAGE2_FILE_SAME) {
@@ -50152,7 +53503,7 @@ static int emit_law_hir_file(const char *input, const char *output, const char *
         puts(message); free(source); return 1;
     }
     LawReader reader = {.source=source};
-    const char *artifact = law_document(&reader,path);
+    const char *artifact = law_document(&reader,path,bodies);
     int status = 0;
     if (reader.error) { puts(reader.error); status = 1; }
     else if (!write_file_transactional(output,artifact)) { puts("error[E2S228]: cannot publish law declaration HIR at byte 0"); status = 1; }
@@ -50201,7 +53552,10 @@ int main(int argc, char **argv) {
         return emit_scope_hir_v2_file(argv[2], argv[3], argv[4]);
     }
     if (argc == 5 && strcmp(argv[1], "--emit-law-hir") == 0) {
-        return emit_law_hir_file(argv[2], argv[3], argv[4]);
+        return emit_law_hir_file(argv[2], argv[3], argv[4], false);
+    }
+    if (argc == 5 && strcmp(argv[1], "--emit-law-operation-bodies") == 0) {
+        return emit_law_hir_file(argv[2], argv[3], argv[4], true);
     }
     if (argc == 5 && strcmp(argv[1], "--emit-generic-record-hir") == 0) {
         return emit_generic_record_hir_file(argv[2], argv[3], argv[4]);
@@ -50233,6 +53587,7 @@ int main(int argc, char **argv) {
             "       kofun-stage2 --emit-scope-hir INPUT.kofun OUTPUT.scope-hir\n"
             "       kofun-stage2 --emit-scope-hir-v2 INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --emit-law-hir INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
+            "       kofun-stage2 --emit-law-operation-bodies INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --emit-generic-record-hir INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --emit-generic-adt-hir INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --emit-capture-hir-v2 INPUT.kofun OUTPUT.json LOGICAL-PATH\n"

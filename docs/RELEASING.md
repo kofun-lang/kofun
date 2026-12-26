@@ -252,9 +252,10 @@ published evidence until the release exists.
    tag that disagrees with `VERSION`**, runs `task verify` at the tagged
    commit rather than trusting the branch run, builds a reproducible source
    archive with `git archive`, rebuilds the six bounded native checkpoint
-   images, and attaches them with Kofun-computed SHA-256 manifests to the
-   release. Wait for that workflow to succeed at `release_sha`, and record its
-   URL and `head_sha`.
+   images, and packages the two statically linked Linux Stage 2 CLIs. It
+   attaches the nine payloads and three SHA-256 manifests to the release.
+   Wait for that workflow to succeed at `release_sha`, and record its URL
+   and `head_sha`.
 
    The release is not complete merely because the workflow is green. Fetch the
    tag again and require local tag, remote tag, workflow head, and
@@ -262,10 +263,12 @@ published evidence until the release exists.
    version to be marked as a pre-release. A new release is created with that
    flag; the workflow's existing-release upload path preserves existing
    metadata, so correct a pre-existing release before declaring success.
-   Require exactly nine assets with the expected versioned names: the source
-   archive and its digest, six native checkpoint images, and native
-   `SHA256SUMS`. Download them and verify both digest files against the seven
-   payload assets.
+   Require exactly twelve assets with the expected versioned names. Download
+   the source archive and its digest, the six native checkpoint images and
+   their `SHA256SUMS`, and the two Linux Stage 2 CLIs and their `SHA256SUMS`.
+   Check that each manifest names exactly its expected payloads and verify
+   the digests of all nine downloaded files. Use the procedure from the
+   corresponding tag when checking an older release with a different asset set.
 
    ```sh
    . ./release/fail-closed.sh || exit 1
@@ -298,7 +301,12 @@ manifest. Their names contain `native-checkpoint`: Linux prints `42`; the
 Windows and macOS images return zero with no output. They prove final-image
 encoding and matching-host execution; they are not general compiler CLIs.
 
-**It does not include a multi-platform compiler install.** That remains an M4
-deliverable (`docs/ROADMAP.md` §M4, "multi-platform release"). The distinction
-is deliberate: publishing bounded executable evidence must not imply that the
-full language or toolchain already runs on those six targets.
+Linux users can also download a statically linked Stage 2 compiler CLI.
+`kofun-stage2-$version-SHA256SUMS` must list each of
+`kofun-stage2-$version-linux-x86_64` and
+`kofun-stage2-$version-linux-aarch64` exactly once.
+
+A multi-platform compiler install remains an M4 deliverable
+(`docs/ROADMAP.md` §M4, "multi-platform release"). The CLI binaries cover
+the two Linux architectures. The six checkpoint images provide evidence
+for their bounded execution cases.

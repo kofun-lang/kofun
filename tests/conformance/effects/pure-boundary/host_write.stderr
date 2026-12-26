@@ -1,0 +1,1 @@
+error[E2S176]: `pure fn helper` reaches `write_text` directly at byte 236

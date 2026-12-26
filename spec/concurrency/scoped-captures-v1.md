@@ -17,9 +17,9 @@ This is **not** `kofun.selfhost-hir/v2`. It neither revises the frozen
 backend consumes these records. The schema and reference model do not parse
 source, decide capture conflicts, start a task, lower a backend operation or
 publish a release capability. The analysis-only production interfaces in
-§§11–13 separately derive the documented records from source. Ordinary
-compilation continues to refuse scoped parallelism with `E2S154`; runtime,
-backend and release acceptance remain outside #1220–#1225.
+§§11–13 separately derive the documented records from source. The separate
+[executable integer profile](../../bootstrap/stage2/README.md#scoped-integer-programs)
+has its own runtime and backend checks outside #1220–#1225.
 
 The executable model takes already resolved synthetic observations. It is a
 pure reference for identity, normalization, merging, ordering, KSE2 capture
@@ -483,7 +483,7 @@ closing parenthesis. Each such kind/span pair is unique in this projection,
 so occurrence is zero. The test fixtures freeze exact half-open byte spans
 and independently recompute every identity. Par/Task/Join preimages remain §4.
 
-Ordinary v1 HIR and compilation retain their existing refusals. This entry
+Ordinary v1 HIR retains its existing refusals. This entry
 validates lexical identities and lifecycle shape only; it does not check
 captures, call effects or conflicts, accept parallel execution, or publish a
 capability. The canonical source is executed through the existing bounded
@@ -658,8 +658,9 @@ facts and SHA/KPL/KUN preimages. It checks repeat/O0/O2/sanitizers, source
 refusals with absent and preexisting destinations, lexical filtering,
 projection and mode merging, and exact/over-limit boundaries. The independent
 `concurrency-hir`, `concurrency-places` and `scoped-parallelism` gates remain.
-Ordinary parallel compilation retains its existing refusal and no runtime or
-release capability is promoted by this analysis entry.
+Executable lowering of the bounded Int profile is checked separately by
+`task scoped-parallelism-production`. An accepted field or slice projection
+here does not imply that a backend can execute the corresponding edit.
 
 ## 14. Complete checked capture producer
 
@@ -669,8 +670,8 @@ The separate analysis-only entry
 checked lexical facts with same-unit call summaries. The direct entry retains
 its independent semantics and gate. Both entries use the same closed v2 wire
 schema, framing, normalization, file/alias validation and transactional output
-boundary. Ordinary scoped-parallel compilation remains refused. This entry
-neither emits KSE2 transactions nor promotes a runtime capability.
+boundary. This entry neither emits KSE2 transactions nor promotes a
+runtime capability.
 
 The complete entry first validates all source bodies under §13. A private call
 edge is recorded only after resolving the declaration or lexical callable,
@@ -860,8 +861,8 @@ is preserved.
 logical path and generation. It carries no display text, host path, address,
 thread identity, time or schedule. Its only free text is the logical path, the
 fixed source strings and a failure's bounded fallback. The sidecar projection
-adds none. Ordinary compilation of the same source is unchanged and still
-refuses scoped parallelism (`E2S154`) or an earlier unsupported form.
+adds none. The capture-event fixtures outside the executable profile still
+refuse with `E2S154` or an earlier unsupported form.
 
 `task concurrency-capture-events` is the lasting gate. For every §14 positive
 fixture it builds the producer at O0, at O2 and with ASan/UBSan, and requires

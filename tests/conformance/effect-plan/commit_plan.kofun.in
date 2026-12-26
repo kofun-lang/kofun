@@ -1,0 +1,68 @@
+# The committing side of the first governed-delegation artifact (#1826): read
+# the plan file, digest it with the production bounded SHA-256 include, and
+# commit only when the hex matches the approved constant. The digest binds
+# approval to bytes, not to the meaning of the effects -- a human read these
+# bytes once, and anything else is refused by name.
+#
+# The refusal is a protocol refusal of this program, not a compiler or runtime
+# diagnostic: no new code is registered, and the gate pins the line's exact
+# bytes (spec/effects/effect-plan-v1.md, "Commitment").
+include "sha256"
+
+fn approved_digest() -> Text {
+    return "@@DIGEST@@"
+}
+
+fn carrier_padded_byte(read message: Bytes, length: Int, index: Int) -> Int {
+    if index < length {
+        return stage2_bytes_byte_at(message, index)
+    }
+    if index == length {
+        return 128
+    }
+    let padded = sha256_padded_length(length)
+    if index < padded - 8 {
+        return 0
+    }
+    let place = padded - 1 - index
+    return length.shl(3).shr(place * 8).and(255)
+}
+
+fn carrier_block_at(read message: Bytes, length: Int, block: Int) -> List[Int] {
+    let mut bytes: List[Int] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ]
+    let base = block * 64
+    let mut offset = 0
+    while offset < 64 {
+        bytes[offset] = carrier_padded_byte(message, length, base + offset)
+        offset = offset + 1
+    }
+    return bytes
+}
+
+fn digest_of_carrier(read message: Bytes) -> List[Int] {
+    let length = stage2_bytes_len(message)
+    let mut state = sha256_initial_state()
+    let blocks = sha256_block_count(length)
+    let mut block = 0
+    while block < blocks {
+        state = sha256_absorb(state, carrier_block_at(message, length, block))
+        block = block + 1
+    }
+    return state
+}
+
+fn main() -> Int {
+    let bytes = stage2_bytes_empty()
+    stage2_bytes_read_file(bytes, "plan.txt")
+    if sha256_hex(digest_of_carrier(bytes)) == approved_digest() {
+        print("committed")
+        return 0
+    }
+    print("refused: effect plan digest does not match the approved plan")
+    return 1
+}

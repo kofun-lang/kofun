@@ -1,0 +1,2 @@
+# code	adapter	channel	exit	primary-span	secondary-span	artifact
+EWASM001	wasm32	stderr	1	required	not-applicable	forbidden

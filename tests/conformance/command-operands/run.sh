@@ -26,9 +26,8 @@
 #      on the emitted C and the scope HIR, and a program that uses neither
 #      surface is unchanged (`int main(void)`, no command runtime).
 #
-# `args()` keeps its own disposition: it is the profile's `List[Text]` surface,
-# which this slice does not execute, so it stays `E2S10` with exit 3 rather
-# than becoming an operand alias. That expectation moved into this gate.
+# The same executable can also read args(). Its list starts at argv[1],
+# so it contains one fewer element than the bounded operand count.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
@@ -176,19 +175,20 @@ cmp "$WORK/stderr_line.expected.out" "$WORK/stderr_line.out" >/dev/null ||
 cmp "$WORK/stderr_line.expected.err" "$WORK/stderr_line.err" >/dev/null ||
     fail 'the stderr stream is not exactly the line plus its terminator'
 
-# --------------------------------------------------------- the old disposition
-set +e
-"$COMPILER" --compile-outcome "$CASES/args_unsupported.kofun" \
-    "$WORK/args.c" "$WORK/args.ir" "$WORK/args.tokens" \
-    >"$WORK/args.stdout" 2>"$WORK/args.stderr"
-args_status=$?
-set -e
-test "$args_status" -eq 3 ||
-    fail "args() exited $args_status instead of 3"
-cmp "$CASES/args_unsupported.stdout" "$WORK/args.stdout" >/dev/null ||
-    fail 'args() no longer reports its E2S10 disposition'
-test ! -e "$WORK/args.c" || fail 'args() emitted C'
-test ! -s "$WORK/args.stderr" || fail 'args() wrote internal stderr'
+# Both APIs can be used in a program containing literal text lists.
+build "$WORK/combined" "$CASES/args_and_operands.kofun"
+"$WORK/combined" >"$WORK/combined.none.out" 2>"$WORK/combined.none.err" ||
+    fail 'the combined program failed with no arguments'
+printf '%s\n' 0 1 literal >"$WORK/combined.none.expected"
+cmp "$WORK/combined.none.expected" "$WORK/combined.none.out" >/dev/null ||
+    fail 'empty args() did not coexist with a single program-name operand'
+test ! -s "$WORK/combined.none.err" || fail 'the combined program wrote to stderr'
+"$WORK/combined" 'spaced operand' second >"$WORK/combined.out" 2>"$WORK/combined.err" ||
+    fail 'the combined program failed with two arguments'
+printf '%s\n' 2 3 literal 'spaced operand' 'spaced operand' 'spaced operand!' >"$WORK/combined.expected"
+cmp "$WORK/combined.expected" "$WORK/combined.out" >/dev/null ||
+    fail 'args()[0] and stage2_command_operand_text(1) did not name the first user argument'
+test ! -s "$WORK/combined.err" || fail 'the combined program wrote to stderr'
 
 # ------------------------------------------------------- neither surface used
 printf 'fn main() -> Int {\n    print(0)\n    return 0\n}\n' \
@@ -228,4 +228,4 @@ printf '%s\n' \
     "PASS: a compiled program prints every operand it receives, argv[0] included, byte-exact and in order for an empty, a spaced, and a non-ASCII UTF-8 operand" \
     'PASS: the 256-operand and 255-byte bounds are accepted at the bound and refused one past it with R034/R035/R036, exit 1, and nothing printed after' \
     'PASS: the standard-error line writes exactly its bytes and terminator to fd 2, and print still writes fd 1 only' \
-    'PASS: the surface is lowered identically in both halves of the pair, args() keeps its E2S10 disposition, and a program using neither surface is unchanged'
+    'PASS: the surface is lowered identically in both halves of the pair, args() excludes only the program name, and a program using neither surface is unchanged'

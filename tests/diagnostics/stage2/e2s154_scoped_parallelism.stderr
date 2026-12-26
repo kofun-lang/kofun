@@ -1,1 +1,1 @@
-error[E2S154]: scoped parallelism `par` is specified but not implemented at byte 88
+error[E2S154]: executable par requires fn main() -> Int at byte 88

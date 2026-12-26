@@ -1,0 +1,1 @@
+error[E2S32]: member `len` cannot be read from a list literal; only a field of a bound record local is read at byte 176

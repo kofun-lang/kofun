@@ -1,0 +1,26 @@
+# #1831. A root behind a cycle is reached once and the refusal names the first
+# call that carries it. `mutual` is the same shape with `print`.
+pure fn calc() -> Int {
+    return ping(4)
+}
+
+fn ping(depth: Int) -> Int {
+    if depth == 0 {
+        return stamp()
+    }
+    return pong(depth - 1)
+}
+
+fn pong(depth: Int) -> Int {
+    return ping(depth - 1)
+}
+
+fn stamp() -> Int {
+    write_text("victim.txt", "stamped")
+    return 1
+}
+
+fn main() -> Int {
+    print(calc())
+    return 0
+}

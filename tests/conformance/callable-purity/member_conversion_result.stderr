@@ -1,0 +1,1 @@
+error[E2S32]: member `format` cannot be read from a call result; only a field of a bound record local is read at byte 266

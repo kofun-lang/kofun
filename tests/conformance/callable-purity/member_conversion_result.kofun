@@ -1,0 +1,8 @@
+# #1868. A member after a numeric conversion call is refused, naming the
+# member. The conversions are written `Decimal.format(value, ...)`. Before the
+# fix `.format()` was dropped, and `t` was the Decimal itself.
+fn main() -> Int {
+    let t = Decimal.from_int(5).format()
+    print(t)
+    return 0
+}

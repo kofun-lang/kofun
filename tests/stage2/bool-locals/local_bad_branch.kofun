@@ -1,0 +1,5 @@
+fn main() -> Int {
+    let i = 1
+    if i { print(1) }
+    return 0
+}

@@ -1,0 +1,1 @@
+kofun wasm32: error[EWASM001] at line 2 (bytes 23..26): target wasm32 does not support scoped parallelism `par`

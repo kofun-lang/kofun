@@ -1,0 +1,5 @@
+fn main() -> Int {
+    let flag = true
+    print(flag + 1)
+    return 0
+}

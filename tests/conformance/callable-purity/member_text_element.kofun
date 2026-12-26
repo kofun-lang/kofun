@@ -1,0 +1,8 @@
+# #1885. A member after a Text list element is refused.
+
+fn main() -> Int {
+    let ws = ["a", "bb"]
+    let y = ws[1].nothing()
+    print(y)
+    return 0
+}

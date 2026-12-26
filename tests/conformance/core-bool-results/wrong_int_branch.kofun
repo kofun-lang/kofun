@@ -1,0 +1,3 @@
+fn ready() -> Bool { return true }
+fn select() -> Int { if true { ready() } else { 0 } }
+fn main() -> Int { return 0 }

@@ -349,8 +349,10 @@ Current status: B4 and B5 are closed. The `selfhost-fixed-point` gate proves
 `C2 == C3` and `A2 == A3` byte for byte — the criterion decided on
 [#271](https://github.com/kofun-lang/kofun/issues/271), with `C1/A1` as
 hash-pinned runnable provenance — and the full driver corpus agrees across
-all three executable generations. B6 (independent reproduction) and B7
-(diverse double compilation) remain open strengthening tracks.
+all three executable generations. B7 (diverse double compilation,
+[#1136](https://github.com/kofun-lang/kofun/issues/1136)) is closed by
+`task selfhost-diverse-double-compilation`; B6 (independent reproduction)
+remains an open strengthening track.
 
 ## Law verification milestones
 

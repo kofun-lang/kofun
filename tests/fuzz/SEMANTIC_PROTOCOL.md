@@ -22,9 +22,10 @@ participant<TAB>ROLE<TAB>IDENTITY<TAB>SUPPORT<TAB>REASON<TAB>ADAPTER
 A supported row uses `-` as its reason. An unsupported row must give a stable
 token such as `node-unavailable`; it is reported but is not differential
 evidence. Exactly one supported, accepted oracle and at least one supported
-backend are required. The runner invokes every declared participant's
-capability action before any supported run, so a missing adapter, a silently
-removed result, or a supported-to-unsupported change fails.
+backend are required. The runner resolves every adapter before starting the oracle.
+It checks each participant's capability before that participant's run, so a
+missing adapter, a silently removed result, or a supported-to-unsupported
+change fails.
 
 An oracle is accepted only when its algorithm is specified independently of
 compiler lowering and its declared scope is no wider than that algorithm.
@@ -33,6 +34,18 @@ uses `arithmetic-model`: shell integer operations over the generated
 `left`, `right`, `factor`, and `shape` inputs. It does not invoke Kofun or
 inspect compiler output. Its accepted scope is the generated positive
 addition/multiplication/print subset, not the whole Int64 language.
+
+The arithmetic oracle first decodes the three-line `fn main` print program
+independently of the generator. It checks the operators, grouping, and operands
+against `case.tsv`, even when another expression would print the same value.
+Shapes 0, 1, and 2 are `L + R + 20`, `(L + R) * F`, and `L * R + 10`,
+respectively. Both operands are in 1–9 and the factor is in 1–4.
+
+An oracle adapter can exit 65 from `run` to report inconsistent source and
+metadata. The runner reports **invalid test input** before invoking a backend.
+It retains the pair and the complete participant manifest for the same check
+on replay. A backend adapter exiting 65 remains an adapter failure. Program
+exit codes in normalized observations still participate in exact comparisons.
 
 The wrapped Stage 2 families have the following independent authorities:
 

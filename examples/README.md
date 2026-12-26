@@ -49,6 +49,7 @@ gates instead of being implied covered here.
 | `lawful_list_monad.kofun` | illustrative | `E2S02` |
 | `native_answer.kofun` | runs | `native_answer.expected` |
 | `null_and_else_if.kofun` | illustrative | `E2S12` |
+| `observations.kofun` | runs | `observations.expected` |
 | `ownership.kofun` | runs | `ownership.expected` |
 | `pipeline.kofun` | illustrative | `E2S16` |
 | `project/src/bench.kofun` | runs | `project/src/bench.expected` |

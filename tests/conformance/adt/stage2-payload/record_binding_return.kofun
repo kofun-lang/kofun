@@ -1,0 +1,28 @@
+# #1873. A record binding for a single-`Int` payload, in a return.
+type Detail = {
+    count: Int,
+    flag: Bool,
+}
+
+type A =
+    | None
+    | Some(value: Int)
+
+fn consume(a: A) -> Int {
+    let mut v = 0
+    match a {
+        None => { v = 1 },
+        Some(y) => { v = y },
+    }
+    return v
+}
+
+fn make(d: Detail) -> A {
+    return Some(d)
+}
+
+fn main() -> Int {
+    let d: Detail = Detail(count: 7, flag: true)
+    print(consume(make(d)))
+    return 0
+}

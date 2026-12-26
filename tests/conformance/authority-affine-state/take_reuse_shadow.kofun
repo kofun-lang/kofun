@@ -1,0 +1,7 @@
+fn twice(take root: RootAuthority) -> Int {
+    let root = stage2_bytes_empty()
+    take root
+    take root
+    return 0
+}
+fn main() -> Int { return 0 }

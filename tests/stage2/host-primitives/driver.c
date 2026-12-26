@@ -29,7 +29,48 @@ static int pair_stat(const char *path, struct stat *result) {
 #undef main
 #undef stat
 
+/* Fill the table with real, distinct starts. An odd stride visits every slot
+ * of the power-of-two table before wrapping to the first one. */
+static int check_function_ends(void) {
+    const char body[] = "fn f() -> Int { return len(\"}\") # }\n}";
+    size_t length = sizeof(body) - 1;
+    size_t stride = length | 1u;
+    size_t size = (FUNCTION_END_SLOTS + 1) * stride;
+    char *source = allocate(size + 1);
+    memset(source, ' ', size);
+    for (size_t at = 0; at < size; at += stride) memcpy(source + at, body, length);
+    source[size] = '\0';
+    FunctionEndCache outer = {.source = source};
+    function_end_cache = &outer;
+    for (size_t at = 0; at < size; at += stride) {
+        if (function_end(source, (int64_t)at) != (int64_t)(at + length)) return 1;
+    }
+    if (function_end(source, 0) != (int64_t)length ||
+        function_end("fn f() -> Int {", 0) != -1) return 2;
+
+    /* A nested lowering must own a separate cache and restore its caller's
+     * table on both success and refusal, even when the first offset is 0. */
+    const char *good = "fn main() -> Int { return 0 }";
+    const char *bad = "fn main() -> Int { return unknown_function() }";
+    const char *inputs[] = {good, bad, good};
+    for (size_t i = 0; i < 3; ++i) {
+        char *hir = build_scope_hir(inputs[i]);
+        if (strncmp(hir, "error[", 6) == 0) return 3;
+        char *result = lower_c(inputs[i], hir);
+        if ((strncmp(result, "error[", 6) == 0) != (i == 1)) return 4;
+        if (function_end_cache != &outer) return 5;
+        free(result);
+        free(hir);
+    }
+    function_end_cache = NULL;
+    free(source);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--pair-function-ends") == 0) {
+        return check_function_ends();
+    }
     if (argc == 4 && strcmp(argv[1], "--pair-scalar") == 0) {
         size_t length = strlen(argv[2]) / 2;
         char *value = allocate(length + 1);

@@ -30,6 +30,7 @@ node "$CASES/check-pair.mjs" \
 node "$CASES/check-pair.mjs" \
     "$ROOT/bootstrap/stage2/compiler.c" \
     "$ROOT/bootstrap/stage2/compiler.kofun" self-test
+node "$CASES/wrapped-diagnostics.mjs" "$WORK/kofun-stage2" "$WORK"
 mkdir -p "$WORK/remapped"
 cp "$CASES/behavior.kofun" "$WORK/remapped/behavior.kofun"
 
@@ -160,9 +161,22 @@ for stem in arity_short arity_long float_receiver float_receiver_used \
             type_before_unknown label_before_unknown \
             nested_receiver_before_unknown nested_label_before_unknown \
             callable_named_argument callable_direct_argument \
-            block_trailing_lambda; do
+            block_trailing_lambda receiver_before_print label_before_print; do
+    source="$CASES/$stem.kofun"
+    golden="$CASES/$stem.stderr"
+    case "$stem" in
+        *_before_print)
+            # #1869. The same earlier fault wins when the unresolved value
+            # is print. Only the token after the diagnostic span changes.
+            original=${stem%_print}_unknown
+            source="$WORK/$stem.kofun"
+            sed 's/missing/print/g' "$CASES/$original.kofun" >"$source"
+            cmp -s "$source" "$CASES/$original.kofun" && assert_fail "$stem did not change the argument"
+            golden="$CASES/$original.stderr"
+            ;;
+    esac
     set +e
-    "$WORK/kofun-stage2" --compile-outcome "$CASES/$stem.kofun" \
+    "$WORK/kofun-stage2" --compile-outcome "$source" \
         "$WORK/$stem.c" "$WORK/$stem.ir" "$WORK/$stem.tokens" \
         >"$WORK/$stem.actual" 2>"$WORK/$stem.internal.stderr"
     status=$?
@@ -175,7 +189,7 @@ for stem in arity_short arity_long float_receiver float_receiver_used \
         "$WORK/$stem.ir"
     assert_file_nonempty "$stem lost its token checkpoint" \
         "$WORK/$stem.tokens"
-    cmp "$CASES/$stem.stderr" "$WORK/$stem.actual" ||
+    cmp "$golden" "$WORK/$stem.actual" ||
         assert_fail "$stem diagnostic changed"
 done
 # A parser-owned refusal fires before the IR/token checkpoints exist, and must
@@ -345,8 +359,19 @@ assert_grep 'R011 remains a registered runtime identity' \
 assert_grep 'R010 registers the Stage2 shl producer and checked runtime trap' \
     -Eq -- '^R010[[:space:]]+integer-runtime[[:space:]]+runtime[[:space:]]+bootstrap/stage2/compiler\.kofun;bootstrap/stage2/compiler\.c;bootstrap/selfhost/c11/trap_division\.c' \
     "$ROOT/tests/diagnostics/registry.tsv"
-assert_grep 'R010 registers both the runtime owner and int-bits observer' \
-    -Eq -- 'runtime,int-bits$' "$ROOT/tests/diagnostics/registry.tsv"
+# The observer list is a set, so membership is the fact this row states: a new
+# observer joining R010 must not have to rewrite an assertion about the two
+# that were already there.
+r010_adapters=$(awk -F '\t' '$1 == "R010" { print $13 }' \
+    "$ROOT/tests/diagnostics/registry.tsv")
+case ",$r010_adapters," in
+    *,runtime,*) ;;
+    *) assert_fail 'R010 does not register the runtime owner as an observer' ;;
+esac
+case ",$r010_adapters," in
+    *,int-bits,*) ;;
+    *) assert_fail 'R010 does not register the int-bits observer' ;;
+esac
 assert_grep 'R010 keeps its canonical runtime diagnostic report' \
     -Eq -- '^R010[[:space:]]+runtime[[:space:]]' \
     "$ROOT/tests/diagnostics/reports/runtime.tsv"

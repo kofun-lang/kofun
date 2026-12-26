@@ -1,0 +1,19 @@
+type Holder = { data: Bytes }
+
+fn consume(take holder: Holder) -> Int {
+    return stage2_bytes_len(holder.data)
+}
+
+fn main() -> Int {
+    let owned = stage2_bytes_empty()
+    stage2_bytes_assign_zeroed(owned, 4)
+    let holder: Holder = Holder(data: owned)
+    let mut index = 0
+    let mut total = 0
+    while index < 2 {
+        total = total + consume(holder)
+        index = index + 1
+    }
+    print(total)
+    return 0
+}

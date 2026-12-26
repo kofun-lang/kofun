@@ -1,0 +1,12 @@
+type Header = { name: Bytes, value: Bytes }
+
+fn main() -> Int {
+    let headers: List[Header] = []
+    let header: Header = Header(name: stage2_bytes_empty(), value: stage2_bytes_empty())
+    let mut index = 0
+    while index < 2 {
+        stage2_list_append(headers, header)
+        index = index + 1
+    }
+    return 0
+}

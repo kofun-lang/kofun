@@ -1,0 +1,10 @@
+# #1885. A member after an indexed element is refused, and its arguments are not dropped.
+fn f() -> Int {
+    return 7
+}
+
+fn main() -> Int {
+    let xs = [41, 2]
+    print(xs[0].len(f(), "x"))
+    return 0
+}

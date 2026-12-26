@@ -1,0 +1,40 @@
+law Monoid[T] {
+    operation empty() -> T
+    operation combine(left: T, right: T) -> T
+
+    equation left_identity(
+        value: T in values,
+    ) = combine(empty(), value) == value
+
+    equation right_identity(
+        value: T in values,
+    ) = combine(value, empty()) == value
+
+    equation associativity(
+        first: T in values,
+        second: T in values,
+        third: T in values,
+    ) = combine(combine(first, second), third)
+        == combine(first, combine(second, third))
+}
+
+fn bool_and_empty() -> Bool {
+    return true
+}
+
+fn bool_and_combine(left: Bool, right: Bool) -> Bool {
+    return left && right
+}
+
+impl BoolAndMonoid: Monoid[Bool] {
+    empty = bool_and_empty
+    combine = bool_and_combine
+}
+
+check laws BoolAndMonoidEvidence {
+    instance = BoolAndMonoid
+    domain values: Bool = all
+    equality Bool = structural
+    require assurance = proven_finite
+    budget = standard
+}

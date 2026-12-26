@@ -1,0 +1,6 @@
+fn main() -> Int {
+    let missing: Int? = null
+    let d: Decimal = Decimal.from_int(missing ?? 1 + 1.5f64)
+    print(d)
+    return 0
+}

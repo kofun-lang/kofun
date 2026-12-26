@@ -41,8 +41,9 @@ seeded mixed sequences, including the decomposed-precomposed counterexample
 URI schemes, 4096/4097 UTF-8 bytes, invalid scalars and NUL. The existing
 host-primitives gate also exercises the new writer's complete alias and
 lookup-failure matrix, with invalid logical provenance to prove precedence.
-Existing v1 HIR and normal compilation refusals remain unchanged; the ordinary
-block-lambda argument has its earlier E2S158 boundary before E2S154.
+The v1 HIR still refuses `par`. These analysis fixtures also exercise the
+boundaries of ordinary compilation. The block-task fixture has a Unit entry
+point, so the executable profile reports E2S154 at `par` (byte 13).
 
 The test C driver exposes read-only probes and delegates all analysis to the
 maintained compiler. `KOFUN_STAGE2_COMPILER` additionally exercises the supplied

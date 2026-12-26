@@ -1,0 +1,8 @@
+# #1868. A member refused inside parentheses stays refused. Before the
+# parenthesised branch passed the refusal on, its text was wrapped in `(...)`
+# and written into the C, and the compile still exited 0.
+fn main() -> Int {
+    let v = ("ab".len())
+    print(v)
+    return 0
+}

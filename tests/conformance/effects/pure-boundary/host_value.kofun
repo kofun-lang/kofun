@@ -1,0 +1,15 @@
+# #1831. A root other than `print` spelled as a bare value is not charged as a
+# root: the front end refuses it first, as an unknown lexical binding, whether
+# or not the function is `pure`. If a builtin ever becomes a value this answer
+# changes, and the edge for that root has to arrive with the change.
+fn apply(x: Int, f: (Int) -> Int) -> Int {
+    return f(x)
+}
+
+pure fn quiet(x: Int) -> Int {
+    return apply(x, read_text)
+}
+
+fn main() -> Int {
+    return quiet(7)
+}

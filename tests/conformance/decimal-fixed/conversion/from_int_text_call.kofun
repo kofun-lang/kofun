@@ -1,0 +1,5 @@
+fn main() -> Int {
+    let d: Decimal = Decimal.from_int(to_text(3))
+    print(d)
+    return 0
+}

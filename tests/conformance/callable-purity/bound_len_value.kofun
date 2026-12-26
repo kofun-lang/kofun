@@ -1,0 +1,8 @@
+fn size(len: Int) -> Int {
+    return len("ab")
+}
+
+fn main() -> Int {
+    print(size(7))
+    return 0
+}

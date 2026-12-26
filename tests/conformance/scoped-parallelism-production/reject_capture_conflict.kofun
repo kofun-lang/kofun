@@ -1,0 +1,10 @@
+# expect-reject: E2S183 sibling read conflicts with a live edit
+fn main() -> Int {
+    let mut item: Int = 1
+    par |scope| {
+        let writer = scope.spawn(fn() { item = 2
+            return item })
+        let reader = scope.spawn(fn() => item)
+    }
+    return 0
+}

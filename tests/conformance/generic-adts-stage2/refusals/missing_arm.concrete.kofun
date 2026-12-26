@@ -1,0 +1,15 @@
+type A =
+    | None
+    | Some(value: Int)
+
+type B =
+    | Nil
+    | Just(value: Int)
+
+fn main() -> Int {
+    let a: A = Some(1)
+    match a {
+        Some(v) => { return v },
+    }
+    return 0
+}

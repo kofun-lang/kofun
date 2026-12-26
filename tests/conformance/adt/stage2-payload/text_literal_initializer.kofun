@@ -1,0 +1,25 @@
+# #1873. A Text literal for a single-`Int` payload, in an annotated
+# initializer. Before the fix the C stored the literal's pointer.
+type Detail = {
+    count: Int,
+    flag: Bool,
+}
+
+type A =
+    | None
+    | Some(value: Int)
+
+fn consume(a: A) -> Int {
+    let mut v = 0
+    match a {
+        None => { v = 1 },
+        Some(y) => { v = y },
+    }
+    return v
+}
+
+fn main() -> Int {
+    let x: A = Some("no")
+    print(consume(x))
+    return 0
+}

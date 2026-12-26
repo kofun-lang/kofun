@@ -1,0 +1,2 @@
+fn ready() -> Bool { return true }
+fn main() { return ready() }

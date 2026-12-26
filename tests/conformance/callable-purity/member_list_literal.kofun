@@ -1,0 +1,7 @@
+# #1868. A member after a list literal is refused, naming the member. Before
+# the fix the member was dropped, and the C did not compile.
+fn main() -> Int {
+    let v = [1, 2].len()
+    print(v)
+    return 0
+}

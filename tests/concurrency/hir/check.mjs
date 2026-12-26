@@ -273,8 +273,8 @@ for(const [di,domain] of frameDomains.entries()) for(const length of [...new Set
 }
 console.log(`PASS: ${frameCount} independent raw-byte domain frames, including NUL and nine-block SHA messages`);
 
-// Every public legacy entry still has its original refusal/output. Analysis
-// does not enable the normal compiler or alter the v1 private HIR bytes.
+// The legacy v1 HIR keeps its refusal. These analysis fixtures also fall
+// outside the executable profile, including the Unit entry with a block task.
 for(const test of fixture.cases) {
   const input=path.join(work,`legacy-${test.name}.kofun`);fs.writeFileSync(input,test.source);
   const output=`${input}.hir`,result=run(production,['--emit-scope-hir',input,output]);
@@ -282,7 +282,10 @@ for(const test of fixture.cases) {
   if(test.pars.length) {
     assert.notEqual(result.status,0);assert.equal(result.stdout,want+'\n');assert(!fs.existsSync(output));
     const lowered=run(production,['--compile-outcome',input,`${input}.c`,`${input}.ir`,`${input}.tokens`]);
-    assert.notEqual(lowered.status,0);assert.match(lowered.stdout,new RegExp(test.normal_error_code));assert(!fs.existsSync(`${input}.c`));
+    assert.equal(lowered.status,1,test.name);
+    assert.ok(lowered.stdout.startsWith(`error[${test.normal_error_code}]: `),test.name);
+    if(test.name==='block') assert.equal(lowered.stdout,'error[E2S154]: executable par requires fn main() -> Int at byte 13\n');
+    assert(!fs.existsSync(`${input}.c`));
   } else {assert.equal(result.status,0);assert.equal(fs.readFileSync(output,'utf8'),want);}
 }
 const input=path.join(work,'same.kofun');fs.writeFileSync(input,base.source);
@@ -297,4 +300,4 @@ for(const output of [input,hard,link,`${work}/./same.kofun`,`${work}/alias-dir/.
 for(const args of [['--emit-scope-hir-v2'],['--emit-scope-hir-v2',input,'out'],['--emit-scope-hir-v2',input,'out',fixture.logical_path,'extra']]) {
   const result=run(production,args);assert.equal(result.status,2);assert.match(result.stdout+result.stderr,/usage:/);
 }
-console.log('PASS: legacy scope-HIR and normal compiler remain unchanged; same-file aliases and CLI arity fail before output');
+console.log('PASS: legacy scope-HIR and out-of-profile compilation refusals; same-file aliases and CLI arity fail before output');

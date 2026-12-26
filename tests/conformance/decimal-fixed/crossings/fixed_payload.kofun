@@ -1,0 +1,2 @@
+type Box = | Value(amount: Fixed[2])
+fn main() -> Int { return 0 }

@@ -1,0 +1,19 @@
+# #1831, #1868. A name after a dot is not a call of the builtin, and no member
+# call lowers to one. Until #1868 the front end dropped `.read_text()` on a
+# Text literal: the program read no file, and `t` was the literal, whose length
+# is 10. Now a member on any receiver but a bare local is refused before C is
+# written, as E2S32 naming `read_text`. The boundary's `.` exclusion still
+# holds: the refusal is E2S32 from lowering, not E2S176, because the boundary
+# never charges the name. Since #1871 a member is charged only in the static
+# `Receiver.member(` form, so this fixture watches the other side: a member on
+# a literal (a value) is refused and never charged. `host_member_root` watches
+# the static form.
+pure fn size(x: Int) -> Int {
+    let t = "victim.txt".read_text()
+    return len(t) + x
+}
+
+fn main() -> Int {
+    print(size(0))
+    return 0
+}

@@ -18,6 +18,8 @@ kofun_stage2_fuzz_sanitizer_source_paths() {
         bootstrap/stage2/compiler.c \
         bootstrap/stage2/decimal_v1.c \
         bootstrap/stage2/decimal_v1.h \
+        bootstrap/stage2/scoped_c11.h \
+        bootstrap/stage2/scoped_program.h \
         unicode/kofun_unicode.c \
         unicode/kofun_unicode.h \
         unicode/kofun_unicode_tables.inc \

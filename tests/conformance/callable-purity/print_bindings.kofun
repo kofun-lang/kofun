@@ -1,0 +1,17 @@
+fn apply(x: Int, f: (Int) -> Int) -> Int {
+    return f(x)
+}
+
+fn increment(print: Int) -> Int {
+    return print + 1
+}
+
+fn twice(x: Int) -> Int {
+    let print = (n: Int) => n + n
+    return apply(x, print)
+}
+
+fn main() -> Int {
+    print(twice(increment(20)))
+    return 0
+}

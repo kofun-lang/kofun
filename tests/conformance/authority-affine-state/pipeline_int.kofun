@@ -1,0 +1,12 @@
+fn consume(value: Int) -> Int {
+    return value
+}
+
+fn once(take root: RootAuthority) -> Int {
+    let first = root |> consume()
+    return first
+}
+
+fn main() -> Int {
+    return 0
+}

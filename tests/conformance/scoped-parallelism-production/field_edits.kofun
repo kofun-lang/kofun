@@ -1,0 +1,16 @@
+# expect-stdout: 2
+# expect-stdout: 3
+type Pair = { left: Int, right: Int }
+fn bump(edit value: Int) { value = value + 1 }
+
+fn main() -> Int {
+    let pair: Pair = Pair(left: 1, right: 2)
+    par |scope| {
+        let first = scope.spawn(fn() { bump(pair.left) })
+        scope.spawn(fn() { bump(pair.right) })
+        first.join()
+    }
+    print(pair.left)
+    print(pair.right)
+    return 0
+}

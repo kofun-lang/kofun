@@ -1,0 +1,24 @@
+# #1870. A shadow does not mask a real root. `apply`'s `args` is its
+# parameter, but `count` calls the builtin, so `quiet` reaches `args` through
+# `count`. Before #1870 the spelling in `apply` was charged too, and the
+# refusal named `apply`, a function that reads nothing.
+fn apply(args: (Int) -> Int, x: Int) -> Int {
+    return args(x)
+}
+
+fn twice(x: Int) -> Int {
+    return x + x
+}
+
+fn count() -> Int {
+    return len(args())
+}
+
+pure fn quiet(x: Int) -> Int {
+    return apply(twice, x) + count()
+}
+
+fn main() -> Int {
+    print(quiet(4))
+    return 0
+}

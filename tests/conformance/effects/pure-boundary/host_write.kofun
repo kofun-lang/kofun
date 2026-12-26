@@ -1,0 +1,11 @@
+# #1831. The root set is every builtin that reads or changes something outside
+# the program's memory, not `print` alone. This one overwrites a file, so the
+# function cannot be `pure` and the refusal names the builtin it reached.
+pure fn helper(name: Text) -> Int {
+    write_text(name, "replaced")
+    return 0
+}
+
+fn main() -> Int {
+    return helper("victim.txt")
+}

@@ -1,0 +1,33 @@
+# #1890. None of these spellings selects a prelude on its own, so the C builds:
+# stage2_http_origin, stage2_bytes_stream_open.
+fn double(x: Int) -> Int {
+    return x + x
+}
+
+fn converted(to_int: (Int) -> Int) -> Int {
+    return to_int(4)
+}
+
+fn fetched(stage2_http_origin: (Int) -> Int) -> Int {
+    return stage2_http_origin(5)
+}
+
+fn uncalled(len: Int, print: Int, stage2_bytes_stream_open: Int) -> Int {
+    return len + print + stage2_bytes_stream_open
+}
+
+fn main() -> Int {
+    print(converted(double))
+    print(fetched(double))
+    print(uncalled(1, 2, 3))
+    let flag = 1
+    if flag == 1 {
+        let text_slice = 9
+        print(text_slice)
+    }
+    print(text_slice("abcd", 1, 3))
+    let len = len("abc")
+    print(len)
+    print("stage2_http_origin")
+    return 0
+}

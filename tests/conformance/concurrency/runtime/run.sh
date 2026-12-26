@@ -2,9 +2,8 @@
 set -eu
 
 # The scoped parallelism runtime (#1164): RFC-0003 implementation step 5, the
-# bounded scheduler and scope-exit drain for the C11 Stage 2 host target,
-# before any compiler emits a call to it. `par` is still refused with E2S154;
-# #1166 owns the lowering.
+# bounded scheduler and scope-exit drain for the C11 Stage 2 host target.
+# Exercise the emitted C11 and Linux programs against the same observations.
 #
 # What this proves, and how:
 #
@@ -36,6 +35,10 @@ command -v node >/dev/null 2>&1 ||
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/kofun-concurrency-runtime.XXXXXX")
 trap 'rm -rf "$WORK"' 0 1 2 15
+
+# Bare wasm32 cannot call this host scheduler. Exercise its target refusal
+# through the same owner the diagnostic registry dispatches.
+sh "$ROOT/tests/diagnostics/wasm32/scoped.sh"
 
 # --- The trace vocabulary -------------------------------------------------
 
@@ -138,3 +141,8 @@ printf '%s\n' 'PASS: a runtime that names a later panic primary fails the preced
 
 printf '%s\n' \
     'PASS: scoped parallelism runtime joins, drains, applies panic-over-cancellation precedence, and agrees with the accepted model'
+
+. "$RUNTIME/build.sh"
+kofun_stage2_build "$ROOT" "$WORK/stage2"
+KOFUN_STAGE2_COMPILER="$WORK/stage2" node "$CASES/c11.mjs"
+sh "$CASES/native.sh"

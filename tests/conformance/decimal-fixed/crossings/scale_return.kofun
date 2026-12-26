@@ -1,0 +1,2 @@
+fn bad(take amount: Fixed[2]) -> Fixed[3] { return amount }
+fn main() -> Int { return 0 }

@@ -1,0 +1,2 @@
+type Invoice = { total: Decimal }
+fn main() -> Int { return 0 }

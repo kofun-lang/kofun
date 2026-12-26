@@ -1,0 +1,35 @@
+# The first governed-delegation artifact (#1826). The plan lists the effects
+# this decision program would perform, each with the inverse entry that names
+# its undo, in the exact byte format spec/effects/effect-plan-v1.md pins. The
+# program performs nothing: write_text is the only host operation, and its
+# target is the plan itself.
+#
+# The plan is computed from the items list, not spelled as one literal, so the
+# emitter is a small decision program rather than a constant: the same items
+# produce the same bytes anywhere, and different items produce a different
+# plan that a different approval would have to cover.
+#
+# Three Stage 2 slice boundaries shape the spelling, each one a fact the
+# compiler refuses rather than a style choice: a List[Text] parameter is
+# outside the function-signature slice (E2S157), a mutable Text binding is
+# outside the lowering slice (E2S144), and so the pairs are composed as one
+# immutable expression over Text-taking helpers, unrolled to this plan's
+# three items.
+fn effect_line(item: Text) -> Text {
+    return "effect archive-item " + item + "\n"
+}
+
+fn inverse_line(item: Text) -> Text {
+    return "inverse restore-item " + item + "\n"
+}
+
+fn main() -> Int {
+    let items = ["photo/0007", "photo/0012", "journal/2026-12-19"]
+    let plan = "kofun-effect-plan/v1\n" +
+        effect_line(items[0]) + inverse_line(items[0]) +
+        effect_line(items[1]) + inverse_line(items[1]) +
+        effect_line(items[2]) + inverse_line(items[2]) +
+        "end\n"
+    write_text("plan.txt", plan)
+    return 0
+}

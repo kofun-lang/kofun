@@ -1,0 +1,9 @@
+fn consume(take into root: RootAuthority) -> Int { return 0 }
+
+fn twice(take root: RootAuthority) -> Int {
+    let first = consume(into: root)
+    let second = consume(into: root)
+    return first + second
+}
+
+fn main() -> Int { return 0 }

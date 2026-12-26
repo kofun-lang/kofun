@@ -72,7 +72,8 @@ const minimumCalls = new Map([
   // belonging to a nested lambda; losing that call is how a named function
   // starts declaring carriers a lifted lambda reads.
   ["fixed_slot_temporary_body", { c: 2, kofun: 2 }],
-  ["emit_list_int_value", { c: 6, kofun: 5 }],
+  ["emit_list_int_value", { c: 8, kofun: 7 }],
+  ["emit_record_list_value", { c: 2, kofun: 2 }],
   ["function_result_is_list_int", { c: 2, kofun: 2 }],
   ["validate_list_int_lambda_uses", { c: 2, kofun: 2 }],
 ]);

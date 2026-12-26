@@ -1,0 +1,15 @@
+# #1831. A lambda's body lies inside the enclosing function, so a root in it is
+# that function's observation, as `callable_lambda` shows for `print`.
+fn apply(f: (Int) -> Int, x: Int) -> Int {
+    return f(x)
+}
+
+pure fn quiet(name: Text, x: Int) -> Int {
+    let g = fn(y: Int) => len(read_text(name)) + y
+    return apply(g, x)
+}
+
+fn main() -> Int {
+    print(quiet("victim.txt", 7))
+    return 0
+}

@@ -1,0 +1,18 @@
+# #1831. A root is charged only where the name resolves to the builtin. This
+# unit declares its own `read_text` and `print`, so the calls below reach those
+# declarations and not the host, and the `pure fn` keeps its promise.
+fn read_text(name: Text) -> Text {
+    return name
+}
+
+fn print(name: Text) -> Int {
+    return 1
+}
+
+pure fn helper(name: Text) -> Int {
+    return print(read_text(name))
+}
+
+fn main() -> Int {
+    return helper("x")
+}

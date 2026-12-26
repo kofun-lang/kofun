@@ -1,0 +1,61 @@
+fn probe(value: Int) -> Int {
+    print(value)
+    return value
+}
+
+fn ascii_start(scalar: Int) -> Int {
+    if scalar == 95 || (scalar >= 65 && scalar <= 90) ||
+       (scalar >= 97 && scalar <= 122) {
+        return 1
+    }
+    return 0
+}
+
+fn tagged(x: Int?) -> Int {
+    if (1 + 2) == 4 || (null == x && true) { return 1 }
+    return 0
+}
+
+fn identity(take x: Int) -> Int {
+    return x
+}
+
+fn skipped() -> Int {
+    write_text("rhs", "hit")
+    return 99
+}
+
+fn main() -> Int {
+    if true || false && false { print(1) }
+    if (true || false) && false { print(99) } else { print(2) }
+    if (1 + 2) == 3 && (3 < 4) { print(3) }
+
+    if probe(4) == 4 || probe(99) == 99 { print(5) }
+    if probe(6) == 0 && probe(99) == 99 { print(99) }
+    else if probe(7) == 0 || probe(8) == 8 && probe(9) > 0 { print(10) }
+    if true || 1 // 0 == 0 { print(11) }
+    if false && 1 // 0 == 0 { print(99) }
+
+    let mut i = 0
+    while i < 2 && (i == 0 || i == 1) {
+        print(12 + i)
+        i = i + 1
+    }
+    let decision = if false || i == 2 { 14 } else { 99 }
+    print(decision)
+    match true {
+        true if i == 2 && (false || true) => { print(15) },
+        _ => { print(99) },
+    }
+    if true || skipped() == 99 { print(16) }
+    if false && skipped() == 99 { print(99) }
+    if false || identity(i) == 2 { print(17) }
+    let absent: Int? = null
+    print(tagged(absent))
+    print(ascii_start(64))
+    print(ascii_start(65))
+    print(ascii_start(95))
+    print(ascii_start(122))
+    print(ascii_start(123))
+    return 0
+}

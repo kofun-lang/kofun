@@ -1,0 +1,13 @@
+# expect-stdout: 1
+# expect-stderr: cancelled
+# expect-exit: 1
+fn main() -> Int {
+    par |scope| {
+        scope.cancel()
+        scope.spawn(fn() {
+            print(cancelled())
+            return 0
+        })
+    }
+    return 0
+}

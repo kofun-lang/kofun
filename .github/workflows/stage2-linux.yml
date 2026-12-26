@@ -1,0 +1,58 @@
+name: Stage 2 Linux binaries
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/stage2-linux.yml
+      - .github/workflows/release.yml
+      - bootstrap/stage2/**
+      - tests/conformance/generic*/**
+      - unicode/**
+      - VERSION
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Stage 2 Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build the pinned seed and execute the C11 corpus on this host
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          test "$(uname -m)" = "$ARCH"
+          mkdir -p build/linux
+          . bootstrap/stage2/build.sh
+          kofun_seed_digest_build "$PWD" "$PWD/build/seed-digest"
+          build/seed-digest -c bootstrap/stage2/SHA256SUMS
+          binary="$PWD/build/linux/kofun-stage2-$(cat VERSION)-linux-$ARCH"
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -static -s \
+            bootstrap/stage2/compiler.c -o "$binary"
+          KOFUN_STAGE2_COMPILER="$binary" sh tests/conformance/generic-functions-stage2/check.sh
+          cd build/linux
+          ../seed-digest "${binary##*/}" >"${binary##*/}.sha256"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: stage2-linux-${{ matrix.arch }}
+          path: build/linux/
+          if-no-files-found: error
+          retention-days: 3

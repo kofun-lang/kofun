@@ -1,0 +1,7 @@
+# #1868. A member after a parenthesised concatenation is refused, naming the
+# member.
+fn main() -> Int {
+    let t = ("victim" + ".txt").read_text()
+    print(len(t))
+    return 0
+}

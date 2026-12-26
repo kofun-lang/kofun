@@ -103,6 +103,7 @@ assert_grep \
 # this path already executed positionally, so it is an accept case here; the
 # call-arguments gate owns the source-order and no-label-in-artifact evidence.
 for stem in \
+    direct_bool_result \
     direct_call_return \
     nested_calls \
     labelled_argument \
@@ -218,7 +219,6 @@ fi
 
 # Typed refusals retain deterministic parsed IR/tokens but never publish C.
 for stem in \
-    direct_bool_result \
     direct_argument \
     direct_return \
     edit_parameter \

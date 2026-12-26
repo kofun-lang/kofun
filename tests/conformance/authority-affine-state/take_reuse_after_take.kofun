@@ -1,0 +1,8 @@
+fn consume(take into root: RootAuthority) -> Int { return 0 }
+
+fn then(take root: RootAuthority) -> Int {
+    take root
+    return consume(into: root)
+}
+
+fn main() -> Int { return 0 }

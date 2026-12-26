@@ -51,11 +51,22 @@ and out-of-range inputs are distinct typed interpreter failures and publish no
 compiler artifact.
 
 `identifier_start_at` uses the returned scalar for XID classification.
-`c_identifier_name` uses the same scalar to emit the existing uppercase,
-six-hex-digit `_uXXXXXX` spelling. ASCII identifiers keep their bytes. The
-primitive does not add a general numeric character API, change `chars()`, or
-grant arbitrary byte access; #1499 remains the owner of program-visible byte
-reading.
+The primitive does not add a general numeric character API, change `chars()`,
+or grant arbitrary byte access. #1499 owns program-visible byte reading.
+
+### C identifier spelling (#1852)
+
+`c_identifier_name` maps the complete source name independently of declaration
+order. A name containing any non-ASCII scalar keeps its existing spelling of
+`k` followed by an uppercase, six-hex-digit `_uXXXXXX` for **each** scalar.
+The first hex digit is always 0 or 1 because Unicode ends at U+10FFFF.
+
+ASCII identifiers keep their bytes except those starting with `k_u0`, `k_u1`
+or `k_ux`. Insert one lowercase `x` immediately after the initial `k_u` in
+these three cases. The third prefix reserves the escape itself. Thus `古`,
+`k_u0053E4` and `k_ux0053E4` become `k_u0053E4`, `k_ux0053E4` and
+`k_uxx0053E4`, respectively. The rule changes only the emitted C spelling.
+Tokens and name resolution retain the source identifier.
 
 ## File identity operation
 

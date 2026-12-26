@@ -1,0 +1,11 @@
+# #1885. A call after a record field is refused.
+type P = {
+    n: Int,
+    s: Text,
+}
+
+fn main() -> Int {
+    let p: P = P(n: 9, s: "hey")
+    print(p.n(99))
+    return 0
+}

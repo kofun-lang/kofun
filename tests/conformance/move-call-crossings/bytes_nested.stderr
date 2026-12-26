@@ -1,0 +1,1 @@
+error[E2S123]: cannot move enclosing binding `owned` by `take` at bytes 197..202; declared at bytes 123..128

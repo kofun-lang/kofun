@@ -64,6 +64,10 @@ ownership_status=$?
     "$ROOT/tests/conformance/modules/shadowing/duplicate_parameter.kofun" \
     src/duplicate.kofun "$WORK/duplicate.kse" 48 >"$WORK/duplicate.stdout"
 duplicate_status=$?
+"$WORK/kofun-stage2-semantic-events" \
+    "$ROOT/tests/conformance/authority-affine-state/pipeline_let.kofun" \
+    src/pipeline.kofun "$WORK/pipeline.kse" 49 >"$WORK/pipeline.stdout"
+pipeline_status=$?
 "$WORK/kofun-stage2-semantic-events" --cancel-after-commit \
     "$FIXTURE" src/main.kofun "$WORK/cancelled.kse" 48
 cancelled_status=$?
@@ -72,6 +76,7 @@ assert_num "partial status" "$partial_status" -eq 1
 assert_num "type status" "$type_status" -eq 1
 assert_num "ownership status" "$ownership_status" -eq 1
 assert_num "duplicate status" "$duplicate_status" -eq 1
+assert_num "pipeline status" "$pipeline_status" -eq 1
 assert_num "cancelled status" "$cancelled_status" -eq 1
 
 node --check "$ROOT/tooling/typed-sidecar/from-stage2.mjs"

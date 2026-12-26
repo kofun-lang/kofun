@@ -1,0 +1,15 @@
+# #1870. The local `args` ends with its block. The outer `args()` is the
+# builtin, so the `pure fn` is refused directly. Only the outer call carries
+# the root, so this is the same refusal the spelling scan gave.
+pure fn quiet(n: Int) -> Int {
+    if n == 0 {
+        let args = fn() => 8
+        return args()
+    }
+    return len(args())
+}
+
+fn main() -> Int {
+    print(quiet(0))
+    return 0
+}

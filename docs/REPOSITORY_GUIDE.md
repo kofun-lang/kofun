@@ -186,11 +186,10 @@ commands.** Measured on `de4ffaa2`, none of `adt_frontend.c`,
 `const_generics_frontend.c`, `generics_frontend.c`, `hm_levels_frontend.c`,
 `optional_frontend.c`, `record_frontend.c`, `traits_frontend.c`,
 `module_symbols.c`, or `re_exports.c` is included by `compiler.c`; each is built
-and run only by its own gate. So a file named for a feature is evidence that a
-bounded claim about it is checked, not that the feature compiles:
-`generics_frontend.c` is 59 KB with a passing `task generics`, while
-`./bin/kofun check` on `fn identity[T](value: T) -> T` reports
-`error[E2S175]: type parameters on a function are unsupported`.
+and run as a separate checkpoint. For example, `task generics` checks the
+typed-only oracle. The production Stage 2 pair independently implements a
+bounded subset of explicit functions. `task generic-functions-stage2`
+compares both implementations with the oracle and runs their C11 output.
 
 The two files that *are* the user-facing compiler are `compiler.kofun`
 (canonical) and `compiler.c` (the trusted seed that executes). See

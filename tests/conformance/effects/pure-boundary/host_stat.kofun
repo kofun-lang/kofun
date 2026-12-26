@@ -1,0 +1,9 @@
+# #1831. `stage2_same_file` calls `stat` on both paths.
+pure fn same(left: Text, right: Text) -> Int {
+    return stage2_same_file(left, right)
+}
+
+fn main() -> Int {
+    print(same("a", "b"))
+    return 0
+}

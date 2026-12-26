@@ -1,0 +1,6 @@
+fn ready() -> Bool { return true }
+fn size(x: Text) -> Int { return len(x) }
+fn main() -> Int {
+    print(size(ready()))
+    return 0
+}

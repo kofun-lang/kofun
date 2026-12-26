@@ -271,6 +271,11 @@ tasks:
     cmds:
       - "sh tests/conformance/generics/run.sh"
 
+  generic-functions-stage2:
+    desc: "Check explicit generic functions against the oracle and execute each C11 specialization"
+    cmds:
+      - "sh tests/conformance/generic-functions-stage2/check.sh"
+
   const-generics:
     desc: "Verify literal Int type arguments and their per-literal identity"
     cmds:
@@ -318,6 +323,21 @@ tasks:
     cmds:
       - "sh spec/law-declaration-hir-v1/check.sh"
 
+  law-case-plan:
+    desc: "Verify ordered finite law cases, domain completeness and the standard case budget"
+    cmds:
+      - "node spec/law-declaration-hir-v1/check-case-plan.mjs"
+
+  law-operation-bodies:
+    desc: "Verify checked Boolean law operation bodies and refusals on the Stage 2 pair"
+    cmds:
+      - "sh spec/law-declaration-hir-v1/check-bodies.sh"
+
+  law-bool-counterexample:
+    desc: "Evaluate checked Boolean laws and replay the first counterexample"
+    cmds:
+      - "sh spec/law-declaration-hir-v1/check.sh --evaluate"
+
   hm-levels:
     desc: "Verify bounded Algorithm J inference for local lambdas"
     cmds:
@@ -331,9 +351,10 @@ tasks:
       - "KOFUN_PURE_IO_CASES=96 sh tests/fuzz/pure_io.sh"
 
   pure-boundary:
-    desc: "Verify the source-level `pure fn` boundary over inferred effects"
+    desc: "Verify the source-level `pure fn` boundary over inferred effects and the host-root classification"
     cmds:
       - "sh tests/conformance/effects/pure-boundary/run.sh"
+      - "node tests/conformance/effects/host-roots/check.mjs"
 
   traits:
     desc: "Verify the bounded trait declaration frontend and dictionary shape"
@@ -591,6 +612,11 @@ tasks:
     cmds:
       - "sh tests/conformance/decimal-fixed/carrier/run.sh"
 
+  decimal-fixed-crossings:
+    desc: "Verify Fixed[S] ownership across calls, records, borrowing match, and fallible clone"
+    cmds:
+      - "sh tests/conformance/decimal-fixed/crossings/run.sh"
+
   decimal-fixed-conversion:
     desc: "Verify explicit Decimal/Fixed conversion, every rounding mode, scale formatting, and refusals"
     cmds:
@@ -738,6 +764,11 @@ tasks:
     desc: "Verify the scoped spawn/join ownership contract and its bounded model"
     cmds:
       - "sh spec/concurrency/scoped-parallelism-v1/check.sh"
+
+  scoped-parallelism-production:
+    desc: "Run scoped Int programs on the three executing backends and verify explicit refusals"
+    cmds:
+      - "node tests/conformance/scoped-parallelism-production/check.mjs"
 
   concurrency-hir:
     desc: "Verify production scoped-parallel identities in the analysis-only HIR v2"
@@ -1300,6 +1331,11 @@ tasks:
     cmds:
       - "sh tests/conformance/command-operands/run.sh"
 
+  core-bool-results:
+    desc: "Verify direct Bool results, checked calls in conditions, and type errors in both Stage 2 compilers"
+    cmds:
+      - "sh tests/conformance/core-bool-results/run.sh"
+
   # #1801. The Core path's `read_text`: a program the C11 Stage 2 backend
   # compiles reads a file into the bounded Text carrier, and both halves of
   # the pair lower it identically.
@@ -1307,6 +1343,14 @@ tasks:
     desc: "Verify a compiled program reads a file with read_text, and both halves lower it identically"
     cmds:
       - "sh tests/conformance/core-text-io/run.sh"
+
+  # #1826. The first governed-delegation artifact: a Core program emits an
+  # effect plan in the byte format spec/effects/effect-plan-v1.md pins, and a
+  # committing program accepts only the digest of the approved bytes.
+  effect-plan:
+    desc: "Verify a program emits a digest-gated effect plan, and byte identity, shape, commit, and refusals hold"
+    cmds:
+      - "sh tests/conformance/effect-plan/run.sh"
 
   # #1694. A `Bytes` field in a nominal record: the AggregateLayout kind and
   # drop class #1258's Q4 fixed, with the borrowed `read` view the owner chose.
@@ -1651,8 +1695,8 @@ tasks:
 
   # `docs/RELEASING.md` step 4's publication verification as one command: local
   # HEAD, remote main and the remote tag agree on the release commit, the
-  # release is a nondraft pre-release with exactly nine expected assets, and
-  # both digest manifests verify the seven payloads. It creates and pushes
+  # release is a nondraft pre-release with exactly twelve expected assets, and
+  # all three digest manifests verify the nine payloads. It creates and pushes
   # nothing; placing the tag stays a deliberate act in the document.
   release-verify-publication:
     desc: "RELEASING.md step 4: verify the published release, assets and digests"
@@ -1735,11 +1779,15 @@ tasks:
             authority-affine-state \
             aggregate-bridge \
             generics \
+            generic-functions-stage2 \
             const-generics \
             generic-records-stage2 \
             generic-record-hir \
             generic-adt-hir \
             law-declaration-hir \
+            law-case-plan \
+            law-operation-bodies \
+            law-bool-counterexample \
             hm-levels \
             effect-inference \
             pure-boundary \
@@ -1761,7 +1809,9 @@ tasks:
             bounded-bytes \
             http-client-carriers \
             command-operands \
+            core-bool-results \
             core-text-io \
+            effect-plan \
             record-bytes-fields \
             record-list \
             while-list-int \
@@ -1790,6 +1840,7 @@ tasks:
             decimal \
             decimal-arithmetic \
             decimal-fixed \
+            decimal-fixed-crossings \
             callable-purity \
             decimal-fixed-identity \
             decimal-fixed-runtime \
@@ -1817,6 +1868,7 @@ tasks:
             kotest \
             clock-adapters \
             scoped-parallelism \
+            scoped-parallelism-production \
             concurrency-capture-contract \
             concurrency-hir \
             concurrency-places \

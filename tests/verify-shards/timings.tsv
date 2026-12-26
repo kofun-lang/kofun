@@ -42,13 +42,16 @@ concurrency-ownership	53059697978
 concurrency-places	63542086200
 concurrency-runtime	2350672171
 const-generics	30518574833
+core-bool-results	18212220376
 core-text-io	12006815358
 date-time	25239143095
 decimal	24384825879
 decimal-arithmetic	10265516891
 decimal-fixed	87918814866
+decimal-fixed-crossings	81020893692
 decimal-fixed-identity	15981457638
 decimal-fixed-runtime	4699743821
+effect-plan	32667101749
 diagnostics	489306718212
 digest	2164953563
 digest-command	12170497255
@@ -65,6 +68,7 @@ forbidden-requirements-census	27099432729
 fuzz	112308475892
 gate-reachability	264284279
 generic-adt-hir	23900000000
+generic-functions-stage2	43856096434
 generic-record-hir	103059844
 generic-records-stage2	3654150109
 generics	4498414757
@@ -83,7 +87,10 @@ kif-generics-codec	2515418183
 kif-v1	16826633648
 kofun-digest-model	8847094372
 kotest	67434027710
+law-bool-counterexample	4337395025
+law-case-plan	149388273
 law-declaration-hir	3690432932
+law-operation-bodies	8280111446
 list-int-signatures	3649257906
 list-int-values	1783376477
 live-https-get-adapter-decision	239747438
@@ -130,6 +137,7 @@ roadmap	34289063431
 rust-shim	5571187378
 schedule-trace	3453556064
 scoped-parallelism	252170781
+scoped-parallelism-production	11996907678
 selfhost-b6-acquisition-identity	4984477873
 selfhost-b6-policy	114744275844
 selfhost-b6-report	123920783504

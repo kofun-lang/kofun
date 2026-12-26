@@ -1,0 +1,15 @@
+# expect-stdout: 2
+# expect-stdout: 3
+fn bump(edit value: Int) { value = value + 1 }
+
+fn main() -> Int {
+    let mut a: Int = 1
+    let mut b: Int = 2
+    par |scope| {
+        scope.spawn(fn() { bump(a) })
+        scope.spawn(fn() { bump(b) })
+    }
+    print(a)
+    print(b)
+    return 0
+}

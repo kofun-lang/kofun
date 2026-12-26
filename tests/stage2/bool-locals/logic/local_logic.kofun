@@ -1,0 +1,13 @@
+fn main() -> Int {
+    let flag = true
+    let other = false
+    if flag {
+        let flag = false || flag
+        if flag { print(1) }
+    }
+    if flag {
+        let flag = other || flag
+        if flag { print(2) }
+    }
+    return 0
+}

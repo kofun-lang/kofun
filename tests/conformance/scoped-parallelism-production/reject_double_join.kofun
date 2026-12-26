@@ -1,0 +1,9 @@
+# expect-reject: E2S188 a task handle can be joined only once
+fn main() -> Int {
+    par |scope| {
+        let task = scope.spawn(fn() => 1)
+        task.join()
+        task.join()
+    }
+    return 0
+}

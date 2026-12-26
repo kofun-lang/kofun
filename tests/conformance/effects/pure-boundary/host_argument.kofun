@@ -1,0 +1,18 @@
+# #1831. A `pure` callable parameter refuses an argument that reaches a root
+# other than `print`, and names that root.
+fn saver(x: Int) -> Int {
+    write_text("victim.txt", "replaced")
+    return x
+}
+
+fn apply_pure(f: pure (Int) -> Int, x: Int) -> Int {
+    return f(x)
+}
+
+pure fn quiet(x: Int) -> Int {
+    return apply_pure(saver, x)
+}
+
+fn main() -> Int {
+    return 0
+}

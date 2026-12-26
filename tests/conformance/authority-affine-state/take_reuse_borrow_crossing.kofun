@@ -1,0 +1,10 @@
+fn consume(take into root: RootAuthority) -> Int { return 0 }
+fn peek(read of root: RootAuthority) -> Int { return 0 }
+
+fn cross(take root: RootAuthority) -> Int {
+    let a = consume(into: root)
+    let b = peek(of: root)
+    return a + b
+}
+
+fn main() -> Int { return 0 }

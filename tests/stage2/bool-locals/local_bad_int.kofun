@@ -1,0 +1,4 @@
+fn main() -> Int {
+    let answer: Int = 1 < 2
+    return 0
+}
