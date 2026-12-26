@@ -37589,6 +37589,126 @@ typedef struct {
     int64_t record_result_count;
 } LowerCWorkspace;
 
+/*
+ * #1890. These builtins are recognised by spelling in more than one place, so a
+ * call through the program's own binding of the same name was lowered as the
+ * builtin, or into C that does not build. Such a call is refused until each
+ * place asks which binding is meant.
+ */
+static bool builtin_name_not_bindable(const char *name) {
+    static const char *const names[] = {
+        "len",
+        "print",
+        "to_text",
+        "text_slice",
+    };
+    for (size_t index = 0; index < sizeof(names) / sizeof(names[0]); ++index) {
+        if (strcmp(name, names[index]) == 0) return true;
+    }
+    return false;
+}
+
+/*
+ * #1890. The builtin names that some binding in the unit shares, as
+ * `|name|name|`. Almost every unit has none, and then no call is examined:
+ * finding the scope of a call walks the source from its function.
+ */
+static char *builtin_named_bindings(const char *hir) {
+    Buffer names;
+    buffer_init(&names);
+    buffer_append(&names, "|");
+    int64_t line = hir_record_start(hir, "binding", 0);
+    while (line >= 0) {
+        char *name = hir_field(hir, line, 3);
+        if (strcmp(name, "print") == 0 || builtin_arity(name) >= 0) {
+            buffer_append(&names, name);
+            buffer_append(&names, "|");
+        }
+        free(name);
+        line = hir_record_start(hir, "binding", line + 1);
+    }
+    return names.data;
+}
+
+/*
+ * #1890. A call spelled like a builtin whose callee is a binding in scope. A
+ * statement `print(...)` has no use row in the scope HIR, so the binding is
+ * also looked up from the scope that holds the call.
+ */
+static char *validate_builtin_named_calls(const char *source, const char *hir) {
+    char *bound = builtin_named_bindings(hir);
+    int64_t length = source_length(source);
+    int64_t cursor = strcmp(bound, "|") == 0 ? length : skip_trivia(source, 0);
+    char *previous = owned_text("");
+    while (cursor < length) {
+        char *name = token_copy(source, cursor);
+        int64_t open = skip_trivia(source, token_end(source, cursor));
+        Buffer key;
+        buffer_init(&key);
+        buffer_format(&key, "|%s|", name);
+        bool shared = strstr(bound, key.data) != NULL;
+        free(key.data);
+        if (shared && strcmp(token_kind(source, cursor), "identifier") == 0 &&
+            strcmp(previous, "fn") != 0 && strcmp(previous, ".") != 0 &&
+            open < length && token_equal(source, open, "(")) {
+            char *binding = hir_use_binding_id(hir, cursor);
+            int64_t function_open = enclosing_function_open(source, cursor);
+            if (binding[0] == '\0' && function_open >= 0) {
+                char *scope = hir_scope_id_for_open(
+                    hir,
+                    parent_block_open(source, function_open, cursor)
+                );
+                free(binding);
+                binding = hir_resolve_binding(hir, scope, cursor, name);
+                free(scope);
+            }
+            if (binding[0] != '\0') {
+                bool callable =
+                    lambda_binding_open(source, hir, binding) >= 0 ||
+                    callable_parameter_type_start(source, hir, binding) >= 0;
+                if (!callable || builtin_name_not_bindable(name)) {
+                    Buffer error;
+                    buffer_init(&error);
+                    buffer_format(
+                        &error,
+                        callable
+                            ? "error[E2S16]: a call through a local binding named `%s` is not supported; rename the binding at byte %" PRId64
+                            : "error[E2S16]: `%s` is a local binding that is not callable at byte %" PRId64,
+                        name,
+                        cursor
+                    );
+                    /* The semantic producer files E2S16 under the call it
+                     * names, so both records span the callee token. */
+                    stage2_diagnostic_set(
+                        "E2S16",
+                        cursor,
+                        token_end(source, cursor),
+                        true,
+                        error.data
+                    );
+                    stage2_diagnostic_affected(
+                        STAGE2_DIAGNOSTIC_AFFECTED_CALL,
+                        cursor,
+                        token_end(source, cursor)
+                    );
+                    free(binding);
+                    free(name);
+                    free(previous);
+                    free(bound);
+                    return error.data;
+                }
+            }
+            free(binding);
+        }
+        free(previous);
+        previous = name;
+        cursor = skip_trivia(source, token_end(source, cursor));
+    }
+    free(previous);
+    free(bound);
+    return owned_text("");
+}
+
 static char *lower_c_body(
     const char *source,
     const char *hir,
@@ -37601,6 +37721,11 @@ static char *lower_c_body(
     char *fixed_names_check = validate_fixed_result_names(source);
     if (fixed_names_check[0] != '\0') return fixed_names_check;
     free(fixed_names_check);
+    /* #1890. Before the validators that type a builtin call by its spelling,
+     * so the refusal names the binding and not the builtin's argument. */
+    char *builtin_named_check = validate_builtin_named_calls(source, hir);
+    if (builtin_named_check[0] != '\0') return builtin_named_check;
+    free(builtin_named_check);
     bool fractional_values = source_uses_fractional_values(source);
     bool uses_fixed = false;
     if (strstr(source, "Fixed") != NULL) {
@@ -37616,13 +37741,15 @@ static char *lower_c_body(
      * Neither comments nor user functions named args require process state. */
     bool uses_args = source_calls_builtin(source, hir, "args");
     bool uses_command = strstr(source, "stage2_command_") != NULL;
-    /* #1667. The bounded chunked-read surface is emitted only for a source
-     * that can reach it, the way the Bytes and command surfaces are. The test
-     * is the same raw-source substring test in both halves of the pair. */
-    bool uses_stream = strstr(source, "stage2_bytes_stream_") != NULL;
-    /* #1696. The checked origin construction is emitted only for a source that
-     * can reach it, by the same raw-source substring test as the Kofun half. */
-    bool uses_http_origin = strstr(source, "stage2_http_origin") != NULL;
+    /* #1667, #1890. The bounded chunked-read surface is emitted only for a
+     * source that calls it. A comment, a string or a binding of the same name
+     * selected it too, and without the Bytes carrier that C does not build. */
+    bool uses_stream =
+        source_calls_builtin(source, hir, "stage2_bytes_stream_open") ||
+        source_calls_builtin(source, hir, "stage2_bytes_stream_stdin") ||
+        source_calls_builtin(source, hir, "stage2_bytes_stream_read");
+    /* #1696, #1890. The same test for the checked origin construction. */
+    bool uses_http_origin = source_calls_builtin(source, hir, "stage2_http_origin");
     /* #1780. `is_xid_continue` needs the pinned Unicode tables; emit the same
      * include the self-host path uses, and only for a source that spells it. */
     bool uses_xid_continue = strstr(source, "is_xid_continue") != NULL;

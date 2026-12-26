@@ -1,0 +1,12 @@
+fn twice(y: Int) -> Int {
+    return y + y
+}
+
+fn apply(len: (Int) -> Int) -> Int {
+    return len(3)
+}
+
+fn main() -> Int {
+    print(apply(twice))
+    return 0
+}

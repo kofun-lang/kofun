@@ -1,0 +1,5 @@
+fn main() -> Int {
+    let text_slice = fn(y) => y + y
+    print(text_slice(3))
+    return 0
+}
