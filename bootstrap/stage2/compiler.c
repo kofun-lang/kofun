@@ -3785,6 +3785,19 @@ static char *type_parameter_list_error(const char *source, int64_t start) {
         }
         free(names);
     }
+    /* #1270: an executable generic ADT declaration (type binders on a sum
+     * type) is lowered by the ADT execution backend, not refused here. An
+     * error from the binder scan still propagates. */
+    if (ga_executable_decl(source, start)) {
+        char *names = ga_binder_names(source,start,"adt");
+        if (strncmp(names,"error[",6) == 0 || *names != 0) {
+            free(name); free(error.data);
+            if (strncmp(names,"error[",6) == 0) return names;
+            free(names);
+            return owned_text("");
+        }
+        free(names);
+    }
     if (!token_equal(source, keyword, "const")) {
         buffer_format(
             &error,
@@ -46196,7 +46209,11 @@ static int64_t gr_declaration(const char *source, const char *name) {
     int64_t cursor = after_optional_module_header(source, 0);
     while (cursor < length) {
         int64_t start = type_declaration_start(source, cursor);
-        if (start >= 0 && record_declaration_at(source, start)) {
+        /* #1270: an applied nominal name resolves to a record or an ADT;
+         * both live in one `type` namespace, so duplicates are refused
+         * elsewhere and the first match here is unambiguous. */
+        if (start >= 0 && (record_declaration_at(source, start) ||
+                           adt_declaration_at(source, start))) {
             char *found = type_name(source, start);
             bool match = strcmp(found, name) == 0;
             free(found);
@@ -50131,6 +50148,37 @@ static char *gr_record_symbol(const char *identity, const char *path) {
     return owned_text(symbol);
 }
 
+/* The backend C symbol of one concrete ADT instantiation (#1270). Same frame
+ * as `gr_record_symbol`, with the ADT declaration kind in the owner TypeId and
+ * an "adt-c11/v1" kind tag, so a record and an ADT can never collide. */
+static char *adt_symbol(const char *identity, const char *path) {
+    char *base = const_type_base(identity);
+    char *owner = ga_type_id(path, base, "adt");
+    char *arguments = gr_argument_hexes(identity, path);
+    char *id = gr_constructed_id(owner, arguments);
+    char *hash = scoped_hir_hash_frame("kofun.id.backend-symbol/v1",
+        "7838365f36342d6c696e757800", id, "006164742d6331312f763100",
+        "6167677265676174652d6c61796f75742d7631");
+    static const char alphabet[] = "abcdefghijklmnopqrstuvwxyz234567";
+    char symbol[64] = "KofunADT_";
+    size_t used = strlen(symbol);
+    unsigned value = 0, bits = 0;
+    for (const char *p = hash; *p; ++p) {
+        unsigned digit = (unsigned)(*p <= '9' ? *p - '0' : *p - 'a' + 10);
+        value = (value << 4) | digit;
+        bits += 4;
+        if (bits >= 5) {
+            bits -= 5;
+            symbol[used++] = alphabet[value >> bits];
+            value &= (1u << bits) - 1;
+        }
+    }
+    if (bits) symbol[used++] = alphabet[value << (5 - bits)];
+    symbol[used] = '\0';
+    free(hash); free(id); free(arguments); free(owner); free(base);
+    return owned_text(symbol);
+}
+
 typedef struct {
     char *identity;
     int64_t size;
@@ -50148,6 +50196,12 @@ typedef struct GrActiveLayout {
     const char *identity;
     const struct GrActiveLayout *parent;
 } GrActiveLayout;
+
+/* Generic-ADT layout (#1270): tagged-union C struct per constructor set,
+ * one layout per concrete instantiation. Mirrors gr_* for records. */
+static char *adt_c_type_name(const char *adt_type);
+static char *adt_build_layout(const char *source, const char *identity, int64_t at,
+                             const GrActiveLayout *parent, GrConcreteLayouts *layouts);
 
 static GrConcreteLayout *gr_find_layout(GrConcreteLayouts *layouts, const char *identity) {
     for (size_t i = 0; i < layouts->count; ++i)
@@ -50267,7 +50321,10 @@ static bool gr_executable_enabled(const char *source) {
     if (!strchr(source,'[') || !strstr(source,"type")) return false;
     int64_t length = source_length(source);
     for (int64_t at = after_optional_module_header(source,0); at < length;) {
-        if (gr_executable_decl(source, type_declaration_start(source,at))) return true;
+        int64_t decl = type_declaration_start(source,at);
+        if (gr_executable_decl(source, decl)) return true;
+        /* #1270: an executable generic ADT enables the layout pass too. */
+        if (ga_executable_decl(source, decl)) return true;
         int64_t end = top_level_end(source,at);
         if (end <= at) break;
         at = skip_trivia(source,end);
@@ -50282,8 +50339,11 @@ static char *gr_executable_layouts(const char *source) {
     int64_t first = after_optional_module_header(source, 0);
     for (int64_t at = first; at < length;) {
         int64_t decl = type_declaration_start(source, at);
+        /* #1270: an executable generic ADT is lowered by the ADT backend, so
+         * it is not an unsupported parameterized declaration here. */
         if (decl >= 0 && type_parameter_open(source, decl) >= 0 &&
-            !record_declaration_at(source, decl)) {
+            !record_declaration_at(source, decl) &&
+            !adt_declaration_at(source, decl)) {
             return type_parameter_list_error(source, decl);
         }
         int64_t end = top_level_end(source, at);
@@ -50308,17 +50368,31 @@ static char *gr_executable_layouts(const char *source) {
                 error = gr_build_layout(source,name,at,NULL,&layouts);
                 free(name);
             }
+            /* #1270: concrete (binder-free) ADT declarations build layouts here;
+             * generic ADTs arrive through their applications below. */
+            if (!error && adt_declaration_at(source,decl) && type_parameter_open(source,decl) < 0) {
+                char *name = type_name(source,decl);
+                error = adt_build_layout(source,name,at,NULL,&layouts);
+                free(name);
+            }
             at = skip_trivia(source,end);
         } else {
             if (strcmp(token_kind(source,at),"identifier") == 0) {
-                int64_t end = gr_application_end(source,at);
+                int64_t end = ga_application_end(source,at);
                 if (end >= 0) {
-                    char *checked = gr_type(source,at,end,"","","main.kofun","","",0);
-                    if (strncmp(checked,"error[",6) == 0) error = checked;
-                    else free(checked);
-                    char *identity = gr_substitute_tokens(source,at,end,"","");
-                    error = gr_build_layout(source,identity,at,NULL,&layouts);
+                    char *identity = ga_substitute_tokens(source,at,end,"","");
+                    error = adt_build_layout(source,identity,at,NULL,&layouts);
                     free(identity);
+                } else {
+                    end = gr_application_end(source,at);
+                    if (end >= 0) {
+                        char *checked = gr_type(source,at,end,"","","main.kofun","","",0);
+                        if (strncmp(checked,"error[",6) == 0) error = checked;
+                        else free(checked);
+                        char *identity = gr_substitute_tokens(source,at,end,"","");
+                        error = gr_build_layout(source,identity,at,NULL,&layouts);
+                        free(identity);
+                    }
                 }
             }
             at = skip_trivia(source,token_end(source,at));
@@ -50331,3 +50405,224 @@ static char *gr_executable_layouts(const char *source) {
     return error;
 }
 
+
+
+/* `KofunADT_<base32 hash>`; mirrors `gr_record_symbol` with the ADT kind. */
+static char *adt_c_type_name(const char *adt_type) {
+    return adt_symbol(adt_type, "main.kofun");
+}
+
+/* C type, size, and alignment of one substituted payload type text. `stored`
+ * is the type as spelled after binder substitution. On success returns NULL,
+ * fills `*out_c` (static text or an owned string in `*out_owned`) and the
+ * size/alignment; on failure returns the refusal and frees its own state.
+ * A nominal payload builds the nested layout first, so its size is exact. */
+static char *adt_payload_c_type(
+    const char *source, const char *stored, int64_t at,
+    const GrActiveLayout *active_parent, GrConcreteLayouts *layouts,
+    const char **out_c, char **out_owned, int64_t *out_width, int64_t *out_align
+) {
+    *out_owned = NULL;
+    if (strcmp(stored, "Int") == 0) {
+        *out_c = "int64_t"; *out_width = 8; *out_align = 8;
+        return NULL;
+    }
+    if (strcmp(stored, "Text") == 0) {
+        *out_c = "const char *"; *out_width = 8; *out_align = 8;
+        return NULL;
+    }
+    if (strcmp(stored, "Bool") == 0) {
+        *out_c = "bool"; *out_width = 1; *out_align = 1;
+        return NULL;
+    }
+    bool is_record = record_declaration_start(source, stored) >= 0;
+    bool is_adt = !is_record && adt_declaration_start(source, stored) >= 0;
+    if (is_record || is_adt) {
+        char *nested = is_record
+            ? gr_build_layout(source, stored, at, active_parent, layouts)
+            : adt_build_layout(source, stored, at, active_parent, layouts);
+        if (nested) return nested;
+        GrConcreteLayout *layout = gr_find_layout(layouts, stored);
+        *out_width = layout->size;
+        *out_align = layout->align;
+        *out_c = *out_owned = is_record
+            ? record_c_type_name(stored)
+            : adt_c_type_name(stored);
+        return NULL;
+    }
+    Buffer detail;
+    buffer_init(&detail);
+    buffer_format(&detail, "unsupported constructor payload type `%s`", stored);
+    char *error = gr_refusal("E2S201", detail.data, at);
+    free(detail.data);
+    return error;
+}
+
+/* Build a tagged-union C struct for one concrete ADT instantiation (#1270).
+ * Layout: `uint64_t tag` plus, when at least one constructor carries a
+ * payload, a union whose members are the distinct substituted payload types;
+ * a payload-free ADT has no payload member, so `sizeof` stays 8. Payload
+ * types are read from the declaration tokens with every binder replaced by
+ * its argument spelling, so `Some(value: T)` under `Opt[Int]` stores an
+ * `int64_t` and under `Opt[Text]` a `const char *`. Two constructors may
+ * share a field name only when they share its type. */
+static char *adt_build_layout(
+    const char *source, const char *identity, int64_t at,
+    const GrActiveLayout *parent, GrConcreteLayouts *layouts
+) {
+    if (strlen(identity) > 128 && (parent != NULL || strchr(identity, '[') != NULL))
+        return gr_refusal("E2S198", "constructed TypeRef exceeds its display bound", at);
+    if (gr_find_layout(layouts, identity) != NULL) return NULL;
+    for (const GrActiveLayout *p = parent; p; p = p->parent) {
+        if (strcmp(p->identity, identity) != 0) continue;
+        return p == parent
+            ? gr_refusal("E2S210", "recursive by-value ADT layout", at)
+            : gr_refusal("E2S211", "mutually recursive by-value ADT layout", at);
+    }
+    GrActiveLayout active = {identity, parent};
+    char *base = const_type_base(identity);
+    int64_t decl = adt_declaration_start(source, base);
+    if (decl < 0) {
+        free(base);
+        return gr_refusal("E2S196", "unknown ADT declaration", at);
+    }
+    char *binders = ga_binder_names(source, decl, "adt");
+    if (strncmp(binders, "error[", 6) == 0) {
+        free(base);
+        return binders;
+    }
+    char *args = gr_executable_args(identity);
+    int64_t expected = gr_comma_count(binders), got = gr_lines(args);
+    free(args);
+    if (got != expected) {
+        Buffer detail;
+        buffer_init(&detail);
+        buffer_format(&detail, "`%s` expects %" PRId64 " arguments, got %" PRId64,
+            base, expected, got);
+        char *error = gr_refusal("E2S206", detail.data, at);
+        free(detail.data);
+        free(binders);
+        free(base);
+        return error;
+    }
+    args = gr_executable_args(identity);
+    int64_t equals = type_equals_token(source, decl);
+    int64_t pipe = skip_trivia(source, token_end(source, equals));
+    int64_t decl_end = type_declaration_end(source, decl);
+    char *symbol = adt_c_type_name(identity);
+    Buffer definition, assertions;
+    buffer_init(&definition);
+    buffer_init(&assertions);
+    buffer_append(&definition, "typedef struct {\n");
+    buffer_format(&definition, "    uint64_t tag;\n");
+    /* Distinct payload members across all constructors, deduplicated by
+     * field name. The constructor bound is 64, so these rows fit. */
+    char *member_name[64];
+    const char *member_c[64];
+    char *member_c_owned[64];
+    int64_t member_count = 0;
+    int64_t payload_width = 0, payload_align = 1;
+    bool has_payload = false;
+    char *error = NULL;
+    while (pipe < decl_end && token_equal(source, pipe, "|") && !error) {
+        int64_t constructor = skip_trivia(source, token_end(source, pipe));
+        int64_t open = skip_trivia(source, token_end(source, constructor));
+        if (open < decl_end && token_equal(source, open, "(")) {
+            int64_t field_name = skip_trivia(source, token_end(source, open));
+            int64_t colon = skip_trivia(source, token_end(source, field_name));
+            int64_t type_at = skip_trivia(source, token_end(source, colon));
+            int64_t type_end = (type_at < decl_end)
+                ? gr_type_end(source, type_at, decl_end) : -1;
+            if (type_end <= type_at) {
+                error = gr_refusal("E2S213", "malformed constructor payload type", type_at);
+            } else {
+                char *stored = ga_substitute_tokens(source, type_at, type_end,
+                    binders, args);
+                const char *c = NULL;
+                char *c_owned = NULL;
+                int64_t width = 0, boundary = 0;
+                error = adt_payload_c_type(source, stored, at, &active, layouts,
+                    &c, &c_owned, &width, &boundary);
+                free(stored);
+                if (!error) {
+                    has_payload = true;
+                    if (width > payload_width) payload_width = width;
+                    if (boundary > payload_align) payload_align = boundary;
+                    char *fname = token_copy(source, field_name);
+                    bool seen = false;
+                    for (int64_t m = 0; m < member_count; ++m) {
+                        if (strcmp(member_name[m], fname) != 0) continue;
+                        seen = true;
+                        if (strcmp(member_c[m], c) != 0) {
+                            Buffer detail;
+                            buffer_init(&detail);
+                            buffer_format(&detail,
+                                "constructors of `%s` reuse field name `%s` for different payload types",
+                                base, fname);
+                            error = gr_refusal("E2S201", detail.data, at);
+                            free(detail.data);
+                        }
+                    }
+                    if (!error && !seen) {
+                        member_name[member_count] = fname;
+                        member_c[member_count] = c;
+                        member_c_owned[member_count] = c_owned;
+                        member_count += 1;
+                        fname = NULL;
+                    }
+                    free(fname);
+                }
+            }
+        }
+        pipe = skip_trivia(source, enum_constructor_token_end(source, constructor));
+    }
+    free(args);
+    if (!error && has_payload) {
+        buffer_append(&definition, "    union {\n");
+        for (int64_t m = 0; m < member_count; ++m) {
+            buffer_format(&definition, "        %s %s;\n", member_c[m], member_name[m]);
+        }
+        buffer_append(&definition, "    } payload;\n");
+        int64_t offset = record_align_up(8, payload_align);
+        buffer_format(&assertions,
+            "_Static_assert(offsetof(%s, payload) == %" PRId64 ", \"AggregateLayout field offset\");\n",
+            symbol, offset);
+    }
+    if (!error) {
+        int64_t size = record_align_up(8, payload_align) + payload_width;
+        int64_t align = payload_align > 8 ? payload_align : 8;
+        size = record_align_up(size, align);
+        if (size > INT64_C(140737488355328)) {
+            error = gr_refusal("E2S201", "ADT exceeds target object bound", at);
+        } else {
+            if (layouts->count == layouts->capacity) {
+                size_t capacity = layouts->capacity ? layouts->capacity * 2 : 8;
+                GrConcreteLayout *rows = allocate(capacity * sizeof(*rows));
+                if (layouts->count) memcpy(rows, layouts->rows, layouts->count * sizeof(*rows));
+                free(layouts->rows);
+                layouts->rows = rows;
+                layouts->capacity = capacity;
+            }
+            layouts->rows[layouts->count++] =
+                (GrConcreteLayout){owned_text(identity), size, align};
+            buffer_format(&layouts->definitions, "%s} %s;\n%s", definition.data, symbol,
+                assertions.data);
+            buffer_format(&layouts->definitions,
+                "_Static_assert(sizeof(%s) == %" PRId64 ", \"AggregateLayout ADT size\");\n",
+                symbol, size);
+            buffer_format(&layouts->definitions,
+                "_Static_assert(_Alignof(%s) == %" PRId64 ", \"AggregateLayout ADT alignment\");\n\n",
+                symbol, align);
+        }
+    }
+    for (int64_t m = 0; m < member_count; ++m) {
+        free(member_name[m]);
+        free(member_c_owned[m]);
+    }
+    free(definition.data);
+    free(assertions.data);
+    free(symbol);
+    free(binders);
+    free(base);
+    return error;
+}
