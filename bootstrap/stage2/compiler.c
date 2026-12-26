@@ -3037,6 +3037,7 @@ static char *ga_binder_names(const char *, int64_t, const char *);
 static int64_t adt_declaration_start(const char *, const char *);
 static int64_t ga_application_end(const char *, int64_t);
 static char *ga_substitute_tokens(const char *, int64_t, int64_t, const char *, const char *);
+static char *adt_c_type_name(const char *adt_type);
 static int64_t gr_application_end(const char *, int64_t);
 static char *gr_substitute_tokens(const char *, int64_t, int64_t, const char *, const char *);
 static char *gr_field_substitution(const char *, int64_t, int64_t, int64_t, const char *);
@@ -9094,11 +9095,129 @@ static char *enum_record_value_braces(
     return output.data;
 }
 
+static char *enum_payload_field_name(const char *source, const char *enum_type, const char *constructor);
+
+/* #1270: whether `enum_type` names an ADT instantiation, whose value braces
+ * name the substituted backend type and whose payload is a union member. */
+static bool adt_value_type(const char *source, const char *enum_type) {
+    return strchr(enum_type, '[') != NULL &&
+        adt_declaration_start(source, const_type_base(enum_type)) >= 0;
+}
+
+/* The brace initializer for one ADT instantiation value. The union member is
+ * the constructor's payload field name; a payload-free constructor omits it. */
+static char *adt_value_braces(
+    const char *source,
+    const char *enum_type,
+    const char *constructor,
+    int64_t tag,
+    const char *payload
+) {
+    char *member = enum_payload_field_name(source, enum_type, constructor);
+    Buffer output;
+    buffer_init(&output);
+    if (member[0] != '\0' && payload[0] != '\0') {
+        buffer_format(
+            &output,
+            "{.tag = INT64_C(%" PRId64 "), .payload.%s = %s}",
+            tag,
+            member,
+            payload
+        );
+    } else {
+        buffer_format(
+            &output,
+            "{.tag = INT64_C(%" PRId64 ")}",
+            tag
+        );
+    }
+    free(member);
+    return output.data;
+}
+
 /*
  * The local a match arm declares for its constructor payload, declared before
  * the guard so the guard and the body read the same local. A flat record
  * payload is a copy of the matched record, so it duplicates no owned value.
  */
+static char *gr_executable_args(const char *identity);
+static int64_t gr_type_end(const char *source, int64_t at, int64_t limit);
+
+/* The payload field name of one constructor, or "" when payload-free. */
+static char *enum_payload_field_name(
+    const char *source,
+    const char *enum_type,
+    const char *constructor
+) {
+    int64_t declaration = enum_declaration_start(source, enum_type);
+    if (declaration < 0) return owned_text("");
+    int64_t equals = type_equals_token(source, declaration);
+    if (equals < 0) return owned_text("");
+    int64_t pipe = skip_trivia(source, token_end(source, equals));
+    int64_t end = type_declaration_end(source, declaration);
+    while (pipe < end && token_equal(source, pipe, "|")) {
+        int64_t ctor = skip_trivia(source, token_end(source, pipe));
+        if (token_equal(source, ctor, constructor)) {
+            int64_t open = skip_trivia(source, token_end(source, ctor));
+            if (open < end && token_equal(source, open, "(")) {
+                int64_t field = skip_trivia(source, token_end(source, open));
+                return token_copy(source, field);
+            }
+            return owned_text("");
+        }
+        pipe = skip_trivia(source, enum_constructor_token_end(source, ctor));
+    }
+    return owned_text("");
+}
+
+/* The C type of one constructor's substituted payload, or "" when the
+ * payload holds nothing readable (Unit) or cannot lower in this slice. */
+static char *adt_payload_c_text(
+    const char *source,
+    const char *enum_type,
+    const char *constructor
+) {
+    int64_t declaration = enum_declaration_start(source, enum_type);
+    if (declaration < 0) return owned_text("");
+    char *binders = ga_binder_names(source, declaration, "adt");
+    if (strncmp(binders, "error[", 6) == 0) { free(binders); return owned_text(""); }
+    char *args = gr_executable_args(enum_type);
+    int64_t equals = type_equals_token(source, declaration);
+    int64_t pipe = skip_trivia(source, token_end(source, equals));
+    int64_t end = type_declaration_end(source, declaration);
+    char *out = owned_text("");
+    while (pipe < end && token_equal(source, pipe, "|")) {
+        int64_t ctor = skip_trivia(source, token_end(source, pipe));
+        if (token_equal(source, ctor, constructor)) {
+            int64_t open = skip_trivia(source, token_end(source, ctor));
+            if (open < end && token_equal(source, open, "(")) {
+                int64_t colon = skip_trivia(source, token_end(source,
+                    skip_trivia(source, token_end(source, open))));
+                int64_t type_at = skip_trivia(source, token_end(source, colon));
+                int64_t type_end = gr_type_end(source, type_at, end);
+                if (type_end > type_at) {
+                    char *stored = ga_substitute_tokens(source, type_at, type_end,
+                        binders, args);
+                    if (strcmp(stored, "Int") == 0) out = owned_text("int64_t");
+                    else if (strcmp(stored, "Text") == 0) out = owned_text("const char *");
+                    else if (strcmp(stored, "Bool") == 0) out = owned_text("bool");
+                    else if (record_declaration_start(source, stored) >= 0)
+                        out = record_c_type_name(stored);
+                    else if (adt_declaration_start(source, stored) >= 0)
+                        out = adt_c_type_name(stored);
+                    /* Unit and anything unsupported leave "": nothing readable. */
+                    free(stored);
+                }
+            }
+            break;
+        }
+        pipe = skip_trivia(source, enum_constructor_token_end(source, ctor));
+    }
+    free(args);
+    free(binders);
+    return out;
+}
+
 static char *enum_payload_declaration(
     const char *source,
     const char *enum_type,
@@ -9112,7 +9231,32 @@ static char *enum_payload_declaration(
     );
     Buffer output;
     buffer_init(&output);
-    if (record_type[0] != '\0') {
+    /* #1270: an ADT instantiation's payload lives in the union member named
+     * after the constructor's payload field, typed by the substituted type. */
+    bool adt_scrutinee = strchr(enum_type, '[') != NULL &&
+        adt_declaration_start(source, const_type_base(enum_type)) >= 0;
+    if (adt_scrutinee) {
+        char *field_name = enum_payload_field_name(source, enum_type, constructor);
+        char *c_type = adt_payload_c_text(source, enum_type, constructor);
+        if (c_type[0] != '\0' && field_name[0] != '\0') {
+            buffer_format(
+                &output,
+                "            %s k_b%s = kofun_match_value.payload.%s;\n"
+                "            (void)k_b%s;\n",
+                c_type,
+                payload_id,
+                field_name,
+                payload_id
+            );
+        } else {
+            buffer_format(
+                &output,
+                "            (void)kofun_match_value.payload;\n"
+            );
+        }
+        free(field_name);
+        free(c_type);
+    } else if (record_type[0] != '\0') {
         char *c_type = record_c_type_name(record_type);
         char *member = c_identifier_name(constructor);
         buffer_format(
@@ -9465,13 +9609,27 @@ static char *emit_enum_value(
             if (bare_tag >= 0 && bare_arity == 0) {
                 Buffer bare;
                 buffer_init(&bare);
-                char *bare_braces = enum_value_braces(
-                    source,
-                    bare_tag,
-                    "INT64_C(0)"
-                );
-                buffer_format(&bare, "((KofunEnumValue)%s)", bare_braces);
-                free(bare_braces);
+                if (adt_value_type(source, enum_type)) {
+                    char *bare_braces = adt_value_braces(
+                        source,
+                        enum_type,
+                        name,
+                        bare_tag,
+                        ""
+                    );
+                    char *bare_symbol = adt_c_type_name(enum_type);
+                    buffer_format(&bare, "((%s)%s)", bare_symbol, bare_braces);
+                    free(bare_symbol);
+                    free(bare_braces);
+                } else {
+                    char *bare_braces = enum_value_braces(
+                        source,
+                        bare_tag,
+                        "INT64_C(0)"
+                    );
+                    buffer_format(&bare, "((KofunEnumValue)%s)", bare_braces);
+                    free(bare_braces);
+                }
                 free(bare_owner);
                 free(name);
                 return bare.data;
@@ -9515,7 +9673,16 @@ static char *emit_enum_value(
 
     char *constructor_owner = enum_constructor_owner(source, name);
     if (constructor_owner[0] != '\0') {
-        if (strcmp(constructor_owner, enum_type) != 0) {
+        /* #1270: an ADT's owner is its declaration identity, which carries
+         * the binder list (`Opt[T]`), while the scrutinee type carries the
+         * arguments (`Opt[Int]`). The constructor belongs to the enum when
+         * the base names agree; the arity check below substitutes. */
+        char *owner_base = const_type_base(constructor_owner);
+        char *enum_base = const_type_base(enum_type);
+        bool same_owner = strcmp(owner_base, enum_base) == 0;
+        free(owner_base);
+        free(enum_base);
+        if (!same_owner) {
             free(constructor_owner);
             free(name);
             return lower_error(
@@ -9623,19 +9790,38 @@ static char *emit_enum_value(
                     free(name);
                     return record_value;
                 }
-                char *record_braces = enum_record_value_braces(
-                    name,
-                    tag,
-                    record_value
-                );
                 Buffer record_output;
                 buffer_init(&record_output);
-                buffer_format(
-                    &record_output,
-                    "((KofunEnumValue)%s)",
-                    record_braces
-                );
-                free(record_braces);
+                if (adt_value_type(source, enum_type)) {
+                    char *record_braces = adt_value_braces(
+                        source,
+                        enum_type,
+                        name,
+                        tag,
+                        record_value
+                    );
+                    char *record_symbol = adt_c_type_name(enum_type);
+                    buffer_format(
+                        &record_output,
+                        "((%s)%s)",
+                        record_symbol,
+                        record_braces
+                    );
+                    free(record_symbol);
+                    free(record_braces);
+                } else {
+                    char *record_braces = enum_record_value_braces(
+                        name,
+                        tag,
+                        record_value
+                    );
+                    buffer_format(
+                        &record_output,
+                        "((KofunEnumValue)%s)",
+                        record_braces
+                    );
+                    free(record_braces);
+                }
                 free(record_value);
                 free(payload);
                 free(payload_record);
@@ -9666,11 +9852,25 @@ static char *emit_enum_value(
                 payload_end
             );
         }
-        char *braces = enum_value_braces(source, tag, payload);
         Buffer output;
         buffer_init(&output);
-        buffer_format(&output, "((KofunEnumValue)%s)", braces);
-        free(braces);
+        if (adt_value_type(source, enum_type)) {
+            char *braces = adt_value_braces(
+                source,
+                enum_type,
+                name,
+                tag,
+                payload
+            );
+            char *value_symbol = adt_c_type_name(enum_type);
+            buffer_format(&output, "((%s)%s)", value_symbol, braces);
+            free(value_symbol);
+            free(braces);
+        } else {
+            char *braces = enum_value_braces(source, tag, payload);
+            buffer_format(&output, "((KofunEnumValue)%s)", braces);
+            free(braces);
+        }
         free(payload);
         free(payload_record);
         free(constructor_owner);
@@ -16596,7 +16796,33 @@ static char *core_parameters(
             strcmp(token_kind(source, type_cursor), "identifier") == 0
         ) {
             char *parameter_type = token_copy(source, type_cursor);
-            if (enum_constructor_count(source, parameter_type) >= 0) {
+            /* #1270: a generic ADT instantiation parameter carries the
+             * substituted tagged-union backend type, and its span is the
+             * whole application -- taking only the head token would read
+             * the first argument as the next parameter's name. */
+            int64_t adt_app_end = ga_application_end(source, type_cursor);
+            if (adt_app_end >= 0) {
+                type_end = adt_app_end;
+                char *parameter_identity = ga_substitute_tokens(
+                    source,
+                    type_cursor,
+                    adt_app_end,
+                    "",
+                    ""
+                );
+                char *c_type = adt_c_type_name(parameter_identity);
+                free(parameter_identity);
+                Buffer aggregate;
+                buffer_init(&aggregate);
+                buffer_format(
+                    &aggregate,
+                    "%s k_b%s",
+                    c_type,
+                    binding_id
+                );
+                free(c_type);
+                declarator = aggregate.data;
+            } else if (enum_constructor_count(source, parameter_type) >= 0) {
                 type_end = token_end(source, type_cursor);
                 Buffer aggregate;
                 buffer_init(&aggregate);
@@ -25139,18 +25365,28 @@ static char *lower_enum_match(
     }
 
     char *binding_id = hir_use_binding_id(hir, value_start);
+    /* #1270: an ADT instantiation scrutinee declares the substituted
+     * tagged-union type; a concrete enum keeps KofunEnumValue. */
+    char *scrutinee_type = hir_binding_field(hir, binding_id, 5);
+    char *match_c_type = "KofunEnumValue";
+    char *match_c_owned = NULL;
+    if (scrutinee_type != NULL && strchr(scrutinee_type, '[') != NULL &&
+        adt_declaration_start(source, const_type_base(scrutinee_type)) >= 0) {
+        match_c_type = match_c_owned = adt_c_type_name(scrutinee_type);
+    }
     Buffer emitted;
     buffer_init(&emitted);
     if (dense_eligible && !seen_catchall) {
         buffer_format(
             &emitted,
             "    {\n"
-            "        KofunEnumValue kofun_match_value = k_b%s;\n"
+            "        %s kofun_match_value = k_b%s;\n"
             "        (void)kofun_match_value;\n"
             "        switch (kofun_match_value.tag) {\n"
             "%s"
             "        }\n"
             "    }\n",
+            match_c_type,
             binding_id,
             dense_dispatch.data
         );
@@ -25158,15 +25394,18 @@ static char *lower_enum_match(
         buffer_format(
             &emitted,
             "    {\n"
-            "        KofunEnumValue kofun_match_value = k_b%s;\n"
+            "        %s kofun_match_value = k_b%s;\n"
             "        (void)kofun_match_value;\n"
             "        bool kofun_match_selected = false;\n"
             "%s"
             "    }\n",
+            match_c_type,
             binding_id,
             dispatch.data
         );
     }
+    free(match_c_owned);
+    free(scrutinee_type);
     free(binding_id);
     free(covered.data);
     free(dispatch.data);
@@ -25863,19 +26102,31 @@ static char *emit_value_enum_match_into(
         }
     }
     char *binding_id = hir_use_binding_id(hir, value_start);
+    /* #1270: an ADT instantiation scrutinee declares the substituted
+     * tagged-union type; a concrete enum keeps KofunEnumValue. */
+    char *scrutinee_type = hir_binding_field(hir, binding_id, 5);
+    char *match_c_type = "KofunEnumValue";
+    char *match_c_owned = NULL;
+    if (scrutinee_type != NULL && strchr(scrutinee_type, '[') != NULL &&
+        adt_declaration_start(source, const_type_base(scrutinee_type)) >= 0) {
+        match_c_type = match_c_owned = adt_c_type_name(scrutinee_type);
+    }
     Buffer emitted;
     buffer_init(&emitted);
     buffer_format(
         &emitted,
         "    {\n"
-        "        KofunEnumValue kofun_match_value = k_b%s;\n"
+        "        %s kofun_match_value = k_b%s;\n"
         "        (void)kofun_match_value;\n"
         "        bool kofun_match_selected = false;\n"
         "%s"
         "    }\n",
+        match_c_type,
         binding_id,
         dispatch.data
     );
+    free(match_c_owned);
+    free(scrutinee_type);
     free(binding_id);
     free(dispatch.data);
     return emitted.data;
@@ -50199,9 +50450,9 @@ typedef struct GrActiveLayout {
 
 /* Generic-ADT layout (#1270): tagged-union C struct per constructor set,
  * one layout per concrete instantiation. Mirrors gr_* for records. */
-static char *adt_c_type_name(const char *adt_type);
 static char *adt_build_layout(const char *source, const char *identity, int64_t at,
                              const GrActiveLayout *parent, GrConcreteLayouts *layouts);
+
 
 static GrConcreteLayout *gr_find_layout(GrConcreteLayouts *layouts, const char *identity) {
     for (size_t i = 0; i < layouts->count; ++i)
