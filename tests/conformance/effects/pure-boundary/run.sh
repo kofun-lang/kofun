@@ -62,7 +62,7 @@ compile() {
 # The two programs the boundary must not touch: one that keeps its promise, and
 # one that never made it.
 
-for stem in accept identifier callable_argument_pure discarded_accept host_discard host_declared host_local_name host_called_binding host_called_local host_print_local_value; do
+for stem in accept identifier callable_argument_pure discarded_accept host_discard host_declared host_local_name host_called_binding host_called_local host_print_local_value host_member_root; do
     compile "$stem"
     assert_num "$stem exit" "$compile_status" -eq 0
     assert_file_nonempty "$stem C output" "$WORK/$stem.c"
@@ -191,6 +191,8 @@ host_loop:E2S176
 host_lambda:E2S176
 host_cycle:E2S176
 host_member:E2S32
+member_pipeline:E2S158
+member_value:E2S102
 '
 
 previous_ifs=$IFS
@@ -343,6 +345,14 @@ cmp "$CASES/host_called_binding.expected" \
     "$WORK/host_called_binding.report" ||
     fail 'the published effect facts of a shadowed root changed'
 
+# #1871. Every member is `local` today, so a `pure fn` that calls
+# `Decimal.parse` keeps its promise. Running it is what proves the members
+# still compute: 2 plus the length of "1.5".
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$ROOT/bootstrap/stage2" \
+    "$WORK/host_member_root.c" -o "$WORK/host_member_root"
+member_root_output=$("$WORK/host_member_root")
+assert_eq 'a local member keeps a pure function pure' "$member_root_output" 5
+
 # The same program through the other compile pipeline. `semantic_producer.c`
 # calls `stage2_compile_outcome`, the copy of the pipeline behind
 # `KOFUN_STAGE2_AUTHORITY_API` that the CLI never takes, so a boundary wired
@@ -473,7 +483,7 @@ mutant_agrees annotation-ignored direct
 # The io root. Without it nothing is io, so a `pure` function that prints is
 # accepted -- the mutation that makes the analysis run and mean nothing.
 mutate no-root \
-    's/^        if (strstr(source, name) != NULL \&\&$/        if (false \&\& strstr(source, name) != NULL \&\&/'
+    's/^        if (strstr(source, spelled) != NULL \&\&$/        if (false \&\& strstr(source, spelled) != NULL \&\&/'
 mutant_disagrees no-root direct
 
 # Transitivity. One round of the io set settles a program whose callees are
@@ -581,6 +591,39 @@ mutant_disagrees every-spelling-lexical host_called_shadow_real
 mutant_disagrees every-spelling-lexical host_field_label
 mutant_agrees every-spelling-lexical host_called_binding
 
+# #1871 (D4). No member is a root today, so the member charge is proved by
+# making one. Both halves get `Decimal.parse` appended to their host-root
+# table. Each must then refuse `host_member_root` with E2S176 naming the
+# member, with the same message, while the unmutated compiler accepts it
+# (above, and in both halves through `callable-purity`'s pair check).
+mutate member-root-charged \
+    's/^    "stage2_same_file",$/    "stage2_same_file",\n    "Decimal.parse",/'
+set +e
+"$WORK/mutant-member-root-charged" "$CASES/host_member_root.kofun" \
+    "$WORK/member-root-c.c" "$WORK/member-root-c.ir" \
+    "$WORK/member-root-c.tokens" >"$WORK/member-root-c.actual" 2>&1
+member_root_c_status=$?
+set -e
+assert_num 'the C mutant refuses a member root' "$member_root_c_status" -eq 1
+assert_grep 'the C mutant names the member root' \
+    -F 'reaches `Decimal.parse` directly' "$WORK/member-root-c.actual"
+sed 's/^    if index == 11 { return "stage2_same_file" }$/    if index == 11 { return "stage2_same_file" }\n    if index == 12 { return "Decimal.parse" }/' \
+    "$ROOT/bootstrap/stage2/compiler.kofun" >"$WORK/mutant-member-root.kofun"
+if cmp -s "$ROOT/bootstrap/stage2/compiler.kofun" \
+    "$WORK/mutant-member-root.kofun"; then
+    assert_fail 'the Kofun member-root mutation changed nothing'
+fi
+set +e
+node "$CASES/kofun-outcome.mjs" "$ROOT" "$WORK/mutant-member-root.kofun" \
+    "$CASES/host_member_root.kofun" "$WORK/member-root-kofun" \
+    >"$WORK/member-root-kofun.actual" 2>&1
+member_root_kofun_status=$?
+set -e
+assert_num 'the Kofun mutant refuses a member root' \
+    "$member_root_kofun_status" -eq 1
+cmp "$WORK/member-root-c.actual" "$WORK/member-root-kofun.actual" ||
+    fail 'the two halves refuse a member root differently'
+
 printf '%s\n' \
     'PASS: direct, one-hop, multi-hop, back-edge, self- and mutually recursive boundaries are refused' \
     'PASS: a function or the root passed by name is charged to its caller; every other function-value route is refused' \
@@ -590,4 +633,5 @@ printf '%s\n' \
     'PASS: a discarded pure result is refused; `let _`, io arguments, callable parameters, and edit callees are exempt' \
     'PASS: ten mutations of the boundary and the discard rule are each caught by a named fixture' \
     'PASS: every host builtin is a root where it is called; a declared function, a parameter or a local of the same name is not; each is caught by a named fixture' \
-    'PASS: a root spelled by a callable parameter or a local is resolved by scope HIR before it is charged; a real call beside it stays the root; three mutations prove it'
+    'PASS: a root spelled by a callable parameter or a local is resolved by scope HIR before it is charged; a real call beside it stays the root; three mutations prove it' \
+    'PASS: a static member is charged as a root once its row is host, in both halves; the member pipeline and value forms stay refused'

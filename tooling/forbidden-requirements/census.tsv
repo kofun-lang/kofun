@@ -177,7 +177,7 @@ cc	invoke	10	required-today	required	tests/conformance/discovery/run.sh
 cc	invoke	1	required-today	required	tests/conformance/discovery/sanitizer-cc-wrapper.sh
 cc	invoke	2	required-today	required	tests/conformance/discovery/sanitizer-objects.sh
 cc	invoke	3	required-today	required	tests/conformance/effect-plan/run.sh
-cc	invoke	9	required-today	required	tests/conformance/effects/pure-boundary/run.sh
+cc	invoke	10	required-today	required	tests/conformance/effects/pure-boundary/run.sh
 cc	invoke	1	required-today	required	tests/conformance/effects/pure-io/run.sh
 cc	invoke	1	required-today	required	tests/conformance/generic-adts-stage2/layout/check.mjs
 cc	invoke	1	required-today	required	tests/conformance/generic-records-stage2/check.mjs
@@ -353,7 +353,7 @@ node	invoke	2	required-today	required	tests/conformance/decimal-fixed/crossings/
 node	invoke	2	required-today	required	tests/conformance/decimal-fixed/identity/run.sh
 node	invoke	1	required-today	required	tests/conformance/decimal-fixed/product-check.sh
 node	invoke	2	required-today	required	tests/conformance/effect-plan/run.sh
-node	invoke	10	required-today	required	tests/conformance/effects/pure-boundary/run.sh
+node	invoke	11	required-today	required	tests/conformance/effects/pure-boundary/run.sh
 node	invoke	5	required-today	required	tests/conformance/effects/pure-io/run.sh
 node	invoke	1	required-today	required	tests/conformance/generic-adts-stage2/layout/check.sh
 node	invoke	1	required-today	required	tests/conformance/generic-adts-stage2/refusals/check.sh
@@ -524,6 +524,7 @@ node	source	1	required-today	required	tests/conformance/decimal-fixed/carrier/pa
 node	source	1	required-today	required	tests/conformance/decimal-fixed/identity/pair.mjs
 node	source	1	required-today	required	tests/conformance/effect-plan/pair.mjs
 node	source	1	required-today	required	tests/conformance/effects/host-roots/check.mjs
+node	source	1	required-today	required	tests/conformance/effects/pure-boundary/kofun-outcome.mjs
 node	source	1	required-today	required	tests/conformance/effects/pure-boundary/report.mjs
 node	source	1	required-today	required	tests/conformance/effects/pure-io/report.mjs
 node	source	1	required-today	required	tests/conformance/generic-adts-stage2/layout/check.mjs

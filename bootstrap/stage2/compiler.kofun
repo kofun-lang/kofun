@@ -26873,6 +26873,28 @@ fn function_calls_name(
     return false
 }
 
+# #1871. The `Receiver.member` path of a static member call at `cursor`, or ""
+# when the identifier there does not start one.
+#
+# A root spelled as a member has a static receiver: a type or namespace name,
+# never a value (`spec/effects/pure-io-v1.md`, "Member builtins"). So the
+# receiver token itself decides the path, and the scan needs no receiver type.
+fn static_member_call_path(source: Text, cursor: Int, end: Int) -> Text {
+    let dot = skip_trivia(source, token_end(source, cursor))
+    if dot >= end || token_text(source, dot) != "." {
+        return ""
+    }
+    let member = skip_trivia(source, token_end(source, dot))
+    if member >= end || token_kind(source, member) != "identifier" {
+        return ""
+    }
+    let open = skip_trivia(source, token_end(source, member))
+    if open >= end || token_text(source, open) != "(" {
+        return ""
+    }
+    return token_text(source, cursor) + "." + token_text(source, member)
+}
+
 # #1870. Whether the root spelling at `cursor` is a use of the program's own
 # binding, as `effect_roots_resolved` recorded it in the root set.
 #
@@ -26896,9 +26918,16 @@ fn function_calls_root(
 ) -> Bool {
     let mut cursor = skip_trivia(source, body_start)
     let mut previous = ""
+    # #1871. A member root is charged where its static receiver is called.
+    let member_root = contains(root, ".")
     while cursor < body_end {
         let text = token_text(source, cursor)
-        if text == root && previous != "fn" && previous != "." &&
+        if member_root && previous != "." &&
+           token_kind(source, cursor) == "identifier" &&
+           static_member_call_path(source, cursor, body_end) == root {
+            return true
+        }
+        if !member_root && text == root && previous != "fn" && previous != "." &&
            token_kind(source, cursor) == "identifier" &&
            !lexical_root_use(roots, cursor) {
             let after = skip_trivia(source, token_end(source, cursor))
@@ -26931,6 +26960,14 @@ fn first_io_callee(
     let mut previous = ""
     while cursor < body_end {
         let text = token_text(source, cursor)
+        # #1871. A member root in the set is reached by its static call.
+        if previous != "." && token_kind(source, cursor) == "identifier" &&
+           contains(io_set, ".") {
+            let path = static_member_call_path(source, cursor, body_end)
+            if len(path) > 0 && contains(io_set, "|" + path + "|") {
+                return path
+            }
+        }
         if previous != "fn" && previous != "." &&
            token_kind(source, cursor) == "identifier" &&
            contains(io_set, "|" + text + "|") &&
@@ -26987,7 +27024,14 @@ fn effect_host_roots(source: Text) -> Text {
     let mut index = 0
     let mut name = effect_host_root(index)
     while len(name) > 0 {
-        if contains(source, name) && function_start_named(source, name) < 0 {
+        # #1871. A member root is spelled by its member; a top-level function
+        # cannot carry a dotted name.
+        let mut spelled = name
+        let dot = find(name, ".")
+        if dot >= 0 {
+            spelled = text_slice(name, dot + 1, len(name))
+        }
+        if contains(source, spelled) && function_start_named(source, name) < 0 {
             roots = roots + name + "|"
         }
         index = index + 1

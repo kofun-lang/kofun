@@ -1,0 +1,1 @@
+error[E2S158]: a pipeline target must be a top-level function, not a member call at byte 270

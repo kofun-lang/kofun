@@ -39307,6 +39307,38 @@ static bool function_calls_name(
 }
 
 /*
+ * #1871. The `Receiver.member` path of a static member call at `cursor`, or ""
+ * when the identifier there does not start one.
+ *
+ * A root spelled as a member has a static receiver: a type or namespace name,
+ * never a value (`spec/effects/pure-io-v1.md`, "Member builtins"). So the
+ * receiver token itself decides the path, and the scan needs no receiver type.
+ * The caller owns the result.
+ */
+static char *static_member_call_path(
+    const char *source,
+    int64_t cursor,
+    int64_t end
+) {
+    int64_t dot = skip_trivia(source, token_end(source, cursor));
+    if (dot >= end || !token_equal(source, dot, ".")) return owned_text("");
+    int64_t member = skip_trivia(source, token_end(source, dot));
+    if (member >= end || strcmp(token_kind(source, member), "identifier") != 0) {
+        return owned_text("");
+    }
+    int64_t open = skip_trivia(source, token_end(source, member));
+    if (open >= end || !token_equal(source, open, "(")) return owned_text("");
+    char *receiver = token_copy(source, cursor);
+    char *name = token_copy(source, member);
+    Buffer path;
+    buffer_init(&path);
+    buffer_format(&path, "%s.%s", receiver, name);
+    free(receiver);
+    free(name);
+    return path.data;
+}
+
+/*
  * #1870. Whether the root spelling at `cursor` is a use of the program's own
  * binding, as `effect_roots_resolved` recorded it in the root set.
  *
@@ -39334,9 +39366,18 @@ static bool function_calls_root(
     int64_t cursor = skip_trivia(source, body_start);
     char *previous = owned_text("");
     bool found = false;
+    /* #1871. A member root is charged where its static receiver is called. */
+    bool member_root = strchr(root, '.') != NULL;
     while (cursor < body_end && !found) {
         char *text = token_copy(source, cursor);
-        if (strcmp(text, root) == 0 &&
+        if (member_root) {
+            if (strcmp(previous, ".") != 0 &&
+                strcmp(token_kind(source, cursor), "identifier") == 0) {
+                char *path = static_member_call_path(source, cursor, body_end);
+                found = strcmp(path, root) == 0;
+                free(path);
+            }
+        } else if (strcmp(text, root) == 0 &&
             strcmp(previous, "fn") != 0 &&
             strcmp(previous, ".") != 0 &&
             strcmp(token_kind(source, cursor), "identifier") == 0 &&
@@ -39419,6 +39460,25 @@ static char *first_io_callee(
         Buffer key;
         buffer_init(&key);
         buffer_format(&key, "|%s|", text);
+        /* #1871. A member root in the set is reached by its static call. */
+        if (strcmp(previous, ".") != 0 &&
+            strcmp(token_kind(source, cursor), "identifier") == 0 &&
+            strstr(io_set, ".") != NULL) {
+            char *path = static_member_call_path(source, cursor, body_end);
+            Buffer member_key;
+            buffer_init(&member_key);
+            buffer_format(&member_key, "|%s|", path);
+            bool reached = path[0] != '\0' &&
+                strstr(io_set, member_key.data) != NULL;
+            free(member_key.data);
+            if (reached) {
+                free(key.data);
+                free(previous);
+                free(text);
+                return path;
+            }
+            free(path);
+        }
         if (strcmp(previous, "fn") != 0 &&
             strcmp(previous, ".") != 0 &&
             strcmp(token_kind(source, cursor), "identifier") == 0 &&
@@ -39489,7 +39549,11 @@ static char *effect_host_roots(const char *source) {
     buffer_append(&roots, "|");
     for (int64_t index = 0; effect_host_root(index)[0] != '\0'; ++index) {
         const char *name = effect_host_root(index);
-        if (strstr(source, name) != NULL &&
+        /* #1871. A member root is spelled by its member; a top-level function
+         * cannot carry a dotted name. */
+        const char *dot = strchr(name, '.');
+        const char *spelled = dot == NULL ? name : dot + 1;
+        if (strstr(source, spelled) != NULL &&
             function_start_named(source, name) < 0) {
             buffer_append(&roots, name);
             buffer_append(&roots, "|");
