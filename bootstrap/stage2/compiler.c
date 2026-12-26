@@ -8048,17 +8048,12 @@ static int64_t field_read_postfix_end(
      * rest unconsumed keeps the existing refusal rather than inventing a
      * shape for it.
      *
-     * The guard is the same whole-source one the bound-local case uses, and
-     * it is sufficient here rather than needing a record-field variant: a
-     * literal must be bound before it can be passed, so every program that
-     * populates a `List[Int]` field has a `List[Int]` local somewhere in the
-     * file to have built the value from.
+     * A record field can be initialized directly from a list literal (#1887).
+     * Consume its subscript even when the file declares no list local. The
+     * emitter checks the field's declared type before lowering the index.
      */
     int64_t index_open = skip_trivia(source, token_end(source, field));
-    if (
-        index_open < length && token_equal(source, index_open, "[") &&
-        source_has_list_int_local(source)
-    ) {
+    if (index_open < length && token_equal(source, index_open, "[")) {
         return balanced_end(source, index_open, "[", "]");
     }
     return token_end(source, field);
@@ -11404,8 +11399,8 @@ static char *emit_text_list_literal(
 }
 
 /* A whole List[Int] value crosses function boundaries in one fixed-capacity
- * by-value carrier. Literals are copied at local bindings; direct literal
- * arguments and returns stay outside this bounded slice. */
+ * by-value carrier. Literals are copied at local bindings and record fields.
+ * Direct literal arguments to functions and returns stay outside this slice. */
 static char *emit_list_int_value(
     const char *source,
     const char *hir,
@@ -12557,6 +12552,12 @@ static char *emit_primary(
             buffer_init(&length);
             if (strcmp(actual, "List[Int]") == 0) {
                 if (token_equal(source, value, "[")) {
+                    if (strncmp(emitted, "error[", 6) == 0) {
+                        free(actual);
+                        free(name);
+                        free(length.data);
+                        return emitted;
+                    }
                     buffer_format(
                         &length,
                         "((int64_t)kofun_list_int_length(%s))",
@@ -22431,6 +22432,13 @@ static char *initializer_type_bounded(
                     free(field);
                     if (field_type[0] != '\0') {
                         free(type);
+                        if (strcmp(field_type, "List[Int]") == 0) {
+                            int64_t index = skip_trivia(source, token_end(source, field_cursor));
+                            if (index < end && token_equal(source, index, "[")) {
+                                free(field_type);
+                                return owned_text("Int");
+                            }
+                        }
                         return field_type;
                     }
                     free(field_type);
@@ -27166,6 +27174,36 @@ static char *lower_match_error(
     return lower_error(code, message, cursor);
 }
 
+/* A literal needs the field's by-value carrier. A pipeline or direct call
+ * already returns that carrier and keeps its argument evaluation order.
+ * A local callable that shadows the function does not inherit its result. */
+static char *emit_record_list_value(
+    const char *source,
+    const char *hir,
+    int64_t start,
+    int64_t end
+) {
+    if (pipeline_last_pipe(source, start, end) >= 0) {
+        return emit_expression(source, hir, start, end);
+    }
+    if (token_equal(source, start, "[")) {
+        int64_t close = balanced_end(source, start, "[", "]");
+        int64_t suffix = close < 0 ? start : skip_trivia(source, close);
+        if (suffix < end) {
+            return lower_error("E2S32", "expected a whole List[Int] record field value", suffix);
+        }
+    } else if (strcmp(token_kind(source, start), "identifier") == 0) {
+        int64_t open = skip_trivia(source, token_end(source, start));
+        if (open < end && token_equal(source, open, "(")) {
+            char *binding = hir_use_binding_id(hir, start);
+            bool direct = binding[0] == '\0';
+            free(binding);
+            if (direct) return emit_expression(source, hir, start, end);
+        }
+    }
+    return emit_list_int_value(source, hir, start, end, true);
+}
+
 /*
  * Lower one labelled record construction into a zeroed declaration followed
  * by declaration-safe field assignments in the exact written order.  C does
@@ -27324,11 +27362,17 @@ static char *lower_record_binding(
                 value
             );
         }
+        bool list_field = strcmp(expected, "List[Int]") == 0;
+        int64_t field_start = value, field_end = end;
+        if (list_field) {
+            field_start = optional_int_coalescing_transparent_bound(source, value, end, true);
+            field_end = optional_int_coalescing_transparent_bound(source, value, end, false);
+        }
         char *actual = initializer_type(
             source,
             hir,
             function_open,
-            value
+            field_start
         );
         bool fixed = strncmp(expected, "Fixed[", 6) == 0;
         if (!fixed && strcmp(actual, expected) != 0) {
@@ -27352,6 +27396,7 @@ static char *lower_record_binding(
         }
         free(actual);
         char *field_value = fixed ? fixed_crossing(source, hir, value, end, expected, "take") :
+            list_field ? emit_record_list_value(source, hir, field_start, field_end) :
             token_equal(source, value, "true") ||
             token_equal(source, value, "false")
                 ? token_copy(source, value)
