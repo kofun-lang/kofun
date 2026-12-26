@@ -37591,22 +37591,35 @@ static char *validate_builtin_named_calls(const char *source, const char *hir) {
                     lambda_binding_open(source, hir, binding) >= 0 ||
                     callable_parameter_type_start(source, hir, binding) >= 0;
                 if (!callable || builtin_name_not_bindable(name)) {
-                    Buffer message;
-                    buffer_init(&message);
+                    Buffer error;
+                    buffer_init(&error);
                     buffer_format(
-                        &message,
+                        &error,
                         callable
-                            ? "a call through a local binding named `%s` is not supported; rename the binding"
-                            : "`%s` is a local binding that is not callable",
-                        name
+                            ? "error[E2S16]: a call through a local binding named `%s` is not supported; rename the binding at byte %" PRId64
+                            : "error[E2S16]: `%s` is a local binding that is not callable at byte %" PRId64,
+                        name,
+                        cursor
                     );
-                    char *refusal = lower_error("E2S16", message.data, cursor);
-                    free(message.data);
+                    /* The semantic producer files E2S16 under the call it
+                     * names, so both records span the callee token. */
+                    stage2_diagnostic_set(
+                        "E2S16",
+                        cursor,
+                        token_end(source, cursor),
+                        true,
+                        error.data
+                    );
+                    stage2_diagnostic_affected(
+                        STAGE2_DIAGNOSTIC_AFFECTED_CALL,
+                        cursor,
+                        token_end(source, cursor)
+                    );
                     free(binding);
                     free(name);
                     free(previous);
                     free(bound);
-                    return refusal;
+                    return error.data;
                 }
             }
             free(binding);
