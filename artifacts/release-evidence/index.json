@@ -928,7 +928,7 @@
     "tests/conformance/bytes-mutation/same_carrier.kofun": "114d7b5fc79b76c38d23bac12dc5d3dcec523edb57ca7f605c34ba920b92eceb",
     "tests/conformance/capabilities.tsv": "c717a515d2b6c92f56ec47c6b1752974dfeb7fe3e6c2d238ad8ea87a4840a479",
     "tests/conformance/functions/division_floor_signs.kofun": "6bfd48679ebcf604305c78271b80e803866a64d8e9c8f732f5b1884d4d0d67b0",
-    "tests/conformance/generic-functions-stage2/README.md": "3d3b8afa3916b3c0af18d96c32af678f87d4dfbdf19d3f59ff394411610076d3",
+    "tests/conformance/generic-functions-stage2/README.md": "d6ae44760fd615f101be056bf250ee0c93c1f24ecdc0e274c5f071cfa46b43da",
     "tests/conformance/generic-functions-stage2/nested.kofun": "8c4314125a2e80b2fd1d60a23733919028958434a6bfeac8d89df7a50fe28965",
     "tests/conformance/modules/re-exports/run.sh": "c7fcf06c0d2bad456a1a2620efd2ca98fde9664c598efcb117203c330999200f",
     "tests/conformance/move-call-crossings/bytes_double.kofun": "ffd5986c03db01bf41531c28e786a4149d25202732bd5eae7596df76e6ddfe5f",
