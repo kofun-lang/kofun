@@ -13,6 +13,7 @@ fail() {
 }
 
 command -v "$CC" >/dev/null 2>&1 || fail 'a C11 compiler is required'
+command -v node >/dev/null 2>&1 || fail 'node is required for the pair check'
 case $WORK in
     */record-frontend|*/record-frontend.*) ;;
     *) fail "work directory must end in record-frontend[.suffix]: $WORK" ;;
@@ -285,9 +286,10 @@ grep -F "static KofunRecord_${long_record} kofun_fn_relay" \
 
 expect_stage2_failure() {
     stem=$1
+    fixtures=${2:-$CASES}
     set +e
     "$WORK/kofun-stage2" \
-        "$CASES/$stem.kofun" \
+        "$fixtures/$stem.kofun" \
         "$WORK/$stem.c" \
         "$WORK/$stem.stage2.ir" \
         "$WORK/$stem.tokens" \
@@ -297,7 +299,7 @@ expect_stage2_failure() {
     set -e
     test "$stage2_status" -eq 1 ||
         fail "$stem exited $stage2_status instead of 1"
-    cmp "$CASES/$stem.diagnostic" "$WORK/$stem.stage2.actual" ||
+    cmp "$fixtures/$stem.diagnostic" "$WORK/$stem.stage2.actual" ||
         fail "$stem Stage 2 diagnostic differs"
     test ! -s "$WORK/$stem.stage2.internal.stderr" ||
         fail "$stem wrote internal Stage 2 stderr"
@@ -349,6 +351,118 @@ test ! -s "$WORK/list_field_read.stderr" ||
     fail 'list_field_read wrote stderr'
 cmp "$CASES/list_field_read.stdout" "$WORK/list_field_read.stdout" ||
     fail 'list_field_read output differs from the golden'
+
+# #1887. The unused local used to decide whether r.l[1] parsed. When it
+# did, both compilers assigned a pointer to the inline list and C rejected it.
+literal="$CASES/list_field_literal.kofun"
+lists="$WORK/list-fields"
+mkdir -p "$lists"
+sed '/let xs =/d' "$literal" >"$lists/no_local.kofun"
+sed 's/let xs = \[1\]/let xs = [3, 4]/; s/l: \[3, 4\]/l: xs/' \
+    "$literal" >"$lists/bound.kofun"
+grep -Fq 'l: xs)' "$lists/bound.kofun" || fail 'missing bound-list control'
+sed 's/\[3, 4\]/[3, "bad"]/' "$literal" >"$lists/bad_element.kofun"
+printf '%s\n' 'error[E2S157]: List[Int] element must have type Int, got Text at byte 110' \
+    >"$lists/bad_element.diagnostic"
+sed 's/\[3, 4\]/[len([1, "x"])]/' "$literal" >"$lists/bad_length.kofun"
+printf '%s\n' 'error[E2S157]: List[Int] element must have type Int, got Text at byte 115' \
+    >"$lists/bad_length.diagnostic"
+sed 's/\[3, 4\]/[len([1].foo())]/' "$literal" >"$lists/post_len.kofun"
+printf '%s\n' 'error[E2S32]: member `foo` cannot be read from a list literal; only a field of a bound record local is read at byte 115' \
+    >"$lists/post_len.diagnostic"
+# An indexed field is an element even if its base has the right list type.
+sed '/print(r.l/i\
+    let bad: R = R(n: 0, l: r.l[0])
+' "$literal" >"$lists/element.kofun"
+printf '%s\n' 'error[E2S32]: record field `l` expects List[Int], got Int at byte 142' \
+    >"$lists/element.diagnostic"
+# A carrier conversion must consume the whole field, not drop the operator.
+sed 's/\[3, 4\]/[3, 4] + 9/' "$literal" >"$lists/trailing_add.kofun"
+printf '%s\n' 'error[E2S32]: expected a whole List[Int] record field value at byte 113' \
+    >"$lists/trailing_add.diagnostic"
+
+# Reverse the field order and observe each call once, including the one
+# inside the grouped literal. Read both stored values and the empty length.
+sed '/^fn main/,$d' "$literal" >"$lists/order.kofun"
+cat >>"$lists/order.kofun" <<'KOFUN'
+fn mark(value: Int) -> Int {
+    print(value)
+    return value + 10
+}
+
+fn main() -> Int {
+    let r: R = R(l: ([mark(3), 4]), n: mark(5))
+    let empty: R = R(n: 0, l: [])
+    print(r.l[0])
+    print(r.n)
+    print(len(empty.l))
+    return 0
+}
+KOFUN
+
+# Exercise both existing call paths and use indexed fields as Int values.
+sed '/^fn main/,$d' "$literal" >"$lists/derived.kofun"
+cat >>"$lists/derived.kofun" <<'KOFUN'
+fn carry(values: List[Int]) -> List[Int] {
+    return values
+}
+
+fn copy(input values: List[Int]) -> List[Int] {
+    return values
+}
+
+fn main() -> Int {
+    let xs = [3, 4]
+    let r: R = R(n: 0, l: xs |> carry())
+    let first = r.l[0]
+    let s: R = R(n: r.l[1], l: copy(input: xs))
+    let t: R = R(n: first, l: [s.n, s.l[0]])
+    print(t.n)
+    print(t.l[0])
+    print(t.l[1])
+    return 0
+}
+KOFUN
+
+# A local Int-returning lambda must not inherit a function's list type.
+sed '/^fn main/,$d' "$literal" >"$lists/shadow.kofun"
+cat >>"$lists/shadow.kofun" <<'KOFUN'
+fn make() -> List[Int] {
+    let xs = [1]
+    return xs
+}
+
+fn main() -> Int {
+    let make = fn() => 1
+    let r: R = R(n: 5, l: make())
+    print(r.l[0])
+    return 0
+}
+KOFUN
+printf '%s\n' 'error[E2S157]: List[Int] value must be a whole binding or same-typed direct call at byte 173' \
+    >"$lists/shadow.diagnostic"
+
+node "$ROOT/tests/conformance/core-text-io/pair.mjs" \
+    "$WORK/kofun-stage2" "$lists/pair" "$literal" "$lists"/*.kofun
+for diagnostic in "$lists"/*.diagnostic; do
+    stem=$(basename "$diagnostic" .diagnostic)
+    expect_stage2_failure "$stem" "$lists"
+    test ! -e "$lists/pair/c/$stem.c" || fail "$stem emitted rejected C in the pair"
+done
+for stem in list_field_literal no_local bound order derived; do
+    "$CC" -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
+        "$lists/pair/c/$stem.c" -o "$lists/$stem" ||
+        fail "$stem emitted invalid C"
+    "$lists/$stem" >"$lists/$stem.stdout" 2>"$lists/$stem.stderr" ||
+        fail "$stem did not run"
+    test ! -s "$lists/$stem.stderr" || fail "$stem wrote stderr"
+    case $stem in
+        order) printf '%s\n' 3 5 13 15 0 ;;
+        derived) printf '%s\n' 3 4 3 ;;
+        *) printf '%s\n' 4 ;;
+    esac | cmp - "$lists/$stem.stdout" || fail "$stem output differs"
+done
+
 expect_stage2_failure stage2_direct_construction
 expect_stage2_failure stage2_labelled_call
 
@@ -461,6 +575,7 @@ printf '%s\n' \
     'PASS: Stage 2 executes nominal Int/Bool/Text/List[Int] records in AggregateLayout order' \
     'PASS: record result and failure spellings grow with an unbounded source type name' \
     'PASS: a bounded List[Int] field lands at its aligned offset, not its size' \
+    'PASS: both Stage 2 compilers agree on list field literals, written evaluation order, and refusals' \
     'PASS: a rejected record argument fails the compile instead of reaching the C' \
     'PASS: the rejection survives let, return, arithmetic, and condition positions' \
     'PASS: the compiler a user runs accepts, lowers, and runs a whole-binding move' \

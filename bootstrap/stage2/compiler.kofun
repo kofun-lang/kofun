@@ -4591,15 +4591,11 @@ fn field_read_postfix_end(source: Text, primary: Int) -> Int {
     # rest unconsumed keeps the existing refusal rather than inventing a
     # shape for it.
     #
-    # The guard is the same whole-source one the bound-local case uses, and
-    # it is sufficient here rather than needing a record-field variant: a
-    # literal must be bound before it can be passed, so every program that
-    # populates a `List[Int]` field has a `List[Int]` local somewhere in the
-    # file to have built the value from.
+    # A record field can be initialized directly from a list literal (#1887).
+    # Consume its subscript even when the file declares no list local. The
+    # emitter checks the field's declared type before lowering the index.
     let index_open = skip_trivia(source, token_end(source, field))
-    if index_open < len(source) &&
-       token_text(source, index_open) == "[" &&
-       source_has_list_int_local(source) {
+    if index_open < len(source) && token_text(source, index_open) == "[" {
         return balanced_end(source, index_open, "[", "]")
     }
     return token_end(source, field)
@@ -7896,8 +7892,8 @@ fn source_uses_text_list(source: Text, hir: Text) -> Bool {
 
 # A whole List[Int] value crosses function boundaries in one fixed-capacity
 # by-value carrier. Literals remain the compact AggregateLayout view emitted
-# above and are copied into the carrier at a local binding; direct literal
-# arguments and returns stay outside this bounded slice.
+# above and are copied into the carrier for local bindings and record fields.
+# Direct literal arguments to functions and returns stay outside this slice.
 fn emit_list_int_value(
     source: Text,
     hir: Text,
@@ -8663,8 +8659,9 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             )
             if len_type == "List[Int]" {
                 if token_text(source, value) == "[" {
-                    return "((int64_t)kofun_list_int_length(" +
-                    emit_list_int_literal(source, hir, value) + "))"
+                    let literal = emit_expression(source, hir, value, value_end)
+                    if starts_with(literal, "error[") { return literal }
+                    return "((int64_t)kofun_list_int_length(" + literal + "))"
                 }
                 let list_value = emit_list_int_value(
                     source,
@@ -16777,6 +16774,12 @@ fn initializer_type_bounded(
                         token_text(source, field_cursor)
                     )
                     if len(field_type) > 0 {
+                        if field_type == "List[Int]" {
+                            let index = skip_trivia(source, token_end(source, field_cursor))
+                            if index < end && token_text(source, index) == "[" {
+                                return "Int"
+                            }
+                        }
                         return field_type
                     }
                 }
@@ -19187,6 +19190,37 @@ fn lower_enum_match(
     "    }\n"
 }
 
+# A literal needs the field's by-value carrier. A pipeline or direct call
+# already returns that carrier and keeps its argument evaluation order.
+# A local callable that shadows the function does not inherit its result.
+fn emit_record_list_value(
+    source: Text,
+    hir: Text,
+    start: Int,
+    end: Int
+) -> Text {
+    if pipeline_last_pipe(source, start, end) >= 0 {
+        return emit_expression(source, hir, start, end)
+    }
+    if token_text(source, start) == "[" {
+        let close = balanced_end(source, start, "[", "]")
+        if close < 0 {
+            return lower_error("E2S32", "expected a whole List[Int] record field value", start)
+        }
+        let suffix = skip_trivia(source, close)
+        if suffix < end {
+            return lower_error("E2S32", "expected a whole List[Int] record field value", suffix)
+        }
+    } else if token_kind(source, start) == "identifier" {
+        let open = skip_trivia(source, token_end(source, start))
+        if open < end && token_text(source, open) == "(" &&
+           len(hir_use_binding_id(hir, start)) == 0 {
+            return emit_expression(source, hir, start, end)
+        }
+    }
+    return emit_list_int_value(source, hir, start, end, true)
+}
+
 # Lower a labelled construction as separate field assignments so the C output
 # preserves the written evaluation order required by records-v1.
 fn lower_record_binding(
@@ -19259,24 +19293,34 @@ fn lower_record_binding(
             return "error[E2S32]: invalid nominal record field value at byte " +
             to_text(value)
         }
+        let list_field = expected == "List[Int]"
+        let mut field_start = value
+        let mut field_end = end
+        if list_field {
+            field_start = optional_int_coalescing_transparent_bound(source, value, end, true)
+            field_end = optional_int_coalescing_transparent_bound(source, value, end, false)
+        }
         let actual = initializer_type(
             source,
             hir,
             function_open,
-            value
+            field_start
         )
         if !starts_with(expected, "Fixed[") && actual != expected {
             return "error[E2S32]: record field `" + field +
             "` expects " + expected + ", got " + actual + " at byte " +
             to_text(value)
         }
-        let mut field_value = emit_expression(source, hir, value, end)
+        let mut field_value = ""
         if starts_with(expected, "Fixed[") {
             field_value = fixed_crossing(source, hir, value, end, expected, "take")
-        }
-        if token_text(source, value) == "true" ||
-           token_text(source, value) == "false" {
+        } else if list_field {
+            field_value = emit_record_list_value(source, hir, field_start, field_end)
+        } else if token_text(source, value) == "true" ||
+                  token_text(source, value) == "false" {
             field_value = token_text(source, value)
+        } else {
+            field_value = emit_expression(source, hir, value, end)
         }
         if starts_with(field_value, "error[") { return field_value }
         emitted = emitted + "    k_b" + binding_id + "." +

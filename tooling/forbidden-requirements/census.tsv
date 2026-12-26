@@ -212,7 +212,7 @@ cc	invoke	3	required-today	required	tests/conformance/optional-narrowing/run.sh
 cc	invoke	3	required-today	required	tests/conformance/optional/run.sh
 cc	invoke	1	required-today	required	tests/conformance/record-bytes-fields/run.sh
 cc	invoke	1	required-today	required	tests/conformance/record-list/run.sh
-cc	invoke	5	required-today	required	tests/conformance/records/run.sh
+cc	invoke	6	required-today	required	tests/conformance/records/run.sh
 cc	invoke	1	required-today	required	tests/conformance/result-propagation/pair.mjs
 cc	invoke	1	required-today	required	tests/conformance/result-propagation/run.sh
 cc	invoke	1	required-today	required	tests/conformance/stage1-adapter/check.sh
@@ -368,6 +368,7 @@ node	invoke	1	required-today	required	tests/conformance/move-call-crossings/run.
 node	invoke	3	required-today	required	tests/conformance/optional-construction/run.sh
 node	invoke	2	required-today	required	tests/conformance/record-bytes-fields/run.sh
 node	invoke	2	required-today	required	tests/conformance/record-list/run.sh
+node	invoke	2	required-today	required	tests/conformance/records/run.sh
 node	invoke	2	required-today	required	tests/conformance/result-propagation/run.sh
 node	invoke	1	required-today	required	tests/conformance/text-results/run.sh
 node	invoke	7	required-today	optional	tests/digest/check.sh
