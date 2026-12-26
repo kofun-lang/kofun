@@ -923,7 +923,7 @@
     "stdlib/decimal/README.md": "2461da59b3057dd16904ec8c66c73c6895c465fb848696f74642f968fa2f72f8",
     "stdlib/tests/verify.sh": "7904bde49ce46f8447deb98072cfb4aa422ebba189e509256882a86bcdc3d45d",
     "tests/cli.sh": "6ca726adc3cb5fa4437d34665603b6556a63d01d26db1141a93af3388c5240f9",
-    "tests/cli_stage2_outcomes.sh": "18591da771303d95a4846efce1037bacdef37172b704e505c0d3f142cad6b54c",
+    "tests/cli_stage2_outcomes.sh": "36f7809fcf63e5681cee19501ca3a51bdfa38e4b0ca2f6ae5dfe295c6c4848be",
     "tests/conformance/aggregate-bridge/README.md": "aec3624a10648a59d18723bf7429422ff017cec17995402653e403f065ec0f0a",
     "tests/conformance/bytes-mutation/same_carrier.kofun": "114d7b5fc79b76c38d23bac12dc5d3dcec523edb57ca7f605c34ba920b92eceb",
     "tests/conformance/capabilities.tsv": "c717a515d2b6c92f56ec47c6b1752974dfeb7fe3e6c2d238ad8ea87a4840a479",

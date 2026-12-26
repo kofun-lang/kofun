@@ -189,6 +189,24 @@ test "$interrupted_status" -ne 0 ||
     fail 'a failed Stage 1 compile was reported as success'
 test -z "$(ls -A "$WORK/interrupted-stage1")" ||
     fail 'a failed compile left a file where Stage 1 is published'
+# `kofun test` translates inside `if !`, where `set -e` does not reach, so the
+# same has to hold there. Stage 1 is already built; the module resolver is not.
+mkdir -p "$WORK/interrupted-module"
+printf '%s\n' 'module demo' 'fn main() {' '    print(1)' '}' \
+    >"$WORK/interrupted-module/demo.kofun"
+set +e
+TMPDIR="$TASK_TMP" \
+CC="$broken_cc" \
+KOFUN_BUILD_DIR="$STAGE1_BUILD" \
+KOFUN_STAGE2_BUILD_DIR="$STAGE2_BUILD" \
+KOFUN_MODULE_RESOLVER_BUILD_DIR="$WORK/interrupted-resolver" \
+    "$KOFUN" test "$WORK/interrupted-module/demo.kofun" \
+    >"$WORK/interrupted-test.stdout" 2>"$WORK/interrupted-test.stderr"
+set -e
+test -d "$WORK/interrupted-resolver" ||
+    fail '`kofun test` did not reach the module resolver build'
+test -z "$(ls -A "$WORK/interrupted-resolver")" ||
+    fail 'a failed compile under `kofun test` left a file where the resolver is published'
 # The other compilers `bin/kofun` builds are held to the same rule by shape.
 if grep -nE -- '-o "\$[A-Z0-9_]*(COMPILER|RESOLVER)"' "$KOFUN"; then
     fail 'bin/kofun writes a published compiler path directly'
