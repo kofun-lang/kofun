@@ -1,0 +1,8 @@
+# #1885. An index after a parenthesised expression is refused.
+# The list local is what makes a subscript part of the primary at all.
+
+fn main() -> Int {
+    let xs = [41]
+    print((5)[0])
+    return 0
+}
