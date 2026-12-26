@@ -24128,6 +24128,22 @@ static char *unknown_lexical_binding(const char *source, int64_t cursor) {
     return message.data;
 }
 
+static int64_t enum_match_end(const char *source, int64_t start);
+
+/* The Kofun half's value_match_end: the closing brace when `{` directly
+ * follows the scrutinee, and -1 for any other shape, such as `match take`. */
+static int64_t value_match_scope_end(const char *source, int64_t start) {
+    int64_t value_start = skip_trivia(source, token_end(source, start));
+    int64_t value_close = condition_end(source, value_start);
+    if (value_close < 0) return enum_match_end(source, start);
+    int64_t arms_open = skip_trivia(source, value_close);
+    if (arms_open >= (int64_t)strlen(source) ||
+        !token_equal(source, arms_open, "{")) {
+        return -1;
+    }
+    return balanced_end(source, arms_open, "{", "}");
+}
+
 static char *build_scope_hir_analysis_mode(
     const char *source,
     bool preserve_pattern_candidates,
@@ -24793,10 +24809,10 @@ static char *build_scope_hir_analysis_mode(
                  * parse_value_control's non-enum path would set the end at
                  * the arms' opening brace instead. */
                 if (token_equal(source, initializer, "match")) {
-                    int64_t arms = pattern_match_open(source, initializer);
-                    visible_start = arms >= 0
-                        ? balanced_end(source, arms, "{", "}")
-                        : expression_end(source, initializer);
+                    visible_start = value_match_scope_end(source, initializer);
+                    if (visible_start < 0) {
+                        visible_start = token_end(source, initializer);
+                    }
                 } else if (value_control(source, initializer)) {
                     char *value_result = parse_value_control(
                         source,
