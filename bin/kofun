@@ -122,7 +122,8 @@ EOF
 # #1897. Parallel gates share the paths these compilers are published at, so
 # each is built in a private directory and renamed into place. Written in place,
 # another command could execute it half-written.
-# `|| exit 1` is needed: a caller under `if !` runs these with `set -e` off.
+# `check` and `test` run these with `set -e` off, so a failure is passed on by
+# hand, here and at each call. Without that the old binary runs instead.
 ensure_compiler() (
     mkdir -p "$BUILD_DIR"
     if [ ! -x "$COMPILER" ] ||
@@ -659,7 +660,7 @@ check_with_typed_sidecar() (
     else
         stage1_accepted=false
         if test "$compile_status" -eq 3; then
-            ensure_compiler
+            ensure_compiler || exit 1
             set +e
             "$COMPILER" "$input" "$work/stage1.c" \
                 >"$stage1_stdout" 2>"$stage1_stderr"
@@ -840,7 +841,7 @@ emit_c_modules() (
         exit 2
     fi
 
-    ensure_module_resolver
+    ensure_module_resolver || exit 1
     work=$(mktemp -d "${TMPDIR:-/tmp}/kofun-modules.XXXXXX")
     trap 'rm -rf "$work"' 0 1 2 15
 
@@ -947,7 +948,7 @@ emit_c() (
     if test "$stage2_status" -ne 0; then
         rm -f "$temporary"
         if test "$stage2_status" -eq 3 && ! "$include_source"; then
-            ensure_compiler
+            ensure_compiler || exit 1
             set +e
             "$COMPILER" "$1" "$temporary" \
                 >"$stage1_stdout" 2>"$stage1_stderr"
@@ -970,7 +971,7 @@ emit_c() (
 
 emit_c_abi() (
     require_source "$1"
-    ensure_c_abi_compiler
+    ensure_c_abi_compiler || exit 1
     temporary="$2.tmp.$$"
     trap 'rm -f "$temporary"' 0 1 2 15
     "$C_ABI_COMPILER" "$1" "$temporary"
@@ -1086,7 +1087,7 @@ $package_library"
 )
 
 build_native_file() (
-    ensure_native_compiler
+    ensure_native_compiler || exit 1
     temporary="$2.tmp.$$"
     trap 'rm -f "$temporary"' 0 1 2 15
     if test "$4" = true; then
@@ -1100,7 +1101,7 @@ build_native_file() (
 )
 
 build_wasm_file() (
-    ensure_wasm_compiler
+    ensure_wasm_compiler || exit 1
     # #1296: a forced late write failure must leave no artifact. `mv` of the
     # temporary onto a path that is a directory does not fail -- it moves the
     # module INTO the directory under its temporary name and exits 0, which is a
@@ -1137,7 +1138,7 @@ build_wasm_file() (
 )
 
 build_cli_file() (
-    ensure_cli_compiler
+    ensure_cli_compiler || exit 1
     temporary="$2.tmp.$$"
     trap 'rm -f "$temporary"' 0 1 2 15
     "$CLI_COMPILER" "$1" "$temporary"
@@ -1630,7 +1631,7 @@ $2"
         then
             exec sh "$ROOT/tests/conformance/run.sh" "$root"
         fi
-        ensure_compiler
+        ensure_compiler || exit 1
         work=$(mktemp -d "${TMPDIR:-/tmp}/kofun-test.XXXXXX")
         trap 'rm -rf "$work"' 0 1 2 15
         passed=0
