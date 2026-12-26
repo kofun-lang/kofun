@@ -265,6 +265,10 @@ and deterministic repeated output.
 The accepted model fixes the semantics. The
 [production corpus](../../tests/conformance/scoped-parallelism-production)
 checks the bounded Int subset on C11 Stage 2 and Linux x86-64 and AArch64.
+It includes disjoint edits of flat Int record fields, with one task joined
+explicitly and the other drained at scope exit. It also checks that a
+second edit of the same field and a parent read of the whole record during
+an edit both fail before emission.
 Run `task scoped-parallelism-production` on Linux x86-64 with a C11 compiler,
 POSIX threads, Node.js and `qemu-aarch64`. A build without execution cannot
 establish support. The gate checks explicit refusals on C11 Stage 1 and
@@ -315,7 +319,7 @@ The backend rejects the construct at its identifier span before emitting a
 module. `task concurrency-runtime` checks this decision through the public
 build command. The separate host ABI and WASI profiles keep their own rules.
 The [per-adapter rows](../../tests/conformance/capabilities.tsv) record the
-integer checkpoint. Execution of disjoint field and slice edits and universal
+integer checkpoint. Execution of disjoint slice edits and universal
 support remain open under [#1167](https://github.com/kofun-lang/kofun/issues/1167).
 
 This document is the normative contract of accepted

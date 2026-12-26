@@ -15,9 +15,10 @@ const adapters = 'tests/conformance/backends'
 const read = file => readFileSync(join(root, file), 'utf8')
 const supported = ['c11-stage2', 'native-aarch64', 'native-x86_64']
 const refusals = new Map([['c11-stage1', 'EA103'], ['wasm32-node', 'EWASM001']])
-const positive = ['cancellation', 'drain', 'join_and_take', 'panic_precedence']
+const positive = ['cancellation', 'drain', 'field_edits', 'join_and_take', 'panic_precedence']
 const rejected = new Map([
     ['reject_after_take', 'E2S186'], ['reject_capture_conflict', 'E2S183'], ['reject_double_join', 'E2S188'],
+    ['reject_field_overlap', 'E2S183'], ['reject_record_read', 'E2S185'],
 ])
 const task = 'task ' + name
 
@@ -29,7 +30,8 @@ function checkPublication(claim, rows) {
     // The release manifest represents C11 Stage 2 by two existing tags.
     assert.deepEqual(claim.targets, targets.flatMap(t => t === 'c11-stage2' ? ['c11', 'stage2'] : [t]).sort())
     assert.ok(claim.public_status.includes('Lexical Int tasks'))
-    assert.ok(claim.public_status.includes('Field and slice edits remain analysis-only'))
+    assert.ok(claim.public_status.includes('disjoint edits of Int fields in flat records'))
+    assert.ok(claim.public_status.includes('Slice edits remain analysis-only'))
     assert.ok(claim.public_status.includes('This gate does not test `wasm32-hostabi1`'))
     assert.equal(claim.positive_gate.command, task)
     assert.equal(claim.reproduction.command, task)
@@ -82,6 +84,7 @@ checkPublication(claim, rows)
 for (const mutate of [
     c => c.targets.push('wasm32'),
     c => c.targets.pop(),
+    c => { c.public_status = c.public_status.replace('Int fields in flat records', 'all record fields') },
     c => { c.public_status = c.public_status.replace('analysis-only', 'supported') },
     c => { c.negative_boundary.observation = c.negative_boundary.observation.replace('EA103', 'EWASM001') },
     c => { c.positive_gate.command = 'task scoped-parallelism' },
@@ -144,4 +147,4 @@ try {
 } finally {
     rmSync(work, {recursive: true, force: true})
 }
-console.log('PASS: four executions and three named refusals per supported backend, build-only and claim mutations caught')
+console.log('PASS: ' + positive.length + ' executions and ' + rejected.size + ' named refusals per supported backend, build-only and claim mutations caught')
