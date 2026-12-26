@@ -1,10 +1,8 @@
 /*
  * Each mistake is written twice: on concrete ADTs (`*.concrete.kofun`) and on
- * generic ones (`*.generic.kofun`). The concrete twin is refused today with the
- * code the generic one should report once generic ADTs execute. Until then the
- * generic twin stops at E2S148, and that is pinned too: the change that makes it
- * executable turns this red, and the expected text is then updated to the
- * concrete twin's code.
+ * generic ones (`*.generic.kofun`). The generic twin must report the concrete
+ * twin's code, and must compile once the one mistake is repaired. The concrete
+ * twin pins its whole diagnostic.
  *
  * Both halves of the pair must print the same diagnostic and write no C.
  */
@@ -32,7 +30,8 @@ assert.equal(cases.length, 8, "case count");
 
 for (const name of cases) {
     const source = path.join(directory, name);
-    const expected = fs.readFileSync(source.replace(/\.kofun$/, ".stderr"), "utf8");
+    const generic = name.endsWith(".generic.kofun");
+    const golden = fs.readFileSync(source.replace(/\.(generic|concrete)\.kofun$/, ".concrete.stderr"), "utf8");
     const outputs = [".c", ".ir", ".tokens"].map(ext => path.join(work, name + ext));
     const args = [source, ...outputs];
 
@@ -40,15 +39,19 @@ for (const name of cases) {
     if (result.error) throw result.error;
     assert.equal(result.status, 1, `${name}: C half exit status`);
     assert.equal(result.stderr, "", `${name}: C half stderr`);
-    assert.equal(result.stdout, expected, `${name}: C half diagnostic`);
-    // E2S148 must leave no output at all; a concrete refusal may keep IR and tokens.
-    const absent = expected.startsWith("error[E2S148]:") ? outputs : [outputs[0]];
-    for (const file of absent) assert.ok(!fs.existsSync(file), `${name}: C half wrote ${file}`);
+    if (generic) {
+        const code = golden.slice(0, golden.indexOf(":") + 1);
+        assert.ok(result.stdout.startsWith(code), `${name}: expected ${code} got ${result.stdout}`);
+    } else {
+        assert.equal(result.stdout, golden, `${name}: C half diagnostic`);
+    }
+    const expected = result.stdout;
+    assert.ok(!fs.existsSync(outputs[0]), `${name}: C half wrote C`);
 
     message = "";
     assert.equal(Number(compiler.compile_file(...args.map(bytes))), 1, `${name}: Kofun half exit status`);
     assert.equal(message, expected, `${name}: Kofun half diagnostic`);
-    for (const file of absent) assert.ok(!fs.existsSync(file), `${name}: Kofun half wrote ${file}`);
+    assert.ok(!fs.existsSync(outputs[0]), `${name}: Kofun half wrote C`);
 
     console.log(`PASS: ${name}: ${expected.slice(0, expected.indexOf(":"))}, no C`);
 }
@@ -57,13 +60,17 @@ for (const name of cases) {
 // Without this, a construct the slice does not support at all looks like a
 // correct refusal.
 const repairs = {
-    foreign_constructor: ["let a: A = Just(1)", "let a: A = Some(1)"],
-    foreign_pattern: ["Just(v) =>", "Some(v) =>"],
-    missing_arm: ["        Some(v) => { return v },\n", "        None => { return 0 },\n        Some(v) => { return v },\n"],
-    payload_type: ["Some(true)", "Some(1)"],
+    "foreign_constructor.concrete": ["let a: A = Just(1)", "let a: A = Some(1)"],
+    "foreign_constructor.generic": ["let a: Opt[Int] = Just(1)", "let a: Opt[Int] = Some(1)"],
+    "foreign_pattern.concrete": ["Just(v) =>", "Some(v) =>"],
+    "foreign_pattern.generic": ["Just(v) =>", "Some(v) =>"],
+    "missing_arm.concrete": ["        Some(v) => { return v },\n", "        None => { return 0 },\n        Some(v) => { return v },\n"],
+    "missing_arm.generic": ["        Some(v) => { return v },\n", "        None => { return 0 },\n        Some(v) => { return v },\n"],
+    "payload_type.concrete": ["Some(true)", "Some(1)"],
+    "payload_type.generic": ["Some(true)", "Some(1)"],
 };
 for (const [name, [mistake, repair]] of Object.entries(repairs)) {
-    const original = fs.readFileSync(path.join(directory, name + ".concrete.kofun"), "utf8");
+    const original = fs.readFileSync(path.join(directory, name + ".kofun"), "utf8");
     assert.equal(original.split(mistake).length, 2, `${name}: the mistake occurs once`);
     const source = path.join(work, name + ".repaired.kofun");
     fs.writeFileSync(source, original.replace(mistake, repair));
@@ -79,9 +86,8 @@ for (const [name, [mistake, repair]] of Object.entries(repairs)) {
     console.log(`PASS: ${name}: compiles once the mistake is repaired`);
 }
 
-// The declaration-level refusals keep one source each, under the HIR contract.
-// The executable path stops earlier today; when it gets further, it must report
-// the code in the fixture's own `.stderr`.
+// The declaration-level refusals keep one source each, under the HIR contract,
+// and report the code in the fixture's own `.stderr`.
 const contract = path.join(root, "spec/generic-adt-hir-v1/fixtures");
 for (const name of ["adt_direct_cycle", "adt_mutual_cycle", "mixed_cycle", "arity_mismatch",
     "unbound_parameter", "depth_exceeded", "instantiation_limit"]) {
@@ -92,8 +98,7 @@ for (const name of ["adt_direct_cycle", "adt_mutual_cycle", "mixed_cycle", "arit
     const result = spawnSync(native, ["--compile-outcome", ...args], { encoding: "utf8" });
     if (result.error) throw result.error;
     assert.equal(result.status, 1, `${name}: C half exit status`);
-    assert.ok(result.stdout.startsWith("error[E2S148]:"),
-        `${name}: expected E2S148 today and ${later} once executable, got ${result.stdout}`);
+    assert.ok(result.stdout.startsWith(later + ":"), `${name}: expected ${later}, got ${result.stdout}`);
     assert.ok(!fs.existsSync(outputs[0]), `${name}: C half wrote C`);
 
     message = "";
@@ -101,5 +106,5 @@ for (const name of ["adt_direct_cycle", "adt_mutual_cycle", "mixed_cycle", "arit
     assert.equal(message, result.stdout, `${name}: halves disagree`);
     assert.ok(!fs.existsSync(outputs[0]), `${name}: Kofun half wrote C`);
 
-    console.log(`PASS: ${name}: error[E2S148] today, ${later} once executable, no C`);
+    console.log(`PASS: ${name}: ${later}, no C`);
 }
