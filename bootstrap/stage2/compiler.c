@@ -12048,15 +12048,17 @@ static char *unlowered_member_error(
             base = balanced_end(source, open, "[", "]");
             char *binding = hir_use_binding_id(hir, cursor);
             char *binding_type = hir_binding_field(hir, binding, 5);
-            if (base >= 0 && strncmp(binding_type, "List[", 5) == 0 &&
-                strcmp(binding_type, "List[Int]") != 0 &&
-                strcmp(binding_type, "List[Text]") != 0) {
+            char *element = strncmp(binding_type, "List[", 5) == 0
+                ? source_slice(binding_type, 5, (int64_t)strlen(binding_type) - 1)
+                : owned_text("");
+            if (base >= 0 && record_declaration_start(source, element) >= 0) {
                 int64_t dot = skip_trivia(source, base);
                 if (dot < end && token_equal(source, dot, ".")) {
                     receiver = "a record field";
                     base = token_end(source, skip_trivia(source, token_end(source, dot)));
                 }
             }
+            free(element);
             free(binding_type);
             free(binding);
         } else if (open < length && token_equal(source, open, ".")) {
