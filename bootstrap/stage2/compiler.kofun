@@ -8244,7 +8244,7 @@ fn emit_text_replace(source: Text, hir: Text, call: Int, open: Int) -> Text {
 # was dropped without a word: `"victim.txt".read_text()` compiled to the
 # literal and read no file. A known `Int` bit method never reaches this check,
 # because `int_bit_chain_dot` splits the chain off first.
-fn unlowered_member_error(source: Text, cursor: Int, end: Int) -> Text {
+fn unlowered_member_error(source: Text, hir: Text, cursor: Int, end: Int) -> Text {
     let kind = token_kind(source, cursor)
     let mut receiver = ""
     let mut base = -1
@@ -8275,16 +8275,67 @@ fn unlowered_member_error(source: Text, cursor: Int, end: Int) -> Text {
                 receiver = "a call result"
                 base = close
             }
+        } else if open < len(source) && token_text(source, open) == "[" {
+            # #1885. The identifier branch lowers one subscript, and after it
+            # one field of a record element.
+            receiver = "an indexed element"
+            base = balanced_end(source, open, "[", "]")
+            let binding_type = hir_binding_field(hir, hir_use_binding_id(hir, cursor), 5)
+            let mut element = ""
+            if starts_with(binding_type, "List[") {
+                element = text_slice(binding_type, 5, len(binding_type) - 1)
+            }
+            if base >= 0 && record_declaration_start(source, element) >= 0 {
+                let dot = skip_trivia(source, base)
+                if dot < end && token_text(source, dot) == "." {
+                    receiver = "a record field"
+                    base = token_end(source, skip_trivia(source, token_end(source, dot)))
+                }
+            }
+        } else if open < len(source) && token_text(source, open) == "." {
+            # #1885. One field of a bound record, and one subscript when the
+            # field is a `List[Int]`. An unknown field has its own refusal.
+            let binding_type = hir_binding_field(hir, hir_use_binding_id(hir, cursor), 5)
+            let field = skip_trivia(source, token_end(source, open))
+            let field_type = record_field_type_named(source, binding_type, token_text(source, field))
+            if len(field_type) > 0 {
+                receiver = "a record field"
+                base = token_end(source, field)
+                let subscript_open = skip_trivia(source, base)
+                if field_type == "List[Int]" && subscript_open < end &&
+                    token_text(source, subscript_open) == "[" {
+                    receiver = "an indexed element"
+                    base = balanced_end(source, subscript_open, "[", "]")
+                }
+            }
         }
     }
     if base < 0 {
         return ""
     }
-    let dot = skip_trivia(source, base)
-    if dot >= end || token_text(source, dot) != "." {
+    let postfix = skip_trivia(source, base)
+    if postfix >= end {
         return ""
     }
-    let member = skip_trivia(source, token_end(source, dot))
+    if token_text(source, postfix) == "[" {
+        return lower_error(
+            "E2S32",
+            "an index cannot follow " + receiver +
+                "; only a bound list or a `List[Int]` record field is indexed",
+            postfix
+        )
+    }
+    if token_text(source, postfix) == "(" {
+        return lower_error(
+            "E2S32",
+            "a call cannot follow " + receiver + "; only a function name is called",
+            postfix
+        )
+    }
+    if token_text(source, postfix) != "." {
+        return ""
+    }
+    let member = skip_trivia(source, token_end(source, postfix))
     return lower_error(
         "E2S32",
         "member `" + token_text(source, member) + "` cannot be read from " +
@@ -8331,7 +8382,7 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
         return "(" + temporary + " = " + receiver + ", kofun_char_list_index(" +
             temporary + ", " + index + "))"
     }
-    let member_refusal = unlowered_member_error(source, cursor, end)
+    let member_refusal = unlowered_member_error(source, hir, cursor, end)
     if len(member_refusal) > 0 {
         return member_refusal
     }

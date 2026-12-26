@@ -1,0 +1,1 @@
+error[E2S32]: a call cannot follow a record field; only a function name is called at byte 153

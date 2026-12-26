@@ -15,6 +15,8 @@ set -eu
 # a parenthesised expression or a call result is refused as E2S32 naming the
 # member. Each form used to be dropped without a word, so a `pure fn` could
 # write `"victim.txt".read_text()` and read nothing.
+# #1885 adds the postfixes the identifier branch does not lower, after an
+# indexed element or a record field, and an index after those receivers.
 #
 # Positives build under strict C11 and ASan/UBSan, and both halves must agree
 # on outcome, emitted C, tokens, and scope HIR. Refusals exit 1, write no C,

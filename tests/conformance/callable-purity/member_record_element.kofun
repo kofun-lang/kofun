@@ -1,0 +1,12 @@
+# #1885. A member after a field of a record element is refused.
+type P = {
+    n: Int,
+    s: Text,
+}
+
+fn main() -> Int {
+    let p: P = P(n: 9, s: "hey")
+    let ps: List[P] = [p]
+    print(ps[0].s.nothing())
+    return 0
+}
