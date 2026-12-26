@@ -12000,6 +12000,7 @@ static char *emit_text_replace(const char *source, const char *hir, int64_t call
  */
 static char *unlowered_member_error(
     const char *source,
+    const char *hir,
     int64_t cursor,
     int64_t end
 ) {
@@ -12040,12 +12041,69 @@ static char *unlowered_member_error(
                 receiver = "a call result";
                 base = close;
             }
+        } else if (open < length && token_equal(source, open, "[")) {
+            /* #1885. The identifier branch lowers one subscript, and after it
+             * one field of a record element. */
+            receiver = "an indexed element";
+            base = balanced_end(source, open, "[", "]");
+            char *binding = hir_use_binding_id(hir, cursor);
+            char *binding_type = hir_binding_field(hir, binding, 5);
+            char *element = strncmp(binding_type, "List[", 5) == 0
+                ? source_slice(binding_type, 5, (int64_t)strlen(binding_type) - 1)
+                : owned_text("");
+            if (base >= 0 && record_declaration_start(source, element) >= 0) {
+                int64_t dot = skip_trivia(source, base);
+                if (dot < end && token_equal(source, dot, ".")) {
+                    receiver = "a record field";
+                    base = token_end(source, skip_trivia(source, token_end(source, dot)));
+                }
+            }
+            free(element);
+            free(binding_type);
+            free(binding);
+        } else if (open < length && token_equal(source, open, ".")) {
+            /* #1885. One field of a bound record, and one subscript when the
+             * field is a `List[Int]`. An unknown field has its own refusal. */
+            char *binding = hir_use_binding_id(hir, cursor);
+            char *binding_type = hir_binding_field(hir, binding, 5);
+            int64_t field = skip_trivia(source, token_end(source, open));
+            char *field_name = token_copy(source, field);
+            char *field_type = record_field_type_named(source, binding_type, field_name);
+            if (field_type[0] != '\0') {
+                receiver = "a record field";
+                base = token_end(source, field);
+                int64_t subscript_open = skip_trivia(source, base);
+                if (strcmp(field_type, "List[Int]") == 0 && subscript_open < end &&
+                    token_equal(source, subscript_open, "[")) {
+                    receiver = "an indexed element";
+                    base = balanced_end(source, subscript_open, "[", "]");
+                }
+            }
+            free(field_type);
+            free(field_name);
+            free(binding_type);
+            free(binding);
         }
     }
     if (base < 0) return NULL;
-    int64_t dot = skip_trivia(source, base);
-    if (dot >= end || !token_equal(source, dot, ".")) return NULL;
-    int64_t member = skip_trivia(source, token_end(source, dot));
+    int64_t postfix = skip_trivia(source, base);
+    if (postfix >= end) return NULL;
+    if (token_equal(source, postfix, "[") || token_equal(source, postfix, "(")) {
+        Buffer refused;
+        buffer_init(&refused);
+        buffer_format(
+            &refused,
+            token_equal(source, postfix, "[")
+                ? "an index cannot follow %s; only a bound list or a `List[Int]` record field is indexed"
+                : "a call cannot follow %s; only a function name is called",
+            receiver
+        );
+        char *error = lower_error("E2S32", refused.data, postfix);
+        free(refused.data);
+        return error;
+    }
+    if (!token_equal(source, postfix, ".")) return NULL;
+    int64_t member = skip_trivia(source, token_end(source, postfix));
     char *name = token_copy(source, member);
     Buffer message;
     buffer_init(&message);
@@ -12117,7 +12175,7 @@ static char *emit_primary(
         free(index);
         return output.data;
     }
-    char *member_refusal = unlowered_member_error(source, cursor, end);
+    char *member_refusal = unlowered_member_error(source, hir, cursor, end);
     if (member_refusal != NULL) return member_refusal;
     const char *kind = token_kind(source, cursor);
     /* A pipeline never reaches here: `|>` is the lowest-precedence boundary, so
