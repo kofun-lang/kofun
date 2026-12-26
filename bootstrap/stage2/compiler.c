@@ -23417,7 +23417,19 @@ static char *build_scope_hir_analysis_mode(
                     token_end(source, after_name)
                 );
                 int64_t visible_start = -1;
-                if (value_control(source, initializer)) {
+                /* #1270: a value match initializes the binding at its closing
+                 * brace, exactly as the Kofun half's value_match_end does;
+                 * expression_end reads only the subject and would stop at the
+                 * arms' opening brace. Checked before value_control because
+                 * the analysis-mode walk precedes enum-type resolution, so
+                 * parse_value_control's non-enum path would set the end at
+                 * the arms' opening brace instead. */
+                if (token_equal(source, initializer, "match")) {
+                    int64_t arms = pattern_match_open(source, initializer);
+                    visible_start = arms >= 0
+                        ? balanced_end(source, arms, "{", "}")
+                        : expression_end(source, initializer);
+                } else if (value_control(source, initializer)) {
                     char *value_result = parse_value_control(
                         source,
                         hir.data,
@@ -23440,7 +23452,7 @@ static char *build_scope_hir_analysis_mode(
                 if (visible_start < 0) {
                     visible_start = token_end(source, initializer);
                 }
-                int64_t scope_open = parent_block_open(
+                            int64_t scope_open = parent_block_open(
                     source,
                     function_open,
                     name

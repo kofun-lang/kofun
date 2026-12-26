@@ -2773,9 +2773,93 @@ fn enum_record_value_braces(
     c_identifier_name(constructor) + " = " + record_value + "}"
 }
 
+# The payload field name of one constructor, or "" when payload-free.
+fn enum_payload_field_name(source: Text, enum_type: Text, constructor: Text) -> Text {
+    let declaration = enum_declaration_start(source, enum_type)
+    if declaration < 0 { return "" }
+    let equals = type_equals_token(source, declaration)
+    if equals < 0 { return "" }
+    let mut pipe = skip_trivia(source, token_end(source, equals))
+    let end = type_declaration_end(source, declaration)
+    while pipe < end && token_text(source, pipe) == "|" {
+        let ctor = skip_trivia(source, token_end(source, pipe))
+        if token_text(source, ctor) == constructor {
+            let open = skip_trivia(source, token_end(source, ctor))
+            if open < end && token_text(source, open) == "(" {
+                let field = skip_trivia(source, token_end(source, open))
+                return token_text(source, field)
+            }
+            return ""
+        }
+        pipe = skip_trivia(source, enum_constructor_token_end(source, ctor))
+    }
+    return ""
+}
+
+# #1270: whether `enum_type` names an ADT instantiation, whose value braces
+# name the substituted backend type and whose payload is a union member.
+fn adt_value_type(source: Text, enum_type: Text) -> Bool {
+    return contains(enum_type, "[") &&
+        adt_declaration_start(source, const_type_base(enum_type)) >= 0
+}
+
+# The brace initializer for one ADT instantiation value. The union member is
+# the constructor's payload field name; a payload-free constructor omits it.
+fn adt_value_braces(source: Text, enum_type: Text, constructor: Text, tag: Int, payload: Text) -> Text {
+    let member = enum_payload_field_name(source, enum_type, constructor)
+    if len(member) > 0 && len(payload) > 0 {
+        return "{.tag = INT64_C(" + to_text(tag) + "), .payload." + member +
+        " = " + payload + "}"
+    }
+    return "{.tag = INT64_C(" + to_text(tag) + ")}"
+}
+
+# The C type of one constructor's substituted payload, or "" when the
+# payload holds nothing readable (Unit) or cannot lower in this slice.
+fn adt_payload_c_text(source: Text, enum_type: Text, constructor: Text) -> Text {
+    let declaration = enum_declaration_start(source, enum_type)
+    if declaration < 0 { return "" }
+    let binders = generic_adt_binder_names(source, declaration, "adt")
+    if starts_with(binders, "error[") { return "" }
+    let args = executable_record_arguments(enum_type)
+    let equals = type_equals_token(source, declaration)
+    let mut pipe = skip_trivia(source, token_end(source, equals))
+    let end = type_declaration_end(source, declaration)
+    let mut out = ""
+    while pipe < end && token_text(source, pipe) == "|" {
+        let ctor = skip_trivia(source, token_end(source, pipe))
+        if token_text(source, ctor) == constructor {
+            let open = skip_trivia(source, token_end(source, ctor))
+            if open < end && token_text(source, open) == "(" {
+                let field_name_at = skip_trivia(source, token_end(source, open))
+                let colon = skip_trivia(source, token_end(source, field_name_at))
+                let type_at = skip_trivia(source, token_end(source, colon))
+                let type_end = generic_record_type_end(source, type_at, end)
+                if type_end > type_at {
+                    let stored = executable_adt_substitute(source, type_at, type_end, binders, args)
+                    if stored == "Int" { out = "int64_t" }
+                    else if stored == "Text" { out = "const char *" }
+                    else if stored == "Bool" { out = "bool" }
+                    else if record_declaration_start(source, stored) >= 0 {
+                        out = record_c_type_name(stored)
+                    } else if adt_declaration_start(source, stored) >= 0 {
+                        out = adt_c_type_name(stored)
+                    }
+                    # Unit and anything unsupported leave "": nothing readable.
+                }
+            }
+            break
+        }
+        pipe = skip_trivia(source, enum_constructor_token_end(source, ctor))
+    }
+    return out
+}
+
 # The local a match arm declares for its constructor payload, declared before
 # the guard so the guard and the body read the same local. A flat record
 # payload is a copy of the matched record, so it duplicates no owned value.
+# #1270: an ADT instantiation's payload lives in the union member named after
+# the constructor's payload field, typed by the substituted type.
 fn enum_payload_declaration(
     source: Text,
     enum_type: Text,
@@ -2787,6 +2871,16 @@ fn enum_payload_declaration(
         enum_type,
         constructor
     )
+    if adt_value_type(source, enum_type) {
+        let field_name = enum_payload_field_name(source, enum_type, constructor)
+        let c_type = adt_payload_c_text(source, enum_type, constructor)
+        if len(c_type) > 0 && len(field_name) > 0 {
+            return "            " + c_type + " k_b" + payload_id +
+            " = kofun_match_value.payload." + field_name + ";\n" +
+            "            (void)k_b" + payload_id + ";\n"
+        }
+        return "            (void)kofun_match_value.payload;\n"
+    }
     if len(record_type) > 0 {
         return "            " + record_c_type_name(record_type) + " k_b" +
         payload_id + " = kofun_match_value.payload_" +
@@ -5213,6 +5307,10 @@ fn emit_enum_value(
                 name
             )
             if bare_tag >= 0 && bare_arity == 0 {
+                if adt_value_type(source, enum_type) {
+                    return "((" + adt_c_type_name(enum_type) + ")" +
+                        adt_value_braces(source, enum_type, name, bare_tag, "") + ")"
+                }
                 return "((KofunEnumValue)" +
                     enum_value_braces(source, bare_tag, "INT64_C(0)") + ")"
             }
@@ -5234,7 +5332,11 @@ fn emit_enum_value(
 
     let constructor_owner = enum_constructor_owner(source, name)
     if len(constructor_owner) > 0 {
-        if constructor_owner != enum_type {
+        # #1270: an ADT's owner is its declaration identity, which carries
+        # the binder list (`Opt[T]`), while the scrutinee type carries the
+        # arguments (`Opt[Int]`). The constructor belongs to the enum when
+        # the base names agree; the arity check below substitutes.
+        if const_type_base(constructor_owner) != const_type_base(enum_type) {
             return "error[E2S32]: constructor belongs to a different concrete enum at byte " +
             to_text(cursor)
         }
@@ -5297,6 +5399,10 @@ fn emit_enum_value(
                 if starts_with(record_value, "error[") {
                     return record_value
                 }
+                if adt_value_type(source, enum_type) {
+                    return "((" + adt_c_type_name(enum_type) + ")" +
+                        adt_value_braces(source, enum_type, name, tag, record_value) + ")"
+                }
                 return "((KofunEnumValue)" +
                 enum_record_value_braces(name, tag, record_value) + ")"
             }
@@ -5311,6 +5417,10 @@ fn emit_enum_value(
                 payload_start,
                 payload_end
             )
+        }
+        if adt_value_type(source, enum_type) {
+            return "((" + adt_c_type_name(enum_type) + ")" +
+                adt_value_braces(source, enum_type, name, tag, payload) + ")"
         }
         return "((KofunEnumValue)" +
         enum_value_braces(source, tag, payload) + ")"
@@ -10611,6 +10721,15 @@ fn core_parameters(
                     type_cursor,
                     parameters_end
                 ) + " at byte " + to_text(type_cursor)
+        } else if executable_adt_application_end(source, type_cursor) >= 0 {
+            # #1270: a generic ADT instantiation parameter carries the
+            # substituted tagged-union backend type, and its span is the
+            # whole application -- taking only the head token would read
+            # the first argument as the next parameter's name.
+            type_end = executable_adt_application_end(source, type_cursor)
+            declarator = adt_c_type_name(
+                executable_adt_substitute(source, type_cursor, type_end, "", "")
+            ) + " k_b" + hir_definition_id_at(hir, name_at)
         } else if enum_constructor_count(
             source,
             token_text(source, type_cursor)
@@ -13713,8 +13832,16 @@ fn emit_value_enum_match_into(
         }
     }
     let scrutinee_id = hir_use_binding_id(hir, value_start)
+    # #1270: an ADT instantiation scrutinee declares the substituted
+    # tagged-union type; a concrete enum keeps KofunEnumValue.
+    let scrutinee_type = hir_binding_field(hir, scrutinee_id, 5)
+    let mut match_c_type = "KofunEnumValue"
+    if contains(scrutinee_type, "[") &&
+       adt_declaration_start(source, const_type_base(scrutinee_type)) >= 0 {
+        match_c_type = adt_c_type_name(scrutinee_type)
+    }
     return "    {\n" +
-    "        KofunEnumValue kofun_match_value = k_b" + scrutinee_id +
+    "        " + match_c_type + " kofun_match_value = k_b" + scrutinee_id +
     ";\n" +
     "        (void)kofun_match_value;\n" +
     "        bool kofun_match_selected = false;\n" +
@@ -18132,9 +18259,17 @@ fn lower_enum_match(
         " at byte " + to_text(match_start)
     }
     let scrutinee_id = hir_use_binding_id(hir, value_start)
+    # #1270: an ADT instantiation scrutinee declares the substituted
+    # tagged-union type; a concrete enum keeps KofunEnumValue.
+    let scrutinee_type = hir_binding_field(hir, scrutinee_id, 5)
+    let mut match_c_type = "KofunEnumValue"
+    if contains(scrutinee_type, "[") &&
+       adt_declaration_start(source, const_type_base(scrutinee_type)) >= 0 {
+        match_c_type = adt_c_type_name(scrutinee_type)
+    }
     if dense_eligible && !seen_catchall {
         return "    {\n" +
-        "        KofunEnumValue kofun_match_value = k_b" + scrutinee_id +
+        "        " + match_c_type + " kofun_match_value = k_b" + scrutinee_id +
         ";\n" +
         "        (void)kofun_match_value;\n" +
         "        switch (kofun_match_value.tag) {\n" +
@@ -18143,7 +18278,7 @@ fn lower_enum_match(
         "    }\n"
     }
     return "    {\n" +
-    "        KofunEnumValue kofun_match_value = k_b" + scrutinee_id +
+    "        " + match_c_type + " kofun_match_value = k_b" + scrutinee_id +
     ";\n" +
     "        (void)kofun_match_value;\n" +
     "        bool kofun_match_selected = false;\n" +
@@ -37716,8 +37851,12 @@ fn executable_record_layouts(source: Text, rows: Text) -> Text {
                                     "` for different payload types", 0)
                             }
                         } else {
-                            members = members + field_name + "|" + c + "|" + to_text(width) + "|" +
-                                to_text(boundary) + "\n"
+                            # No trailing newline: generic_record_lines counts one
+                            # row per newline plus one, so a trailing one would add
+                            # an empty member row and emit a bare `;` in the union.
+                            if len(members) > 0 { members = members + "\n" }
+                            members = members + field_name + "|" + c + "|" +
+                                to_text(width) + "|" + to_text(boundary)
                         }
                     }
                 }
