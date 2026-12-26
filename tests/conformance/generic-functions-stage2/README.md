@@ -16,13 +16,16 @@ A type parameter belongs to its declaration and ordinal. Its spelling may
 also name a value. Calls from ordinary functions specify one to eight
 `Int`, `Bool` or `Text` arguments in order. Value expressions can be literals,
 bindings or calls. Locals have explicit types. A value result requires a
-terminal return. In this profile printing a Bool produces `true` or `false`.
+terminal return. An omitted result and `-> Void` mean the same thing.
+In this profile printing a Bool produces `true` or `false`.
 
 Each used declaration and concrete tuple produces one function. Its name
 encodes the original name's byte length, the name and the ordered tuple.
 An occupied name gets an extra `x` until it is free. The generated name is
 private to the compiler. Generated Core IR and tokens describe the concrete
-program. Type errors retain the input byte offsets.
+program. Type errors retain the input byte offsets. The typed sidecar reports
+these errors in the same coordinates. Projecting the original bindings of
+a successful generic program into the sidecar remains unsupported (E2S175).
 
 The standalone `task generics` checker supplies the expected signatures
 and refusals. `task generic-functions-stage2` also compares both Stage 2

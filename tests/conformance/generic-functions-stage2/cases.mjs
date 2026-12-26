@@ -87,6 +87,15 @@ fn main() {
 `;
 accepted(variant("nested-argument", nestedArgument), "true\nfalse\ntrue\n");
 
+// Explicit and implicit Void are interchangeable. A checked, uncalled
+// helper may also contain an application and must never run at startup.
+const unit = `fn id[T](value: T) -> T { return value }
+fn plain(x: Int) { print(id[Int](x)) }
+fn annotated(x: Bool) -> Void { print(id[Bool](x)) }
+fn main() -> Void { print(id[Text]("only main")) }
+`;
+accepted(variant("void-callers", unit), "only main\n");
+
 // There are 13 committed refusals in the oracle directory. Derive a further
 // one from the positive program to exercise substitution at argument two.
 const refusals = fs.readdirSync(reference).filter(name => name.endsWith(".stderr")).sort();

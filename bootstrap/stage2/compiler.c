@@ -40466,6 +40466,16 @@ static bool stage2_compile_outcome(
             result->program_ir = checked;
         } else {
             free(checked);
+            if (context != NULL) {
+                int64_t at = context->diagnostic.start;
+                Buffer message;
+                buffer_init(&message);
+                buffer_format(&message, "error[E2S175]: typed sidecars cannot project "
+                    "generic function declarations at byte %" PRId64, at);
+                free(result->program_ir);
+                result->program_ir = message.data;
+                stage2_diagnostic_set("E2S175", at, context->diagnostic.end, true, message.data);
+            }
         }
     }
     if (strncmp(result->program_ir, "error[", 6) == 0) {
@@ -40993,9 +41003,11 @@ static bool gf_header(GfProgram *p) {
             strcmp(p->t[p->at + 1].word, ":") != 0) {
             Buffer b;
             buffer_init(&b);
-            buffer_format(&b, "error[E2S175]: type parameters on a function are unsupported; "
-                "`%s` opens a type parameter list at byte %" PRId64, name, p->t[d->name + 1].start);
+            GfToken mode = p->t[p->at];
+            buffer_format(&b, "error[E2S175]: generic parameters do not support "
+                "ownership mode `%s` at byte %" PRId64, mode.word, mode.start);
             p->error = b.data;
+            stage2_diagnostic_set("E2S175", mode.start, mode.end, true, p->error);
             return false;
         }
         if (!gf_identifier(p)) return false;
@@ -41229,12 +41241,25 @@ static void gf_copy(Buffer *out, const char *source, int64_t start, int64_t end)
 
 static void gf_instance(GfProgram *p, Buffer *out, const GfDecl *d, const GfCall *instance) {
     int64_t offset = p->t[d->first].start;
+    /* The checked grammar has no expression that observes a Void result.
+     * Core wants an explicit return carrier for helpers. Keep main's usual
+     * implicit success exit, including when its Void annotation is written. */
+    bool unit = d->result == GF_VOID;
+    bool main_entry = strcmp(p->t[d->name].word, "main") == 0;
     for (int i = d->first; i <= d->last; i++) {
         GfToken t = p->t[i];
         const char *replacement = NULL;
         if (i == d->name && instance) {
             replacement = instance->symbol;
             i = d->binder_end;
+        } else if (unit && strcmp(t.word, "->") == 0) {
+            replacement = main_entry ? "" : "-> Int";
+            i++;
+        } else if (unit && !main_entry && i == d->body - 1 &&
+                   strcmp(p->t[i - 1].word, ")") == 0) {
+            replacement = " -> Int {";
+        } else if (unit && !main_entry && i == d->last) {
+            replacement = "\nreturn 0\n}";
         } else if (t.type_slot && instance) {
             replacement = gf_display(p, instance->arguments[t.type_slot - 1]);
         } else if (t.application && p->calls[t.application - 1].symbol) {

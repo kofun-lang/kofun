@@ -36,13 +36,17 @@ function applications(ir) {
         calls.push(symbol);
     }
     assert.ok(calls.length > 0, "oracle has no applications");
-    return { signatures, calls };
+    const defined = new Set(signatures.keys());
+    for (const fn of rows.filter(r => r.kind === "function" && r["type-parameters"] === "0")) {
+        if (fn.name !== "main") defined.add("kofun_fn_" + fn.name);
+    }
+    return { signatures, calls, defined };
 }
 
 // Prototypes do not count as definitions, and a mention in a comment,
 // literal or unused-function cast cannot stand in for an actual call.
 export function verifyInstances(emitted, ir) {
-    const { signatures, calls } = applications(ir);
+    const { signatures, calls, defined } = applications(ir);
     const code = emitted.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, " ");
     const definitions = [];
     const uses = [];
@@ -54,7 +58,7 @@ export function verifyInstances(emitted, ir) {
         else if (/^[^()]*\)\s*\{/.test(code.slice(hit.index + hit[0].length))) definitions.push(hit[1]);
     }
     assert.equal(depth, 0, "unbalanced C bodies");
-    assert.deepEqual(definitions.sort(), [...signatures.keys()].sort(), "one definition per declaration and concrete tuple");
+    assert.deepEqual(definitions.sort(), [...defined].sort(), "one definition per declaration and concrete tuple");
     assert.deepEqual(uses.sort(), calls.sort(), "every explicit call uses its concrete function");
     return [...signatures].map(([symbol, type]) =>
         '_Static_assert(_Generic(&' + symbol + ', ' + type + ': 1, default: 0), "' + symbol + ' ABI");\n'

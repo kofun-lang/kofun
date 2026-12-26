@@ -1,6 +1,6 @@
 # diagnostic-mode: compile
 # expect-code: E2S175
-# expect-span: byte 83
+# expect-span: byte 87
 fn identity[T](read value: T) -> T {
     return value
 }

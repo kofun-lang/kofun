@@ -28880,7 +28880,7 @@ fn gf_binders(source: Text, open: Int, owner: Text, total: Int) -> Text {
     return ""
 }
 
-fn gf_parameters(source: Text, open: Int, owner: Text, binders: Text, total: Int, binder_open: Int) -> Text {
+fn gf_parameters(source: Text, open: Int, owner: Text, binders: Text, total: Int) -> Text {
     if token_text(source, open) != "(" { return gf_syntax(source, open, "expected `(`") }
     let mut names = ""
     let mut types = ""
@@ -28894,8 +28894,8 @@ fn gf_parameters(source: Text, open: Int, owner: Text, binders: Text, total: Int
         let colon = gf_next(source, at)
         if token_text(source, colon) != ":" {
             if binders != "" && ownership_mode_token(source, at) {
-                return "error[E2S175]: type parameters on a function are unsupported; `" +
-                    owner + "` opens a type parameter list at byte " + to_text(binder_open)
+                return "error[E2S175]: generic parameters do not support ownership mode `" +
+                    name + "` at byte " + to_text(at)
             }
             return gf_syntax(source, colon, "expected `:`")
         }
@@ -28937,7 +28937,7 @@ fn gf_header(source: Text, start: Int, table: Text, count: Int, parameters: Int)
     if starts_with(binder_row, "error[") { return binder_row }
     let binders = hir_field(binder_row, 0, 0)
     let open = decimal_value(hir_field(binder_row, 0, 2))
-    let params = gf_parameters(source, open, name, binders, parameters, gf_next(source, name_at))
+    let params = gf_parameters(source, open, name, binders, parameters)
     if starts_with(params, "error[") { return params }
     let mut at = decimal_value(hir_field(params, 0, 2))
     let mut result = "Void"
@@ -29349,6 +29349,8 @@ fn gf_render(
     let mut keep = decimal_value(hir_field(header, 0, 1))
     let end = decimal_value(hir_field(header, 0, 2))
     let binders = hir_field(header, 0, 3)
+    let unit = hir_field(header, 0, 6) == "Void"
+    let main_entry = hir_field(header, 0, 0) == "main"
     let mut output = ""
     if arguments != "" {
         let name_at = gf_next(source, keep)
@@ -29361,7 +29363,16 @@ fn gf_render(
         let token = token_text(source, at)
         let mut cut = token_end(source, at)
         let mut replacement = ""
-        if token == ";" {
+        # Void cannot be consumed as a value in the checked grammar. Use
+        # Core's implicit main exit and its ordinary Int carrier for helpers.
+        if unit && token == "->" {
+            cut = token_end(source, gf_next(source, at))
+            if !main_entry { replacement = "-> Int" }
+        } else if unit && !main_entry && token == "{" && previous == ")" {
+            replacement = " -> Int {"
+        } else if unit && !main_entry && token == "}" {
+            replacement = "\nreturn 0\n}"
+        } else if token == ";" {
             # Preserve a token boundary even for `x;return`.
             replacement = "\n"
         } else if previous == ":" || previous == "->" {
@@ -29377,7 +29388,7 @@ fn gf_render(
                 cut = decimal_value(hir_field(call, 0, 4))
             }
         }
-        if replacement != "" {
+        if replacement != "" || (unit && token == "->") {
             output = output + text_slice(source, keep, at) + replacement
             keep = cut
         }

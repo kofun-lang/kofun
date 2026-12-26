@@ -6,7 +6,7 @@
     "VERSION": "aed240d640c881f22ad3d975b66c18b87cd6bedcf0a665486d080688b0b4daec",
     "release/claims.json": "72bd27c96b00fe37d65332418db700b8781cd9a5758d4e2a742c024ee6baa971",
     "spec/release-claim.schema.json": "06af4520ca7f4e5d364d5d795a8eeab6ea4dba6185f005c2bd29f778fd5d5366",
-    "bootstrap/manifest.json": "2869ef9a903b84a5aa9b57b17696d0500c002241764c18202c43ea661cef7c0e"
+    "bootstrap/manifest.json": "2828728d8129ac2681c985adfd036af8a5698d98be44d2912d390bb71f19b6dd"
   },
   "states": {
     "checkpoint": 45,
@@ -928,7 +928,7 @@
     "tests/conformance/bytes-mutation/same_carrier.kofun": "114d7b5fc79b76c38d23bac12dc5d3dcec523edb57ca7f605c34ba920b92eceb",
     "tests/conformance/capabilities.tsv": "c717a515d2b6c92f56ec47c6b1752974dfeb7fe3e6c2d238ad8ea87a4840a479",
     "tests/conformance/functions/division_floor_signs.kofun": "6bfd48679ebcf604305c78271b80e803866a64d8e9c8f732f5b1884d4d0d67b0",
-    "tests/conformance/generic-functions-stage2/README.md": "b57063adecad8fa369473af2a39a4ced131b0eb5c4818e3235ba35848bedaa6c",
+    "tests/conformance/generic-functions-stage2/README.md": "3d3b8afa3916b3c0af18d96c32af678f87d4dfbdf19d3f59ff394411610076d3",
     "tests/conformance/generic-functions-stage2/nested.kofun": "8c4314125a2e80b2fd1d60a23733919028958434a6bfeac8d89df7a50fe28965",
     "tests/conformance/modules/re-exports/run.sh": "c7fcf06c0d2bad456a1a2620efd2ca98fde9664c598efcb117203c330999200f",
     "tests/conformance/move-call-crossings/bytes_double.kofun": "ffd5986c03db01bf41531c28e786a4149d25202732bd5eae7596df76e6ddfe5f",
