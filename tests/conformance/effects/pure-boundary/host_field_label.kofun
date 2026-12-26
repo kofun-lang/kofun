@@ -1,0 +1,14 @@
+# #1870. A record field label is not a binding. `Item(args: 1)` and `x.args`
+# name the field, and `args()` is the builtin, so the `pure fn` is refused
+# directly. Resolving the label as a binding would let the real call through.
+type Item = { args: Int }
+
+pure fn count() -> Int {
+    let x: Item = Item(args: 1)
+    let arguments = args()
+    return x.args + len(arguments)
+}
+
+fn main() -> Int {
+    return count()
+}

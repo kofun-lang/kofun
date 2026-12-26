@@ -62,7 +62,7 @@ compile() {
 # The two programs the boundary must not touch: one that keeps its promise, and
 # one that never made it.
 
-for stem in accept identifier callable_argument_pure discarded_accept host_discard host_declared host_local_name; do
+for stem in accept identifier callable_argument_pure discarded_accept host_discard host_declared host_local_name host_called_binding host_called_local host_print_local_value; do
     compile "$stem"
     assert_num "$stem exit" "$compile_status" -eq 0
     assert_file_nonempty "$stem C output" "$WORK/$stem.c"
@@ -107,6 +107,21 @@ assert_eq 'accepted discards keep their effects' \
     -o "$WORK/host_local_name"
 local_name_output=$("$WORK/host_local_name")
 assert_eq 'a local spelled like a root is the local' "$local_name_output" 5
+
+# #1870. A callable parameter and a block-local function value spelled like a
+# root are the program's own callables, and calling them reads nothing.
+# Running both programs is what proves each call still calls the binding.
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror "$WORK/host_called_binding.c" \
+    -o "$WORK/host_called_binding"
+called_binding_output=$("$WORK/host_called_binding")
+assert_eq 'a callable parameter spelled like a root is the parameter' \
+    "$called_binding_output" 8
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror "$WORK/host_called_local.c" \
+    -o "$WORK/host_called_local"
+called_local_output=$("$WORK/host_called_local")
+assert_eq 'a local function value spelled like a root is the local' \
+    "$called_local_output" '8
+0'
 
 # ------------------------------------------------------------------ negatives
 #
@@ -169,7 +184,9 @@ host_through:E2S176
 host_both:E2S176
 host_argument:E2S218
 host_value:E2S35
-host_called_binding:E2S176
+host_called_shadow_real:E2S176
+host_called_local_outer:E2S176
+host_field_label:E2S176
 host_loop:E2S176
 host_lambda:E2S176
 host_cycle:E2S176
@@ -308,6 +325,23 @@ node "$CASES/report.mjs" "$WORK/callable_argument_pure.json" \
 cmp "$CASES/callable_argument_pure.expected" \
     "$WORK/callable_argument_pure.report" ||
     fail 'the published effect facts of a pure callable argument changed'
+
+# #1870. The callable parameter spelled `args` publishes what the boundary
+# accepted: `apply` and `quiet` are `pure`. The producer resolves the spelling
+# from the same scope HIR, so the fact and the boundary cannot disagree.
+"$WORK/kofun-stage2-semantic-events" \
+    "$CASES/host_called_binding.kofun" src/host_called_binding.kofun \
+    "$WORK/host_called_binding.kse" 1
+node "$ROOT/tooling/typed-sidecar/emit-stage2.mjs" \
+    "$WORK/host_called_binding.kse" "$WORK/host_called_binding.json" \
+    "$CASES/host_called_binding.kofun"
+node "$ROOT/spec/typed-sidecar/validate.mjs" validate \
+    "$WORK/host_called_binding.json" >/dev/null
+node "$CASES/report.mjs" "$WORK/host_called_binding.json" \
+    "$CASES/host_called_binding.kofun" >"$WORK/host_called_binding.report"
+cmp "$CASES/host_called_binding.expected" \
+    "$WORK/host_called_binding.report" ||
+    fail 'the published effect facts of a shadowed root changed'
 
 # The same program through the other compile pipeline. `semantic_producer.c`
 # calls `stage2_compile_outcome`, the copy of the pipeline behind
@@ -499,7 +533,10 @@ mutant_disagrees discard-ignores-arguments discarded_accept
 # program binds is its own. Dropping one root accepts the program that reaches
 # it while every other refusal survives, charging a declared function as the
 # builtin refuses a program that never reaches the host, and charging every
-# spelled value as a root refuses a program that only has a local named `args`.
+# spelled value as a root refuses an unbound root passed as a value with E2S176
+# where E2S35 belongs. A local named `args` no longer witnesses that last rule:
+# since #1870 scope HIR resolves it to the local first, so it stays accepted
+# under the mutation, and the `#1870` mutations below prove that resolution.
 mutate host-root-dropped \
     '/^    "write_text",$/d'
 mutant_disagrees host-root-dropped host_write
@@ -512,10 +549,37 @@ mutant_disagrees host-root-ignores-declaration host_declared
 
 mutate host-value-charges-every-root \
     's/^    if (names_other_root_value(source, cursor)) return false;$/    if (false) return false;/'
-mutant_disagrees host-value-charges-every-root host_local_name
+mutant_agrees host-value-charges-every-root host_local_name
 mutant_disagrees host-value-charges-every-root host_value
 mutant_agrees host-value-charges-every-root host_write
 mutant_agrees host-value-charges-every-root callable_root
+
+# #1870. A root's spelling is resolved before it is charged, and each half of
+# that is load-bearing. Ignoring the marks refuses the two programs whose
+# callables are spelled like roots, and makes the shadowed refusal name
+# `apply`, which reads nothing, instead of `count`. Never building scope HIR at
+# the boundary refuses the parameter case the same way. Marking every spelling
+# as lexical accepts the two programs whose real `args()` call has to stay the
+# root.
+mutate lexical-use-ignored \
+    's/^    snprintf(key, sizeof(key), "|@%lld|", (long long)cursor);$/    snprintf(key, sizeof(key), "|@never|");/'
+mutant_disagrees lexical-use-ignored host_called_binding
+mutant_disagrees lexical-use-ignored host_called_local
+mutant_disagrees lexical-use-ignored host_called_shadow_real
+mutant_agrees lexical-use-ignored host_called_local_outer
+mutant_agrees lexical-use-ignored host_field_label
+mutant_agrees lexical-use-ignored host_local_name
+
+mutate no-boundary-scope \
+    's/^                found = after >= length || !token_equal(source, after, "(");$/                found = false;/'
+mutant_disagrees no-boundary-scope host_called_binding
+mutant_agrees no-boundary-scope host_field_label
+
+mutate every-spelling-lexical \
+    "s/^                bool lexical_spelling = binding\\[0\\] != '\\\\0';\$/                bool lexical_spelling = true;/"
+mutant_disagrees every-spelling-lexical host_called_shadow_real
+mutant_disagrees every-spelling-lexical host_field_label
+mutant_agrees every-spelling-lexical host_called_binding
 
 printf '%s\n' \
     'PASS: direct, one-hop, multi-hop, back-edge, self- and mutually recursive boundaries are refused' \
@@ -525,4 +589,5 @@ printf '%s\n' \
     'PASS: an accepted program keeps its inferred effect facts and both pipelines agree' \
     'PASS: a discarded pure result is refused; `let _`, io arguments, callable parameters, and edit callees are exempt' \
     'PASS: ten mutations of the boundary and the discard rule are each caught by a named fixture' \
-    'PASS: every host builtin is a root where it is called; a declared function, a parameter or a local of the same name is not; each is caught by a named fixture'
+    'PASS: every host builtin is a root where it is called; a declared function, a parameter or a local of the same name is not; each is caught by a named fixture' \
+    'PASS: a root spelled by a callable parameter or a local is resolved by scope HIR before it is charged; a real call beside it stays the root; three mutations prove it'

@@ -1805,8 +1805,8 @@ static bool producer_function_reaches_root(
     buffer_format(&key, "|%s|", root);
     active = strstr(roots, key.data) != NULL;
     free(key.data);
-    return active && function_calls_name(
-        producer->source, function->body_open, function->end, root);
+    return active && function_calls_root(
+        producer->source, function->body_open, function->end, root, roots);
 }
 
 /* #1831. Any host root, `print` included. */
@@ -1972,6 +1972,14 @@ static bool producer_add_effect_facts_rooted(
 
 static bool producer_add_effect_facts(Producer *producer) {
     char *roots = effect_host_roots(producer->source);
+    /* #1870. The published effect is the boundary's answer: a root spelled by
+     * a lexical binding is the program's own callable, not the builtin. */
+    if (producer->scope_hir != NULL) {
+        char *resolved = effect_roots_resolved(
+            producer->source, producer->scope_hir, roots);
+        free(roots);
+        roots = resolved;
+    }
     bool ok = producer_add_effect_facts_rooted(producer, roots);
     free(roots);
     return ok;

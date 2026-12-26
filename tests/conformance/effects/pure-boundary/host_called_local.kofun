@@ -1,0 +1,16 @@
+# #1870. A block-local function value spelled like a root is the program's own
+# binding. The call resolves to the lambda, so the `pure fn` reads nothing.
+# Running the program prints 8 and then 0.
+pure fn quiet(n: Int) -> Int {
+    if n == 0 {
+        let args = fn() => 8
+        return args()
+    }
+    return 0
+}
+
+fn main() -> Int {
+    print(quiet(0))
+    print(quiet(1))
+    return 0
+}
