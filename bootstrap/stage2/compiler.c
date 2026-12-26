@@ -39292,6 +39292,53 @@ static bool function_calls_name(
 }
 
 /*
+ * #1870. Whether the root spelling at `cursor` is a use of the program's own
+ * binding, as `effect_roots_resolved` recorded it in the root set.
+ *
+ * A root is charged where the builtin is called, and the lowerer calls the
+ * builtin only when scope HIR resolves the spelling to no lexical binding
+ * (`call_resolves_to_builtin`). A callable parameter or a local function value
+ * spelled `args` is therefore the program's own callable, and charging it as
+ * the root refused a `pure fn` that reads nothing. The marks are byte offsets,
+ * so one occurrence is classified once and every query below agrees on it.
+ */
+static bool lexical_root_use(const char *roots, int64_t cursor) {
+    char key[40];
+    snprintf(key, sizeof(key), "|@%lld|", (long long)cursor);
+    return strstr(roots, key) != NULL;
+}
+
+/* `function_calls_name` for a root, skipping the lexical uses `roots` marks. */
+static bool function_calls_root(
+    const char *source,
+    int64_t body_start,
+    int64_t body_end,
+    const char *root,
+    const char *roots
+) {
+    int64_t cursor = skip_trivia(source, body_start);
+    char *previous = owned_text("");
+    bool found = false;
+    while (cursor < body_end && !found) {
+        char *text = token_copy(source, cursor);
+        if (strcmp(text, root) == 0 &&
+            strcmp(previous, "fn") != 0 &&
+            strcmp(previous, ".") != 0 &&
+            strcmp(token_kind(source, cursor), "identifier") == 0 &&
+            !lexical_root_use(roots, cursor)) {
+            int64_t after = skip_trivia(source, token_end(source, cursor));
+            if (after < body_end && token_equal(source, after, "(")) found = true;
+            if (!found && names_function_value(source, cursor)) found = true;
+        }
+        free(previous);
+        previous = text;
+        cursor = skip_trivia(source, token_end(source, cursor));
+    }
+    free(previous);
+    return found;
+}
+
+/*
  * #1245. Every declaration the annotation applies to, as `|start|start|`, from
  * one forward pass. One pass and not one backward walk per declaration: the
  * walk cost a scan from byte zero for every function in the file, and the
@@ -39360,7 +39407,8 @@ static char *first_io_callee(
         if (strcmp(previous, "fn") != 0 &&
             strcmp(previous, ".") != 0 &&
             strcmp(token_kind(source, cursor), "identifier") == 0 &&
-            strstr(io_set, key.data) != NULL) {
+            strstr(io_set, key.data) != NULL &&
+            !lexical_root_use(io_set, cursor)) {
             int64_t after = skip_trivia(source, token_end(source, cursor));
             if ((after < body_end && token_equal(source, after, "(")) ||
                 names_function_value(source, cursor)) {
@@ -39435,6 +39483,97 @@ static char *effect_host_roots(const char *source) {
     return roots.data;
 }
 
+/*
+ * #1870. The lexical-use marks of a root set, as `@offset|@offset|`, or "".
+ * `root_through_callee` asks about one root at a time and keeps the marks.
+ */
+static const char *effect_lexical_root_uses(const char *roots) {
+    const char *marks = strstr(roots, "|@");
+    return marks == NULL ? "" : marks + 1;
+}
+
+/*
+ * #1870. `roots` with every lexical use of a root's spelling marked, read from
+ * scope HIR. A use is an identifier that HIR resolves to a binding: a callable
+ * parameter, a `let`-bound lambda, or any other local. A record field label or
+ * a name after a dot is not a use, so a real `args()` beside `Item(args: 1)`
+ * stays the root.
+ */
+static char *effect_roots_resolved(
+    const char *source,
+    const char *hir,
+    const char *roots
+) {
+    int64_t length = source_length(source);
+    int64_t cursor = skip_trivia(source, 0);
+    char *previous = owned_text("");
+    Buffer resolved;
+    buffer_init(&resolved);
+    buffer_append(&resolved, roots);
+    while (cursor < length) {
+        char *text = token_copy(source, cursor);
+        if (strcmp(previous, "fn") != 0 &&
+            strcmp(previous, ".") != 0 &&
+            strcmp(token_kind(source, cursor), "identifier") == 0) {
+            Buffer key;
+            buffer_init(&key);
+            buffer_format(&key, "|%s|", text);
+            if (strstr(roots, key.data) != NULL) {
+                char *binding = hir_use_binding_id(hir, cursor);
+                bool lexical_spelling = binding[0] != '\0';
+                if (lexical_spelling) {
+                    buffer_format(&resolved, "@%lld|", (long long)cursor);
+                }
+                free(binding);
+            }
+            free(key.data);
+        }
+        free(previous);
+        previous = text;
+        int64_t next = skip_trivia(source, token_end(source, cursor));
+        if (next <= cursor) break;
+        cursor = next;
+    }
+    free(previous);
+    return resolved.data;
+}
+
+/*
+ * #1870. Whether a root's spelling appears anywhere but as a direct call. Only
+ * then can a lexical binding carry it, so only then does the boundary build
+ * scope HIR. A unit that only calls `print(...)` keeps the scan it had.
+ */
+static bool effect_root_spelling_outside_call(
+    const char *source,
+    const char *roots
+) {
+    int64_t length = source_length(source);
+    int64_t cursor = skip_trivia(source, 0);
+    char *previous = owned_text("");
+    bool found = false;
+    while (cursor < length && !found) {
+        char *text = token_copy(source, cursor);
+        if (strcmp(previous, ".") != 0 &&
+            strcmp(token_kind(source, cursor), "identifier") == 0) {
+            Buffer key;
+            buffer_init(&key);
+            buffer_format(&key, "|%s|", text);
+            if (strstr(roots, key.data) != NULL) {
+                int64_t after = skip_trivia(source, token_end(source, cursor));
+                found = after >= length || !token_equal(source, after, "(");
+            }
+            free(key.data);
+        }
+        free(previous);
+        previous = text;
+        int64_t next = skip_trivia(source, token_end(source, cursor));
+        if (next <= cursor) break;
+        cursor = next;
+    }
+    free(previous);
+    return found;
+}
+
 /* The first root, in table order, this range calls or names as a value. */
 static const char *first_host_root(
     const char *source,
@@ -39450,7 +39589,7 @@ static const char *first_host_root(
         buffer_format(&key, "|%s|", name);
         active = strstr(roots, key.data) != NULL;
         free(key.data);
-        if (active && function_calls_name(source, start, end, name)) {
+        if (active && function_calls_root(source, start, end, name, roots)) {
             return name;
         }
     }
@@ -39550,6 +39689,7 @@ static const char *root_through_callee(
         buffer_init(&key);
         buffer_format(&key, "|%s|", name);
         if (strstr(roots, key.data) != NULL) {
+            buffer_append(&key, effect_lexical_root_uses(roots));
             char *carriers = inferred_io_functions(source, key.data);
             char *found = first_io_callee(source, start, end, carriers);
             free(carriers);
@@ -39707,7 +39847,9 @@ static void check_pure_argument(
 
 static char *validate_pure_callable_arguments(const char *source, const char *hir) {
     if (strstr(hir, "|Fn[pure]|") == NULL) return owned_text("");
-    char *roots = effect_host_roots(source);
+    char *spelled = effect_host_roots(source);
+    char *roots = effect_roots_resolved(source, hir, spelled);
+    free(spelled);
     char *io_set = inferred_io_functions(source, roots);
     MoveFinding best = {0};
     int64_t length = source_length(source);
@@ -39903,6 +40045,25 @@ static char *validate_pure_annotations(const char *source) {
     free(annotated);
     if (unannotated) return owned_text("ok");
     char *roots = effect_host_roots(source);
+    /* #1870. A root spelled by a binding is resolved before it is charged. A
+     * unit whose HIR cannot be built keeps the spelling answer, so a malformed
+     * program reports exactly what it reported before. */
+    if (effect_root_spelling_outside_call(source, roots)) {
+        Stage2StructuredDiagnostic kept;
+        if (stage2_active_authority_context != NULL) {
+            kept = stage2_active_authority_context->diagnostic;
+        }
+        char *scope = build_scope_hir(source);
+        if (stage2_active_authority_context != NULL) {
+            stage2_active_authority_context->diagnostic = kept;
+        }
+        if (strncmp(scope, "error[", 6) != 0) {
+            char *resolved = effect_roots_resolved(source, scope, roots);
+            free(roots);
+            roots = resolved;
+        }
+        free(scope);
+    }
     char *boundary = pure_boundary_violation(source, roots, "E2S176");
     free(roots);
     if (strncmp(boundary, "error[", 6) != 0 ||
@@ -40017,7 +40178,11 @@ static char *discarded_pure_call_error(
             return owned_text("");
         }
     }
-    roots = effect_host_roots(source);
+    {
+        char *spelled = effect_host_roots(source);
+        roots = effect_roots_resolved(source, hir, spelled);
+        free(spelled);
+    }
     io_set = inferred_io_functions(source, roots);
     {
         Buffer key;

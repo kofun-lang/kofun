@@ -26860,6 +26860,48 @@ fn function_calls_name(
     return false
 }
 
+# #1870. Whether the root spelling at `cursor` is a use of the program's own
+# binding, as `effect_roots_resolved` recorded it in the root set.
+#
+# A root is charged where the builtin is called, and the lowerer calls the
+# builtin only when scope HIR resolves the spelling to no lexical binding
+# (`call_resolves_to_builtin`). A callable parameter or a local function value
+# spelled `args` is therefore the program's own callable, and charging it as
+# the root refused a `pure fn` that reads nothing. The marks are byte offsets,
+# so one occurrence is classified once and every query below agrees on it.
+fn lexical_root_use(roots: Text, cursor: Int) -> Bool {
+    return contains(roots, "|@" + to_text(cursor) + "|")
+}
+
+# `function_calls_name` for a root, skipping the lexical uses `roots` marks.
+fn function_calls_root(
+    source: Text,
+    body_start: Int,
+    body_end: Int,
+    root: Text,
+    roots: Text
+) -> Bool {
+    let mut cursor = skip_trivia(source, body_start)
+    let mut previous = ""
+    while cursor < body_end {
+        let text = token_text(source, cursor)
+        if text == root && previous != "fn" && previous != "." &&
+           token_kind(source, cursor) == "identifier" &&
+           !lexical_root_use(roots, cursor) {
+            let after = skip_trivia(source, token_end(source, cursor))
+            if after < body_end && token_text(source, after) == "(" {
+                return true
+            }
+            if names_function_value(source, cursor) {
+                return true
+            }
+        }
+        previous = text
+        cursor = skip_trivia(source, token_end(source, cursor))
+    }
+    return false
+}
+
 # The first call in this body, in source order, that the io set already holds.
 # Source order and not declaration order: criterion 5 asks for the same
 # diagnostic after the declarations are reordered, and reordering moves
@@ -26878,7 +26920,8 @@ fn first_io_callee(
         let text = token_text(source, cursor)
         if previous != "fn" && previous != "." &&
            token_kind(source, cursor) == "identifier" &&
-           contains(io_set, "|" + text + "|") {
+           contains(io_set, "|" + text + "|") &&
+           !lexical_root_use(io_set, cursor) {
             let after = skip_trivia(source, token_end(source, cursor))
             if after < body_end && token_text(source, after) == "(" {
                 return text
@@ -26940,13 +26983,75 @@ fn effect_host_roots(source: Text) -> Text {
     return roots
 }
 
+# #1870. The lexical-use marks of a root set, as `@offset|@offset|`, or "".
+# `root_through_callee` asks about one root at a time and keeps the marks.
+fn effect_lexical_root_uses(roots: Text) -> Text {
+    let marks = find(roots, "|@")
+    if marks < 0 {
+        return ""
+    }
+    return text_slice(roots, marks + 1, len(roots))
+}
+
+# #1870. `roots` with every lexical use of a root's spelling marked, read from
+# scope HIR. A use is an identifier that HIR resolves to a binding: a callable
+# parameter, a `let`-bound lambda, or any other local. A record field label or
+# a name after a dot is not a use, so a real `args()` beside `Item(args: 1)`
+# stays the root.
+fn effect_roots_resolved(source: Text, hir: Text, roots: Text) -> Text {
+    let mut resolved = roots
+    let mut cursor = skip_trivia(source, 0)
+    let mut previous = ""
+    while cursor < len(source) {
+        let text = token_text(source, cursor)
+        if previous != "fn" && previous != "." &&
+           token_kind(source, cursor) == "identifier" &&
+           contains(roots, "|" + text + "|") &&
+           len(hir_use_binding_id(hir, cursor)) > 0 {
+            resolved = resolved + "@" + to_text(cursor) + "|"
+        }
+        previous = text
+        let next = skip_trivia(source, token_end(source, cursor))
+        if next <= cursor {
+            return resolved
+        }
+        cursor = next
+    }
+    return resolved
+}
+
+# #1870. Whether a root's spelling appears anywhere but as a direct call. Only
+# then can a lexical binding carry it, so only then does the boundary build
+# scope HIR. A unit that only calls `print(...)` keeps the scan it had.
+fn effect_root_spelling_outside_call(source: Text, roots: Text) -> Bool {
+    let mut cursor = skip_trivia(source, 0)
+    let mut previous = ""
+    while cursor < len(source) {
+        let text = token_text(source, cursor)
+        if previous != "." && token_kind(source, cursor) == "identifier" &&
+           contains(roots, "|" + text + "|") {
+            let after = skip_trivia(source, token_end(source, cursor))
+            if after >= len(source) || token_text(source, after) != "(" {
+                return true
+            }
+        }
+        previous = text
+        let next = skip_trivia(source, token_end(source, cursor))
+        if next <= cursor {
+            return false
+        }
+        cursor = next
+    }
+    return false
+}
+
 # The first root, in table order, this range calls or names as a value.
 fn first_host_root(source: Text, start: Int, end: Int, roots: Text) -> Text {
     let mut index = 0
     let mut name = effect_host_root(index)
     while len(name) > 0 {
         if contains(roots, "|" + name + "|") &&
-           function_calls_name(source, start, end, name) {
+           function_calls_root(source, start, end, name, roots) {
             return name
         }
         index = index + 1
@@ -27035,7 +27140,8 @@ fn root_through_callee(source: Text, start: Int, end: Int, roots: Text) -> Text 
     let mut name = effect_host_root(index)
     while len(name) > 0 {
         if contains(roots, "|" + name + "|") {
-            let carriers = inferred_io_functions(source, "|" + name + "|")
+            let carriers = inferred_io_functions(
+                source, "|" + name + "|" + effect_lexical_root_uses(roots))
             if len(first_io_callee(source, start, end, carriers)) > 0 {
                 return name
             }
@@ -27114,7 +27220,9 @@ fn pure_argument_error(
             reached = root_through_callee(source, start, stop, roots)
             let hop = first_io_callee(
                 source, start, stop,
-                inferred_io_functions(source, "|" + reached + "|"))
+                inferred_io_functions(
+                    source,
+                    "|" + reached + "|" + effect_lexical_root_uses(roots)))
             via = " through `" + hop + "`"
         }
         if len(via) == 0 {
@@ -27141,7 +27249,7 @@ fn validate_pure_callable_arguments(source: Text, hir: Text) -> Text {
     if !contains(hir, "|Fn[pure]|") {
         return ""
     }
-    let roots = effect_host_roots(source)
+    let roots = effect_roots_resolved(source, hir, effect_host_roots(source))
     let io_set = inferred_io_functions(source, roots)
     let mut best = ""
     let mut best_at = len(source)
@@ -27297,7 +27405,8 @@ fn pure_boundary_violation(source: Text, roots: Text, code: Text) -> Text {
                 source,
                 parameters_close,
                 function_close,
-                inferred_io_functions(source, "|" + root + "|")
+                inferred_io_functions(
+                    source, "|" + root + "|" + effect_lexical_root_uses(roots))
             )
             return "error[" + code + "]: `pure fn " + name +
             "` reaches `" + root + "` through `" + callee +
@@ -27325,8 +27434,17 @@ fn validate_pure_annotations(source: Text) -> Text {
     if annotated_pure_declarations(source) == "|" {
         return "ok"
     }
-    let boundary = pure_boundary_violation(
-        source, effect_host_roots(source), "E2S176")
+    let mut roots = effect_host_roots(source)
+    # #1870. A root spelled by a binding is resolved before it is charged. A
+    # unit whose HIR cannot be built keeps the spelling answer, so a malformed
+    # program reports exactly what it reported before.
+    if effect_root_spelling_outside_call(source, roots) {
+        let scope = build_scope_hir(source)
+        if !starts_with(scope, "error[") {
+            roots = effect_roots_resolved(source, scope, roots)
+        }
+    }
+    let boundary = pure_boundary_violation(source, roots, "E2S176")
     if !starts_with(boundary, "error[") || !has_pure_callable_requirement(source) {
         return boundary
     }
@@ -27403,7 +27521,7 @@ fn discarded_pure_call_error(
         }
         index = index + 1
     }
-    let roots = effect_host_roots(source)
+    let roots = effect_roots_resolved(source, hir, effect_host_roots(source))
     let io_set = inferred_io_functions(source, roots)
     if contains(io_set, "|" + name + "|") {
         return ""

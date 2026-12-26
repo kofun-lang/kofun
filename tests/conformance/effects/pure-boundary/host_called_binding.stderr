@@ -1,1 +1,0 @@
-error[E2S176]: `pure fn quiet` reaches `args` through `apply` at byte 560
