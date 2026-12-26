@@ -17,6 +17,7 @@ let rows;
 try {
   const source=path.join(work,'project.c'), binary=path.join(work,'project');
   fs.writeFileSync(source,`#include <stdio.h>
+#define UTF8PROC_STATIC
 #include ${JSON.stringify(path.join(root,'vendor/utf8proc/utf8proc.c'))}
 int main(void) {
   for(int cp=0;cp<0x110000;cp++) {
