@@ -119,7 +119,10 @@ usage:
 EOF
 }
 
-ensure_compiler() {
+# #1897. Parallel gates share the paths these compilers are published at, so
+# each is built in a private directory and renamed into place. Written in place,
+# another command could execute it half-written.
+ensure_compiler() (
     mkdir -p "$BUILD_DIR"
     if [ ! -x "$COMPILER" ] ||
        [ "$SEED_C" -nt "$COMPILER" ] ||
@@ -130,12 +133,15 @@ ensure_compiler() {
        [ "$UTF8PROC_H" -nt "$COMPILER" ] ||
        [ "$UTF8PROC_DATA" -nt "$COMPILER" ]
     then
+        staging=$(mktemp -d "$BUILD_DIR/.publish.XXXXXX") || exit 1
+        trap 'rm -rf "$staging"' 0 1 2 15
         "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
-            "$SEED_C" -lm -o "$COMPILER"
+            "$SEED_C" -lm -o "$staging/binary"
+        mv -f "$staging/binary" "$COMPILER"
     fi
-}
+)
 
-ensure_native_compiler() {
+ensure_native_compiler() (
     mkdir -p "$NATIVE_BUILD_DIR"
     if [ ! -x "$NATIVE_COMPILER" ] ||
        [ "$NATIVE_SEED_C" -nt "$NATIVE_COMPILER" ] ||
@@ -148,12 +154,15 @@ ensure_native_compiler() {
        [ "$UTF8PROC_H" -nt "$NATIVE_COMPILER" ] ||
        [ "$UTF8PROC_DATA" -nt "$NATIVE_COMPILER" ]
     then
+        staging=$(mktemp -d "$NATIVE_BUILD_DIR/.publish.XXXXXX") || exit 1
+        trap 'rm -rf "$staging"' 0 1 2 15
         "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
-            "$NATIVE_SEED_C" -o "$NATIVE_COMPILER"
+            "$NATIVE_SEED_C" -o "$staging/binary"
+        mv -f "$staging/binary" "$NATIVE_COMPILER"
     fi
-}
+)
 
-ensure_wasm_compiler() {
+ensure_wasm_compiler() (
     mkdir -p "$WASM_BUILD_DIR"
     if [ ! -x "$WASM_COMPILER" ] ||
        [ "$WASM_SEED_C" -nt "$WASM_COMPILER" ] ||
@@ -162,10 +171,13 @@ ensure_wasm_compiler() {
        [ "$WASM_LIST_PROFILE_H" -nt "$WASM_COMPILER" ] ||
        [ "$WASM_WASI_MEMORY_H" -nt "$WASM_COMPILER" ]
     then
+        staging=$(mktemp -d "$WASM_BUILD_DIR/.publish.XXXXXX") || exit 1
+        trap 'rm -rf "$staging"' 0 1 2 15
         "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
-            "$WASM_SEED_C" -o "$WASM_COMPILER"
+            "$WASM_SEED_C" -o "$staging/binary"
+        mv -f "$staging/binary" "$WASM_COMPILER"
     fi
-}
+)
 
 prepare_stage2_compiler_output() {
     work=$(mktemp -d "$STAGE2_BUILD_DIR/.compiler.XXXXXX") || exit 1
@@ -294,26 +306,32 @@ ensure_stage2_kif_compiler() {
     fi
 }
 
-ensure_c_abi_compiler() {
+ensure_c_abi_compiler() (
     mkdir -p "$C_ABI_BUILD_DIR"
     if [ ! -x "$C_ABI_COMPILER" ] ||
        [ "$C_ABI_SEED_C" -nt "$C_ABI_COMPILER" ]
     then
+        staging=$(mktemp -d "$C_ABI_BUILD_DIR/.publish.XXXXXX") || exit 1
+        trap 'rm -rf "$staging"' 0 1 2 15
         "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
-            "$C_ABI_SEED_C" -o "$C_ABI_COMPILER"
+            "$C_ABI_SEED_C" -o "$staging/binary"
+        mv -f "$staging/binary" "$C_ABI_COMPILER"
     fi
-}
+)
 
-ensure_cli_compiler() {
+ensure_cli_compiler() (
     mkdir -p "$CLI_BUILD_DIR"
     if [ ! -x "$CLI_COMPILER" ] ||
        [ "$CLI_SEED_C" -nt "$CLI_COMPILER" ] ||
        [ "$CLI_TEMPLATE" -nt "$CLI_COMPILER" ]
     then
+        staging=$(mktemp -d "$CLI_BUILD_DIR/.publish.XXXXXX") || exit 1
+        trap 'rm -rf "$staging"' 0 1 2 15
         "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
-            "$CLI_SEED_C" -o "$CLI_COMPILER"
+            "$CLI_SEED_C" -o "$staging/binary"
+        mv -f "$staging/binary" "$CLI_COMPILER"
     fi
-}
+)
 
 resolve_frost() {
     if test -n "${KOFUN_FROST-}"; then
@@ -785,11 +803,13 @@ module_package_root() {
     esac
 }
 
-ensure_module_resolver() {
+ensure_module_resolver() (
     mkdir -p "$MODULE_RESOLVER_BUILD_DIR"
     if [ ! -x "$MODULE_RESOLVER" ] ||
        [ "$MODULE_RESOLVER_SEED_C" -nt "$MODULE_RESOLVER" ]
     then
+        staging=$(mktemp -d "$MODULE_RESOLVER_BUILD_DIR/.publish.XXXXXX") || exit 1
+        trap 'rm -rf "$staging"' 0 1 2 15
         "$CC" -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
             -I"$ROOT/bootstrap/stage2" \
             "$MODULE_RESOLVER_SEED_C" \
@@ -797,9 +817,10 @@ ensure_module_resolver() {
             "$ROOT/bootstrap/stage2/visibility_access.c" \
             "$UNICODE_C" \
             "$ROOT/bootstrap/stage2/sha256.c" \
-            -o "$MODULE_RESOLVER"
+            -o "$staging/binary"
+        mv -f "$staging/binary" "$MODULE_RESOLVER"
     fi
-}
+)
 
 # Resolve a module-headed program to C. Every `*.kofun` under the package root
 # is offered to the resolver, which is what makes `import lib.math` find
