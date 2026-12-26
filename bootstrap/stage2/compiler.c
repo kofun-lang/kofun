@@ -7859,6 +7859,59 @@ static char *argument_lambda_name(int64_t open) {
 }
 
 /*
+ * #1871. Every member builtin the compiler recognises, as `Receiver.member`.
+ *
+ * A member is spelled after a dot, so it has no row in the arity tables that
+ * list the call-form builtins. This table is the one list of members both
+ * halves of the pair recognise. `int_bit_method_arity`, `numeric_conversion_result`
+ * and `validate_fixed_value_positions` each refuse a member that is not in it,
+ * so a member cannot be recognised without a row. `spec/effects/host-roots-v1.tsv`
+ * classifies every row, and `task pure-boundary` fails when the rows, this table
+ * and the Kofun half's table disagree. `compiler.ensure_move` is not listed: it
+ * is a compile-time assertion erased before lowering, and the Kofun half does
+ * not recognise it at all.
+ */
+/* member-builtins:begin */
+static const char *const member_builtin_table[] = {
+    "Int.not",
+    "Int.and",
+    "Int.or",
+    "Int.xor",
+    "Int.shl",
+    "Int.shr",
+    "Int.rotr",
+    "Int.wrapping_add",
+    "Decimal.parse",
+    "Decimal.divide",
+    "Decimal.round",
+    "Decimal.format",
+    "Decimal.from_int",
+    "Decimal.from_float",
+    "Decimal.from_fixed",
+    "DecimalError.code",
+    "Float.from_decimal",
+    "Fixed.from_decimal",
+    "Fixed.clone",
+};
+/* member-builtins:end */
+
+static bool member_builtin_known(const char *path) {
+    size_t count = sizeof(member_builtin_table) / sizeof(member_builtin_table[0]);
+    for (size_t index = 0; index < count; ++index) {
+        if (strcmp(path, member_builtin_table[index]) == 0) return true;
+    }
+    return false;
+}
+
+/* `member_builtin_known` for `receiver.member`, the member a token names. */
+static bool member_builtin_named(const char *receiver, const char *member) {
+    char path[96];
+    int written = snprintf(path, sizeof(path), "%s.%s", receiver, member);
+    return written > 0 && (size_t)written < sizeof(path) &&
+        member_builtin_known(path);
+}
+
+/*
  * RFC-0013. The eight bit operations are members of an `Int` receiver, not
  * reserved words: `and` stays an ordinary identifier everywhere else, exactly
  * as `join` does, so `fn and()` still declares and `type P = { xor: Int }`
@@ -7872,6 +7925,7 @@ static char *argument_lambda_name(int64_t open) {
  * means the two cannot disagree about what the set is.
  */
 static int64_t int_bit_method_arity(const char *name) {
+    if (!member_builtin_named("Int", name)) return -1;
     if (strcmp(name, "not") == 0) return 0;
     if (
         strcmp(name, "and") == 0 || strcmp(name, "or") == 0 ||
@@ -33563,6 +33617,8 @@ static const char *decimal_rounding_c_name(const char *name) {
  * than calling them unknown.
  */
 static const char *numeric_conversion_result(const char *conversion) {
+    /* #1871. A conversion without a member row is unknown. */
+    if (!member_builtin_known(conversion)) return "";
     if (
         strcmp(conversion, "Decimal.from_int") == 0 ||
         strcmp(conversion, "Decimal.from_float") == 0 ||
@@ -36099,7 +36155,11 @@ static char *validate_fixed_value_positions(const char *source, const char *hir)
         int64_t next = skip_trivia(source, token_end(source, cursor));
         if (fixed_conversion_head(source, cursor)) {
             int64_t member = skip_trivia(source, token_end(source, next));
-            if (!token_equal(source, member, "from_decimal") && !token_equal(source, member, "clone"))
+            char *member_name = token_copy(source, member);
+            /* #1871. The Fixed members are the table's `Fixed.` rows. */
+            bool known = member_builtin_named("Fixed", member_name);
+            free(member_name);
+            if (!known)
                 return lower_error("E2S15", "unsupported Fixed member in the Stage 2 carrier profile", member);
             if (previous >= 0 && (token_equal(source, previous, "(") ||
                 token_equal(source, previous, ",") || token_equal(source, previous, ":")))
