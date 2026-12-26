@@ -1,9 +1,9 @@
 {
   "schema": "kofun.release-evidence/v1",
   "manifest_version": 1,
-  "version": "0.15.0-seed",
+  "version": "0.16.0-seed",
   "inputs": {
-    "VERSION": "aed240d640c881f22ad3d975b66c18b87cd6bedcf0a665486d080688b0b4daec",
+    "VERSION": "bc9e78987ea0db86da387f9e15219de9a9dc1f73aa17151f78c87e8f62e1c41a",
     "release/claims.json": "72bd27c96b00fe37d65332418db700b8781cd9a5758d4e2a742c024ee6baa971",
     "spec/release-claim.schema.json": "06af4520ca7f4e5d364d5d795a8eeab6ea4dba6185f005c2bd29f778fd5d5366",
     "bootstrap/manifest.json": "0b8418edd96e833688926975a20dd5e174b9b2d64f68c5a1afb8510fda872359"
