@@ -4371,6 +4371,55 @@ fn borrowed_collection_check(source: Text) -> Text {
     return "ok"
 }
 
+# #1871. Every member builtin the compiler recognises, as `Receiver.member`.
+#
+# A member is spelled after a dot, so it has no row in the arity tables that list
+# the call-form builtins. This table is the one list of members both halves of
+# the pair recognise. `int_bit_method_arity`, `numeric_conversion_result` and
+# `validate_fixed_value_positions` each refuse a member that is not in it, so a
+# member cannot be recognised without a row. `spec/effects/host-roots-v1.tsv`
+# classifies every row, and `task pure-boundary` fails when the rows, this table
+# and the C half's table disagree. `compiler.ensure_move` is not listed: it is a
+# compile-time assertion erased before lowering, and this half does not
+# recognise it at all.
+# member-builtins:begin
+fn member_builtin(index: Int) -> Text {
+    if index == 0 { return "Int.not" }
+    if index == 1 { return "Int.and" }
+    if index == 2 { return "Int.or" }
+    if index == 3 { return "Int.xor" }
+    if index == 4 { return "Int.shl" }
+    if index == 5 { return "Int.shr" }
+    if index == 6 { return "Int.rotr" }
+    if index == 7 { return "Int.wrapping_add" }
+    if index == 8 { return "Decimal.parse" }
+    if index == 9 { return "Decimal.divide" }
+    if index == 10 { return "Decimal.round" }
+    if index == 11 { return "Decimal.format" }
+    if index == 12 { return "Decimal.from_int" }
+    if index == 13 { return "Decimal.from_float" }
+    if index == 14 { return "Decimal.from_fixed" }
+    if index == 15 { return "DecimalError.code" }
+    if index == 16 { return "Float.from_decimal" }
+    if index == 17 { return "Fixed.from_decimal" }
+    if index == 18 { return "Fixed.clone" }
+    return ""
+}
+# member-builtins:end
+
+fn member_builtin_known(path: Text) -> Bool {
+    let mut index = 0
+    let mut name = member_builtin(index)
+    while len(name) > 0 {
+        if name == path {
+            return true
+        }
+        index = index + 1
+        name = member_builtin(index)
+    }
+    return false
+}
+
 # RFC-0013. The eight bit operations are members of an `Int` receiver, not
 # reserved words: `and` stays an ordinary identifier everywhere else, exactly as
 # `join` does, so `fn and()` still declares and `type P = { xor: Int }` still
@@ -4382,6 +4431,9 @@ fn borrowed_collection_check(source: Text) -> Text {
 # that supplies the wrong number of arguments — and keeping one table means the
 # two cannot disagree about what the set is.
 fn int_bit_method_arity(name: Text) -> Int {
+    if !member_builtin_known("Int." + name) {
+        return -1
+    }
     if name == "not" {
         return 0
     }
@@ -23060,6 +23112,10 @@ fn decimal_rounding_c_name(name: Text) -> Text {
 # `validate_numeric_conversions` can reject them for the right reason rather
 # than calling them unknown.
 fn numeric_conversion_result(conversion: Text) -> Text {
+    # #1871. A conversion without a member row is unknown.
+    if !member_builtin_known(conversion) {
+        return ""
+    }
     if conversion == "Decimal.from_int" || conversion == "Decimal.from_float" ||
        conversion == "Decimal.from_fixed" ||
        conversion == "Decimal.round" || conversion == "Decimal.divide" ||
@@ -25137,7 +25193,8 @@ fn validate_fixed_value_positions(source: Text, hir: Text) -> Text {
         let next = skip_trivia(source, token_end(source, cursor))
         if fixed_conversion_head(source, cursor) {
             let member = skip_trivia(source, token_end(source, next))
-            if token_text(source, member) != "from_decimal" && token_text(source, member) != "clone" {
+            # #1871. The Fixed members are the table's `Fixed.` rows.
+            if !member_builtin_known("Fixed." + token_text(source, member)) {
                 return lower_error("E2S15", "unsupported Fixed member in the Stage 2 carrier profile", member)
             }
             if previous == "(" || previous == "," || previous == ":" {
@@ -26858,6 +26915,28 @@ fn function_calls_name(
     return false
 }
 
+# #1871. The `Receiver.member` path of a static member call at `cursor`, or ""
+# when the identifier there does not start one.
+#
+# A root spelled as a member has a static receiver: a type or namespace name,
+# never a value (`spec/effects/pure-io-v1.md`, "Member builtins"). So the
+# receiver token itself decides the path, and the scan needs no receiver type.
+fn static_member_call_path(source: Text, cursor: Int, end: Int) -> Text {
+    let dot = skip_trivia(source, token_end(source, cursor))
+    if dot >= end || token_text(source, dot) != "." {
+        return ""
+    }
+    let member = skip_trivia(source, token_end(source, dot))
+    if member >= end || token_kind(source, member) != "identifier" {
+        return ""
+    }
+    let open = skip_trivia(source, token_end(source, member))
+    if open >= end || token_text(source, open) != "(" {
+        return ""
+    }
+    return token_text(source, cursor) + "." + token_text(source, member)
+}
+
 # #1870. Whether the root spelling at `cursor` is a use of the program's own
 # binding, as `effect_roots_resolved` recorded it in the root set.
 #
@@ -26881,9 +26960,16 @@ fn function_calls_root(
 ) -> Bool {
     let mut cursor = skip_trivia(source, body_start)
     let mut previous = ""
+    # #1871. A member root is charged where its static receiver is called.
+    let member_root = contains(root, ".")
     while cursor < body_end {
         let text = token_text(source, cursor)
-        if text == root && previous != "fn" && previous != "." &&
+        if member_root && previous != "." &&
+           token_kind(source, cursor) == "identifier" &&
+           static_member_call_path(source, cursor, body_end) == root {
+            return true
+        }
+        if !member_root && text == root && previous != "fn" && previous != "." &&
            token_kind(source, cursor) == "identifier" &&
            !lexical_root_use(roots, cursor) {
             let after = skip_trivia(source, token_end(source, cursor))
@@ -26916,6 +27002,14 @@ fn first_io_callee(
     let mut previous = ""
     while cursor < body_end {
         let text = token_text(source, cursor)
+        # #1871. A member root in the set is reached by its static call.
+        if previous != "." && token_kind(source, cursor) == "identifier" &&
+           contains(io_set, ".") {
+            let path = static_member_call_path(source, cursor, body_end)
+            if len(path) > 0 && contains(io_set, "|" + path + "|") {
+                return path
+            }
+        }
         if previous != "fn" && previous != "." &&
            token_kind(source, cursor) == "identifier" &&
            contains(io_set, "|" + text + "|") &&
@@ -26972,7 +27066,14 @@ fn effect_host_roots(source: Text) -> Text {
     let mut index = 0
     let mut name = effect_host_root(index)
     while len(name) > 0 {
-        if contains(source, name) && function_start_named(source, name) < 0 {
+        # #1871. A member root is spelled by its member; a top-level function
+        # cannot carry a dotted name.
+        let mut spelled = name
+        let dot = find(name, ".")
+        if dot >= 0 {
+            spelled = text_slice(name, dot + 1, len(name))
+        }
+        if contains(source, spelled) && function_start_named(source, name) < 0 {
             roots = roots + name + "|"
         }
         index = index + 1

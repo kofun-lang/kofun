@@ -1,0 +1,9 @@
+# #1871. A member cannot be a pipeline stage. The scan charges a member only in
+# the `Receiver.member(` form, so this refusal is pinned: a change that makes
+# `a |> Decimal.parse()` executable has to revisit the scan.
+fn main() -> Int {
+    let a = "1.5"
+    let d = a |> Decimal.parse()
+    print(1)
+    return 0
+}

@@ -7847,6 +7847,59 @@ static char *argument_lambda_name(int64_t open) {
 }
 
 /*
+ * #1871. Every member builtin the compiler recognises, as `Receiver.member`.
+ *
+ * A member is spelled after a dot, so it has no row in the arity tables that
+ * list the call-form builtins. This table is the one list of members both
+ * halves of the pair recognise. `int_bit_method_arity`, `numeric_conversion_result`
+ * and `validate_fixed_value_positions` each refuse a member that is not in it,
+ * so a member cannot be recognised without a row. `spec/effects/host-roots-v1.tsv`
+ * classifies every row, and `task pure-boundary` fails when the rows, this table
+ * and the Kofun half's table disagree. `compiler.ensure_move` is not listed: it
+ * is a compile-time assertion erased before lowering, and the Kofun half does
+ * not recognise it at all.
+ */
+/* member-builtins:begin */
+static const char *const member_builtin_table[] = {
+    "Int.not",
+    "Int.and",
+    "Int.or",
+    "Int.xor",
+    "Int.shl",
+    "Int.shr",
+    "Int.rotr",
+    "Int.wrapping_add",
+    "Decimal.parse",
+    "Decimal.divide",
+    "Decimal.round",
+    "Decimal.format",
+    "Decimal.from_int",
+    "Decimal.from_float",
+    "Decimal.from_fixed",
+    "DecimalError.code",
+    "Float.from_decimal",
+    "Fixed.from_decimal",
+    "Fixed.clone",
+};
+/* member-builtins:end */
+
+static bool member_builtin_known(const char *path) {
+    size_t count = sizeof(member_builtin_table) / sizeof(member_builtin_table[0]);
+    for (size_t index = 0; index < count; ++index) {
+        if (strcmp(path, member_builtin_table[index]) == 0) return true;
+    }
+    return false;
+}
+
+/* `member_builtin_known` for `receiver.member`, the member a token names. */
+static bool member_builtin_named(const char *receiver, const char *member) {
+    char path[96];
+    int written = snprintf(path, sizeof(path), "%s.%s", receiver, member);
+    return written > 0 && (size_t)written < sizeof(path) &&
+        member_builtin_known(path);
+}
+
+/*
  * RFC-0013. The eight bit operations are members of an `Int` receiver, not
  * reserved words: `and` stays an ordinary identifier everywhere else, exactly
  * as `join` does, so `fn and()` still declares and `type P = { xor: Int }`
@@ -7860,6 +7913,7 @@ static char *argument_lambda_name(int64_t open) {
  * means the two cannot disagree about what the set is.
  */
 static int64_t int_bit_method_arity(const char *name) {
+    if (!member_builtin_named("Int", name)) return -1;
     if (strcmp(name, "not") == 0) return 0;
     if (
         strcmp(name, "and") == 0 || strcmp(name, "or") == 0 ||
@@ -33624,6 +33678,8 @@ static const char *decimal_rounding_c_name(const char *name) {
  * than calling them unknown.
  */
 static const char *numeric_conversion_result(const char *conversion) {
+    /* #1871. A conversion without a member row is unknown. */
+    if (!member_builtin_known(conversion)) return "";
     if (
         strcmp(conversion, "Decimal.from_int") == 0 ||
         strcmp(conversion, "Decimal.from_float") == 0 ||
@@ -36160,7 +36216,11 @@ static char *validate_fixed_value_positions(const char *source, const char *hir)
         int64_t next = skip_trivia(source, token_end(source, cursor));
         if (fixed_conversion_head(source, cursor)) {
             int64_t member = skip_trivia(source, token_end(source, next));
-            if (!token_equal(source, member, "from_decimal") && !token_equal(source, member, "clone"))
+            char *member_name = token_copy(source, member);
+            /* #1871. The Fixed members are the table's `Fixed.` rows. */
+            bool known = member_builtin_named("Fixed", member_name);
+            free(member_name);
+            if (!known)
                 return lower_error("E2S15", "unsupported Fixed member in the Stage 2 carrier profile", member);
             if (previous >= 0 && (token_equal(source, previous, "(") ||
                 token_equal(source, previous, ",") || token_equal(source, previous, ":")))
@@ -39308,6 +39368,38 @@ static bool function_calls_name(
 }
 
 /*
+ * #1871. The `Receiver.member` path of a static member call at `cursor`, or ""
+ * when the identifier there does not start one.
+ *
+ * A root spelled as a member has a static receiver: a type or namespace name,
+ * never a value (`spec/effects/pure-io-v1.md`, "Member builtins"). So the
+ * receiver token itself decides the path, and the scan needs no receiver type.
+ * The caller owns the result.
+ */
+static char *static_member_call_path(
+    const char *source,
+    int64_t cursor,
+    int64_t end
+) {
+    int64_t dot = skip_trivia(source, token_end(source, cursor));
+    if (dot >= end || !token_equal(source, dot, ".")) return owned_text("");
+    int64_t member = skip_trivia(source, token_end(source, dot));
+    if (member >= end || strcmp(token_kind(source, member), "identifier") != 0) {
+        return owned_text("");
+    }
+    int64_t open = skip_trivia(source, token_end(source, member));
+    if (open >= end || !token_equal(source, open, "(")) return owned_text("");
+    char *receiver = token_copy(source, cursor);
+    char *name = token_copy(source, member);
+    Buffer path;
+    buffer_init(&path);
+    buffer_format(&path, "%s.%s", receiver, name);
+    free(receiver);
+    free(name);
+    return path.data;
+}
+
+/*
  * #1870. Whether the root spelling at `cursor` is a use of the program's own
  * binding, as `effect_roots_resolved` recorded it in the root set.
  *
@@ -39335,9 +39427,18 @@ static bool function_calls_root(
     int64_t cursor = skip_trivia(source, body_start);
     char *previous = owned_text("");
     bool found = false;
+    /* #1871. A member root is charged where its static receiver is called. */
+    bool member_root = strchr(root, '.') != NULL;
     while (cursor < body_end && !found) {
         char *text = token_copy(source, cursor);
-        if (strcmp(text, root) == 0 &&
+        if (member_root) {
+            if (strcmp(previous, ".") != 0 &&
+                strcmp(token_kind(source, cursor), "identifier") == 0) {
+                char *path = static_member_call_path(source, cursor, body_end);
+                found = strcmp(path, root) == 0;
+                free(path);
+            }
+        } else if (strcmp(text, root) == 0 &&
             strcmp(previous, "fn") != 0 &&
             strcmp(previous, ".") != 0 &&
             strcmp(token_kind(source, cursor), "identifier") == 0 &&
@@ -39420,6 +39521,25 @@ static char *first_io_callee(
         Buffer key;
         buffer_init(&key);
         buffer_format(&key, "|%s|", text);
+        /* #1871. A member root in the set is reached by its static call. */
+        if (strcmp(previous, ".") != 0 &&
+            strcmp(token_kind(source, cursor), "identifier") == 0 &&
+            strstr(io_set, ".") != NULL) {
+            char *path = static_member_call_path(source, cursor, body_end);
+            Buffer member_key;
+            buffer_init(&member_key);
+            buffer_format(&member_key, "|%s|", path);
+            bool reached = path[0] != '\0' &&
+                strstr(io_set, member_key.data) != NULL;
+            free(member_key.data);
+            if (reached) {
+                free(key.data);
+                free(previous);
+                free(text);
+                return path;
+            }
+            free(path);
+        }
         if (strcmp(previous, "fn") != 0 &&
             strcmp(previous, ".") != 0 &&
             strcmp(token_kind(source, cursor), "identifier") == 0 &&
@@ -39490,7 +39610,11 @@ static char *effect_host_roots(const char *source) {
     buffer_append(&roots, "|");
     for (int64_t index = 0; effect_host_root(index)[0] != '\0'; ++index) {
         const char *name = effect_host_root(index);
-        if (strstr(source, name) != NULL &&
+        /* #1871. A member root is spelled by its member; a top-level function
+         * cannot carry a dotted name. */
+        const char *dot = strchr(name, '.');
+        const char *spelled = dot == NULL ? name : dot + 1;
+        if (strstr(source, spelled) != NULL &&
             function_start_named(source, name) < 0) {
             buffer_append(&roots, name);
             buffer_append(&roots, "|");

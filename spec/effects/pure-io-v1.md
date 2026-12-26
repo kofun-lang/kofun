@@ -54,14 +54,46 @@ the order a diagnostic prefers: `print`, `write_text`, `read_text`, `args`,
 `stage2_command_operand_count`, `stage2_command_operand_text`,
 `stage2_command_stderr` and `stage2_same_file`.
 
-Member builtins are outside the table and outside its gate: `Decimal.parse`,
-`Decimal.divide`, `Decimal.round`, `Decimal.format`, `Decimal.from_*`,
-`Float.from_decimal`, `DecimalError.code`, and the Int members `shl`, `shr`,
-`rotr` and `wrapping_add`. They are arithmetic today. The first accepted
-spelling of a host read is a member, `Environment.get` (RFC-0002), so when it
-lands it needs a row, a gate that sees members, and a decision about the
-name-after-a-dot rule below (#1871). Nothing here will notice it until then:
-`host_member` changes only if a member on a literal starts to lower.
+**Member builtins** (decided in #1871). A member builtin is classified like a call-form builtin,
+and the same gate sees it. Today there are 19 members:
+
+- the eight `Int` bit members;
+- `Decimal.parse`, `divide`, `round`, `format`, `from_int`, `from_float` and
+  `from_fixed`;
+- `DecimalError.code` and `Float.from_decimal`;
+- `Fixed.from_decimal` and `Fixed.clone`.
+
+Every one is `local`. The first host read accepted as a member is
+`Environment.get` (RFC-0002). These rules mean it cannot arrive unclassified.
+
+- **Key.** A member's row is keyed by its source spelling, `Receiver.member`, in
+  `host-roots-v1.tsv`. The boundary and its diagnostics work on source, so the
+  key is source. A lowering symbol would tie the table to the C11 backend. A
+  dotted key cannot collide with a call-form name.
+- **One list per half, read by the compiler.** Each half of the pair has a
+  marked member table (`member-builtins:begin/end`), and it recognises a member
+  only through that table. `int_bit_method_arity`, `numeric_conversion_result`
+  and the Fixed member check each refuse a member with no row, with the
+  diagnostic an unknown member already got. `task pure-boundary` fails when a
+  member has no row, when a row names no member, or when the two halves' tables
+  differ. So the table, the compiler and the rows cannot drift apart.
+  `compiler.ensure_move` is not a member builtin. It is a compile-time
+  assertion erased before lowering, and the Kofun half does not recognise it.
+- **The charge.** A `host` member is charged where its static receiver is
+  called. That is the `Receiver.member(` shape, matched by the receiver token
+  (`static_member_call_path`). It needs no receiver type, and it adds no charge
+  for a program's own `x.get()`. A member of a value receiver (`Int`) cannot be
+  `host` in v1, and the gate refuses such a row: the scan cannot tell the
+  receiver's type from its token. Typing the receiver from scope HIR, as the
+  call-form roots now are (#1870), is the step that would lift that limit.
+- **The other spellings are pinned.** `Receiver.member(` is the only form that
+  lowers. `a |> Decimal.parse()` is refused (`E2S158`, `member_pipeline`) and
+  `let f = Decimal.parse` is refused (`E2S102`, `member_value`). Making either
+  executable has to revisit the scan.
+- **How the charge is proved.** No member is a root yet, so the gate makes one.
+  A mutant of both halves lists `Decimal.parse` as a host root. Each must refuse
+  `host_member_root` with the same `E2S176` naming the member, and the
+  unmutated compiler must accept it and print 5.
 
 A `local` builtin is a function of its arguments, or a change to a carrier the
 caller passed. A write through an `edit` parameter is therefore not a root:
@@ -136,8 +168,8 @@ concatenation) and a call result (`to_text(x)`, `Decimal.from_int(5)`), so
 `"…".trim()` is refused at `trim`. Before #1868 those were dropped, and the
 program read nothing. `host_member` pins the refusal inside a `pure fn`: a
 member call never reaches the boundary, so the answer is `E2S32` and not
-`E2S176`. The fixture does not watch other members; see the member builtins
-above.
+`E2S176`. The fixture watches only a member on a value receiver. The static
+form is `host_member_root`; see the member builtins above.
 
 The typed sidecar's v1 reason vocabulary holds one root reason, and it is true
 only for `print`. A function that reaches another host root directly and not
