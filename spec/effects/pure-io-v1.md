@@ -106,19 +106,28 @@ host names in argument position (`host_value`).
 The earlier effect checks keep their diagnostic precedence. Passing `print`
 to a parameter requiring a pure callable gives `E2S218`
 (`impure_root_argument`). Passing it to an ordinary callable parameter inside
-a `pure fn` gives `E2S176` (`callable_root`). The latter check reads the source
-before lexical resolution and still charges the spelling even when a local
-has that name. A refused program publishes no inferred effect.
+a `pure fn` gives `E2S176` (`callable_root`). Since #1870 that check resolves
+the spelling first, so a local function value named `print` passed the same way
+is the local and the `pure fn` is accepted (`host_print_local_value`). A refused
+program publishes no inferred effect.
 
-For the eleven roots other than `print`, a call is the one place the spelling
-alone decides. A callable parameter or a
-local function value that is spelled like a root and then called is charged as
-the root, so the function that declares it is `io` and a `pure fn` that calls
-that function is refused through it (`host_called_binding`). It was already so
-for a parameter named `print`. Telling the binding from the builtin takes scope
-that the scan does not have, and reading a record field `args:` as a binding
-would let a real call through, so the scan refuses: this adds charges and never
-removes one. A name after a dot is not charged: `x.read_text()` is not a call of
+A root is charged only where the program reaches the builtin. Since #1870 the
+boundary resolves a root's spelling with scope HIR before charging it. This is
+the resolution the lowerer uses to decide whether a call is the builtin
+(`call_resolves_to_builtin`). A callable parameter or a local function value
+spelled like a root and then called is the program's own callable. The function
+that calls it stays `pure`, and so does its published effect
+(`host_called_binding`, `host_called_local`). A shadow does not mask a real
+call. In `host_called_shadow_real` another function calls `args()`, and the
+refusal names that function. In `host_called_local_outer` the outer `args()`
+follows the block that declared the local, so it is refused directly. A record
+field label is not a binding, so `Item(args: 1)` beside a real `args()` stays
+refused (`host_field_label`). The boundary builds scope HIR only for an
+annotated unit that spells a root other than as a direct call. A unit whose HIR
+cannot be built keeps the spelling answer, so a malformed program reports what
+it reported before. A parameter named `print` that is then called is still
+charged. `print(...)` is lowered as the builtin whatever is in scope, and the
+boundary follows the lowering. A name after a dot is not charged: `x.read_text()` is not a call of
 the builtin, and today no member call lowers to a root. On a bare variable the
 call is refused (`E2S32`, or `E2S168` on an Int). Since #1868 every other
 receiver is refused before any C is written, also as `E2S32` naming the member:

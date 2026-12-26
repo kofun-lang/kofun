@@ -1,0 +1,19 @@
+# #1870. A local function value named `print`, passed by name, is the local.
+# Scope HIR resolves the argument to the binding, so the value edge charges the
+# lambda and not the root, and the `pure fn` keeps its promise. An unbound
+# `print` passed the same way stays the root (`callable_root`). Running the
+# program prints 5.
+fn apply(f: (Int) -> Int, x: Int) -> Int {
+    return f(x)
+}
+
+pure fn quiet(x: Int) -> Int {
+    let print = fn(y) => y + 1
+    return apply(print, x)
+}
+
+fn main() -> Int {
+    let answer = quiet(4)
+    print(answer)
+    return 0
+}

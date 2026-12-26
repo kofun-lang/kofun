@@ -1,9 +1,9 @@
-# #1831. The deliberate over-approximation: a root is read by spelling where it
-# is called. A callable parameter spelled like a root and then called is charged
-# as the root, so `apply` is `io` and its caller is refused through it, as it
-# already was for a parameter spelled `print`. Telling the binding from the
-# builtin takes scope the scan does not have; refusing is the safe answer, and
-# this golden changes when that scope arrives.
+# #1831, #1870. A callable parameter spelled like a root is the program's own
+# callable. Scope HIR resolves `args` in `args(x)` to the parameter, as the
+# lowerer does when it chooses not to call the builtin, so `apply` reads
+# nothing and `quiet` keeps its promise. Until #1870 the scan charged the
+# spelling and refused `quiet` through `apply`. Running the program prints 8,
+# and the published facts keep `apply` and `quiet` pure.
 fn apply(args: (Int) -> Int, x: Int) -> Int {
     return args(x)
 }
@@ -17,5 +17,6 @@ pure fn quiet(x: Int) -> Int {
 }
 
 fn main() -> Int {
-    return quiet(4)
+    print(quiet(4))
+    return 0
 }
