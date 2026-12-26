@@ -770,7 +770,10 @@ Calls containing a list parameter evaluate every list and companion `Int`
 argument exactly once in written order through typed C11 temporary slots.
 
 Nominal records may store that same capacity-64 carrier inline beside
-`Int`/`Bool`/`Text` fields. Reading the field yields a by-value carrier copy,
+`Int`/`Bool`/`Text` fields. A constructor such as `R(n: 5, l: [3, 4])`
+copies the literal into the field directly. Indexing `r.l[1]` then yields
+`4` even if the program has no local list binding (#1887).
+Reading the field yields a by-value carrier copy,
 so mutating a local copy cannot mutate the record. `task aggregate-bridge`
 pins that mixed path through construction, whole-record pass/return, all field
 reads in production emitted C and runtime, `len`, checked indexing, non-ASCII
@@ -779,7 +782,7 @@ typed-sidecar facts the current event format actually carries: nominal,
 function, resolved base-reference, and concrete-type facts, but no selector or
 field-use fact.
 
-This is not general list lowering. Direct literal arguments/returns, mutation
+Direct literal function arguments and returns, mutation
 through parameters or immutable bindings, assignment expressions,
 `List[Text]`, nested/general lists, indirect list calls, named nested aggregate
 fields, non-C11 backends, variable capacities, and collection ownership

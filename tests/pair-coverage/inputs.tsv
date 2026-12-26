@@ -1402,6 +1402,7 @@ tests/conformance/records/evaluation_failure.kofun
 tests/conformance/records/field_assignment.kofun
 tests/conformance/records/generic_record.kofun
 tests/conformance/records/list_field.kofun
+tests/conformance/records/list_field_literal.kofun
 tests/conformance/records/list_field_read.kofun
 tests/conformance/records/malformed_return.kofun
 tests/conformance/records/map_literal.kofun

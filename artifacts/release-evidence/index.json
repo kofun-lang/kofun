@@ -6,7 +6,7 @@
     "VERSION": "aed240d640c881f22ad3d975b66c18b87cd6bedcf0a665486d080688b0b4daec",
     "release/claims.json": "9ca81a24ecdb14f84696a224380ef35cd1d3291714957c853949b9af7beb61fe",
     "spec/release-claim.schema.json": "06af4520ca7f4e5d364d5d795a8eeab6ea4dba6185f005c2bd29f778fd5d5366",
-    "bootstrap/manifest.json": "e70f4fdb245ea451da7185d62fde706b968ef745f38bc305f1274257c1c8361c"
+    "bootstrap/manifest.json": "21459eb31fb84111a07283710dc66216dfb7a3f61f01cba4906b0bf353fa788a"
   },
   "states": {
     "checkpoint": 44,
@@ -865,7 +865,7 @@
     "bootstrap/selfhost/driver/corpus_reject.stdout": "b11ae682acae186b10022c3469af65b54cd03c2e88a4756eba1cbe5b0e9356f9",
     "bootstrap/stage1/README.md": "449e52413da5d35eafee5b56a7c243ee0363774b8d4110d2a3a998a49f95d52f",
     "bootstrap/stage1/SHA256SUMS": "0dc3d2677f03dfe3bd6f9da9f923315dd5f30dcaeca4768f3c63ec1f66744b94",
-    "bootstrap/stage2/README.md": "52ef6c8ea6a3076e35706ee17c3888875accb7b1fcf05876b2886112bad4aad6",
+    "bootstrap/stage2/README.md": "06bc60573b3110207e9bd0f673da89e31935c4de423e542bd87a2125e8101ce5",
     "bootstrap/stage2/fixtures/borrowed_move_text.kofun": "34502461891e7c8f42c9017e9fbfc857e54b10ca4fe59551be9ab9ab22d2c1b6",
     "bootstrap/wasm/fixtures/unsupported_text.kofun": "e0a45136410ddb85e9f5b3e5c39e7903d96da39aa53aaf3078d2555b4f383864",
     "bootstrap/wasm/object_arena_check.sh": "40af44fc0928dfb5ab18dc9f06a295e7c9ec653422fe07999fbd9a66914fde3d",
