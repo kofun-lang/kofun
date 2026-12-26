@@ -37557,17 +37557,26 @@ fn executable_record_instances(source: Text) -> Text {
     # Diagnose an unsupported parameterized declaration before the layout pass
     # resolves a field that uses it, including a forward reference. An
     # executable generic ADT (#1270) is lowered by the ADT backend, so it is
-    # not unsupported here.
+    # not unsupported here -- but it must validate exactly as the
+    # --emit-generic-adt-hir entry does (scan, cycle classes, members, and
+    # applications) before any layout is built, so an unused invalid
+    # declaration cannot compile just because nothing built its layout.
     let first = after_optional_module_header(source, 0)
     let mut declaration = first
+    let mut has_adt = false
     while declaration < len(source) {
         let start = type_declaration_start(source, declaration)
         if start >= 0 && type_parameter_open(source, start) >= 0 && !record_declaration_at(source, start) && !adt_declaration_at(source, start) {
             return type_parameter_list_error(source, start)
         }
+        if start >= 0 && executable_adt_generic(source, start) { has_adt = true }
         let end = top_level_end(source, declaration)
         if end <= declaration { break }
         declaration = skip_trivia(source, end)
+    }
+    if has_adt {
+        let checked = generic_adt_document(source, "main.kofun")
+        if starts_with(checked, "error[") { return checked }
     }
     let mut rows = ""
     let mut cursor = first

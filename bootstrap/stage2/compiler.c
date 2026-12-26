@@ -50359,6 +50359,25 @@ static char *gr_executable_layouts(const char *source) {
         if (end <= at) break;
         at = skip_trivia(source, end);
     }
+    /* #1270: an ordinary path that lowers generic ADTs must validate every
+     * one exactly as the `--emit-generic-adt-hir` entry does -- scan, cycle
+     * classes, members, and applications -- before any layout is built.
+     * Running the same document construction (without publishing it) is the
+     * shortest way to hold the ordinary path to the frozen refusals, so an
+     * unused invalid declaration cannot compile just because nothing built
+     * its layout. */
+    for (int64_t at = first; at < length;) {
+        int64_t decl = type_declaration_start(source, at);
+        if (decl >= 0 && ga_executable_decl(source, decl)) {
+            char *checked = ga_document(source, "main.kofun");
+            if (strncmp(checked, "error[", 6) == 0) return checked;
+            free(checked);
+            break;
+        }
+        int64_t end = top_level_end(source, at);
+        if (end <= at) break;
+        at = skip_trivia(source, end);
+    }
     GrConcreteLayouts layouts = {0};
     buffer_init(&layouts.definitions);
     char *error = NULL;
