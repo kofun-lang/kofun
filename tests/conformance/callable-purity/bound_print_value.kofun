@@ -1,0 +1,8 @@
+fn say(print: Int) -> Int {
+    print("seen")
+    return print
+}
+
+fn main() -> Int {
+    return say(0)
+}

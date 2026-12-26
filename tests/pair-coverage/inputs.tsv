@@ -565,6 +565,13 @@ tests/conformance/call-arguments/trailing_lambda_block_statements.kofun
 tests/conformance/call-arguments/typed_and_owned.kofun
 tests/conformance/callable-purity/apply_pure.kofun
 tests/conformance/callable-purity/apply_pure_bare.kofun
+tests/conformance/callable-purity/bound_builtin_names.kofun
+tests/conformance/callable-purity/bound_len_callable.kofun
+tests/conformance/callable-purity/bound_len_value.kofun
+tests/conformance/callable-purity/bound_print_callable.kofun
+tests/conformance/callable-purity/bound_print_value.kofun
+tests/conformance/callable-purity/bound_root_value.kofun
+tests/conformance/callable-purity/bound_text_slice_callable.kofun
 tests/conformance/callable-purity/contextual_pure.kofun
 tests/conformance/callable-purity/effect_suffix.kofun
 tests/conformance/callable-purity/first_offending_argument.kofun
@@ -661,6 +668,7 @@ tests/conformance/core-bool-results/wrong_int_tail.kofun
 tests/conformance/core-bool-results/wrong_lambda.kofun
 tests/conformance/core-bool-results/wrong_lambda_arg.kofun
 tests/conformance/core-bool-results/wrong_local.kofun
+tests/conformance/core-bool-results/wrong_local_callable.kofun
 tests/conformance/core-bool-results/wrong_main.kofun
 tests/conformance/core-bool-results/wrong_operator.kofun
 tests/conformance/core-bool-results/wrong_shadow.kofun

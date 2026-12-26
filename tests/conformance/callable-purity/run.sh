@@ -17,6 +17,10 @@ set -eu
 # write `"victim.txt".read_text()` and read nothing.
 # #1885 adds the postfixes the identifier branch does not lower, after an
 # indexed element or a record field, and an index after those receivers.
+# The `bound_` cases are #1890. A call through a binding that is not callable
+# is refused under any builtin's name, and a callable binding named `len`,
+# `print`, `to_text` or `text_slice` is refused while those names are still
+# recognised by spelling. `bound_builtin_names` is what keeps running.
 #
 # Positives build under strict C11 and ASan/UBSan, and both halves must agree
 # on outcome, emitted C, tokens, and scope HIR. Refusals exit 1, write no C,

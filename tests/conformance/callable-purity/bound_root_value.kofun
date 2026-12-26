@@ -1,0 +1,6 @@
+fn main() -> Int {
+    let read_text = 1
+    let body = read_text("notes.txt")
+    print(body)
+    return 0
+}
