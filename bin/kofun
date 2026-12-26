@@ -880,10 +880,12 @@ emit_c() (
     require_source "$1"
     module_path=$(module_header_path "$1")
     include_source=false
+    # check and test can run this function with errexit disabled. If a
+    # refresh fails, the old compiler can still be executable at its path.
     # The cheap byte search avoids starting a compiler on ordinary module
     # builds. Its token-based probe is authoritative for comments and strings.
     if LC_ALL=C grep -q include "$1"; then
-        ensure_stage2_compiler
+        ensure_stage2_compiler || exit 1
         if "$STAGE2_COMPILER" --uses-include "$1" >/dev/null; then
             include_source=true
         fi
@@ -904,7 +906,7 @@ emit_c() (
     stage2_ir="$2.stage2.ir.$$"
     stage2_tokens="$2.stage2.tokens.$$"
     trap 'rm -f "$temporary" "$stage1_stdout" "$stage1_stderr" "$stage2_stdout" "$stage2_stderr" "$stage2_ir" "$stage2_tokens"' 0 1 2 15
-    ensure_stage2_compiler
+    ensure_stage2_compiler || exit 1
     if "$include_source"; then
         include_work=$(mktemp -d "${TMPDIR:-/tmp}/kofun-includes.XXXXXX")
         trap 'rm -rf "$include_work"; rm -f "$temporary" "$stage1_stdout" "$stage1_stderr" "$stage2_stdout" "$stage2_stderr" "$stage2_ir" "$stage2_tokens"' 0 1 2 15
@@ -1292,7 +1294,7 @@ case ${1-} in
         if test "$compile_status" -eq 1 &&
            grep -Eq -e '(^|[^A-Za-z0-9_])par[[:space:]]*[|]' -- "$2"
         then
-            ensure_stage2_compiler
+            ensure_stage2_compiler || exit 1
             set +e
             "$STAGE2_COMPILER" --check-scoped-ownership "$2" \
                 "$work/scoped-ownership.json" check.kofun \
@@ -1309,7 +1311,7 @@ case ${1-} in
         if test "$compile_status" -eq 1 ||
            test "$compile_status" -eq 3
         then
-            ensure_stage2_compiler
+            ensure_stage2_compiler || exit 1
             set +e
             "$STAGE2_COMPILER" --check-ownership "$2" \
                 >"$work/ownership.stdout" 2>"$work/ownership.stderr"
