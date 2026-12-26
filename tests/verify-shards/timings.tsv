@@ -68,6 +68,7 @@ forbidden-requirements-census	27099432729
 fuzz	112308475892
 gate-reachability	264284279
 generic-adt-hir	23900000000
+generic-functions-stage2	43856096434
 generic-record-hir	103059844
 generic-records-stage2	3654150109
 generics	4498414757

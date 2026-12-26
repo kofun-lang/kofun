@@ -1919,18 +1919,7 @@ fn parameter_open(source: Text, start: Int) -> Int {
     return after_name
 }
 
-# The `[` opening a type parameter list on a function, or -1.
-#
-# `fn identity[T](value: T)` gets no further than its name today:
-# `parameter_open` wants `(`, finds `[`, and returns -1, so every generic
-# function lands on `E2S03: malformed function` — a message a stray brace also
-# produces, spanning the `fn` rather than the binder. #1268 records that as a
-# boundary that is unnamed rather than refused, and says in as many words that
-# the existing wording is not a contract to preserve.
-#
-# Naming it is all this does. Admitting the binder is the port that follows,
-# and when that lands the caller narrows to the constructs still unsupported
-# rather than deleting the refusal.
+# Preserve the binder span for paths outside the explicit C11 checkpoint.
 fn generic_binder_open(source: Text, start: Int) -> Int {
     let after_fn = skip_trivia(source, token_end(source, start))
     if after_fn >= len(source) || token_kind(source, after_fn) != "identifier" {
@@ -4382,6 +4371,55 @@ fn borrowed_collection_check(source: Text) -> Text {
     return "ok"
 }
 
+# #1871. Every member builtin the compiler recognises, as `Receiver.member`.
+#
+# A member is spelled after a dot, so it has no row in the arity tables that list
+# the call-form builtins. This table is the one list of members both halves of
+# the pair recognise. `int_bit_method_arity`, `numeric_conversion_result` and
+# `validate_fixed_value_positions` each refuse a member that is not in it, so a
+# member cannot be recognised without a row. `spec/effects/host-roots-v1.tsv`
+# classifies every row, and `task pure-boundary` fails when the rows, this table
+# and the C half's table disagree. `compiler.ensure_move` is not listed: it is a
+# compile-time assertion erased before lowering, and this half does not
+# recognise it at all.
+# member-builtins:begin
+fn member_builtin(index: Int) -> Text {
+    if index == 0 { return "Int.not" }
+    if index == 1 { return "Int.and" }
+    if index == 2 { return "Int.or" }
+    if index == 3 { return "Int.xor" }
+    if index == 4 { return "Int.shl" }
+    if index == 5 { return "Int.shr" }
+    if index == 6 { return "Int.rotr" }
+    if index == 7 { return "Int.wrapping_add" }
+    if index == 8 { return "Decimal.parse" }
+    if index == 9 { return "Decimal.divide" }
+    if index == 10 { return "Decimal.round" }
+    if index == 11 { return "Decimal.format" }
+    if index == 12 { return "Decimal.from_int" }
+    if index == 13 { return "Decimal.from_float" }
+    if index == 14 { return "Decimal.from_fixed" }
+    if index == 15 { return "DecimalError.code" }
+    if index == 16 { return "Float.from_decimal" }
+    if index == 17 { return "Fixed.from_decimal" }
+    if index == 18 { return "Fixed.clone" }
+    return ""
+}
+# member-builtins:end
+
+fn member_builtin_known(path: Text) -> Bool {
+    let mut index = 0
+    let mut name = member_builtin(index)
+    while len(name) > 0 {
+        if name == path {
+            return true
+        }
+        index = index + 1
+        name = member_builtin(index)
+    }
+    return false
+}
+
 # RFC-0013. The eight bit operations are members of an `Int` receiver, not
 # reserved words: `and` stays an ordinary identifier everywhere else, exactly as
 # `join` does, so `fn and()` still declares and `type P = { xor: Int }` still
@@ -4393,6 +4431,9 @@ fn borrowed_collection_check(source: Text) -> Text {
 # that supplies the wrong number of arguments — and keeping one table means the
 # two cannot disagree about what the set is.
 fn int_bit_method_arity(name: Text) -> Int {
+    if !member_builtin_known("Int." + name) {
+        return -1
+    }
     if name == "not" {
         return 0
     }
@@ -5811,6 +5852,10 @@ fn emit_argument(
         callee,
         argument_index
     )
+    if expected_type == "Bool" && gf_checked(hir) &&
+       (token_text(source, cursor) == "true" || token_text(source, cursor) == "false") {
+        return token_text(source, cursor)
+    }
     if starts_with(expected_type, "Fixed[") || record_has_fixed_field(source, expected_type) {
         return fixed_crossing(source, hir, cursor, end, expected_type,
             function_parameter_mode(source, callee, argument_index))
@@ -11174,6 +11219,9 @@ fn core_parameters(
         } else if token_text(source, type_cursor) == "Int" {
             type_end = token_end(source, type_cursor)
             declarator = "int64_t k_b" + hir_definition_id_at(hir, name_at)
+        } else if token_text(source, type_cursor) == "Bool" && gf_checked(hir) {
+            type_end = token_end(source, type_cursor)
+            declarator = "bool k_b" + hir_definition_id_at(hir, name_at)
         } else if token_text(source, type_cursor) == "Text" {
             type_end = token_end(source, type_cursor)
             declarator = "const char *k_b" +
@@ -21529,7 +21577,10 @@ fn lower_body(
                 "    }\n"
                 cursor = skip_trivia(source, token_end(source, call_close))
             } else {
-                let value_end = expression_end(source, value_start)
+                let literal = (token_text(source, value_start) == "true" ||
+                    token_text(source, value_start) == "false") && gf_checked(hir)
+                let mut value_end = expression_end(source, value_start)
+                if literal { value_end = token_end(source, value_start) }
                 if value_end < 0 {
                     return "error[E2S12]: invalid Int expression at byte " +
                     to_text(value_start)
@@ -21540,26 +21591,25 @@ fn lower_body(
                     return "error[E2S13]: expected `)` at byte " +
                     to_text(call_close)
                 }
-                let value = emit_expression(
-                    source,
-                    hir,
-                    value_start,
-                    value_end
-                )
+                let mut value = token_text(source, value_start)
+                if !literal { value = emit_expression(source, hir, value_start, value_end) }
                 # `print` formatted this straight into the emitted C without
                 # the `error[` check every other statement performs, so a
                 # rejected argument reached the output instead of the caller.
                 if starts_with(value, "error[") {
                     return value
                 }
-                let value_type = initializer_type_bounded(
+                let mut value_type = initializer_type_bounded(
                     source,
                     hir,
                     function_open,
                     value_start,
                     value_end
                 )
-                if value_type == "Bool" && bool_binding_at(source, hir, value_start) {
+                if value_type == "Bool" && gf_checked(hir) {
+                    value_type = "Text"
+                    value = "(" + value + ") ? \"true\" : \"false\""
+                } else if value_type == "Bool" && bool_binding_at(source, hir, value_start) {
                     return lower_error("E2S15", "cannot print a Bool binding", value_start)
                 }
                 if value_type == "List" || value_type == "List[Text]" {
@@ -23062,6 +23112,10 @@ fn decimal_rounding_c_name(name: Text) -> Text {
 # `validate_numeric_conversions` can reject them for the right reason rather
 # than calling them unknown.
 fn numeric_conversion_result(conversion: Text) -> Text {
+    # #1871. A conversion without a member row is unknown.
+    if !member_builtin_known(conversion) {
+        return ""
+    }
     if conversion == "Decimal.from_int" || conversion == "Decimal.from_float" ||
        conversion == "Decimal.from_fixed" ||
        conversion == "Decimal.round" || conversion == "Decimal.divide" ||
@@ -25139,7 +25193,8 @@ fn validate_fixed_value_positions(source: Text, hir: Text) -> Text {
         let next = skip_trivia(source, token_end(source, cursor))
         if fixed_conversion_head(source, cursor) {
             let member = skip_trivia(source, token_end(source, next))
-            if token_text(source, member) != "from_decimal" && token_text(source, member) != "clone" {
+            # #1871. The Fixed members are the table's `Fixed.` rows.
+            if !member_builtin_known("Fixed." + token_text(source, member)) {
                 return lower_error("E2S15", "unsupported Fixed member in the Stage 2 carrier profile", member)
             }
             if previous == "(" || previous == "," || previous == ":" {
@@ -25737,6 +25792,83 @@ fn emit_lambda_references(source: Text, hir: Text) -> Text {
     return references
 }
 
+# #1890. These builtins are recognised by spelling in more than one place, so a
+# call through the program's own binding of the same name was lowered as the
+# builtin, or into C that does not build. Such a call is refused until each
+# place asks which binding is meant.
+fn builtin_name_not_bindable(name: Text) -> Bool {
+    return name == "len" || name == "print" || name == "to_text" ||
+        name == "text_slice"
+}
+
+# #1890. The builtin names that some binding in the unit shares, as
+# `|name|name|`. Almost every unit has none, and then no call is examined:
+# finding the scope of a call walks the source from its function.
+fn builtin_named_bindings(hir: Text) -> Text {
+    let mut names = "|"
+    let mut line = hir_record_start(hir, "binding", 0)
+    while line >= 0 {
+        let name = hir_field(hir, line, 3)
+        if name == "print" || builtin_arity(name) >= 0 {
+            names = names + name + "|"
+        }
+        line = hir_record_start(hir, "binding", line + 1)
+    }
+    return names
+}
+
+fn noncallable_builtin_error(name: Text, cursor: Int) -> Text {
+    return lower_error("E2S16", "`" + name + "` is a local binding that is not callable", cursor)
+}
+
+# #1890. A call spelled like a builtin whose callee is a binding in scope. A
+# statement `print(...)` has no use row in the scope HIR, so the binding is
+# also looked up from the scope that holds the call.
+fn validate_builtin_named_calls(source: Text, hir: Text) -> Text {
+    let bound = builtin_named_bindings(hir)
+    let mut cursor = len(source)
+    if bound != "|" {
+        cursor = skip_trivia(source, 0)
+    }
+    let mut previous = ""
+    while cursor < len(source) {
+        let name = token_text(source, cursor)
+        let open = skip_trivia(source, token_end(source, cursor))
+        if contains(bound, "|" + name + "|") &&
+            token_kind(source, cursor) == "identifier" &&
+            previous != "fn" && previous != "." &&
+            open < len(source) && token_text(source, open) == "(" {
+            let mut binding = hir_use_binding_id(hir, cursor)
+            let function_open = enclosing_function_open(source, cursor)
+            if len(binding) == 0 && function_open >= 0 {
+                let scope = hir_scope_id_for_open(
+                    hir,
+                    parent_block_open(source, function_open, cursor)
+                )
+                binding = hir_resolve_binding(hir, scope, cursor, name)
+            }
+            if len(binding) > 0 {
+                let callable = lambda_binding_open(source, hir, binding) >= 0 ||
+                    callable_parameter_type_start(source, hir, binding) >= 0
+                if !callable {
+                    return noncallable_builtin_error(name, cursor)
+                }
+                if builtin_name_not_bindable(name) {
+                    return lower_error(
+                        "E2S16",
+                        "a call through a local binding named `" + name +
+                            "` is not supported; rename the binding",
+                        cursor
+                    )
+                }
+            }
+        }
+        previous = name
+        cursor = skip_trivia(source, token_end(source, cursor))
+    }
+    return ""
+}
+
 fn lower_c_body(source: Text, hir: Text) -> Text {
     let identity_check = validate_struct_identity(source)
     if len(identity_check) > 0 {
@@ -25745,6 +25877,12 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
     let fixed_names_check = validate_fixed_result_names(source)
     if len(fixed_names_check) > 0 {
         return fixed_names_check
+    }
+    # #1890. Before the validators that type a builtin call by its spelling,
+    # so the refusal names the binding and not the builtin's argument.
+    let builtin_named_check = validate_builtin_named_calls(source, hir)
+    if len(builtin_named_check) > 0 {
+        return builtin_named_check
     }
     # #946: the move rule runs before every other validator, so a
     # use-after-move is reported as itself rather than as whatever the
@@ -25868,11 +26006,10 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
         "        kofun_program_args.arguments = argv + 1;\n" +
         "    }\n"
     }
-    # #1696. The checked origin construction is emitted only for a source that
-    # can reach it, the way the Bytes and command surfaces are, and by the same
-    # raw-source substring test in both halves of the pair.
+    # #1696, #1890. The checked origin construction is emitted only for a source
+    # that calls it, the same test in both halves of the pair.
     let mut origin_prelude = ""
-    if contains(source, "stage2_http_origin") {
+    if source_calls_builtin(source, hir, "stage2_http_origin") {
         origin_prelude = http_origin_prelude()
     }
     # #1667. The bounded chunked-read surface, emitted only for a source that
@@ -25881,10 +26018,13 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
     # `stream_stdin` publishes standard input. `stream_read` refills the
     # carrier -- never more than its 65,536-byte ceiling -- and reports the
     # count, 0 at end of stream, or a negative status a program can observe
-    # and keep running past. The test is the same raw-source substring test in
-    # both halves of the pair.
+    # and keep running past. #1890: a comment, a string or a binding of the
+    # same name selected it too, and without the Bytes carrier that C does not
+    # build. The test is the same in both halves of the pair.
     let mut stream_prelude = ""
-    if contains(source, "stage2_bytes_stream_") {
+    if source_calls_builtin(source, hir, "stage2_bytes_stream_open") ||
+       source_calls_builtin(source, hir, "stage2_bytes_stream_stdin") ||
+       source_calls_builtin(source, hir, "stage2_bytes_stream_read") {
         stream_prelude =
         "static FILE *kofun_stream_current;\n" +
         "static int kofun_stream_is_stdin;\n" +
@@ -26860,6 +27000,28 @@ fn function_calls_name(
     return false
 }
 
+# #1871. The `Receiver.member` path of a static member call at `cursor`, or ""
+# when the identifier there does not start one.
+#
+# A root spelled as a member has a static receiver: a type or namespace name,
+# never a value (`spec/effects/pure-io-v1.md`, "Member builtins"). So the
+# receiver token itself decides the path, and the scan needs no receiver type.
+fn static_member_call_path(source: Text, cursor: Int, end: Int) -> Text {
+    let dot = skip_trivia(source, token_end(source, cursor))
+    if dot >= end || token_text(source, dot) != "." {
+        return ""
+    }
+    let member = skip_trivia(source, token_end(source, dot))
+    if member >= end || token_kind(source, member) != "identifier" {
+        return ""
+    }
+    let open = skip_trivia(source, token_end(source, member))
+    if open >= end || token_text(source, open) != "(" {
+        return ""
+    }
+    return token_text(source, cursor) + "." + token_text(source, member)
+}
+
 # #1870. Whether the root spelling at `cursor` is a use of the program's own
 # binding, as `effect_roots_resolved` recorded it in the root set.
 #
@@ -26883,9 +27045,16 @@ fn function_calls_root(
 ) -> Bool {
     let mut cursor = skip_trivia(source, body_start)
     let mut previous = ""
+    # #1871. A member root is charged where its static receiver is called.
+    let member_root = contains(root, ".")
     while cursor < body_end {
         let text = token_text(source, cursor)
-        if text == root && previous != "fn" && previous != "." &&
+        if member_root && previous != "." &&
+           token_kind(source, cursor) == "identifier" &&
+           static_member_call_path(source, cursor, body_end) == root {
+            return true
+        }
+        if !member_root && text == root && previous != "fn" && previous != "." &&
            token_kind(source, cursor) == "identifier" &&
            !lexical_root_use(roots, cursor) {
             let after = skip_trivia(source, token_end(source, cursor))
@@ -26918,6 +27087,14 @@ fn first_io_callee(
     let mut previous = ""
     while cursor < body_end {
         let text = token_text(source, cursor)
+        # #1871. A member root in the set is reached by its static call.
+        if previous != "." && token_kind(source, cursor) == "identifier" &&
+           contains(io_set, ".") {
+            let path = static_member_call_path(source, cursor, body_end)
+            if len(path) > 0 && contains(io_set, "|" + path + "|") {
+                return path
+            }
+        }
         if previous != "fn" && previous != "." &&
            token_kind(source, cursor) == "identifier" &&
            contains(io_set, "|" + text + "|") &&
@@ -26974,7 +27151,14 @@ fn effect_host_roots(source: Text) -> Text {
     let mut index = 0
     let mut name = effect_host_root(index)
     while len(name) > 0 {
-        if contains(source, name) && function_start_named(source, name) < 0 {
+        # #1871. A member root is spelled by its member; a top-level function
+        # cannot carry a dotted name.
+        let mut spelled = name
+        let dot = find(name, ".")
+        if dot >= 0 {
+            spelled = text_slice(name, dot + 1, len(name))
+        }
+        if contains(source, spelled) && function_start_named(source, name) < 0 {
             roots = roots + name + "|"
         }
         index = index + 1
@@ -28756,6 +28940,694 @@ fn lower_scoped_program(source: Text) -> Text {
     return output + "}\n"
 }
 
+# #1878. Check the bounded explicit-function language in original byte
+# coordinates. A signature row holds the name, declaration span, binders,
+# parameter names and types, result, body open and parameter open. A binder
+# is identified by its owning declaration and ordinal, including in locals.
+fn gf_checked(hir: Text) -> Bool {
+    return ends_with(hir, "\ngeneric-functions|checked\n")
+}
+
+fn gf_next(source: Text, at: Int) -> Int {
+    return skip_lexical_trivia(source, token_end(source, at))
+}
+
+fn gf_span(start: Int, end: Int) -> Text {
+    return to_text(start) + ".." + to_text(end)
+}
+
+fn gf_error(code: Text, reason: Text, start: Int, end: Int) -> Text {
+    let message = "error[" + code + "]: " + reason + " at bytes " + gf_span(start, end)
+    if len(message) < 160 { return message }
+    let mut brief = "error[" + code + "]: invalid generic function"
+    let related = find(reason, " at bytes ")
+    if related >= 0 {
+        let mut at = related + 10
+        while at < len(reason) && contains("0123456789.", text_slice(reason, at, at + 1)) {
+            at = at + 1
+        }
+        brief = brief + "; declaration at bytes " + text_slice(reason, related + 10, at)
+    }
+    return brief + " at bytes " + gf_span(start, end)
+}
+
+fn gf_syntax(source: Text, at: Int, reason: Text) -> Text {
+    return gf_error("E2S84", reason, at, token_end(source, at))
+}
+
+fn gf_add(values: Text, value: Text) -> Text {
+    if len(values) == 0 { return value }
+    return values + "," + value
+}
+
+fn gf_item(values: Text, ordinal: Int) -> Text {
+    return hir_field(replace(values, ",", "|"), 0, ordinal)
+}
+
+fn gf_signature(table: Text, name: Text) -> Text {
+    let row = find(table, "\n" + name + "|")
+    if row < 0 { return "" }
+    return text_slice(table, row + 1, capture_line_end(table, row + 1))
+}
+
+fn gf_type(source: Text, at: Int, owner: Text, binders: Text, result: Bool) -> Text {
+    let name = token_text(source, at)
+    if name == "Int" || name == "Bool" || name == "Text" { return name }
+    if name == "Void" {
+        if result { return name }
+        return gf_error("E2S80", "`Void` is not valid in this generic value type position", at, token_end(source, at))
+    }
+    if token_kind(source, at) != "identifier" {
+        return gf_syntax(source, at, "expected an identifier")
+    }
+    let slot = generic_record_binder_ordinal(binders, name)
+    if slot < 0 {
+        return gf_error("E2S80", "unknown type `" + name + "` in `" + owner +
+            "`; declare it in `" + owner + "[...]` or use `Int`, `Bool`, or `Text`", at, token_end(source, at))
+    }
+    return owner + "@" + to_text(slot)
+}
+
+fn gf_display(ty: Text, caller: Text) -> Text {
+    let split = find(ty, "@")
+    if split < 0 { return ty }
+    return gf_item(hir_field(caller, 0, 3), decimal_value(text_slice(ty, split + 1, len(ty))))
+}
+
+fn gf_substitute(ty: Text, arguments: Text) -> Text {
+    let split = find(ty, "@")
+    if split < 0 { return ty }
+    return gf_item(arguments, decimal_value(text_slice(ty, split + 1, len(ty))))
+}
+
+fn gf_binders(source: Text, open: Int, owner: Text, total: Int) -> Text {
+    if token_text(source, open) != "[" { return "||" + to_text(open) }
+    let mut at = gf_next(source, open)
+    if token_text(source, at) == "]" {
+        return gf_error("E2S80", "generic function `" + owner +
+            "` must declare at least one type parameter", open, token_end(source, at))
+    }
+    let mut names = ""
+    let mut positions = ""
+    let mut count = 0
+    while true {
+        if token_kind(source, at) != "identifier" {
+            return gf_syntax(source, at, "expected an identifier")
+        }
+        let name = token_text(source, at)
+        let next = gf_next(source, at)
+        if token_text(source, next) == ":" {
+            return gf_error("E2S83", "generic bounds are unsupported in this frontend slice; " +
+                "remove the bound or track bounded generics in #332", next, token_end(source, next))
+        }
+        if count >= 8 || total + count >= 256 {
+            return gf_syntax(source, at, "type parameter count exceeds the per-function limit 8; " +
+                "reduce the declaration to at most 8 parameters")
+        }
+        let previous = generic_record_binder_ordinal(names, name)
+        if previous >= 0 {
+            let first = decimal_value(gf_item(positions, previous))
+            return gf_error("E2S80", "duplicate type parameter `" + name + "` in `" + owner +
+                "`; first declared at bytes " + gf_span(first, token_end(source, first)) +
+                "; rename or remove the second parameter", at, token_end(source, at))
+        }
+        names = gf_add(names, name)
+        positions = gf_add(positions, to_text(at))
+        count = count + 1
+        if token_text(source, next) == "]" { return names + "|" + positions + "|" + to_text(gf_next(source, next)) }
+        if token_text(source, next) != "," {
+            return gf_syntax(source, next, "expected `,`")
+        }
+        at = gf_next(source, next)
+        if token_text(source, at) == "]" {
+            return gf_syntax(source, at, "trailing comma is unsupported in type parameter lists")
+        }
+    }
+    return ""
+}
+
+fn gf_parameters(source: Text, open: Int, owner: Text, binders: Text, total: Int) -> Text {
+    if token_text(source, open) != "(" { return gf_syntax(source, open, "expected `(`") }
+    let mut names = ""
+    let mut types = ""
+    let mut count = 0
+    let mut at = gf_next(source, open)
+    while token_text(source, at) != ")" {
+        if token_kind(source, at) != "identifier" {
+            return gf_syntax(source, at, "expected an identifier")
+        }
+        let name = token_text(source, at)
+        let colon = gf_next(source, at)
+        if token_text(source, colon) != ":" {
+            if binders != "" && ownership_mode_token(source, at) {
+                return "error[E2S175]: generic parameters do not support ownership mode `" +
+                    name + "` at byte " + to_text(at)
+            }
+            return gf_syntax(source, colon, "expected `:`")
+        }
+        let typed = gf_next(source, colon)
+        let ty = gf_type(source, typed, owner, binders, false)
+        if starts_with(ty, "error[") { return ty }
+        if count >= 8 || total + count >= 512 {
+            return gf_syntax(source, at, "value parameter count exceeds the per-function limit 8")
+        }
+        if generic_record_has_binder(names, name) {
+            return gf_syntax(source, at, "duplicate value parameter `" + name + "` in `" + owner + "`")
+        }
+        names = gf_add(names, name)
+        types = gf_add(types, ty)
+        count = count + 1
+        at = gf_next(source, typed)
+        if token_text(source, at) == ")" { break }
+        if token_text(source, at) != "," { return gf_syntax(source, at, "expected `,`") }
+        at = gf_next(source, at)
+        if token_text(source, at) == ")" {
+            return gf_syntax(source, at, "trailing comma is unsupported in value parameter lists")
+        }
+    }
+    return names + "|" + types + "|" + to_text(gf_next(source, at))
+}
+
+fn gf_header(source: Text, start: Int, table: Text, count: Int, parameters: Int) -> Text {
+    let name_at = gf_next(source, start)
+    if token_kind(source, name_at) != "identifier" {
+        return gf_syntax(source, name_at, "expected an identifier")
+    }
+    let name = token_text(source, name_at)
+    let previous = gf_signature(table, name)
+    if previous != "" {
+        return gf_syntax(source, name_at, "duplicate function `" + name + "`; first declared at bytes " +
+            hir_field(previous, 0, 1) + ".." + hir_field(previous, 0, 2))
+    }
+    let binder_row = gf_binders(source, gf_next(source, name_at), name, count)
+    if starts_with(binder_row, "error[") { return binder_row }
+    let binders = hir_field(binder_row, 0, 0)
+    let open = decimal_value(hir_field(binder_row, 0, 2))
+    let params = gf_parameters(source, open, name, binders, parameters)
+    if starts_with(params, "error[") { return params }
+    let mut at = decimal_value(hir_field(params, 0, 2))
+    let mut result = "Void"
+    if token_text(source, at) == "->" {
+        at = gf_next(source, at)
+        result = gf_type(source, at, name, binders, true)
+        if starts_with(result, "error[") { return result }
+        at = gf_next(source, at)
+    }
+    if token_text(source, at) != "{" { return gf_syntax(source, at, "expected `{`") }
+    let close = balanced_end(source, at, "{", "}")
+    if close < 0 {
+        return gf_error("E2S84", "unterminated function body", start, len(source))
+    }
+    let types = hir_field(params, 0, 1)
+    let mut i = 0
+    while i < generic_record_comma_count(binders) {
+        let ty = name + "@" + to_text(i)
+        if result != ty && !generic_record_has_binder(types, ty) {
+            let unused = decimal_value(gf_item(hir_field(binder_row, 0, 1), i))
+            return gf_error("E2S80", "type parameter `" + gf_item(binders, i) + "` in `" + name +
+                "` is unconstrained; use it in a value parameter or result type", unused, token_end(source, unused))
+        }
+        i = i + 1
+    }
+    return name + "|" + to_text(start) + "|" + to_text(close) + "|" + binders + "|" +
+        hir_field(params, 0, 0) + "|" + types + "|" + result + "|" + to_text(at) + "|" + to_text(open)
+}
+
+fn gf_headers(source: Text) -> Text {
+    let mut at = skip_lexical_trivia(source, 0)
+    let mut table = "\n"
+    let mut functions = 0
+    let mut binders = 0
+    let mut parameters = 0
+    while at < len(source) {
+        if functions >= 128 { return gf_syntax(source, at, "function count exceeds 128") }
+        if token_text(source, at) != "fn" { return gf_syntax(source, at, "expected `fn`") }
+        let header = gf_header(source, at, table, binders, parameters)
+        if starts_with(header, "error[") { return header }
+        table = table + header + "\n"
+        at = skip_lexical_trivia(source, decimal_value(hir_field(header, 0, 2)))
+        binders = binders + generic_record_comma_count(hir_field(header, 0, 3))
+        parameters = parameters + generic_record_comma_count(hir_field(header, 0, 4))
+        functions = functions + 1
+    }
+    return table
+}
+
+fn gf_plural(count: Int) -> Text {
+    if count == 1 { return "" }
+    return "s"
+}
+
+fn gf_substitution(callee: Text, arguments: Text, caller: Text) -> Text {
+    if arguments == "" { return "-" }
+    let binders = hir_field(callee, 0, 3)
+    let mut output = ""
+    let mut i = 0
+    while i < generic_record_comma_count(binders) {
+        if i > 0 { output = output + ", " }
+        output = output + gf_item(binders, i) + " -> " + gf_display(gf_item(arguments, i), caller)
+        i = i + 1
+    }
+    return output
+}
+
+# The application records the byte after the closing bracket, so argument
+# diagnostics and the eventual replacement both exclude following trivia.
+fn gf_application(source: Text, start: Int, caller: Text, callee: Text) -> Text {
+    let name = hir_field(callee, 0, 0)
+    let count = generic_record_comma_count(hir_field(callee, 0, 3))
+    let open = gf_next(source, start)
+    if token_text(source, open) != "[" {
+        if count > 0 {
+            return gf_error("E2S81", "generic function `" + name + "` requires " + to_text(count) +
+                " explicit type argument" + gf_plural(count) + "; write `" + name + "[...]`", start, token_end(source, start))
+        }
+        return "|" + to_text(token_end(source, start))
+    }
+    let mut at = gf_next(source, open)
+    let mut arguments = ""
+    let mut found = 0
+    while token_text(source, at) != "]" {
+        if found >= 8 { return gf_syntax(source, at, "type argument count exceeds 8") }
+        let ty = gf_type(source, at, hir_field(caller, 0, 0), hir_field(caller, 0, 3), false)
+        if starts_with(ty, "error[") { return ty }
+        arguments = gf_add(arguments, ty)
+        found = found + 1
+        at = gf_next(source, at)
+        if token_text(source, at) == "]" { break }
+        if token_text(source, at) != "," {
+            return gf_syntax(source, at, "expected `,`")
+        }
+        at = gf_next(source, at)
+        if token_text(source, at) == "]" {
+            return gf_syntax(source, at, "trailing comma is unsupported in explicit type arguments")
+        }
+    }
+    let end = token_end(source, at)
+    if count == 0 {
+        return gf_error("E2S81", "non-generic function `" + name +
+            "` does not accept explicit type arguments", open, end)
+    }
+    if count != found {
+        return gf_error("E2S81", "generic function `" + name + "` expects " + to_text(count) +
+            " explicit type argument" + gf_plural(count) + ", found " + to_text(found) +
+            "; declaration at bytes " + hir_field(callee, 0, 1) + ".." + hir_field(callee, 0, 2), start, end)
+    }
+    if hir_field(caller, 0, 0) == name {
+        return gf_error("E2S83", "recursive generic call to `" + name +
+            "` is unsupported in this frontend slice; call a non-recursive generic helper", start, token_end(source, start))
+    }
+    return arguments + "|" + to_text(end)
+}
+
+# Expressions return type, end byte and cumulative call count, followed by
+# checked call rows in completion order. The call graph includes ordinary
+# helpers so recursion through one of them cannot evade the cycle check.
+fn gf_call(source: Text, start: Int, table: Text, caller: Text, locals: Text, depth: Int, calls: Int) -> Text {
+    let name = token_text(source, start)
+    let callee = gf_signature(table, name)
+    if callee == "" { return gf_syntax(source, start, "unknown function `" + name + "` in bounded generic call") }
+    let application = gf_application(source, start, caller, callee)
+    if starts_with(application, "error[") { return application }
+    let arguments = hir_field(application, 0, 0)
+    let open = skip_lexical_trivia(source, decimal_value(hir_field(application, 0, 1)))
+    if token_text(source, open) != "(" { return gf_syntax(source, open, "expected `(`") }
+    let mut at = gf_next(source, open)
+    let types = hir_field(callee, 0, 5)
+    let count = generic_record_comma_count(types)
+    let mut found = 0
+    let mut total = calls
+    let mut rows = ""
+    while token_text(source, at) != ")" {
+        if found >= 8 { return gf_syntax(source, at, "value argument count exceeds 8") }
+        let value = gf_expression(source, at, table, caller, locals, depth + 1, total)
+        if starts_with(value, "error[") { return value }
+        let actual = hir_field(value, 0, 0)
+        let end = decimal_value(hir_field(value, 0, 1))
+        if found < count {
+            let expected = gf_substitute(gf_item(types, found), arguments)
+            if actual != expected {
+                return gf_error("E2S82", "argument " + to_text(found + 1) + " to `" + name +
+                    "` has type `" + gf_display(actual, caller) + "`; expected `" + gf_display(expected, caller) +
+                    "` after substitution `" + gf_substitution(callee, arguments, caller) +
+                    "`; declaration at bytes " + hir_field(callee, 0, 1) + ".." + hir_field(callee, 0, 2), at, end)
+            }
+        }
+        total = decimal_value(hir_field(value, 0, 2))
+        rows = rows + capture_tail(value)
+        found = found + 1
+        at = skip_lexical_trivia(source, end)
+        if token_text(source, at) == ")" { break }
+        if token_text(source, at) != "," {
+            return gf_syntax(source, at, "expected `,`")
+        }
+        at = gf_next(source, at)
+        if token_text(source, at) == ")" {
+            return gf_syntax(source, at, "trailing comma is unsupported in value arguments")
+        }
+    }
+    let close = token_end(source, at)
+    if found != count {
+        return gf_error("E2S82", "function `" + name + "` expects " + to_text(count) +
+            " value argument" + gf_plural(count) + ", found " + to_text(found) +
+            " after type-argument validation", start, close)
+    }
+    if total >= 512 { return gf_error("E2S84", "call count exceeds 512", start, close) }
+    let result = gf_substitute(hir_field(callee, 0, 6), arguments)
+    return result + "|" + to_text(close) + "|" + to_text(total + 1) + "\n" + rows +
+        to_text(start) + "|" + hir_field(caller, 0, 0) + "|" + name + "|" + to_text(close) +
+        "|" + hir_field(application, 0, 1) + "|" + arguments + "\n"
+}
+
+fn gf_expression(source: Text, at: Int, table: Text, caller: Text, locals: Text, depth: Int, calls: Int) -> Text {
+    if depth > 64 { return gf_syntax(source, at, "expression depth exceeds 64") }
+    if at >= decimal_value(hir_field(caller, 0, 2)) - 1 {
+        return gf_syntax(source, at, "expected a bounded generic expression")
+    }
+    let token = token_text(source, at)
+    let end = "|" + to_text(token_end(source, at)) + "|" + to_text(calls) + "\n"
+    let kind = token_kind(source, at)
+    if kind == "integer" { return "Int" + end }
+    if kind == "string" { return "Text" + end }
+    if token == "true" || token == "false" { return "Bool" + end }
+    if kind != "identifier" {
+        return gf_syntax(source, at, "unsupported expression token `" + token + "`")
+    }
+    let next = token_text(source, gf_next(source, at))
+    if next == "[" || next == "(" { return gf_call(source, at, table, caller, locals, depth, calls) }
+    let local = gf_signature(locals, token)
+    if local != "" { return hir_field(local, 0, 1) + end }
+    let parameter = generic_record_binder_ordinal(hir_field(caller, 0, 4), token)
+    if parameter >= 0 { return gf_item(hir_field(caller, 0, 5), parameter) + end }
+    let owner = hir_field(caller, 0, 0)
+    if generic_record_has_binder(hir_field(caller, 0, 3), token) {
+        return gf_error("E2S80", "type parameter `" + token + "` in `" + owner +
+            "` cannot be used as a runtime value; use a value parameter or local binding instead", at, token_end(source, at))
+    }
+    return gf_syntax(source, at, "unknown value `" + token + "` in `" + owner + "`")
+}
+
+fn gf_body(source: Text, table: Text, caller: Text, previous_locals: Int, previous_calls: Int) -> Text {
+    let name = hir_field(caller, 0, 0)
+    let close = decimal_value(hir_field(caller, 0, 2))
+    let mut at = gf_next(source, decimal_value(hir_field(caller, 0, 7)))
+    let mut locals = "\n"
+    let mut count = previous_locals
+    let mut total = previous_calls
+    let mut rows = ""
+    let mut returned = false
+    while at < close - 1 {
+        let op = token_text(source, at)
+        let mut blame = at
+        let mut expected = ""
+        let mut context = "returned expression"
+        at = gf_next(source, at)
+        if op == "let" {
+            blame = at
+            context = "annotated local result"
+            if token_kind(source, at) != "identifier" { return gf_syntax(source, at, "expected an identifier") }
+            at = gf_next(source, at)
+            if token_text(source, at) != ":" {
+                return gf_syntax(source, at, "expected `:`")
+            }
+            at = gf_next(source, at)
+            expected = gf_type(source, at, name, hir_field(caller, 0, 3), false)
+            if starts_with(expected, "error[") { return expected }
+            at = gf_next(source, at)
+            if token_text(source, at) != "=" { return gf_syntax(source, at, "expected `=`") }
+            at = gf_next(source, at)
+        } else if op == "return" {
+            expected = hir_field(caller, 0, 6)
+            if expected == "Void" {
+                return gf_error("E2S82", "function `" + name + "` has no declared value result", blame, token_end(source, at))
+            }
+            returned = true
+        } else if op == "print" {
+            if token_text(source, at) != "(" { return gf_syntax(source, at, "expected `(`") }
+            # Resolve the statement in its original body, including templates
+            # with no instances. Only preceding locals are in scope here.
+            if gf_signature(locals, op) != "" || generic_record_has_binder(hir_field(caller, 0, 4), op) {
+                return noncallable_builtin_error(op, blame)
+            }
+            at = gf_next(source, at)
+        } else {
+            return gf_syntax(source, blame, "unsupported statement `" + op + "` in function `" + name + "`")
+        }
+        let value = gf_expression(source, at, table, caller, locals, 0, total)
+        if starts_with(value, "error[") { return value }
+        let actual = hir_field(value, 0, 0)
+        let end = decimal_value(hir_field(value, 0, 1))
+        total = decimal_value(hir_field(value, 0, 2))
+        rows = rows + capture_tail(value)
+        if expected != "" && expected != actual {
+            return gf_error("E2S82", context + " has type `" + gf_display(actual, caller) +
+                "`; expected `" + gf_display(expected, caller) +
+                "` after explicit generic substitution", blame, end)
+        }
+        if op == "let" {
+            let local = token_text(source, blame)
+            if gf_signature(locals, local) != "" || generic_record_has_binder(hir_field(caller, 0, 4), local) {
+                return gf_syntax(source, blame, "duplicate local value `" + local + "` in `" + name + "`")
+            }
+            if count >= 512 { return gf_syntax(source, blame, "local value count exceeds 512") }
+            locals = locals + local + "|" + expected + "\n"
+            count = count + 1
+        }
+        let start = at
+        at = skip_lexical_trivia(source, end)
+        if op == "print" {
+            if actual == "Void" { return gf_error("E2S82", "cannot print a `Void` expression", start, end) }
+            if token_text(source, at) != ")" { return gf_syntax(source, at, "expected `)`") }
+            at = gf_next(source, at)
+        }
+        if token_text(source, at) == ";" { at = gf_next(source, at) }
+        if returned && at != close - 1 {
+            return gf_syntax(source, at, "statement follows the terminal return in `" + name + "`")
+        }
+    }
+    if !returned && hir_field(caller, 0, 6) != "Void" {
+        return gf_error("E2S84", "function `" + name + "` with a value result is missing `return`",
+            decimal_value(hir_field(caller, 0, 1)), close)
+    }
+    return to_text(count) + "|" + to_text(total) + "\n" + rows
+}
+
+fn gf_calls(source: Text, table: Text) -> Text {
+    let mut row = 1
+    let mut calls = "\n"
+    let mut count = 0
+    let mut locals = 0
+    while row < len(table) {
+        let end = capture_line_end(table, row)
+        let body = gf_body(source, table, text_slice(table, row, end), locals, count)
+        if starts_with(body, "error[") { return body }
+        locals = decimal_value(hir_field(body, 0, 0))
+        count = decimal_value(hir_field(body, 0, 1))
+        calls = calls + capture_tail(body)
+        row = end + 1
+    }
+    return calls
+}
+
+fn gf_visit(calls: Text, edges: Text, origin: Text, current: Text, visited: Text) -> Text {
+    let mut seen = visited
+    let first = gf_signature(edges, current)
+    if first == "" { return seen }
+    let mut row = decimal_value(hir_field(first, 0, 1))
+    while row < len(calls) && hir_field(calls, row, 1) == current {
+        let callee = hir_field(calls, row, 2)
+        if callee == origin {
+            return gf_error("E2S83", "recursive generic call cycle reaches `" + origin +
+                "` through `" + current + "` -> `" + callee + "`", decimal_value(hir_field(calls, row, 0)),
+                decimal_value(hir_field(calls, row, 3)))
+        }
+        if !contains(seen, "|" + callee + "|") {
+            seen = gf_visit(calls, edges, origin, callee, seen + callee + "|")
+            if starts_with(seen, "error[") { return seen }
+        }
+        row = capture_line_end(calls, row) + 1
+    }
+    return seen
+}
+
+fn gf_check_cycles(table: Text, calls: Text) -> Text {
+    # gf_calls appends one complete body at a time. Index the first edge
+    # of each body once so a visit walks only its own outgoing calls.
+    let mut edges = "\n"
+    let mut previous = ""
+    let mut row = 1
+    while row < len(calls) {
+        let caller = hir_field(calls, row, 1)
+        if caller != previous {
+            edges = edges + caller + "|" + to_text(row) + "\n"
+            previous = caller
+        }
+        row = capture_line_end(calls, row) + 1
+    }
+    row = 1
+    while row < len(table) {
+        if hir_field(table, row, 3) != "" {
+            let name = hir_field(table, row, 0)
+            let result = gf_visit(calls, edges, name, name, "|" + name + "|")
+            if starts_with(result, "error[") { return result }
+        }
+        row = capture_line_end(table, row) + 1
+    }
+    return ""
+}
+
+# Only actual identifier tokens can collide. A spelling in a comment or a
+# string must neither reserve a name nor be rewritten as an application.
+fn gf_identifiers(source: Text) -> Text {
+    let mut names = "|"
+    let mut at = skip_lexical_trivia(source, 0)
+    let mut count = 0
+    while at < len(source) {
+        let token = token_text(source, at)
+        if count >= 8192 { return gf_syntax(source, at, "token count exceeds 8192") }
+        if len(token) >= 128 {
+            return gf_syntax(source, at, "identifier or literal exceeds the generic frontend text limit")
+        }
+        if starts_with(token, "gf_") { names = names + token + "|" }
+        count = count + 1
+        at = gf_next(source, at)
+    }
+    return names
+}
+
+fn gf_symbol(callee: Text, arguments: Text, names: Text) -> Text {
+    let mut symbol = "gf_" + to_text(len(callee)) + "_" + callee + "_" + replace(arguments, ",", "_")
+    while contains(names, "|" + symbol + "|") { symbol = symbol + "x" }
+    return symbol
+}
+
+# Collect each (declaration, ordered argument types) once, in source order.
+# The type checker records child calls first, so the order of its rows is
+# deliberately not used to decide where the instances appear.
+fn gf_instances(source: Text, table: Text, calls: Text, names: Text) -> Text {
+    let mut instances = "\n"
+    let mut at = skip_lexical_trivia(source, 0)
+    while at < len(source) {
+        let next = gf_next(source, at)
+        if token_text(source, next) == "[" {
+            let call = gf_signature(calls, to_text(at))
+            let arguments = hir_field(call, 0, 5)
+            if arguments != "" {
+                let caller = gf_signature(table, hir_field(call, 0, 1))
+                if hir_field(caller, 0, 3) != "" {
+                    return gf_error("E2S83", "nested generic calls are unsupported",
+                        at, decimal_value(hir_field(call, 0, 3)))
+                }
+                let callee = hir_field(call, 0, 2)
+                let key = callee + "[" + arguments + "]"
+                if gf_signature(instances, key) == "" {
+                    instances = instances + key + "|" + callee + "|" + arguments + "|" +
+                        gf_symbol(callee, arguments, names) + "\n"
+                }
+            }
+        }
+        at = next
+    }
+    return instances
+}
+
+# Copy the original text between checked spans. The only type references
+# in this grammar are annotations and result types. A value parameter
+# may share a binder's spelling and must keep its own identity.
+fn gf_render(
+    source: Text, header: Text, calls: Text, instances: Text, arguments: Text, symbol: Text
+) -> Text {
+    let mut keep = decimal_value(hir_field(header, 0, 1))
+    let end = decimal_value(hir_field(header, 0, 2))
+    let binders = hir_field(header, 0, 3)
+    let unit = hir_field(header, 0, 6) == "Void"
+    let main_entry = hir_field(header, 0, 0) == "main"
+    let mut output = ""
+    if arguments != "" {
+        let name_at = gf_next(source, keep)
+        output = text_slice(source, keep, name_at) + symbol
+        keep = balanced_end(source, gf_next(source, name_at), "[", "]")
+    }
+    let mut at = skip_lexical_trivia(source, keep)
+    let mut previous = ""
+    while at < end {
+        let token = token_text(source, at)
+        let mut cut = token_end(source, at)
+        let mut replacement = ""
+        # Void cannot be consumed as a value in the checked grammar. Use
+        # Core's implicit main exit and its ordinary Int carrier for helpers.
+        if unit && token == "->" {
+            cut = token_end(source, gf_next(source, at))
+            if !main_entry { replacement = "-> Int" }
+        } else if unit && !main_entry && token == "{" && previous == ")" {
+            replacement = " -> Int {"
+        } else if unit && !main_entry && token == "}" {
+            replacement = "\nreturn 0\n}"
+        } else if token == ";" {
+            # Preserve a token boundary even for `x;return`.
+            replacement = "\n"
+        } else if previous == ":" || previous == "->" {
+            let ordinal = generic_record_binder_ordinal(binders, token)
+            if ordinal >= 0 { replacement = gf_item(arguments, ordinal) }
+        } else if identifier_start_at(source, at) &&
+                  token_text(source, skip_lexical_trivia(source, cut)) == "[" {
+            let call = gf_signature(calls, to_text(at))
+            let types = hir_field(call, 0, 5)
+            if types != "" {
+                let key = hir_field(call, 0, 2) + "[" + types + "]"
+                replacement = hir_field(gf_signature(instances, key), 0, 3)
+                cut = decimal_value(hir_field(call, 0, 4))
+            }
+        }
+        if replacement != "" || (unit && token == "->") {
+            output = output + text_slice(source, keep, at) + replacement
+            keep = cut
+        }
+        previous = token
+        at = skip_lexical_trivia(source, cut)
+    }
+    return output + text_slice(source, keep, end)
+}
+
+fn gf_specialize(source: Text) -> Text {
+    let names = gf_identifiers(source)
+    if starts_with(names, "error[") { return names }
+    let table = gf_headers(source)
+    if starts_with(table, "error[") { return table }
+    let calls = gf_calls(source, table)
+    if starts_with(calls, "error[") { return calls }
+    let checked = gf_check_cycles(table, calls)
+    if starts_with(checked, "error[") { return checked }
+    let instances = gf_instances(source, table, calls, names)
+    if starts_with(instances, "error[") { return instances }
+    let mut row = 1
+    let mut keep = 0
+    let mut output = ""
+    while row < len(table) {
+        let end = capture_line_end(table, row)
+        let header = text_slice(table, row, end)
+        output = output + text_slice(source, keep, decimal_value(hir_field(header, 0, 1)))
+        if hir_field(header, 0, 3) == "" {
+            output = output + gf_render(source, header, calls, instances, "", "")
+        } else {
+            let mut instance = 1
+            let mut first = true
+            while instance < len(instances) {
+                if hir_field(instances, instance, 1) == hir_field(header, 0, 0) {
+                    if !first { output = output + "\n" }
+                    output = output + gf_render(source, header, calls, instances,
+                        hir_field(instances, instance, 2), hir_field(instances, instance, 3))
+                    first = false
+                }
+                instance = capture_line_end(instances, instance) + 1
+            }
+        }
+        keep = decimal_value(hir_field(header, 0, 2))
+        row = end + 1
+    }
+    return output + text_slice(source, keep, len(source))
+}
+
 fn compile_file(input_path: Text, output_path: Text, ir_path: Text, tokens_path: Text) -> Int {
     return compile_file_outputs(0, "", input_path, output_path, ir_path, tokens_path)
 }
@@ -28803,12 +29675,29 @@ fn compile_file_outputs(
             return 1
         }
     }
-    let tokens = lex(source)
+    let mut tokens = lex(source)
     if starts_with(tokens, "error[") {
         print(tokens)
         return 1
     }
-    let ir = parse_program(source)
+    let mut ir = parse_program(source)
+    let mut generic_check = ""
+    if starts_with(ir, "error[E2S175]") && ends_with(output_path, ".c") {
+        source = gf_specialize(source)
+        if starts_with(source, "error[") {
+            print(source)
+            return 1
+        }
+        tokens = lex(source)
+        if starts_with(tokens, "error[") {
+            print(tokens)
+            return 1
+        }
+        ir = parse_program(source)
+        # This private marker is granted by checking the complete source,
+        # never by a function name or by a user-authored declaration.
+        generic_check = "generic-functions|checked\n"
+    }
     if starts_with(ir, "error[") {
         print(ir)
         return 1
@@ -28871,7 +29760,7 @@ fn compile_file_outputs(
             }
             return 1
         }
-        let c_source = lower_c(source, hir)
+        let c_source = lower_c(source, hir + generic_check)
         if starts_with(c_source, "error[") {
             print(c_source)
             if unsupported_lowering_error(c_source) {

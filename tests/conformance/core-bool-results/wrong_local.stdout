@@ -1,1 +1,1 @@
-error[E2S23]: if condition must be Bool or an Int comparison at byte 47
+error[E2S16]: `is_digit` is a local binding that is not callable at byte 47

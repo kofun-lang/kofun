@@ -6,6 +6,12 @@
 # `task pure-boundary` fails when a name has no row, a row names nothing, or the three lists of
 # roots differ. It does not check that a row's class is right: a file-writing builtin entered as
 # `local` and left out of both tables passes, so each class is a reading of its basis.
+# #1871. A member builtin is keyed by its source spelling, `Receiver.member`. Its rows are the
+# member tables (`member-builtins:begin/end`) of both halves of the pair, which the compiler
+# consults when it recognises a member, and `task pure-boundary` fails when a member has no row,
+# a member row names nothing, or the two tables differ. A `host` member must have a static
+# receiver (a type or namespace name); a member of a value receiver such as `Int` cannot be a
+# root in v1, because the pure-fn scan charges a member by its receiver token alone.
 # Columns: name, class, basis.
 print	host	writes standard output
 write_text	host	overwrites a file named by its argument
@@ -49,3 +55,22 @@ stage2_bytes_append_self	local	changes the carrier the caller passed
 stage2_bytes_append_range	local	changes the carrier the caller passed
 stage2_bytes_assign_text	local	changes the carrier the caller passed
 stage2_bytes_text	local	reads the carrier the caller passed
+Int.not	local	computes the bitwise complement of its Int receiver
+Int.and	local	computes the bitwise and of its Int receiver and argument
+Int.or	local	computes the bitwise or of its Int receiver and argument
+Int.xor	local	computes the bitwise exclusive or of its Int receiver and argument
+Int.shl	local	shifts its Int receiver left by its argument
+Int.shr	local	shifts its Int receiver right by its argument
+Int.rotr	local	rotates its Int receiver right within a width
+Int.wrapping_add	local	adds its argument to its Int receiver modulo a width
+Decimal.parse	local	parses a Decimal from its Text argument
+Decimal.divide	local	divides two Decimal arguments at a scale and rounding mode
+Decimal.round	local	rounds its Decimal argument to a scale and rounding mode
+Decimal.format	local	formats its Decimal argument as Text at a scale
+Decimal.from_int	local	converts its Int argument to a Decimal
+Decimal.from_float	local	recognised and refused (E2S103); converts nothing
+Decimal.from_fixed	local	converts its Fixed argument to a Decimal
+DecimalError.code	local	reads the code of its DecimalError argument
+Float.from_decimal	local	recognised and refused (E2S103); converts nothing
+Fixed.from_decimal	local	converts its Decimal argument to a Fixed at a scale and rounding mode
+Fixed.clone	local	copies its Fixed argument into a new carrier

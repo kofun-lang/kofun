@@ -57,34 +57,33 @@ standalone re_exports.c
 Each is built and executed by its own gate, and each proves a bounded claim
 about a feature in isolation. None of them is reachable from `./bin/kofun`.
 
-The consequence is worth stating flatly, because the file listing implies the
-opposite. `bootstrap/stage2/generics_frontend.c` is 59 KB and `task generics`
-passes, and yet:
+### Explicit generic functions on C11
+
+`task generics` exercises the typed-only oracle. The production Stage 2
+pair implements the [single-file C11 checkpoint](../tests/conformance/generic-functions-stage2/README.md)
+in both compiler sources. To try it, run
 
 ```console
-$ cat generic.kofun
-fn identity[T](value: T) -> T {
-    return value
-}
-
-fn main() -> Int {
-    print(identity(42))
-    return 0
-}
-
-$ ./bin/kofun check generic.kofun
-error[E2S175]: type parameters on a function are unsupported; `identity` opens a type parameter list at byte 11
+$ ./bin/kofun run tests/conformance/generics/positive.kofun
+42
+true
+ready
+7
 ```
 
-Until #1268 that refusal was `error[E2S03]: malformed function at byte 0` — the
-message a stray brace produces, pointing at the start of the file rather than
-at the binder. The boundary was unnamed rather than refused. Naming it does not
-move it: `identity` is still not compiled, and the paragraph below still holds.
+When the ordinary parser encounters a function binder on the C11 path,
+the generic checker collects signatures before checking bodies. Type
+parameters are identified by declaration and ordinal. The checker resolves
+applications and diagnoses arity, substitutions and cycles in the original
+byte coordinates. This includes bodies with no call sites.
 
-So "a frontend exists for X" and "X compiles" are different claims, and this
-repository deliberately makes only the first one for these nine. A feature is
-usable through the CLI when `bootstrap/stage2/compiler.kofun` and its C seed
-implement it — not when a checkpoint for it exists.
+Only after the complete check does each used declaration and tuple produce
+a concrete Core function. The current adapter re-lexes that concrete source
+so the IR and token tape agree. The regular Core checks and C11 emitter
+then run. The adapter is scoped to this checkpoint. Source-free template
+instantiation and calls from one generic body to another remain open.
+`task generic-functions-stage2` checks the generated C, diagnostics and
+outputs against the independent oracle and runtime expectations.
 
 There is no single integrated compiler core yet. `docs/MVP_IMPLEMENTED.md` is
 the exact capability matrix, and `task release-claims` fails when it and

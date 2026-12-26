@@ -986,6 +986,45 @@
       }
     },
     {
+      "id": "generic-functions-stage2",
+      "public_wording": "explicit generic function calls",
+      "public_status": "Stage 2 C11 checkpoint for explicit Int, Bool and Text tuples in non-generic callers",
+      "state": "checkpoint",
+      "area": "c-backend",
+      "bounded_capability": "The Stage 2 pair checks the original signatures and bodies before creating one C11 function for each declaration and concrete tuple. Calls from non-generic functions can name a later definition. Repeated calls share an instance.",
+      "targets": [
+        "c11",
+        "stage2"
+      ],
+      "specification": [
+        "docs/COMPILER_ARCHITECTURE.md",
+        "tests/conformance/generic-functions-stage2/README.md"
+      ],
+      "compatibility": "The single-file checkpoint covers up to eight parameters, typed locals, print and terminal returns. It excludes inference, ownership modes, bounds, calls from one generic function to another, cross-unit use, and native and Wasm lowering.",
+      "positive_gate": {
+        "command": "task generic-functions-stage2",
+        "observation": "The pair agrees on C, IR and tokens. Each emitted function has the concrete C signature derived from the independent typed oracle. Strict C11 executables agree at O0, O2 and under ASan and UBSan."
+      },
+      "negative_boundary": {
+        "kind": "rejection",
+        "evidence": "tests/conformance/generic-functions-stage2/nested.kofun",
+        "observation": "A call from a generic function to another generic function reports E2S83 at the call and produces no C file."
+      },
+      "safety": {
+        "classification": "none"
+      },
+      "performance": {
+        "classification": "none"
+      },
+      "reproduction": {
+        "command": "task generic-functions-stage2",
+        "prerequisites": [
+          "cc",
+          "node"
+        ]
+      }
+    },
+    {
       "id": "http-framework",
       "public_wording": "Linux HTTP/1.1 epoll framework through C ABI",
       "public_status": "bounded library implementation",

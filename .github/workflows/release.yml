@@ -16,8 +16,14 @@ permissions:
   contents: write
 
 jobs:
+  stage2-linux:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/stage2-linux.yml
+
   release:
-    name: Publish source and native checkpoint assets
+    name: Publish source, Stage 2 compilers and native checkpoints
+    needs: stage2-linux
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -55,6 +61,27 @@ jobs:
       # them here rather than trusting the branch run means a tag placed on
       # an older commit is proven at that commit.
       - run: task verify
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: stage2-linux-*
+          path: build/linux
+          merge-multiple: true
+      - name: Bind both tested Stage 2 compilers to the release
+        run: |
+          set -eu
+          version=$(cat VERSION)
+          mkdir -p release-assets
+          . bootstrap/stage2/build.sh
+          kofun_seed_digest_build "$PWD" "$PWD/build/seed-digest"
+          for arch in aarch64 x86_64; do
+            binary="kofun-stage2-$version-linux-$arch"
+            (cd build/linux && ../seed-digest -c "$binary.sha256")
+            cp "build/linux/$binary" "release-assets/$binary"
+          done
+          cd release-assets
+          ../build/seed-digest "kofun-stage2-$version-linux-aarch64" "kofun-stage2-$version-linux-x86_64" \
+            >"kofun-stage2-$version-SHA256SUMS"
 
       # These are the exact bounded images covered by the six-host claim, not
       # general compiler CLIs. Build them again at the tag and name every asset
@@ -102,7 +129,7 @@ jobs:
           ./bin/kofun digest "$archive" >"$archive.sha256"
           printf 'archive: %s\n' "$(cat "$archive.sha256")"
 
-      - name: Attach source and native checkpoint assets to the release
+      - name: Attach source, Stage 2 compilers and native checkpoints to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

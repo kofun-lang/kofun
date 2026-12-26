@@ -4,8 +4,10 @@
 # is 10. Now a member on any receiver but a bare local is refused before C is
 # written, as E2S32 naming `read_text`. The boundary's `.` exclusion still
 # holds: the refusal is E2S32 from lowering, not E2S176, because the boundary
-# never charges the name. The fixture does not watch any other member. The
-# spec's member builtins paragraph says what is not covered.
+# never charges the name. Since #1871 a member is charged only in the static
+# `Receiver.member(` form, so this fixture watches the other side: a member on
+# a literal (a value) is refused and never charged. `host_member_root` watches
+# the static form.
 pure fn size(x: Int) -> Int {
     let t = "victim.txt".read_text()
     return len(t) + x

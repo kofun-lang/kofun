@@ -1,0 +1,14 @@
+# #1871. A static member is charged where its receiver is called, once its row
+# is `host`. Every member is `local` today, so this `pure fn` is accepted, and
+# running it prints 5. The gate proves the charge with a mutation: with
+# `Decimal.parse` added to the host-root table of both halves, both refuse
+# `scaled` with E2S176, naming `Decimal.parse`.
+pure fn scaled(x: Int) -> Int {
+    let t: Text = Decimal.format(Decimal.parse("1.5"), 1)
+    return x + len(t)
+}
+
+fn main() -> Int {
+    print(scaled(2))
+    return 0
+}

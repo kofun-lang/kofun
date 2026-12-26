@@ -4,12 +4,12 @@
   "version": "0.15.0-seed",
   "inputs": {
     "VERSION": "aed240d640c881f22ad3d975b66c18b87cd6bedcf0a665486d080688b0b4daec",
-    "release/claims.json": "9ca81a24ecdb14f84696a224380ef35cd1d3291714957c853949b9af7beb61fe",
+    "release/claims.json": "72bd27c96b00fe37d65332418db700b8781cd9a5758d4e2a742c024ee6baa971",
     "spec/release-claim.schema.json": "06af4520ca7f4e5d364d5d795a8eeab6ea4dba6185f005c2bd29f778fd5d5366",
-    "bootstrap/manifest.json": "21459eb31fb84111a07283710dc66216dfb7a3f61f01cba4906b0bf353fa788a"
+    "bootstrap/manifest.json": "0b8418edd96e833688926975a20dd5e174b9b2d64f68c5a1afb8510fda872359"
   },
   "states": {
-    "checkpoint": 44,
+    "checkpoint": 45,
     "implemented": 10,
     "design": 1,
     "open": 3
@@ -389,6 +389,22 @@
       "negative_boundary": null,
       "reproduction": "task stage2",
       "prerequisites": []
+    },
+    {
+      "id": "generic-functions-stage2",
+      "state": "checkpoint",
+      "area": "c-backend",
+      "targets": [
+        "c11",
+        "stage2"
+      ],
+      "positive_gate": "task generic-functions-stage2",
+      "negative_boundary": "tests/conformance/generic-functions-stage2/nested.kofun",
+      "reproduction": "task generic-functions-stage2",
+      "prerequisites": [
+        "cc",
+        "node"
+      ]
     },
     {
       "id": "http-framework",
@@ -852,7 +868,7 @@
   ],
   "evidence_digests": {
     ".github/workflows/native-hosts.yml": "212c15d303c8adb242c6dd67e81b6936a67206c7cec27c817ddf7367d1d39bad",
-    "Taskfile.yml": "b5929e0b8e8fe0c4c4a5b06292f14f235cda1d0e05c614f6c44a80e43a987b8f",
+    "Taskfile.yml": "5171cf0d6abb1812ca60096505685d724838f6526567a57ae299bb335b9680ec",
     "bootstrap/native/README.md": "04175d6a48bd642cb918ac9ef2608a1bed907e8c97ba798c91c6af2430b80ac6",
     "bootstrap/native/check-macho64-signed.sh": "6fc51ddfec599ea85b8b06a5c16d68b6fdc994621cdb8ca4267e20be38141393",
     "bootstrap/native/check-macho64.sh": "d6bd52e3f6756aa607a2dc44a0117defeaaa55e64fa3f4221986da6406251e15",
@@ -865,19 +881,19 @@
     "bootstrap/selfhost/driver/corpus_reject.stdout": "b11ae682acae186b10022c3469af65b54cd03c2e88a4756eba1cbe5b0e9356f9",
     "bootstrap/stage1/README.md": "449e52413da5d35eafee5b56a7c243ee0363774b8d4110d2a3a998a49f95d52f",
     "bootstrap/stage1/SHA256SUMS": "0dc3d2677f03dfe3bd6f9da9f923315dd5f30dcaeca4768f3c63ec1f66744b94",
-    "bootstrap/stage2/README.md": "06bc60573b3110207e9bd0f673da89e31935c4de423e542bd87a2125e8101ce5",
+    "bootstrap/stage2/README.md": "ebda56e266899ce072931f13d6d538e6472c7806d20dec2b7f3b4b20872a190d",
     "bootstrap/stage2/fixtures/borrowed_move_text.kofun": "34502461891e7c8f42c9017e9fbfc857e54b10ca4fe59551be9ab9ab22d2c1b6",
     "bootstrap/wasm/fixtures/unsupported_text.kofun": "e0a45136410ddb85e9f5b3e5c39e7903d96da39aa53aaf3078d2555b4f383864",
     "bootstrap/wasm/object_arena_check.sh": "40af44fc0928dfb5ab18dc9f06a295e7c9ec653422fe07999fbd9a66914fde3d",
     "docs/BUILD_SYSTEM.md": "d4a372fc97c53874cc2438f3de132289beb033ce2bf1e67518b702de796b05a8",
-    "docs/COMPILER_ARCHITECTURE.md": "1e3ce4c825607ccd577b4c8554d6091c244f5273ecc5bc54c992105f63cb383e",
+    "docs/COMPILER_ARCHITECTURE.md": "45db0d12b710b8f492ef2d557480da9e82c6ae3b69d037dc3c777b5256a63bb4",
     "docs/DECIMAL.md": "3b8f18057bcba37af71d818ad97280d3e9e5b0641d676c6c5f4ae049793b3204",
     "docs/DOCUMENTATION_INDEX.md": "f0e22ded32b0dfebd4e628e0c57036574c197b12889d07771539f6e29640b4d9",
     "docs/GETTING_STARTED.md": "cbbe5d0df1a008c9ca2194792e5619527d8701bedf7fd6b6b777e27169008f0c",
     "docs/LAW_SYSTEM.md": "51e5dc5eaebacbc535695877f3c2bce01b31e75cd11f528a3e650d19bb04c983",
     "docs/LINGUIST_RECOGNITION.md": "279f9afa7157c90e41d656974c2f5020f8b6d25acbbd389ee760efbb2d6d6166",
     "docs/MEMORY_MODEL.md": "c9f789cedc6193164377ec8019aed711bfa046f4e4c58f9d0f692a4e364e05c8",
-    "docs/MVP_IMPLEMENTED.md": "fb8d3e47ec1fa65b9c2db19bd06a4bed760924742740fb003a9870aae8c8e4c2",
+    "docs/MVP_IMPLEMENTED.md": "94fb2048252f2c2c6c71be86f6e3892da9e78b0d844b4f3aa6e76f1671c95c7a",
     "docs/NATIVE_BACKEND.md": "cc5b3680a3e250a4bcaa31170d40f5c7cf3fa3ecc74a489613a9a61bfeafd51f",
     "docs/ROADMAP.md": "df0c367548625307b31994baf8702d234ebb59bcc42d3afd7c2c0b79090b0c12",
     "docs/RUST_CRATE_SHIMS.md": "4365b064cbc9a05733710d3a609c1db2623b28cb9ed4ba0e48536e35f9d58c47",
@@ -912,6 +928,8 @@
     "tests/conformance/bytes-mutation/same_carrier.kofun": "114d7b5fc79b76c38d23bac12dc5d3dcec523edb57ca7f605c34ba920b92eceb",
     "tests/conformance/capabilities.tsv": "c717a515d2b6c92f56ec47c6b1752974dfeb7fe3e6c2d238ad8ea87a4840a479",
     "tests/conformance/functions/division_floor_signs.kofun": "6bfd48679ebcf604305c78271b80e803866a64d8e9c8f732f5b1884d4d0d67b0",
+    "tests/conformance/generic-functions-stage2/README.md": "d6ae44760fd615f101be056bf250ee0c93c1f24ecdc0e274c5f071cfa46b43da",
+    "tests/conformance/generic-functions-stage2/nested.kofun": "8c4314125a2e80b2fd1d60a23733919028958434a6bfeac8d89df7a50fe28965",
     "tests/conformance/modules/re-exports/run.sh": "c7fcf06c0d2bad456a1a2620efd2ca98fde9664c598efcb117203c330999200f",
     "tests/conformance/move-call-crossings/bytes_double.kofun": "ffd5986c03db01bf41531c28e786a4149d25202732bd5eae7596df76e6ddfe5f",
     "tests/conformance/move-call-crossings/record_edit.kofun": "df1714ff28e897992924b2fc809e4338f18c497771373c575f76fa4b85d80da4",
@@ -921,7 +939,7 @@
     "tests/conformance/scoped-parallelism-production/reject_capture_conflict.kofun": "71b6571266379592aeec398192d95827a648cfec6c931c5e2f5bce974fb6bc23",
     "tests/conformance/syntax/issues_35_47/enum_payload_unsupported_field.kofun": "e1b4ce6cda998dac0a955ed016c8eb2f81a9effaed91b823011572cf68f6c59e",
     "tests/diagnostics/README.md": "0c915028a977e49a363c31304fec0e0e4635f0c814cb0cce5cfd4cabca6ff70e",
-    "tests/diagnostics/registry.tsv": "3d1e10478e56a43822a026c709035c26060c6126cb9d2bdd00d0ca5fba57c52b",
+    "tests/diagnostics/registry.tsv": "a61c289f7ae784a7a8fee11e7fad997ebbd180a57bb202065ba800a0577ad508",
     "tests/diagnostics/stage2/e2s10_unsupported_statement.kofun": "664c4d3b0d4bcd9265fee34b3ae60d8bf0eb58c9ce5c2b504579c1249aa16f2d",
     "tests/diagnostics/visibility-api-leaks.sh": "5c65b941bec961bc7b814e3979170af630df34fa8812d0fa650639e159ea755a",
     "tests/docs/documentation_index_test.mjs": "1195ff0fb6486bd046e1b70a8d364838a51ae06b47749206f851de54ac8d4c44",
