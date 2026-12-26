@@ -257,6 +257,11 @@ monomorphization, dictionary selection, layout, or backend emission. The main
 CLI does not route ordinary builds through it. Run its analyzer- and
 sanitizer-backed gate with `task generics`.
 
+For execution, the Stage 2 pair checks explicit applications in non-generic
+callers and specializes each used declaration and concrete tuple before Core
+lowering. Run `task generic-functions-stage2` for the [C11 checkpoint and its
+limits](../../tests/conformance/generic-functions-stage2/README.md).
+
 `bootstrap/stage2/const_generics_frontend.c` is the separate typed-only
 checkpoint for integer const generics (#916). It accepts a nominal type
 declared with one `const NAME: Int` parameter, gives every instantiation an

@@ -1,0 +1,25 @@
+fn first[A, B](left: A, right: B) -> A {
+    return left
+}
+
+fn second[A, B](left: A, right: B) -> B {
+    let selected: B = right
+    return selected
+}
+
+fn eighth[A, B, C, D, E, F, G, H](a: A, b: B, c: C, d: D, e: E, f: F, g: G, h: H) -> H {
+    return h
+}
+
+fn main() {
+    let count: Int = first[Int, Bool](9, false)
+    let flag: Bool = first[Bool, Int](false, 99)
+    let other: Bool = second[Int, Bool](count, true)
+    let word: Text = second[Int, Text](7, "same prefix")
+    let last: Text = eighth[Int, Bool, Text, Int, Bool, Text, Int, Text](1, true, "x", 2, false, "y", 3, "end")
+    print(count)
+    print(flag)
+    print(other)
+    print(word)
+    print(last)
+}

@@ -10,8 +10,8 @@
 #
 # It verifies what is already published: that local `HEAD`, remote `main` and the
 # remote tag all resolve to the release commit, that the release is a nondraft
-# pre-release with exactly the nine expected assets, and that both digest
-# manifests verify the seven payloads. It does not create or push anything; the
+# pre-release with exactly the twelve expected assets, and that all three
+# manifests verify the nine payloads. It does not create or push anything. The
 # tag itself stays in the document, where a human decides to place it.
 #
 # Overridable for the self-test: RELEASE_REPO, RELEASE_REMOTE, RELEASE_SHA.
@@ -52,8 +52,8 @@ test "$(gh release view "$tag" --repo "$release_repo" \
     --json isPrerelease --jq .isPrerelease)" = true ||
     fail "$tag is not marked as a pre-release"
 test "$(gh release view "$tag" --repo "$release_repo" \
-    --json assets --jq '.assets | length')" -eq 9 ||
-    fail "$tag does not carry exactly nine assets"
+    --json assets --jq '.assets | length')" -eq 12 ||
+    fail "$tag does not carry exactly twelve assets"
 
 asset_dir=$(mktemp -d) || fail 'creating a download directory'
 trap 'rm -rf "$asset_dir"' EXIT HUP INT TERM
@@ -68,13 +68,16 @@ expected_assets=$(printf '%s\n' \
     "kofun-native-checkpoint-$version-macos-x86_64.macho" \
     "kofun-native-checkpoint-$version-SHA256SUMS" \
     "kofun-native-checkpoint-$version-windows-aarch64.exe" \
-    "kofun-native-checkpoint-$version-windows-x86_64.exe" | LC_ALL=C sort) ||
+    "kofun-native-checkpoint-$version-windows-x86_64.exe" \
+    "kofun-stage2-$version-linux-aarch64" \
+    "kofun-stage2-$version-linux-x86_64" \
+    "kofun-stage2-$version-SHA256SUMS" | LC_ALL=C sort) ||
     fail 'building the expected asset list'
 actual_assets=$(for asset in "$asset_dir"/*; do
     printf '%s\n' "${asset##*/}"
 done | LC_ALL=C sort) || fail 'listing the downloaded assets'
 test "$actual_assets" = "$expected_assets" ||
-    fail 'the published assets are not the nine expected names'
+    fail 'the published assets are not the twelve expected names'
 
 digest_tool=$root/bin/kofun || fail 'resolving the checkout root'
 digest_subcommand=digest
@@ -86,6 +89,7 @@ fi
     cd "$asset_dir" || fail "entering $asset_dir"
     source_sums="kofun-$version.tar.gz.sha256"
     native_sums="kofun-native-checkpoint-$version-SHA256SUMS"
+    stage2_sums="kofun-stage2-$version-SHA256SUMS"
     test "$(wc -l <"$source_sums" | tr -d ' ')" -eq 1 ||
         fail "$source_sums is not one line"
     test "$(wc -l <"$native_sums" | tr -d ' ')" -eq 6 ||
@@ -105,11 +109,22 @@ fi
         LC_ALL=C sort) || fail "reading the payload names from $native_sums"
     test "$actual_native_payloads" = "$expected_native_payloads" ||
         fail "$native_sums does not name the six checkpoint images"
+    # Require both basenames exactly once before asking the digest tool
+    # to open either file. Count every record, including a stray final one.
+    LC_ALL=C awk -v arm="kofun-stage2-$version-linux-aarch64" \
+        -v x86="kofun-stage2-$version-linux-x86_64" '
+        NF != 2 || length($1) != 64 || $1 ~ /[^[:xdigit:]]/ { exit 1 }
+        $2 == arm { arm_count++ }
+        $2 == x86 { x86_count++ }
+        END { if (NR != 2 || arm_count != 1 || x86_count != 1) exit 1 }
+    ' "$stage2_sums" || fail "$stage2_sums must name each Linux Stage 2 CLI exactly once"
     "$digest_tool" $digest_subcommand -c "$source_sums" ||
         fail 'the published source archive does not match its digest'
     "$digest_tool" $digest_subcommand -c "$native_sums" ||
         fail 'a published checkpoint image does not match its digest'
+    "$digest_tool" $digest_subcommand -c "$stage2_sums" ||
+        fail 'a published Linux Stage 2 CLI does not match its digest'
 ) || exit 1
 
-printf 'PASS: %s is published at %s with nine assets and both digests verify\n' \
+printf 'PASS: %s is published at %s with twelve assets and all three manifests verified\n' \
     "$tag" "$release_sha"

@@ -271,6 +271,11 @@ tasks:
     cmds:
       - "sh tests/conformance/generics/run.sh"
 
+  generic-functions-stage2:
+    desc: "Check explicit generic functions against the oracle and execute each C11 specialization"
+    cmds:
+      - "sh tests/conformance/generic-functions-stage2/check.sh"
+
   const-generics:
     desc: "Verify literal Int type arguments and their per-literal identity"
     cmds:
@@ -1681,8 +1686,8 @@ tasks:
 
   # `docs/RELEASING.md` step 4's publication verification as one command: local
   # HEAD, remote main and the remote tag agree on the release commit, the
-  # release is a nondraft pre-release with exactly nine expected assets, and
-  # both digest manifests verify the seven payloads. It creates and pushes
+  # release is a nondraft pre-release with exactly twelve expected assets, and
+  # all three digest manifests verify the nine payloads. It creates and pushes
   # nothing; placing the tag stays a deliberate act in the document.
   release-verify-publication:
     desc: "RELEASING.md step 4: verify the published release, assets and digests"
@@ -1765,6 +1770,7 @@ tasks:
             authority-affine-state \
             aggregate-bridge \
             generics \
+            generic-functions-stage2 \
             const-generics \
             generic-records-stage2 \
             generic-record-hir \

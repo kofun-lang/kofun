@@ -2523,20 +2523,8 @@ static int64_t parameter_open(const char *source, int64_t start) {
     return after_name;
 }
 
-/*
- * The `[` opening a type parameter list on a function, or -1.
- *
- * `fn identity[T](value: T)` gets no further than its name today:
- * `parameter_open` wants `(`, finds `[`, and returns -1, so every generic
- * function lands on `E2S03: malformed function` — a message a stray brace also
- * produces, spanning the `fn` rather than the binder. #1268 records that as a
- * boundary that is unnamed rather than refused, and says in as many words that
- * the existing wording is not a contract to preserve.
- *
- * Naming it is all this does. Admitting the binder is the port that follows,
- * and when that lands the caller narrows to the constructs still unsupported
- * rather than deleting the refusal.
- */
+/* The ordinary parser records the original binder span. C11 compilation
+ * uses it to enter the bounded generic checker before lowering (#1878). */
 static int64_t generic_binder_open(const char *source, int64_t start) {
     int64_t length = source_length(source);
     int64_t after_fn = skip_trivia(source, token_end(source, start));
@@ -9943,6 +9931,12 @@ static bool function_result_is_bool(const char *source, const char *name) {
     return result;
 }
 
+static bool ends_with(const char *value, const char *suffix);
+
+static bool gf_checked(const char *hir) {
+    return ends_with(hir, "\ngeneric-functions|checked\n");
+}
+
 /*
  * One argument's C expression.
  *
@@ -9965,6 +9959,11 @@ static char *emit_argument(
         callee,
         argument_index
     );
+    if (strcmp(expected_type, "Bool") == 0 && gf_checked(hir) &&
+        (token_equal(source, cursor, "true") || token_equal(source, cursor, "false"))) {
+        free(expected_type);
+        return token_copy(source, cursor);
+    }
     if (strncmp(expected_type, "Fixed[", 6) == 0 || record_has_fixed_field(source, expected_type)) {
         char *mode = function_parameter_mode(source, callee, argument_index);
         char *value = fixed_crossing(source, hir, cursor, end, expected_type, mode);
@@ -17268,6 +17267,12 @@ static char *core_parameters(
             Buffer plain;
             buffer_init(&plain);
             buffer_format(&plain, "int64_t k_b%s", binding_id);
+            declarator = plain.data;
+        } else if (token_equal(source, type_cursor, "Bool") && gf_checked(hir)) {
+            type_end = token_end(source, type_cursor);
+            Buffer plain;
+            buffer_init(&plain);
+            buffer_format(&plain, "bool k_b%s", binding_id);
             declarator = plain.data;
         } else if (token_equal(source, type_cursor, "Text")) {
             type_end = token_end(source, type_cursor);
@@ -31013,7 +31018,9 @@ static char *lower_body_with_workspace(
                 );
                 continue;
             }
-            int64_t value_end = expression_end(source, value_start);
+            bool literal = (token_equal(source, value_start, "true") ||
+                token_equal(source, value_start, "false")) && gf_checked(hir);
+            int64_t value_end = literal ? token_end(source, value_start) : expression_end(source, value_start);
             if (value_end < 0) {
                 free(emitted.data);
                 return lower_error("E2S12", "invalid Int expression", value_start);
@@ -31023,7 +31030,8 @@ static char *lower_body_with_workspace(
                 free(emitted.data);
                 return lower_error("E2S13", "expected `)`", call_close);
             }
-            char *value = emit_expression(source, hir, value_start, value_end);
+            char *value = literal ? token_copy(source, value_start) :
+                emit_expression(source, hir, value_start, value_end);
             /* `print` formatted this straight into the emitted C without the
              * `error[` check every other statement performs, so a rejected
              * argument reached the output instead of the caller. */
@@ -31038,7 +31046,15 @@ static char *lower_body_with_workspace(
                 value_start,
                 value_end
             );
-            if (strcmp(value_type, "Bool") == 0 && bool_binding_at(source, hir, value_start)) {
+            if (strcmp(value_type, "Bool") == 0 && gf_checked(hir)) {
+                Buffer text;
+                buffer_init(&text);
+                buffer_format(&text, "(%s) ? \"true\" : \"false\"", value);
+                free(value);
+                value = text.data;
+                free(value_type);
+                value_type = owned_text("Text");
+            } else if (strcmp(value_type, "Bool") == 0 && bool_binding_at(source, hir, value_start)) {
                 free(value);
                 free(value_type);
                 free(emitted.data);
@@ -40381,6 +40397,8 @@ static bool unsupported_lowering_error(const char *diagnostic) {
 
 #include "scoped_c11.h"
 
+static char *gf_specialize(const char *source);
+
 #ifdef KOFUN_STAGE2_AUTHORITY_API
 static void stage2_diagnostic_reset(Stage2AuthorityContext *context) {
     if (context != NULL) memset(context, 0, sizeof(*context));
@@ -40436,6 +40454,19 @@ static bool stage2_compile_outcome(
          * result destruction free storage already released by realloc.
          */
         result->declaration_observations = declarations.data;
+    }
+    if (strncmp(result->program_ir, "error[E2S175]", 13) == 0) {
+        /* Project failures in the user's coordinates. Never give the sidecar
+         * offsets or invented names from a concrete Core instance. A successful
+         * template still needs a source-level projection before tooling can
+         * claim a complete scope graph for it. */
+        char *checked = gf_specialize(source);
+        if (strncmp(checked, "error[", 6) == 0) {
+            free(result->program_ir);
+            result->program_ir = checked;
+        } else {
+            free(checked);
+        }
     }
     if (strncmp(result->program_ir, "error[", 6) == 0) {
         result->diagnostic = result->program_ir;
@@ -40783,6 +40814,523 @@ invalid:
     return owned_text("error[E2S224]: undeclared or invalid include name");
 }
 
+/*
+ * Explicit generic functions (#1878). Work on the original token ranges until
+ * every body, including an unused template, has been checked. A parameter's
+ * identity is its declaring function and ordinal, never its spelling. Only
+ * type sites and resolved applications are substituted when replaying a
+ * checked template into the ordinary Core pipeline.
+ */
+enum {
+    GF_TOKENS = 8192, GF_DECLS = 128, GF_ARITY = 8, GF_CALLS = 512,
+    GF_BINDINGS = 512, GF_DEPTH = 64,
+    GF_BAD = 0, GF_INT, GF_BOOL, GF_TEXT, GF_VOID, GF_PARAMETER
+};
+typedef struct {
+    int64_t start, end;
+    char *word;
+    int type_slot; /* A resolved type reference in a template, or zero. */
+    int application; /* One-based index into the call table. */
+} GfToken;
+
+typedef struct { int name, type; } GfBinding;
+typedef struct {
+    int first, name, binder_end, body, last;
+    int binders[GF_ARITY], arity, parameters, count, result;
+    unsigned signature;
+} GfDecl;
+
+typedef struct {
+    int caller, callee, first, bracket, last, arguments[GF_ARITY];
+    char *symbol;
+} GfCall;
+
+typedef struct {
+    const char *source;
+    GfToken t[GF_TOKENS + 1];
+    GfDecl decl[GF_DECLS];
+    GfBinding params[GF_BINDINGS], locals[GF_BINDINGS];
+    GfCall calls[GF_CALLS];
+    int nt, nd, np, nl, nc, nb;
+    int owner, at;
+    char *error;
+} GfProgram;
+
+static bool gf_error(GfProgram *p, const char *code, int first, int last, const char *format, ...) {
+    if (p->error == NULL) {
+        char message[4096];
+        va_list args;
+        va_start(args, format);
+        vsnprintf(message, sizeof(message), format, args);
+        va_end(args);
+        Buffer b;
+        buffer_init(&b);
+        buffer_format(&b, "error[%s]: %s at bytes %" PRId64 "..%" PRId64,
+            code, message, p->t[first].start, p->t[last].end);
+        /* The semantic-event fallback has 160 bytes, including its NUL.
+         * A long identifier must never push an original range off the end. */
+        const char *related = strstr(message, " at bytes ");
+        if (b.length >= sizeof(((Stage2StructuredDiagnostic *)0)->fallback)) {
+            b.length = 0;
+            buffer_format(&b, "error[%s]: invalid generic function", code);
+            if (related != NULL) {
+                size_t length = strspn(related + 10, "0123456789.");
+                buffer_format(&b, "; declaration at bytes %.*s", (int)length, related + 10);
+            }
+            buffer_format(&b, " at bytes %" PRId64 "..%" PRId64, p->t[first].start, p->t[last].end);
+        }
+        p->error = b.data;
+        stage2_diagnostic_set(code, p->t[first].start, p->t[last].end, true, p->error);
+    }
+    return false;
+}
+
+static bool gf_is(const GfProgram *p, const char *word) {
+    return strcmp(p->t[p->at].word, word) == 0;
+}
+
+static bool gf_take(GfProgram *p, const char *word) {
+    if (!gf_is(p, word)) return false;
+    p->at++;
+    return true;
+}
+
+static bool gf_expect(GfProgram *p, const char *word) {
+    return gf_take(p, word) || gf_error(p, "E2S84", p->at, p->at, "expected `%s`", word);
+}
+
+static bool gf_identifier(GfProgram *p) {
+    if (p->at < p->nt && strcmp(token_kind(p->source, p->t[p->at].start), "identifier") == 0)
+        return true;
+    return gf_error(p, "E2S84", p->at, p->at, "expected an identifier");
+}
+
+static int gf_find(const GfProgram *p, const char *name) {
+    for (int i = 0; i < p->nd; i++)
+        if (strcmp(p->t[p->decl[i].name].word, name) == 0) return i;
+    return -1;
+}
+
+static int gf_slot(const GfProgram *p, const char *name) {
+    const GfDecl *d = &p->decl[p->owner];
+    for (int i = 0; i < d->arity; i++)
+        if (strcmp(p->t[d->binders[i]].word, name) == 0) return i;
+    return -1;
+}
+
+static const char *gf_display(const GfProgram *p, int type) {
+    static const char *const names[] = {"", "Int", "Bool", "Text", "Void"};
+    if (type < GF_PARAMETER) return names[type];
+    int key = type - GF_PARAMETER;
+    return p->t[p->decl[key / GF_ARITY].binders[key % GF_ARITY]].word;
+}
+
+static int gf_type(GfProgram *p, bool signature, bool result) {
+    GfDecl *d = &p->decl[p->owner];
+    if (!gf_identifier(p)) return GF_BAD;
+    int i = p->at++;
+    const char *name = p->t[i].word;
+    for (int k = GF_INT; k <= GF_VOID; k++) {
+        if (strcmp(name, gf_display(p, k)) != 0) continue;
+        if (k != GF_VOID || result) return k;
+        return gf_error(p, "E2S80", i, i, "`Void` is not valid in this generic value type position");
+    }
+    int ord = gf_slot(p, name);
+    if (ord < 0) return gf_error(p, "E2S80", i, i,
+        "unknown type `%s` in `%s`; declare it in `%s[...]` or use `Int`, `Bool`, or `Text`",
+        name, p->t[d->name].word, p->t[d->name].word);
+    if (signature) d->signature |= 1u << ord;
+    p->t[i].type_slot = ord + 1;
+    return GF_PARAMETER + p->owner * GF_ARITY + ord;
+}
+
+static bool gf_more(GfProgram *p, const char *close, const char *list) {
+    if (gf_is(p, close)) return true;
+    if (!gf_expect(p, ",")) return false;
+    return !gf_is(p, close) || gf_error(p, "E2S84", p->at, p->at,
+        "trailing comma is unsupported in %s", list);
+}
+
+static bool gf_header(GfProgram *p) {
+    if (p->nd == GF_DECLS) return gf_error(p, "E2S84", p->at, p->at, "function count exceeds 128");
+    p->owner = p->nd;
+    GfDecl *d = &p->decl[p->nd];
+    d->first = p->at;
+    if (!gf_expect(p, "fn") || !gf_identifier(p)) return false;
+    d->name = p->at++;
+    const char *name = p->t[d->name].word;
+    int prev = gf_find(p, name);
+    if (prev >= 0) return gf_error(p, "E2S84", d->name, d->name,
+        "duplicate function `%s`; first declared at bytes %" PRId64 "..%" PRId64,
+        name, p->t[p->decl[prev].first].start, p->t[p->decl[prev].last].end);
+    if (gf_take(p, "[")) {
+        if (gf_is(p, "]")) return gf_error(p, "E2S80", p->at - 1, p->at,
+            "generic function `%s` must declare at least one type parameter", name);
+        while (!gf_take(p, "]")) {
+            if (!gf_identifier(p)) return false;
+            int i = p->at++;
+            if (gf_is(p, ":")) return gf_error(p, "E2S83", p->at, p->at,
+                "generic bounds are unsupported in this frontend slice; remove the bound or track bounded generics in #332");
+            if (d->arity == GF_ARITY || p->nb == 256) return gf_error(p, "E2S84", i, i,
+                "type parameter count exceeds the per-function limit 8; reduce the declaration to at most 8 parameters");
+            int prior = gf_slot(p, p->t[i].word);
+            if (prior >= 0) {
+                GfToken first = p->t[d->binders[prior]];
+                return gf_error(p, "E2S80", i, i, "duplicate type parameter `%s` in `%s`; "
+                    "first declared at bytes %" PRId64 "..%" PRId64 "; rename or remove the second parameter",
+                    first.word, name, first.start, first.end);
+            }
+            d->binders[d->arity++] = i;
+            p->nb++;
+            if (!gf_more(p, "]", "type parameter lists")) return false;
+        }
+        d->binder_end = p->at - 1;
+    }
+    d->parameters = p->np;
+    if (!gf_expect(p, "(")) return false;
+    while (!gf_take(p, ")")) {
+        if (d->arity && (gf_is(p, "read") || gf_is(p, "edit") || gf_is(p, "take")) &&
+            strcmp(p->t[p->at + 1].word, ":") != 0) {
+            Buffer b;
+            buffer_init(&b);
+            buffer_format(&b, "error[E2S175]: type parameters on a function are unsupported; "
+                "`%s` opens a type parameter list at byte %" PRId64, name, p->t[d->name + 1].start);
+            p->error = b.data;
+            return false;
+        }
+        if (!gf_identifier(p)) return false;
+        int i = p->at++;
+        if (!gf_expect(p, ":")) return false;
+        int type = gf_type(p, true, false);
+        if (!type) return false;
+        if (p->np == GF_BINDINGS || d->count == GF_ARITY) return gf_error(p, "E2S84", i, i, "value parameter count exceeds the per-function limit 8");
+        for (int j = d->parameters; j < p->np; j++)
+            if (strcmp(p->t[p->params[j].name].word, p->t[i].word) == 0)
+                return gf_error(p, "E2S84", i, i, "duplicate value parameter `%s` in `%s`", p->t[i].word, name);
+        p->params[p->np++] = (GfBinding){i, type};
+        d->count++;
+        if (!gf_more(p, ")", "value parameter lists")) return false;
+    }
+    d->result = gf_take(p, "->") ? gf_type(p, true, true) : GF_VOID;
+    if (!d->result || !gf_expect(p, "{")) return false;
+    d->body = p->at;
+    int depth = 1;
+    while (p->at < p->nt && depth) {
+        if (gf_is(p, "{")) depth++;
+        if (gf_is(p, "}")) depth--;
+        p->at++;
+    }
+    if (depth) return gf_error(p, "E2S84", d->first, p->nt, "unterminated function body");
+    d->last = p->at - 1;
+    for (int j = 0; j < d->arity; j++) {
+        if (d->signature & (1u << j)) continue;
+        int i = d->binders[j];
+        return gf_error(p, "E2S80", i, i,
+            "type parameter `%s` in `%s` is unconstrained; use it in a value parameter or result type", p->t[i].word, name);
+    }
+    p->nd++;
+    return true;
+}
+
+static int gf_value(const GfProgram *p, const char *name) {
+    const GfDecl *d = &p->decl[p->owner];
+    for (int i = p->nl - 1; i >= 0 && p->locals[i].name >= d->body; i--)
+        if (strcmp(p->t[p->locals[i].name].word, name) == 0) return p->locals[i].type;
+    for (int i = d->parameters; i < d->parameters + d->count; i++)
+        if (strcmp(p->t[p->params[i].name].word, name) == 0) return p->params[i].type;
+    return GF_BAD;
+}
+
+static int gf_substitute(const GfCall *call, int type) {
+    return type < GF_PARAMETER ? type : call->arguments[(type - GF_PARAMETER) % GF_ARITY];
+}
+
+static int gf_expression(GfProgram *p, int depth);
+
+static int gf_call(GfProgram *p, int first, int depth) {
+    const char *name = p->t[first].word;
+    int callee = gf_find(p, name);
+    if (callee < 0) return gf_error(p, "E2S84", first, first,
+        "unknown function `%s` in bounded generic call", name);
+    GfDecl *d = &p->decl[callee];
+    GfCall call = {.first = first, .caller = p->owner, .callee = callee};
+    const char *plural = d->arity == 1 ? "" : "s";
+    int count = 0;
+    if (gf_take(p, "[")) {
+        while (!gf_take(p, "]")) {
+            if (count == GF_ARITY) return gf_error(p, "E2S84", p->at, p->at, "type argument count exceeds 8");
+            int type = gf_type(p, false, false);
+            if (!type || !gf_more(p, "]", "explicit type arguments")) return GF_BAD;
+            call.arguments[count++] = type;
+        }
+        call.bracket = p->at - 1;
+        if (!d->arity) return gf_error(p, "E2S81", first + 1, call.bracket,
+            "non-generic function `%s` does not accept explicit type arguments", name);
+    } else if (d->arity) {
+        return gf_error(p, "E2S81", first, first,
+            "generic function `%s` requires %d explicit type argument%s; write `%s[...]`",
+            name, d->arity, plural, name);
+    }
+    if (count != d->arity) return gf_error(p, "E2S81", first, call.bracket,
+        "generic function `%s` expects %d explicit type argument%s, found %d; "
+        "declaration at bytes %" PRId64 "..%" PRId64,
+        name, d->arity, plural, count, p->t[d->first].start, p->t[d->last].end);
+    if (callee == p->owner && d->arity) return gf_error(p, "E2S83", first, first,
+        "recursive generic call to `%s` is unsupported in this frontend slice; call a non-recursive generic helper", name);
+    if (!gf_expect(p, "(")) return GF_BAD;
+    count = 0;
+    while (!gf_take(p, ")")) {
+        int arg = p->at;
+        if (count == GF_ARITY) return gf_error(p, "E2S84", arg, arg, "value argument count exceeds 8");
+        int actual = gf_expression(p, depth + 1);
+        if (!actual) return GF_BAD;
+        if (count < d->count) {
+            int expected = gf_substitute(&call, p->params[d->parameters + count].type);
+            if (actual != expected) {
+                Buffer text;
+                buffer_init(&text);
+                if (!d->arity) buffer_append(&text, "-");
+                for (int j = 0; j < d->arity; j++)
+                    buffer_format(&text, "%s%s -> %s", j ? ", " : "",
+                        p->t[d->binders[j]].word, gf_display(p, call.arguments[j]));
+                gf_error(p, "E2S82", arg, p->at - 1,
+                    "argument %d to `%s` has type `%s`; expected `%s` after substitution `%s`; "
+                    "declaration at bytes %" PRId64 "..%" PRId64,
+                    count + 1, name, gf_display(p, actual), gf_display(p, expected), text.data,
+                    p->t[d->first].start, p->t[d->last].end);
+                free(text.data);
+                return GF_BAD;
+            }
+        }
+        count++;
+        if (!gf_more(p, ")", "value arguments")) return GF_BAD;
+    }
+    call.last = p->at - 1;
+    if (count != d->count) return gf_error(p, "E2S82", first, call.last,
+        "function `%s` expects %d value argument%s, found %d after type-argument validation",
+        name, d->count, d->count == 1 ? "" : "s", count);
+    if (p->nc == GF_CALLS) return gf_error(p, "E2S84", first, call.last, "call count exceeds 512");
+    p->calls[p->nc++] = call;
+    p->t[first].application = p->nc;
+    return gf_substitute(&call, d->result);
+}
+
+static int gf_expression(GfProgram *p, int depth) {
+    const GfDecl *d = &p->decl[p->owner];
+    int first = p->at;
+    if (depth > GF_DEPTH) return gf_error(p, "E2S84", first, first, "expression depth exceeds 64");
+    if (first >= d->last) return gf_error(p, "E2S84", first, first, "expected a bounded generic expression");
+    const char *kind = token_kind(p->source, p->t[first].start);
+    const char *name = p->t[first].word;
+    p->at++;
+    if (strcmp(kind, "integer") == 0) return GF_INT;
+    if (strcmp(kind, "string") == 0) return GF_TEXT;
+    if (strcmp(name, "true") == 0 || strcmp(name, "false") == 0) return GF_BOOL;
+    if (strcmp(kind, "identifier") != 0) return gf_error(p, "E2S84", first, first, "unsupported expression token `%s`", name);
+    if (gf_is(p, "[") || gf_is(p, "(")) return gf_call(p, first, depth);
+    int type = gf_value(p, name);
+    if (type) return type;
+    if (gf_slot(p, name) >= 0) return gf_error(p, "E2S80", first, first,
+        "type parameter `%s` in `%s` cannot be used as a runtime value; use a value parameter or local binding instead",
+        name, p->t[d->name].word);
+    return gf_error(p, "E2S84", first, first, "unknown value `%s` in `%s`", name, p->t[d->name].word);
+}
+
+static bool gf_body(GfProgram *p) {
+    const GfDecl *d = &p->decl[p->owner];
+    const char *name = p->t[d->name].word;
+    p->at = d->body;
+    while (p->at < d->last) {
+        int first = p->at, expected;
+        bool local = gf_take(p, "let");
+        if (local) {
+            if (!gf_identifier(p)) return false;
+            first = p->at++;
+            if (!gf_expect(p, ":")) return false;
+            expected = gf_type(p, false, false);
+            if (!expected || !gf_expect(p, "=")) return false;
+        } else if (gf_take(p, "return")) {
+            expected = d->result;
+            if (expected == GF_VOID) return gf_error(p, "E2S82", first, p->at,
+                "function `%s` has no declared value result", name);
+        } else if (gf_take(p, "print")) {
+            if (!gf_expect(p, "(")) return false;
+            int arg = p->at, type = gf_expression(p, 0);
+            if (!type) return false;
+            if (type == GF_VOID) return gf_error(p, "E2S82", arg, p->at - 1, "cannot print a `Void` expression");
+            if (!gf_expect(p, ")")) return false;
+            gf_take(p, ";");
+            continue;
+        } else return gf_error(p, "E2S84", first, first,
+            "unsupported statement `%s` in bounded generic function `%s`", p->t[first].word, name);
+        int actual = gf_expression(p, 0);
+        if (!actual) return false;
+        if (expected != actual) return gf_error(p, "E2S82", first, p->at - 1,
+            "%s has type `%s`; expected `%s` after explicit generic substitution",
+            local ? "annotated local result" : "returned expression", gf_display(p, actual), gf_display(p, expected));
+        gf_take(p, ";");
+        if (!local) return p->at == d->last || gf_error(p, "E2S84", p->at, p->at,
+            "statement follows the terminal return in `%s`", name);
+        if (gf_value(p, p->t[first].word)) return gf_error(p, "E2S84", first, first,
+            "duplicate local value `%s` in `%s`", p->t[first].word, name);
+        if (p->nl == GF_BINDINGS) return gf_error(p, "E2S84", first, first, "local value count exceeds 512");
+        p->locals[p->nl++] = (GfBinding){first, expected};
+    }
+    return d->result == GF_VOID || gf_error(p, "E2S84", d->first, d->last,
+        "function `%s` with a value result is missing `return`", name);
+}
+
+/* Diagnose a cycle at the edge that closes it before rejecting the more
+ * general (acyclic) case of a generic body requiring another instance. */
+static bool gf_acyclic(GfProgram *p, int origin, int node, bool *seen) {
+    seen[node] = true;
+    for (int i = 0; i < p->nc; i++) {
+        GfCall *c = &p->calls[i];
+        if (c->caller != node) continue;
+        if (c->callee == origin) {
+            const char *name = p->t[p->decl[origin].name].word;
+            return gf_error(p, "E2S83", c->first, c->last,
+                "recursive generic call cycle reaches `%s` through `%s` -> `%s`",
+                name, p->t[p->decl[node].name].word, name);
+        }
+        if (!seen[c->callee] && !gf_acyclic(p, origin, c->callee, seen)) return false;
+    }
+    return true;
+}
+
+static char *gf_symbol(const GfProgram *p, const GfCall *c) {
+    const GfDecl *d = &p->decl[c->callee];
+    const char *name = p->t[d->name].word;
+    Buffer b;
+    buffer_init(&b);
+    buffer_format(&b, "gf_%zu_%s", strlen(name), name);
+    for (int i = 0; i < d->arity; i++) {
+        buffer_append(&b, "_");
+        buffer_append(&b, gf_display(p, c->arguments[i]));
+    }
+    /* The length separates the source name from the canonical type tuple.
+     * Neither a different tuple nor a longer source name can add this suffix. */
+    for (int i = 0; i < p->nt; i++) {
+        if (strcmp(p->t[i].word, b.data) == 0) {
+            buffer_append(&b, "x");
+            i = -1;
+        }
+    }
+    return b.data;
+}
+
+static void gf_copy(Buffer *out, const char *source, int64_t start, int64_t end) {
+    size_t bytes = (size_t)(end - start);
+    buffer_reserve(out, bytes);
+    memcpy(out->data + out->length, source + start, bytes);
+    out->length += bytes;
+    out->data[out->length] = '\0';
+}
+
+static void gf_instance(GfProgram *p, Buffer *out, const GfDecl *d, const GfCall *instance) {
+    int64_t offset = p->t[d->first].start;
+    for (int i = d->first; i <= d->last; i++) {
+        GfToken t = p->t[i];
+        const char *replacement = NULL;
+        if (i == d->name && instance) {
+            replacement = instance->symbol;
+            i = d->binder_end;
+        } else if (t.type_slot && instance) {
+            replacement = gf_display(p, instance->arguments[t.type_slot - 1]);
+        } else if (t.application && p->calls[t.application - 1].symbol) {
+            const GfCall *c = &p->calls[t.application - 1];
+            replacement = c->symbol;
+            i = c->bracket;
+        } else if (strcmp(t.word, ";") == 0) {
+            replacement = "\n";
+        }
+        if (replacement) {
+            gf_copy(out, p->source, offset, t.start);
+            buffer_append(out, replacement);
+            offset = p->t[i].end;
+        }
+    }
+    gf_copy(out, p->source, offset, p->t[d->last].end);
+}
+
+static char *gf_emit(GfProgram *p) {
+    /* Index by source order, including calls nested in a value argument.
+     * Call discovery itself is in evaluation order (inside-out). */
+    int unique[GF_CALLS], count = 0;
+    for (int i = 0; i < p->nt; i++) {
+        if (!p->t[i].application) continue;
+        int call = p->t[i].application - 1;
+        GfCall *c = &p->calls[call];
+        if (!p->decl[c->callee].arity) continue;
+        if (p->decl[c->caller].arity) {
+            gf_error(p, "E2S83", c->first, c->last, "nested generic calls are unsupported");
+            return p->error;
+        }
+        c->symbol = gf_symbol(p, c);
+        int j = 0;
+        while (j < count && strcmp(c->symbol, p->calls[unique[j]].symbol) != 0) j++;
+        if (j == count) unique[count++] = call;
+    }
+    int64_t at = 0;
+    Buffer out;
+    buffer_init(&out);
+    for (int n = 0; n < p->nd; n++) {
+        GfDecl *d = &p->decl[n];
+        gf_copy(&out, p->source, at, p->t[d->first].start);
+        if (!d->arity) gf_instance(p, &out, d, NULL);
+        bool separator = false;
+        for (int j = 0; j < count; j++) {
+            GfCall *c = &p->calls[unique[j]];
+            if (c->callee != n) continue;
+            if (separator) buffer_append(&out, "\n");
+            gf_instance(p, &out, d, c);
+            separator = true;
+        }
+        at = p->t[d->last].end;
+    }
+    buffer_append(&out, p->source + at);
+    return out.data;
+}
+
+static char *gf_check(GfProgram *p) {
+    const char *s = p->source;
+    int64_t length = source_length(s);
+    for (int64_t at = skip_lexical_trivia(s, 0); at < length;) {
+        GfToken *t = &p->t[p->nt];
+        t->start = at;
+        t->end = token_end(s, at);
+        if (p->nt == GF_TOKENS || t->end - at >= 128 || t->end <= at) {
+            gf_error(p, "E2S84", p->nt, p->nt, p->nt == GF_TOKENS
+                ? "token count exceeds 8192" : "identifier or literal exceeds the generic frontend text limit");
+            return p->error;
+        }
+        t->word = token_copy(s, at);
+        p->nt++;
+        at = skip_lexical_trivia(s, t->end);
+    }
+    p->t[p->nt] = (GfToken){.start = length, .end = length, .word = ""};
+    while (p->at < p->nt)
+        if (!gf_header(p)) return p->error;
+    for (p->owner = 0; p->owner < p->nd; p->owner++)
+        if (!gf_body(p)) return p->error;
+    for (int i = 0; i < p->nd; i++) {
+        bool seen[GF_DECLS] = {false};
+        if (p->decl[i].arity && !gf_acyclic(p, i, i, seen)) return p->error;
+    }
+    return gf_emit(p);
+}
+
+static char *gf_specialize(const char *source) {
+    GfProgram *p = allocate(sizeof(*p));
+    memset(p, 0, sizeof(*p));
+    p->source = source;
+    char *result = gf_check(p);
+    for (int i = 0; i < p->nt; i++) free(p->t[i].word);
+    for (int i = 0; i < p->nc; i++) free(p->calls[i].symbol);
+    free(p);
+    return result;
+}
+
 static int compile_file_with_bundle(
     const char *bundle_path,
     const char *input,
@@ -40837,6 +41385,29 @@ static int compile_file_with_bundle(
         return 1;
     }
     char *ir = parse_program(source);
+    bool generics = ends_with(output, ".c") && strncmp(ir, "error[E2S175]", 13) == 0;
+    if (generics) {
+        char *instances = gf_specialize(source);
+        free(ir);
+        free(tokens);
+        free(source);
+        source_length_text = NULL;
+        token_end_memo_source = NULL;
+        source = instances;
+        if (strncmp(source, "error[", 6) == 0) {
+            puts(source);
+            free(source);
+            return 1;
+        }
+        tokens = lex_source(source);
+        if (strncmp(tokens, "error[", 6) == 0) {
+            puts(tokens);
+            free(tokens);
+            free(source);
+            return 1;
+        }
+        ir = parse_program(source);
+    }
     if (strncmp(ir, "error[", 6) == 0) {
         puts(ir);
         free(ir);
@@ -40932,7 +41503,16 @@ static int compile_file_with_bundle(
             free(source);
             return status;
         }
-        char *c_source = lower_c(source, hir);
+        /* Only the complete bounded checker can grant these Bool operations.
+         * The private marker is never written to the public scope HIR. */
+        Buffer checked = {0};
+        if (generics) {
+            buffer_init(&checked);
+            buffer_append(&checked, hir);
+            buffer_append(&checked, "generic-functions|checked\n");
+        }
+        char *c_source = lower_c(source, generics ? checked.data : hir);
+        free(checked.data);
         if (strncmp(c_source, "error[", 6) == 0) {
             int status = unsupported_lowering_error(c_source) ? 3 : 1;
             puts(c_source);

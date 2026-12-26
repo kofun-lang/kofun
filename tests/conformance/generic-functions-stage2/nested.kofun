@@ -1,0 +1,12 @@
+fn inner[T](value: T) -> T {
+    return value
+}
+
+fn outer[T](value: T) -> T {
+    return inner[T](value)
+}
+
+fn main() {
+    let answer: Int = outer[Int](42)
+    print(answer)
+}

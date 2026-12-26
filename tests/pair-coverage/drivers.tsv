@@ -77,6 +77,7 @@ forbidden-requirements-census
 fuzz
 gate-reachability
 generic-adt-hir
+generic-functions-stage2
 generic-record-hir
 generic-records-stage2
 generics
