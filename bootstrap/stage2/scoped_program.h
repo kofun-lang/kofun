@@ -6,7 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { KSP_TASKS = 64, KSP_SLOTS = 256, KSP_NODES = 2048, KSP_STMTS = 512 };
+enum { KSP_TASKS = 64, KSP_SLOTS = 256, KSP_NODES = 2048, KSP_STMTS = 512,
+       KSP_RECORDS = 64, KSP_FIELDS = 64 };
 typedef enum {
     KSP_INT, KSP_LOCAL, KSP_ADD, KSP_SUB, KSP_MUL, KSP_EQ, KSP_LT,
     KSP_JOIN, KSP_CANCELLED
@@ -58,13 +59,24 @@ typedef struct {
     int64_t operand;
 } KspFunction;
 
+/* A flat record owns a consecutive run of integer slots. Field labels
+ * resolve to declaration ordinals, not constructor argument positions.
+ * Keep the declaration tokens in the input until a binding is built. */
+typedef struct {
+    char name[64];
+    int count;
+    const char *fields[KSP_FIELDS];
+} KspRecord;
+
 typedef struct {
     const char *source, *at, *end, *statement, *scope_at;
     int parent_actions;
     ScopedProgram *program;
-    char scope[64], slots[KSP_SLOTS][64];
+    char scope[64], slots[KSP_SLOTS][64], fields[KSP_SLOTS][64];
     unsigned char mut[KSP_SLOTS], moved[KSP_SLOTS], live[KSP_TASKS], unit[KSP_TASKS];
     KspFunction functions[64];
+    KspRecord records[KSP_RECORDS];
+    int record_count;
     int function_count, scope_base, task_base, task, tail, depth;
 } KspParser;
 
@@ -129,9 +141,15 @@ static int ksp_need(KspParser *p, const char *word) {
     return 0;
 }
 static int ksp_name(KspParser *p, char name[64]) {
+    static const char *const keywords[] = {
+        "fn", "let", "mut", "return", "if", "else", "while", "for", "in",
+        "break", "continue", "true", "false", "match", "type", "par"
+    };
     size_t n = (size_t)(p->end - p->at);
     if (!ksp_letter(*p->at) || n >= 64)
         return ksp_error(p, 154, "expected a bounded identifier");
+    for (size_t i = 0; i < sizeof(keywords) / sizeof(*keywords); ++i)
+        if (ksp_is(p, keywords[i])) return ksp_error(p, 154, "expected a bounded identifier");
     memcpy(name, p->at, n);
     name[n] = 0;
     ksp_scan(p, p->end);
@@ -184,6 +202,55 @@ static int ksp_fresh(KspParser *p, const char *name) {
     return 0;
 }
 
+static KspRecord *ksp_record(KspParser *p) {
+    for (int i = 0; i < p->record_count; ++i)
+        if (ksp_is(p, p->records[i].name)) return &p->records[i];
+    return NULL;
+}
+
+static int ksp_ordinal(const KspRecord *record, const char *name) {
+    size_t n = strlen(name);
+    for (int i = 0; i < record->count; ++i) {
+        const char *field = record->fields[i];
+        if (!strncmp(field, name, n) && !ksp_letter(field[n]) && !ksp_digit(field[n]))
+            return i;
+    }
+    return -1;
+}
+
+static int ksp_declare_record(KspParser *p) {
+    /* The direct ELF frontend does not run the general declaration pass.
+     * Keep its nominal names in step with reserved_type_name. */
+    static const char *const reserved[] = {
+        "Int", "Bool", "Float", "Unit", "Text", "List", "Bytes", "Fixed",
+        "DecimalError", "_", "RootAuthority", "EnvironmentAuthority", "EnvironmentKey"
+    };
+    if (p->record_count == KSP_RECORDS)
+        return ksp_error(p, 154, "too many scoped record types");
+    for (size_t i = 0; i < sizeof(reserved) / sizeof(*reserved); ++i)
+        if (ksp_is(p, reserved[i])) return ksp_error(p, 154, "invalid scoped record type");
+    if (ksp_record(p)) return ksp_error(p, 154, "invalid scoped record type");
+    for (int i = 0; i < p->function_count; ++i)
+        if (ksp_is(p, p->functions[i].name))
+            return ksp_error(p, 154, "scoped constructor conflicts with a function");
+    KspRecord *record = &p->records[p->record_count++];
+    if (ksp_name(p, record->name) < 0 || !ksp_need(p, "=") || !ksp_need(p, "{")) return -1;
+    do {
+        const char *label = p->at;
+        char name[64];
+        if (record->count == KSP_FIELDS)
+            return ksp_error(p, 154, "too many scoped record fields");
+        if (ksp_name(p, name) < 0) return -1;
+        if (ksp_ordinal(record, name) >= 0) {
+            ksp_scan(p, label);
+            return ksp_error(p, 154, "duplicate scoped record field");
+        }
+        record->fields[record->count++] = label;
+        if (!ksp_need(p, ":") || !ksp_need(p, "Int")) return -1;
+    } while (ksp_eat(p, ","));
+    return ksp_need(p, "}") ? 0 : -1;
+}
+
 /* Lexical liveness, never thread completion, decides which accesses overlap.
  * A take consumes the parent place even if a later join succeeds. */
 static int ksp_access(KspParser *p, int slot, int mode) {
@@ -200,10 +267,11 @@ static int ksp_access(KspParser *p, int slot, int mode) {
         int other = p->program->tasks[i].access[slot];
         if (p->live[i] && i != p->task && other && (other != 1 || mode != 1)) {
             const char *modes[] = {"", "read", "edit", "take"};
-            char reason[320], actor[96] = "parent";
+            char reason[352], actor[96] = "parent";
             if (p->task >= 0) snprintf(actor, sizeof(actor), "task %s", p->program->tasks[p->task].name);
-            snprintf(reason, sizeof(reason), "%s %s conflicts with task %s %s on %s",
-                     actor, modes[mode], p->program->tasks[i].name, modes[other], p->slots[slot]);
+            snprintf(reason, sizeof(reason), "%s %s conflicts with task %s %s on %s%s%s",
+                     actor, modes[mode], p->program->tasks[i].name, modes[other],
+                     p->slots[slot], p->fields[slot][0] ? "." : "", p->fields[slot]);
             return ksp_error(p, p->task < 0 ? 185 : 183, reason);
         }
     }
@@ -213,6 +281,38 @@ static int ksp_access(KspParser *p, int slot, int mode) {
     }
     if (mode == 3) p->moved[slot] = 1;
     return slot;
+}
+
+/* A whole-record read overlaps every field. Report the first live conflict
+ * before declining the unsupported aggregate value. */
+static int ksp_whole_read(KspParser *p, int first, const char *start) {
+    ksp_scan(p, start);
+    for (int i = first; i < p->program->slot_count && !strcmp(p->slots[first], p->slots[i]); ++i)
+        if (ksp_access(p, i, 1) < 0) return -1;
+    return ksp_error(p, 154, "whole scoped record is not an Int");
+}
+
+/* The caller has consumed the binding name. Only a field, never the first
+ * slot of an aggregate by accident, can reach a scalar operation. */
+static int ksp_project(KspParser *p, int first, const char *start) {
+    if (!ksp_eat(p, ".")) return ksp_whole_read(p, first, start);
+    const char *label = p->at;
+    char name[64];
+    if (ksp_name(p, name) < 0) return -1;
+    if (ksp_is(p, "(")) return ksp_error(p, 154, "scoped record field is not callable");
+    for (int i = first; i < p->program->slot_count && !strcmp(p->slots[first], p->slots[i]); ++i)
+        if (!strcmp(p->fields[i], name)) return i;
+    ksp_scan(p, label);
+    return ksp_error(p, 154, "unknown scoped record field");
+}
+
+static int ksp_field_access(KspParser *p, int slot, int mode, const char *start) {
+    const char *after = p->at;
+    ksp_scan(p, start);
+    if (mode == 3) return ksp_error(p, 154, "cannot transfer a scoped record field");
+    int result = ksp_access(p, slot, mode);
+    ksp_scan(p, after);
+    return result;
 }
 
 /* Resolve simple, explicit unary integer operations once. Other bodies must
@@ -246,6 +346,51 @@ static int ksp_function(KspParser *p, const char *name) {
 }
 
 static int ksp_expr(KspParser *p, int prec);
+
+static int ksp_bind_record(KspParser *p, const char *name, const KspRecord *record) {
+    int first = p->program->slot_count;
+    if (record->count > KSP_SLOTS - first)
+        return ksp_error(p, 154, "scoped binding limit is 256");
+    ksp_scan(p, p->end);
+    if (!ksp_need(p, "=")) return -1;
+    if (!ksp_is(p, record->name)) {
+        for (int i = 0; i < first; ++i) {
+            if (!p->slots[i][0] || !p->fields[i][0] || !ksp_is(p, p->slots[i])) continue;
+            const char *root = p->at;
+            ksp_scan(p, p->end);
+            int projection = ksp_is(p, ".");
+            ksp_scan(p, root);
+            if (!projection) return ksp_whole_read(p, i, root);
+            break;
+        }
+    }
+    if (!ksp_need(p, record->name) || !ksp_need(p, "(")) return -1;
+    /* Each field gets exactly one initializer, evaluated in source order.
+     * Publish the binding only after the last expression has been checked. */
+    for (int i = 0; i < record->count; ++i) {
+        if (i && !ksp_need(p, ",")) return -1;
+        const char *label = p->at;
+        char field[64];
+        if (ksp_name(p, field) < 0) return -1;
+        int ordinal = ksp_ordinal(record, field);
+        int slot = first + ordinal;
+        if (ordinal < 0 || p->fields[slot][0]) {
+            ksp_scan(p, label);
+            return ksp_error(p, 154, ordinal < 0 ? "unknown scoped record field" :
+                             "duplicate scoped record field");
+        }
+        if (!ksp_need(p, ":")) return -1;
+        int n = ksp_expr(p, 0);
+        if (n < 0 || ksp_stmt(p, KSP_SET, slot, n) < 0) return -1;
+        strcpy(p->slots[slot], name);
+        strcpy(p->fields[slot], field);
+        p->mut[slot] = 1;
+    }
+    if (!ksp_need(p, ")")) return -1;
+    p->program->slot_count += record->count;
+    return 0;
+}
+
 static int ksp_atom(KspParser *p) {
     if (ksp_eat(p, "(")) {
         int n = ksp_expr(p, 0);
@@ -260,6 +405,24 @@ static int ksp_atom(KspParser *p) {
     char name[64];
     if (ksp_name(p, name) < 0) return -1;
     if (!strcmp(name, p->scope)) return ksp_error(p, 187, "scope token may not escape");
+    int id = ksp_slot(p, name);
+    if (ksp_is(p, "(")) {
+        /* The handle being initialized is not in scope in its own body. */
+        int handle = ksp_handle(p, name);
+        if (id >= 0) {
+            ksp_scan(p, start);
+            return ksp_error(p, 154, "scoped binding is not callable");
+        }
+        if (p->scope[0] && handle >= p->task_base && handle != p->task) {
+            ksp_scan(p, start);
+            return ksp_error(p, 187, "task handle cannot be called");
+        }
+    }
+    if (id >= 0 && p->fields[id][0]) {
+        int slot = ksp_project(p, id, start);
+        if (slot < 0 || ksp_field_access(p, slot, 1, start) < 0) return -1;
+        return ksp_node(p, KSP_LOCAL, -1, -1, slot, 0);
+    }
     if (ksp_eat(p, ".")) {
         int id = ksp_handle(p, name);
         if (p->task >= 0 || !p->scope[0] || id < p->task_base)
@@ -280,13 +443,29 @@ static int ksp_atom(KspParser *p) {
             KspFunction *f = &p->functions[i];
             if (strcmp(name, f->name)) continue;
             char arg[64];
+            const char *actual = p->at;
             int mode = ksp_eat(p, "read") ? 1 : ksp_eat(p, "edit") ? 2 : ksp_eat(p, "take") ? 3 : 0;
+            if (mode && ksp_is(p, ".")) {
+                ksp_scan(p, actual);
+                mode = 0;
+            }
             if (mode && mode != f->mode) return ksp_error(p, 188, "argument mode differs from declaration");
-            if (ksp_name(p, arg) < 0 || !ksp_need(p, ")")) return -1;
-            if (ksp_slot(p, arg) < 0 && (!strcmp(arg, p->scope) || ksp_handle(p, arg) >= 0))
+            const char *arg_start = p->at;
+            if (ksp_name(p, arg) < 0) return -1;
+            int slot = ksp_slot(p, arg);
+            int projected = slot >= 0 && p->fields[slot][0];
+            if (projected && mode) {
+                ksp_scan(p, actual);
+                return ksp_error(p, 154, "scoped field arguments use the declared mode");
+            }
+            if (projected && (slot = ksp_project(p, slot, arg_start)) < 0) return -1;
+            const char *close = p->end;
+            if (!ksp_need(p, ")")) return -1;
+            if (slot < 0 && (!strcmp(arg, p->scope) || ksp_handle(p, arg) >= 0))
                 return ksp_error(p, 187, "scope tokens and handles cannot be passed");
-            int slot = ksp_access(p, ksp_slot(p, arg), f->mode);
-            if (slot < 0) return -1;
+            if (projected) {
+                if (ksp_field_access(p, slot, f->mode, arg_start) < 0) return -1;
+            } else if (ksp_access(p, slot, f->mode) < 0) return -1;
             int n = ksp_node(p, KSP_LOCAL, -1, -1, slot, 0);
             if (n < 0) return -1;
             if (f->op != KSP_LOCAL) {
@@ -298,6 +477,8 @@ static int ksp_atom(KspParser *p) {
                 if (p->task < 0) return ksp_error(p, 154, "edit operation requires a task body");
                 if (p->statement != start || ksp_is(p, "+") || ksp_is(p, "-") || ksp_is(p, "*"))
                     return ksp_error(p, 154, "edit operation is a statement, not an Int");
+                if (projected && !ksp_is(p, "}") && !memchr(close, '\n', (size_t)(p->at - close)))
+                    return ksp_error(p, 154, "expected end of scoped field edit");
                 if (ksp_stmt(p, KSP_SET, slot, n) < 0) return -1;
                 return ksp_node(p, KSP_INT, -1, -1, -1, 0);
             }
@@ -305,7 +486,6 @@ static int ksp_atom(KspParser *p) {
         }
         return ksp_error(p, 154, "unsupported scoped call");
     }
-    int id = ksp_slot(p, name);
     if (id < 0 && ksp_handle(p, name) >= 0) return ksp_error(p, 187, "task handle may not escape");
     if (ksp_access(p, id, 1) < 0) return -1;
     return ksp_node(p, KSP_LOCAL, -1, -1, id, 0);
@@ -360,8 +540,10 @@ static int ksp_body(KspParser *p) {
             char name[64];
             if (ksp_name(p, name) < 0) return -1;
             if (ksp_eat(p, "=")) {
-                int slot = ksp_access(p, ksp_slot(p, name), 2);
-                if (slot < 0) return -1;
+                int slot = ksp_slot(p, name);
+                if (slot >= 0 && p->fields[slot][0])
+                    return ksp_error(p, 188, "edit requires a mutable binding");
+                if (ksp_access(p, slot, 2) < 0) return -1;
                 int n = ksp_expr(p, 0);
                 if (n < 0 || ksp_stmt(p, KSP_SET, slot, n) < 0) return -1;
                 continue;
@@ -424,6 +606,11 @@ static int ksp_parent(KspParser *p) {
         int mut = ksp_eat(p, "mut");
         if (ksp_name(p, name) < 0 || ksp_fresh(p, name) < 0) return -1;
         int annotation = ksp_eat(p, ":");
+        KspRecord *record = annotation ? ksp_record(p) : NULL;
+        if (record) {
+            if (mut) return ksp_error(p, 154, "scoped record bindings are immutable");
+            return ksp_bind_record(p, name, record);
+        }
         if ((annotation && !ksp_need(p, "Int")) || !ksp_need(p, "=")) return -1;
         if (p->scope[0] && ksp_eat(p, p->scope)) {
             if (mut || annotation || !ksp_eat(p, ".") || !ksp_eat(p, "spawn"))
@@ -462,6 +649,8 @@ static int ksp_parent(KspParser *p) {
         if (ksp_eat(p, "=")) {
             int slot = ksp_slot(p, name);
             int n = ksp_expr(p, 0);
+            if (n >= 0 && slot >= 0 && p->fields[slot][0])
+                return ksp_error(p, 188, "edit requires a mutable binding");
             if (n < 0 || ksp_access(p, slot, 2) < 0) return -1;
             return ksp_stmt(p, KSP_SET, slot, n);
         }
@@ -492,7 +681,15 @@ static int scoped_parse(const char *source, ScopedProgram *out) {
     ksp_scan(&p, source);
     for (;;) {
         char name[64];
-        if (!ksp_need(&p, "fn") || ksp_name(&p, name) < 0) return -1;
+        if (ksp_eat(&p, "type")) {
+            if (ksp_declare_record(&p) < 0) return -1;
+            continue;
+        }
+        if (!ksp_need(&p, "fn")) return -1;
+        if (ksp_record(&p)) return ksp_error(&p, 154, "scoped constructor conflicts with a function");
+        if (ksp_is(&p, "print") || ksp_is(&p, "panic") || ksp_is(&p, "cancelled"))
+            return ksp_error(&p, 154, "scoped function shadows a built-in operation");
+        if (ksp_name(&p, name) < 0) return -1;
         if (!strcmp(name, "main")) break;
         if (ksp_function(&p, name) < 0) return -1;
     }
