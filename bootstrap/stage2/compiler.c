@@ -50266,6 +50266,15 @@ static char *gr_build_layout(const char *source, const char *identity, int64_t a
                 width = layout->size; boundary = layout->align;
                 c = nested = record_c_type_name(stored);
             }
+        }
+        /* #1270: a stored field may name an ADT; its layout builds first. */
+        else if (adt_declaration_start(source, stored) >= 0) {
+            error = adt_build_layout(source, stored, at, &active, layouts);
+            if (!error) {
+                GrConcreteLayout *layout = gr_find_layout(layouts, stored);
+                width = layout->size; boundary = layout->align;
+                c = nested = adt_c_type_name(stored);
+            }
         } else {
             Buffer detail;
             buffer_init(&detail);
@@ -50435,6 +50444,11 @@ static char *adt_payload_c_type(
         *out_c = "bool"; *out_width = 1; *out_align = 1;
         return NULL;
     }
+    /* Unit holds nothing: it contributes no union member and no width. */
+    if (strcmp(stored, "Unit") == 0) {
+        *out_c = NULL; *out_width = 0; *out_align = 1;
+        return NULL;
+    }
     bool is_record = record_declaration_start(source, stored) >= 0;
     bool is_adt = !is_record && adt_declaration_start(source, stored) >= 0;
     if (is_record || is_adt) {
@@ -50545,32 +50559,34 @@ static char *adt_build_layout(
                     &c, &c_owned, &width, &boundary);
                 free(stored);
                 if (!error) {
-                    has_payload = true;
                     if (width > payload_width) payload_width = width;
                     if (boundary > payload_align) payload_align = boundary;
-                    char *fname = token_copy(source, field_name);
-                    bool seen = false;
-                    for (int64_t m = 0; m < member_count; ++m) {
-                        if (strcmp(member_name[m], fname) != 0) continue;
-                        seen = true;
-                        if (strcmp(member_c[m], c) != 0) {
-                            Buffer detail;
-                            buffer_init(&detail);
-                            buffer_format(&detail,
-                                "constructors of `%s` reuse field name `%s` for different payload types",
-                                base, fname);
-                            error = gr_refusal("E2S201", detail.data, at);
-                            free(detail.data);
+                    if (c != NULL) {
+                        has_payload = true;
+                        char *fname = token_copy(source, field_name);
+                        bool seen = false;
+                        for (int64_t m = 0; m < member_count; ++m) {
+                            if (strcmp(member_name[m], fname) != 0) continue;
+                            seen = true;
+                            if (strcmp(member_c[m], c) != 0) {
+                                Buffer detail;
+                                buffer_init(&detail);
+                                buffer_format(&detail,
+                                    "constructors of `%s` reuse field name `%s` for different payload types",
+                                    base, fname);
+                                error = gr_refusal("E2S201", detail.data, at);
+                                free(detail.data);
+                            }
                         }
+                        if (!error && !seen) {
+                            member_name[member_count] = fname;
+                            member_c[member_count] = c;
+                            member_c_owned[member_count] = c_owned;
+                            member_count += 1;
+                            fname = NULL;
+                        }
+                        free(fname);
                     }
-                    if (!error && !seen) {
-                        member_name[member_count] = fname;
-                        member_c[member_count] = c;
-                        member_c_owned[member_count] = c_owned;
-                        member_count += 1;
-                        fname = NULL;
-                    }
-                    free(fname);
                 }
             }
         }

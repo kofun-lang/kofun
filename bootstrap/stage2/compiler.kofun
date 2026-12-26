@@ -3005,6 +3005,14 @@ fn type_parameter_list_error(source: Text, start: Int) -> Text {
         if starts_with(names, "error[") { return names }
         if len(names) > 0 { return "" }
     }
+    # #1270: an executable generic ADT declaration (type binders on a sum
+    # type) is lowered by the ADT execution backend, not refused here. An
+    # error from the binder scan still propagates.
+    if executable_adt_generic(source, start) {
+        let names = generic_adt_binder_names(source, start, "adt")
+        if starts_with(names, "error[") { return names }
+        if len(names) > 0 { return "" }
+    }
     if token_text(source, keyword) != "const" {
         return "error[E2S148]: type parameters on a nominal type are unsupported; `" +
         name +
@@ -37385,6 +37393,47 @@ fn executable_record_symbol(identity: Text, path: Text) -> Text {
     return out
 }
 
+# The backend C symbol of one concrete ADT instantiation (#1270). Same frame
+# as executable_record_symbol, with the ADT declaration kind in the owner
+# TypeId and an "adt-c11/v1" kind tag, so a record and an ADT never collide.
+fn executable_adt_symbol(identity: Text, path: Text) -> Text {
+    let id = generic_record_constructed_id(generic_adt_type_id(path, const_type_base(identity), "adt"),
+        executable_record_argument_hexes(identity, path))
+    let target = "x86_64-linux"
+    let backend = "adt-c11/v1"
+    let layout = "aggregate-layout-v1"
+    let hash = scoped_hir_hash_frame("kofun.id.backend-symbol/v1",
+        scoped_hir_text_hex(target) + "00", id,
+        "00" + scoped_hir_text_hex(backend) + "00", scoped_hir_text_hex(layout))
+    let alphabet = "abcdefghijklmnopqrstuvwxyz234567"
+    let one = 1
+    let mut out = "KofunADT_"
+    let mut bits = 0
+    let mut value = 0
+    let mut index = 0
+    while index < len(hash) {
+        value = value * 16 + scoped_hir_hex_digit(text_slice(hash, index, index + 1))
+        bits = bits + 4
+        if bits >= 5 {
+            bits = bits - 5
+            let divisor = one.shl(bits)
+            let digit = value // divisor
+            out = out + text_slice(alphabet, digit, digit + 1)
+            value = value % divisor
+        }
+        index = index + 1
+    }
+    if bits > 0 {
+        let digit = value.shl(5 - bits)
+        out = out + text_slice(alphabet, digit, digit + 1)
+    }
+    return out
+}
+
+fn adt_c_type_name(adt_type: Text) -> Text {
+    return executable_adt_symbol(adt_type, "main.kofun")
+}
+
 # Order dependencies by substituted stored fields. An argument ignored by
 # its declaration does not introduce a by-value cycle.
 fn executable_record_visit(source: Text, identity: Text, rows: Text, stack: Text, at: Int) -> Text {
@@ -37418,6 +37467,10 @@ fn executable_record_visit(source: Text, identity: Text, rows: Text, stack: Text
         if record_declaration_start(source, const_type_base(field)) >= 0 {
             result = executable_record_visit(source, field, result, stack + identity + "|", at)
             if starts_with(result, "error[") { return result }
+        } else if adt_declaration_start(source, const_type_base(field)) >= 0 {
+            # #1270: a stored field may name an ADT; its layout builds first.
+            result = executable_adt_visit(source, field, result, stack + identity + "|", at)
+            if starts_with(result, "error[") { return result }
         } else if field != "Int" && field != "Text" && field != "Bool" && field != "Bytes" && field != "List[Int]" {
             return generic_record_refusal("E2S201", "unsupported stored field type `" + field + "`", at)
         }
@@ -37434,14 +37487,82 @@ fn executable_record_visit(source: Text, identity: Text, rows: Text, stack: Text
     return result + identity
 }
 
+# Generic-ADT layout row validation (#1270). Mirrors executable_record_visit
+# for ADTs: one row per concrete instantiation, tag + union payload layout,
+# payload types read with every binder replaced by its argument spelling.
+fn executable_adt_visit(source: Text, identity: Text, rows: Text, stack: Text, at: Int) -> Text {
+    if len(identity) > 128 && (stack != "|" || contains(identity, "[")) {
+        return generic_record_refusal("E2S198", "constructed TypeRef exceeds its display bound", at)
+    }
+    if contains("\n" + rows + "\n", "\n" + identity + "\n") { return rows }
+    let base = const_type_base(identity)
+    let decl = adt_declaration_start(source, base)
+    if decl < 0 { return generic_record_refusal("E2S196", "unknown ADT declaration `" + base + "`", at) }
+    if contains(stack, "|" + identity + "|") {
+        if ends_with(stack, "|" + identity + "|") {
+            return generic_record_refusal("E2S210", "recursive by-value ADT layout", at)
+        }
+        return generic_record_refusal("E2S211", "mutually recursive by-value ADT layout", at)
+    }
+    let names = generic_adt_binder_names(source, decl, "adt")
+    if starts_with(names, "error[") { return names }
+    let args = executable_record_arguments(identity)
+    let count = generic_record_lines(args)
+    if count != generic_record_comma_count(names) {
+        return generic_record_refusal("E2S206", "`" + base + "` expects " +
+            to_text(generic_record_comma_count(names)) + " arguments, got " + to_text(count), at)
+    }
+    let mut result = rows
+    let equals = type_equals_token(source, decl)
+    let mut pipe = skip_trivia(source, token_end(source, equals))
+    let decl_end = type_declaration_end(source, decl)
+    while pipe < decl_end && token_text(source, pipe) == "|" {
+        let constructor = skip_trivia(source, token_end(source, pipe))
+        let open = skip_trivia(source, token_end(source, constructor))
+        if open < decl_end && token_text(source, open) == "(" {
+            let field_name = skip_trivia(source, token_end(source, open))
+            let colon = skip_trivia(source, token_end(source, field_name))
+            let type_at = skip_trivia(source, token_end(source, colon))
+            if type_at < decl_end {
+                let type_end = generic_record_type_end(source, type_at, decl_end)
+                if type_end <= type_at {
+                    return generic_record_refusal("E2S213", "malformed constructor payload type", type_at)
+                }
+                let stored = executable_adt_substitute(source, type_at, type_end, names, args)
+                if record_declaration_start(source, stored) >= 0 {
+                    result = executable_record_visit(source, stored, result, stack + identity + "|", at)
+                    if starts_with(result, "error[") { return result }
+                } else if adt_declaration_start(source, const_type_base(stored)) >= 0 {
+                    result = executable_adt_visit(source, stored, result, stack + identity + "|", at)
+                    if starts_with(result, "error[") { return result }
+                } else if stored != "Int" && stored != "Text" && stored != "Bool" && stored != "Unit" {
+                    return generic_record_refusal("E2S201", "unsupported constructor payload type `" + stored + "`", at)
+                }
+            }
+        }
+        pipe = skip_trivia(source, enum_constructor_token_end(source, constructor))
+    }
+    let mut found = 0
+    let mut index = 0
+    while index < generic_record_lines(result) {
+        if const_type_base(generic_record_line(result, index)) == base { found = found + 1 }
+        index = index + 1
+    }
+    if found >= 8 { return generic_record_refusal("E2S217", "`" + base + "` has more than 8 instantiations", decl) }
+    if len(result) > 0 { result = result + "\n" }
+    return result + identity
+}
+
 fn executable_record_instances(source: Text) -> Text {
-    # Diagnose an unsupported generic ADT before the record-only layout pass
-    # resolves a field that uses it, including a forward reference.
+    # Diagnose an unsupported parameterized declaration before the layout pass
+    # resolves a field that uses it, including a forward reference. An
+    # executable generic ADT (#1270) is lowered by the ADT backend, so it is
+    # not unsupported here.
     let first = after_optional_module_header(source, 0)
     let mut declaration = first
     while declaration < len(source) {
         let start = type_declaration_start(source, declaration)
-        if start >= 0 && type_parameter_open(source, start) >= 0 && !record_declaration_at(source, start) {
+        if start >= 0 && type_parameter_open(source, start) >= 0 && !record_declaration_at(source, start) && !adt_declaration_at(source, start) {
             return type_parameter_list_error(source, start)
         }
         let end = top_level_end(source, declaration)
@@ -37463,16 +37584,29 @@ fn executable_record_instances(source: Text) -> Text {
                 rows = executable_record_visit(source, type_name(source, start), rows, "|", start)
                 if starts_with(rows, "error[") { return rows }
             }
+            # #1270: binder-free ADT declarations build layouts too; generic
+            # ADTs arrive through their applications below.
+            if adt_declaration_at(source, start) && type_parameter_open(source, start) < 0 {
+                rows = executable_adt_visit(source, type_name(source, start), rows, "|", start)
+                if starts_with(rows, "error[") { return rows }
+            }
             cursor = skip_trivia(source, end)
         } else {
             if token_kind(source, cursor) == "identifier" {
-                let end = executable_record_application_end(source, cursor)
-                if end >= 0 {
-                    let checked = generic_record_type(source, cursor, end, "", "", "main.kofun", "", "", 0)
-                    if starts_with(checked, "error[") { return checked }
-                    let identity = executable_record_substitute(source, cursor, end, "", "")
-                    rows = executable_record_visit(source, identity, rows, "|", cursor)
+                let adt_end = executable_adt_application_end(source, cursor)
+                if adt_end >= 0 {
+                    let identity = executable_adt_substitute(source, cursor, adt_end, "", "")
+                    rows = executable_adt_visit(source, identity, rows, "|", cursor)
                     if starts_with(rows, "error[") { return rows }
+                } else {
+                    let end = executable_record_application_end(source, cursor)
+                    if end >= 0 {
+                        let checked = generic_record_type(source, cursor, end, "", "", "main.kofun", "", "", 0)
+                        if starts_with(checked, "error[") { return checked }
+                        let identity = executable_record_substitute(source, cursor, end, "", "")
+                        rows = executable_record_visit(source, identity, rows, "|", cursor)
+                        if starts_with(rows, "error[") { return rows }
+                    }
                 }
             }
             cursor = skip_trivia(source, token_end(source, cursor))
@@ -37487,6 +37621,8 @@ fn executable_record_enabled(source: Text) -> Bool {
     while cursor < len(source) {
         let start = type_declaration_start(source, cursor)
         if executable_record_generic(source, start) { return true }
+        # #1270: an executable generic ADT enables the layout pass too.
+        if executable_adt_generic(source, start) { return true }
         let end = top_level_end(source, cursor)
         if end <= cursor { return false }
         cursor = skip_trivia(source, end)
@@ -37496,12 +37632,116 @@ fn executable_record_enabled(source: Text) -> Bool {
 
 # Each row records an already classified complete C type. Nested record size
 # and alignment are read from the completed row, never guessed from a name.
+# ADT rows (#1270) emit a tag plus, when any constructor carries a payload,
+# a union whose members are the distinct substituted payload types; a
+# payload-free ADT has no payload member, so sizeof stays 8.
 fn executable_record_layouts(source: Text, rows: Text) -> Text {
     let mut output = ""
     let mut facts = ""
     let mut index = 0
     while index < generic_record_lines(rows) {
         let identity = generic_record_line(rows, index)
+        let adt_decl = adt_declaration_start(source, const_type_base(identity))
+        if adt_decl >= 0 && adt_declaration_at(source, adt_decl) {
+            let type = adt_c_type_name(identity)
+            let mut declarations = "typedef struct {\n    uint64_t tag;\n"
+            let mut assertions = ""
+            let mut size = 8
+            let mut align = 8
+            let mut has_payload = false
+            let mut members = ""
+            let mut payload_width = 0
+            let mut payload_align = 1
+            let names = generic_adt_binder_names(source, adt_decl, "adt")
+            let args = executable_record_arguments(identity)
+            let equals = type_equals_token(source, adt_decl)
+            let mut pipe = skip_trivia(source, token_end(source, equals))
+            let decl_end = type_declaration_end(source, adt_decl)
+            while pipe < decl_end && token_text(source, pipe) == "|" {
+                let constructor = skip_trivia(source, token_end(source, pipe))
+                let open = skip_trivia(source, token_end(source, constructor))
+                if open < decl_end && token_text(source, open) == "(" {
+                    let field_name_at = skip_trivia(source, token_end(source, open))
+                    let field_name = token_text(source, field_name_at)
+                    let colon = skip_trivia(source, token_end(source, field_name_at))
+                    let type_at = skip_trivia(source, token_end(source, colon))
+                    let type_end = generic_record_type_end(source, type_at, decl_end)
+                    let stored = executable_adt_substitute(source, type_at, type_end, names, args)
+                    let mut c = ""
+                    let mut width = 8
+                    let mut boundary = 8
+                    if stored == "Int" { c = "int64_t" }
+                    else if stored == "Text" { c = "const char *" }
+                    else if stored == "Bool" { c = "bool" width = 1 boundary = 1 }
+                    else if stored == "Unit" { c = "" width = 0 boundary = 1 }
+                    else {
+                        let found = find(facts, "|" + stored + "|")
+                        if found < 0 { return generic_record_refusal("E2S201", "missing payload layout", 0) }
+                        let tail = text_slice(facts, found + len(stored) + 2, len(facts))
+                        let split = find(tail, "|")
+                        width = decimal_value(text_slice(tail, 0, split))
+                        boundary = decimal_value(text_slice(tail, split + 1, find(tail, "\n")))
+                        if record_declaration_start(source, stored) >= 0 {
+                            c = record_c_type_name(stored)
+                        } else {
+                            c = adt_c_type_name(stored)
+                        }
+                    }
+                    if width > payload_width { payload_width = width }
+                    if boundary > payload_align { payload_align = boundary }
+                    # A Unit payload holds nothing, so it adds no union member.
+                    if len(c) > 0 {
+                        has_payload = true
+                        let marker = "\n" + field_name + "|"
+                        let pos = find("\n" + members, marker)
+                        if pos >= 0 {
+                            let newline_at = text_find_from(members, "\n", pos)
+                            let line = text_slice(members, pos, newline_at)
+                            let pipe_at = find(line, "|")
+                            let rest = text_slice(line, pipe_at + 1, len(line))
+                            let second_pipe = find(rest, "|")
+                            let existing = text_slice(rest, 0, second_pipe)
+                            if existing != c {
+                                return generic_record_refusal("E2S201", "constructors of `" +
+                                    const_type_base(identity) + "` reuse field name `" + field_name +
+                                    "` for different payload types", 0)
+                            }
+                        } else {
+                            members = members + field_name + "|" + c + "|" + to_text(width) + "|" +
+                                to_text(boundary) + "\n"
+                        }
+                    }
+                }
+                pipe = skip_trivia(source, enum_constructor_token_end(source, constructor))
+            }
+            if has_payload {
+                size = record_align_up(size, payload_align)
+                declarations = declarations + "    union {\n"
+                let mut m = 0
+                while m < generic_record_lines(members) {
+                    let row = generic_record_line(members, m)
+                    let pipe_at = find(row, "|")
+                    let mname = text_slice(row, 0, pipe_at)
+                    let rest = text_slice(row, pipe_at + 1, len(row))
+                    let second_pipe = find(rest, "|")
+                    let mtype = text_slice(rest, 0, second_pipe)
+                    declarations = declarations + "        " + mtype + " " + mname + ";\n"
+                    m = m + 1
+                }
+                declarations = declarations + "    } payload;\n"
+                let offset = record_align_up(8, payload_align)
+                assertions = assertions + "_Static_assert(offsetof(" + type + ", payload) == " +
+                    to_text(offset) + ", \"AggregateLayout field offset\");\n"
+                size = size + payload_width
+                if payload_align > align { align = payload_align }
+            }
+            size = record_align_up(size, align)
+            if size > 140737488355328 { return generic_record_refusal("E2S201", "ADT exceeds target object bound", 0) }
+            facts = facts + "|" + identity + "|" + to_text(size) + "|" + to_text(align) + "\n"
+            output = output + declarations + "} " + type + ";\n" + assertions +
+                "_Static_assert(sizeof(" + type + ") == " + to_text(size) + ", \"AggregateLayout ADT size\");\n" +
+                "_Static_assert(_Alignof(" + type + ") == " + to_text(align) + ", \"AggregateLayout ADT alignment\");\n\n"
+        } else {
         let type = record_c_type_name(identity)
         let fields = record_field_count(source, identity)
         let mut declarations = "typedef struct {\n"
@@ -37543,6 +37783,7 @@ fn executable_record_layouts(source: Text, rows: Text) -> Text {
         output = output + declarations + "} " + type + ";\n" + assertions +
             "_Static_assert(sizeof(" + type + ") == " + to_text(size) + ", \"AggregateLayout record size\");\n" +
             "_Static_assert(_Alignof(" + type + ") == " + to_text(align) + ", \"AggregateLayout record alignment\");\n\n"
+        }
         index = index + 1
     }
     return output
