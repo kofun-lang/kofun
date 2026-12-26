@@ -123,6 +123,7 @@ for (const { name, source, diagnostic, ir, expected } of corpus) {
         assert.equal(read(compare(repeat)), emitted, "same input at another path changed emitted C");
     }
 }
-assert.ok(names.has("positive") && executed >= 5 && names.size - executed >= 29, "incomplete generic function corpus");
+assert.ok(names.has("positive") && names.has("bound_print") && executed >= 5 && names.size - executed >= 33,
+    "incomplete generic function corpus");
 console.log("PASS: " + executed + " generic programs under strict C11 O0/O2 and ASan/UBSan, " +
     (names.size - executed) + " exact refusals without C, " + tools.length + " compiler runs per case");

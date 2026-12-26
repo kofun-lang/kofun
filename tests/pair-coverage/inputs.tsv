@@ -962,6 +962,7 @@ tests/conformance/generic-adts-stage2/refusals/missing_arm.concrete.kofun
 tests/conformance/generic-adts-stage2/refusals/missing_arm.generic.kofun
 tests/conformance/generic-adts-stage2/refusals/payload_type.concrete.kofun
 tests/conformance/generic-adts-stage2/refusals/payload_type.generic.kofun
+tests/conformance/generic-functions-stage2/bound_print.kofun
 tests/conformance/generic-functions-stage2/nested.kofun
 tests/conformance/generic-functions-stage2/tuples.kofun
 tests/conformance/generic-records-stage2/distinct.kofun

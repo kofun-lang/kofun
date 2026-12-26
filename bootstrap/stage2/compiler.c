@@ -37630,6 +37630,28 @@ static char *builtin_named_bindings(const char *hir) {
     return names.data;
 }
 
+/* Both the ordinary scope HIR and the generic body checker can resolve a
+ * builtin spelling to a value. File the error under the original callee
+ * token so the semantic producer can attach the same diagnostic to it. */
+static char *bound_builtin_error(
+    const char *source, int64_t cursor, const char *name, bool callable
+) {
+    Buffer error;
+    int64_t end = token_end(source, cursor);
+    buffer_init(&error);
+    buffer_format(
+        &error,
+        callable
+            ? "error[E2S16]: a call through a local binding named `%s` is not supported; rename the binding at byte %" PRId64
+            : "error[E2S16]: `%s` is a local binding that is not callable at byte %" PRId64,
+        name,
+        cursor
+    );
+    stage2_diagnostic_set("E2S16", cursor, end, true, error.data);
+    stage2_diagnostic_affected(STAGE2_DIAGNOSTIC_AFFECTED_CALL, cursor, end);
+    return error.data;
+}
+
 /*
  * #1890. A call spelled like a builtin whose callee is a binding in scope. A
  * statement `print(...)` has no use row in the scope HIR, so the binding is
@@ -37667,35 +37689,12 @@ static char *validate_builtin_named_calls(const char *source, const char *hir) {
                     lambda_binding_open(source, hir, binding) >= 0 ||
                     callable_parameter_type_start(source, hir, binding) >= 0;
                 if (!callable || builtin_name_not_bindable(name)) {
-                    Buffer error;
-                    buffer_init(&error);
-                    buffer_format(
-                        &error,
-                        callable
-                            ? "error[E2S16]: a call through a local binding named `%s` is not supported; rename the binding at byte %" PRId64
-                            : "error[E2S16]: `%s` is a local binding that is not callable at byte %" PRId64,
-                        name,
-                        cursor
-                    );
-                    /* The semantic producer files E2S16 under the call it
-                     * names, so both records span the callee token. */
-                    stage2_diagnostic_set(
-                        "E2S16",
-                        cursor,
-                        token_end(source, cursor),
-                        true,
-                        error.data
-                    );
-                    stage2_diagnostic_affected(
-                        STAGE2_DIAGNOSTIC_AFFECTED_CALL,
-                        cursor,
-                        token_end(source, cursor)
-                    );
+                    char *error = bound_builtin_error(source, cursor, name, callable);
                     free(binding);
                     free(name);
                     free(previous);
                     free(bound);
-                    return error.data;
+                    return error;
                 }
             }
             free(binding);
@@ -41418,6 +41417,12 @@ static bool gf_body(GfProgram *p) {
                 "function `%s` has no declared value result", name);
         } else if (gf_take(p, "print")) {
             if (!gf_expect(p, "(")) return false;
+            /* No callable values in this slice. Check before specialization
+             * moves the call, or drops an uninstantiated body altogether. */
+            if (gf_value(p, "print")) {
+                p->error = bound_builtin_error(p->source, p->t[first].start, "print", false);
+                return false;
+            }
             int arg = p->at, type = gf_expression(p, 0);
             if (!type) return false;
             if (type == GF_VOID) return gf_error(p, "E2S82", arg, p->at - 1, "cannot print a `Void` expression");
@@ -41425,7 +41430,7 @@ static bool gf_body(GfProgram *p) {
             gf_take(p, ";");
             continue;
         } else return gf_error(p, "E2S84", first, first,
-            "unsupported statement `%s` in bounded generic function `%s`", p->t[first].word, name);
+            "unsupported statement `%s` in function `%s`", p->t[first].word, name);
         int actual = gf_expression(p, 0);
         if (!actual) return false;
         if (expected != actual) return gf_error(p, "E2S82", first, p->at - 1,

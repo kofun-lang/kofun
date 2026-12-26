@@ -123,4 +123,25 @@ const nested = path.join(here, "nested.kofun");
 assert.match(oracle(nested), /^call\|caller=function:outer\|callee=function:inner\|/m);
 refused(nested, read(path.join(here, "nested.stderr")));
 
+// Statement calls resolve in the original lexical scope. A previous
+// specialization changes the length of the generated program, while an
+// unused template has no emitted body to diagnose at all.
+function boundPrint(name, source, golden) {
+    const at = source.indexOf("print(");
+    assert.ok(at >= 0);
+    const byte = Buffer.byteLength(source.slice(0, at));
+    const diagnostic = "error[E2S16]: `print` is a local binding that is not callable at byte " + byte + "\n";
+    if (golden) assert.equal(diagnostic, read(golden));
+    corpus.push({ name, source, diagnostic });
+}
+boundPrint("bound_print", read(path.join(here, "bound_print.kofun")), path.join(here, "bound_print.stderr"));
+boundPrint("bound-print-local",
+    "fn id[T](x: T) -> T { return x }\nfn main() { let print: Int = id[Int](1); print(2) }\n");
+boundPrint("bound-print-unused",
+    "fn unused[T](print: T) { print(1) }\nfn main() { print(2) }\n");
+const ordinary = "fn id[T](x: T) -> T { return x }\nfn main() { while true {} }\n";
+const at = ordinary.indexOf("while");
+refused(variant("ordinary-statement", ordinary),
+    "error[E2S84]: unsupported statement `while` in function `main` at bytes " + at + ".." + (at + 5) + "\n");
+
 fs.writeFileSync(local("cases.json"), JSON.stringify(corpus) + "\n");

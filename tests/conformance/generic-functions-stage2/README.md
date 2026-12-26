@@ -23,9 +23,12 @@ Each used declaration and concrete tuple produces one function. Its name
 encodes the original name's byte length, the name and the ordered tuple.
 An occupied name gets an extra `x` until it is free. The generated name is
 private to the compiler. Generated Core IR and tokens describe the concrete
-program. Type errors retain the input byte offsets. The typed sidecar reports
-these errors in the same coordinates. Projecting the original bindings of
-a successful generic program into the sidecar remains unsupported (E2S175).
+program. Type errors retain the input byte offsets. A parameter or preceding
+local named `print` shadows the statement builtin. Calling it reports E2S16
+at the original call, even in a template that is never instantiated.
+The typed sidecar reports these errors in the same coordinates. A successful
+generic program still lacks a sidecar projection for its original bindings
+(E2S175).
 
 The standalone `task generics` checker supplies the expected signatures
 and refusals. `task generic-functions-stage2` also compares both Stage 2
@@ -55,6 +58,13 @@ chmod +x "$binary"
 cc -std=c11 -O2 example.c -o example
 ./example
 ```
+
+The example needs only the system C library. Some other programs need
+runtime sources when compiling the generated C. For example, Decimal uses
+`decimal_v1.c` and `decimal_v1.h`. Extract the source archive from the
+same release, set `src` to its root directory and pass
+`-I"$src/bootstrap/stage2"` to the C compiler. In the matching checkout
+you can use `-Ibootstrap/stage2`.
 
 For the entire corpus, run the command below on the build host.
 

@@ -25817,6 +25817,10 @@ fn builtin_named_bindings(hir: Text) -> Text {
     return names
 }
 
+fn noncallable_builtin_error(name: Text, cursor: Int) -> Text {
+    return lower_error("E2S16", "`" + name + "` is a local binding that is not callable", cursor)
+}
+
 # #1890. A call spelled like a builtin whose callee is a binding in scope. A
 # statement `print(...)` has no use row in the scope HIR, so the binding is
 # also looked up from the scope that holds the call.
@@ -25847,11 +25851,7 @@ fn validate_builtin_named_calls(source: Text, hir: Text) -> Text {
                 let callable = lambda_binding_open(source, hir, binding) >= 0 ||
                     callable_parameter_type_start(source, hir, binding) >= 0
                 if !callable {
-                    return lower_error(
-                        "E2S16",
-                        "`" + name + "` is a local binding that is not callable",
-                        cursor
-                    )
+                    return noncallable_builtin_error(name, cursor)
                 }
                 if builtin_name_not_bindable(name) {
                     return lower_error(
@@ -29364,9 +29364,14 @@ fn gf_body(source: Text, table: Text, caller: Text, previous_locals: Int, previo
             returned = true
         } else if op == "print" {
             if token_text(source, at) != "(" { return gf_syntax(source, at, "expected `(`") }
+            # Resolve the statement in its original body, including templates
+            # with no instances. Only preceding locals are in scope here.
+            if gf_signature(locals, op) != "" || generic_record_has_binder(hir_field(caller, 0, 4), op) {
+                return noncallable_builtin_error(op, blame)
+            }
             at = gf_next(source, at)
         } else {
-            return gf_syntax(source, blame, "unsupported statement `" + op + "` in bounded generic function `" + name + "`")
+            return gf_syntax(source, blame, "unsupported statement `" + op + "` in function `" + name + "`")
         }
         let value = gf_expression(source, at, table, caller, locals, 0, total)
         if starts_with(value, "error[") { return value }

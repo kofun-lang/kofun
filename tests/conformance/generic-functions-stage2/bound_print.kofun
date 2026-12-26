@@ -1,0 +1,13 @@
+fn id[T](x: T) -> T {
+    return x
+}
+
+fn say(print: Int) -> Int {
+    print("seen")
+    return print
+}
+
+fn main() -> Int {
+    let a: Int = id[Int](1)
+    return say(a)
+}
