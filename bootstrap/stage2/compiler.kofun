@@ -5486,7 +5486,10 @@ fn emit_enum_value(
         # The binding lookup stays as the fallback, so a bare binding of the
         # wrong enum keeps its existing diagnostic and a constructor of
         # another enum still reaches the owner check below.
-        if enum_constructor_owner(source, name) == enum_type {
+        # #1270: the owner carries the binder list (`Opt[T]`) while the
+        # scrutinee type carries the arguments (`Opt[Int]`); the constructor
+        # belongs when the base names agree.
+        if const_type_base(enum_constructor_owner(source, name)) == const_type_base(enum_type) {
             let bare_tag = enum_constructor_index(source, enum_type, name)
             let bare_arity = enum_constructor_payload_arity(
                 source,
@@ -21438,9 +21441,18 @@ fn lower_body(
                     if starts_with(value, "error[") {
                         return value
                     }
-                    emitted = emitted + "    KofunEnumValue " + storage +
-                    " = " + value + ";\n" +
-                    "    if (kofun_failed) return " + failure_result + ";\n"
+                    # #1270: an ADT instantiation binds the substituted
+                    # tagged-union backend type, not KofunEnumValue.
+                    if adt_value_type(source, binding_type) {
+                        emitted = emitted + "    " + adt_c_type_name(binding_type) +
+                        " " + storage +
+                        " = " + value + ";\n" +
+                        "    if (kofun_failed) return " + failure_result + ";\n"
+                    } else {
+                        emitted = emitted + "    KofunEnumValue " + storage +
+                        " = " + value + ";\n" +
+                        "    if (kofun_failed) return " + failure_result + ";\n"
+                    }
                     cursor = skip_trivia(source, value_end)
                 } else {
                 let tag = enum_constructor_index(
@@ -21520,11 +21532,19 @@ fn lower_body(
                         if starts_with(record_value, "error[") {
                             return record_value
                         }
-                        emitted = emitted + "    KofunEnumValue " + storage +
-                        " = " +
-                        enum_record_value_braces(constructor, tag, record_value) +
-                        ";\n" +
-                        "    if (kofun_failed) return " + failure_result + ";\n"
+                        if adt_value_type(source, binding_type) {
+                            emitted = emitted + "    " + adt_c_type_name(binding_type) +
+                            " " + storage + " = " +
+                            adt_value_braces(source, binding_type, constructor, tag, record_value) +
+                            ";\n" +
+                            "    if (kofun_failed) return " + failure_result + ";\n"
+                        } else {
+                            emitted = emitted + "    KofunEnumValue " + storage +
+                            " = " +
+                            enum_record_value_braces(constructor, tag, record_value) +
+                            ";\n" +
+                            "    if (kofun_failed) return " + failure_result + ";\n"
+                        }
                         constructor_end = token_end(source, close)
                     } else {
                         if payload_end < 0 || close >= len(source) ||
@@ -21541,19 +21561,38 @@ fn lower_body(
                         if starts_with(payload, "error[") {
                             return payload
                         }
-                        emitted = emitted + "    KofunEnumValue " + storage +
-                        " = " + enum_value_braces(
-                            source,
-                            tag,
-                            payload
-                        ) + ";\n" +
-                        "    if (kofun_failed) return " + failure_result + ";\n"
+                        if adt_value_type(source, binding_type) {
+                            emitted = emitted + "    " + adt_c_type_name(binding_type) +
+                            " " + storage + " = " + adt_value_braces(
+                                source,
+                                binding_type,
+                                constructor,
+                                tag,
+                                payload
+                            ) + ";\n" +
+                            "    if (kofun_failed) return " + failure_result + ";\n"
+                        } else {
+                            emitted = emitted + "    KofunEnumValue " + storage +
+                            " = " + enum_value_braces(
+                                source,
+                                tag,
+                                payload
+                            ) + ";\n" +
+                            "    if (kofun_failed) return " + failure_result + ";\n"
+                        }
                         constructor_end = token_end(source, close)
                     }
                 } else {
-                    emitted = emitted + "    KofunEnumValue " + storage +
-                    " = " + enum_value_braces(source, tag, "INT64_C(0)") +
-                    ";\n"
+                    if adt_value_type(source, binding_type) {
+                        emitted = emitted + "    " + adt_c_type_name(binding_type) +
+                        " " + storage + " = " +
+                        adt_value_braces(source, binding_type, constructor, tag, "") +
+                        ";\n"
+                    } else {
+                        emitted = emitted + "    KofunEnumValue " + storage +
+                        " = " + enum_value_braces(source, tag, "INT64_C(0)") +
+                        ";\n"
+                    }
                 }
                 emitted = emitted + unused_binding_discard(hir, binding_id)
                 cursor = skip_trivia(source, constructor_end)
