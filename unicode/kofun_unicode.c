@@ -5,6 +5,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The implementation is compiled into this translation unit, never imported
+ * from a DLL. Without this, _WIN32 declares every utf8proc symbol dllimport. */
+#ifndef UTF8PROC_STATIC
+#define UTF8PROC_STATIC
+#endif
 #include "../vendor/utf8proc/utf8proc.h"
 
 /*
