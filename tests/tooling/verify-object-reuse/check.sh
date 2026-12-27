@@ -1950,10 +1950,8 @@ assert_num 'semantic v2 manifest schema row count' \
 assert_num 'semantic v2 manifest trust row count' \
     "$(awk -F '\t' '$1 == "trust" { n++ } END { print n + 0 }' \
         "$bundle/manifest-v2.tsv")" -eq 1
-# The v3 event header contributes one input each to the main producer,
-# library producer and events roles. The four analyzer roles keep their
-# existing input closures.
-expected_manifest_inputs=69
+# file_publish.h is an input of semantic-events and both KIF roles.
+expected_manifest_inputs=72
 assert_num 'semantic v2 manifest profile row count' \
     "$(awk -F '\t' '$1 == "profile" { n++ } END { print n + 0 }' \
         "$bundle/manifest-v2.tsv")" -eq 12
@@ -1967,7 +1965,7 @@ assert_num 'semantic v2 manifest marker row count' \
     "$(awk -F '\t' '$1 == "marker" { n++ } END { print n + 0 }' \
         "$bundle/manifest-v2.tsv")" -eq 1
 assert_num 'semantic v2 canonical manifest row count' \
-    "$(wc -l <"$bundle/manifest-v2.tsv" | tr -d ' ')" -eq 98
+    "$(wc -l <"$bundle/manifest-v2.tsv" | tr -d ' ')" -eq 101
 awk -v inputs="$expected_manifest_inputs" 'BEGIN {
     print "schema"
     print "trust"

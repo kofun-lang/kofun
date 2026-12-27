@@ -13,6 +13,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "file_publish.h"
+
 #define SOURCE_LIMIT (1024u * 1024u)
 #define ARTIFACT_LIMIT (8u * 1024u * 1024u)
 #define NAME_LIMIT 256u
@@ -2051,11 +2053,7 @@ static void emit_typed_hir(Program *program, Buffer *output) {
 }
 
 static bool same_file(const char *left, const char *right) {
-    struct stat left_status;
-    struct stat right_status;
-    if (strcmp(left, right) == 0) return true;
-    return stat(left, &left_status) == 0 && stat(right, &right_status) == 0 &&
-        left_status.st_dev == right_status.st_dev && left_status.st_ino == right_status.st_ino;
+    return strcmp(left, right) == 0 || kofun_file_alias(left, right) != 0;
 }
 
 static bool write_transactional(Program *program, const char *path, const char *value) {
@@ -2075,7 +2073,7 @@ static bool write_transactional(Program *program, const char *path, const char *
     for (attempt = 0u; attempt < 100u; attempt += 1u) {
         (void)snprintf(temporary, path_length + 48u, "%s.adt-tmp-%ld-%u",
             path, (long)getpid(), attempt);
-        descriptor = open(temporary, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        descriptor = kofun_file_create(temporary);
         if (descriptor >= 0) break;
         if (errno != EEXIST) break;
     }
@@ -2094,9 +2092,9 @@ static bool write_transactional(Program *program, const char *path, const char *
     }
     write_ok = fwrite(value, 1u, strlen(value), output) == strlen(value);
     flush_ok = fflush(output) == 0;
-    sync_ok = fsync(descriptor) == 0;
+    sync_ok = kofun_file_sync(descriptor) == 0;
     close_ok = fclose(output) == 0;
-    if (!write_ok || !flush_ok || !sync_ok || !close_ok || rename(temporary, path) != 0) {
+    if (!write_ok || !flush_ok || !sync_ok || !close_ok || kofun_file_replace(temporary, path) != 0) {
         (void)remove(temporary);
         free(temporary);
         set_error(program, "E2S79", "cannot commit typed-match output");

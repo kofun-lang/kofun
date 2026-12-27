@@ -17,6 +17,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "file_publish.h"
+
 enum {
     KSE_EVENT_SOURCE = 1,
     KSE_EVENT_NODE = 2,
@@ -2106,7 +2108,7 @@ bool kofun_semantic_stream_commit(
     KofunSemanticStream *stream,
     const char *destination
 ) {
-    struct stat status;
+    int destination_status;
     char *temporary;
     size_t path_length;
     unsigned attempt;
@@ -2122,21 +2124,14 @@ bool kofun_semantic_stream_commit(
         stream->ready = false;
         return false;
     }
-    if (lstat(destination, &status) == 0) {
-        if (!S_ISREG(status.st_mode) || S_ISLNK(status.st_mode)) {
-            return set_error(
-                stream,
-                "ETS04",
-                KSE_EVENT_END,
-                "destination is not a regular file"
-            );
-        }
-    } else if (errno != ENOENT) {
+    destination_status = kofun_file_destination(destination);
+    if (destination_status != 0) {
         return set_error(
             stream,
             "ETS04",
             KSE_EVENT_END,
-            "cannot inspect stream destination"
+            destination_status > 0 ? "destination is not a regular file"
+                                   : "cannot inspect stream destination"
         );
     }
     path_length = strlen(destination);
@@ -2166,8 +2161,15 @@ bool kofun_semantic_stream_commit(
             (long)getpid(),
             attempt
         );
-        file = fopen(temporary, "wbx");
-        if (file != NULL) break;
+        int fd = kofun_file_create(temporary);
+        if (fd >= 0) {
+            file = fdopen(fd, "wb");
+            if (file == NULL) {
+                (void)close(fd);
+                (void)unlink(temporary);
+            }
+            break;
+        }
         if (errno != EEXIST) break;
     }
     if (file == NULL) {
@@ -2186,7 +2188,7 @@ bool kofun_semantic_stream_commit(
         file
     ) == stream->final.length;
     if (write_ok) write_ok = fflush(file) == 0;
-    if (write_ok) write_ok = fsync(fileno(file)) == 0;
+    if (write_ok) write_ok = kofun_file_sync(fileno(file)) == 0;
     if (fclose(file) != 0) write_ok = false;
     if (!write_ok) {
         (void)unlink(temporary);
@@ -2198,7 +2200,7 @@ bool kofun_semantic_stream_commit(
             "cannot write temporary stream"
         );
     }
-    if (rename(temporary, destination) != 0) {
+    if (kofun_file_replace(temporary, destination) != 0) {
         (void)unlink(temporary);
         free(temporary);
         return set_error(
