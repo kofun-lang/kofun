@@ -1,6 +1,12 @@
 #!/usr/bin/env sh
 set -eu
 
+# The CLI asks the compiler for its target before it resolves packages. That
+# is not the compile this wrapper stands for, so pass the question through.
+if test "${1-}" = -dumpmachine; then
+    exec "$KOFUN_REAL_CC" "$@"
+fi
+
 # Change the shared cache after package resolution but before the linker reads
 # its arguments. A consistent build links only its already-verified snapshot.
 if test ! -e "$KOFUN_TEST_CHANGE_MARKER"; then
