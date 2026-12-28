@@ -1139,6 +1139,24 @@ build_wasm_file() (
     }
 )
 
+# #1905. A compiler targeting Windows writes `PATH.exe` for an executable asked
+# for as `PATH`, so the CLI names the `.exe` itself and prints what it wrote.
+windows_target() {
+    case $("$CC" -dumpmachine 2>/dev/null) in
+        *-mingw*|*-windows-*|*-cygwin|*-msys) return 0 ;;
+    esac
+    return 1
+}
+
+# #1906. The CLI framework writes a Linux x86-64 ELF itself, not through `$CC`,
+# so what matters there is whether this host can run it.
+windows_host() {
+    case $(uname -s) in
+        MINGW*|MSYS*|CYGWIN*|Windows_NT) return 0 ;;
+    esac
+    return 1
+}
+
 build_cli_file() (
     ensure_cli_compiler || exit 1
     temporary="$2.tmp.$$"
@@ -1520,6 +1538,13 @@ $2"
                     "kofun: --framework cli cannot be combined with backend, target, emit-c, or debug options" >&2
                 exit 2
             }
+            if windows_host; then
+                printf '%s\n' \
+                    "kofun: --framework cli builds a Linux x86-64 executable, which a Windows host cannot run" >&2
+                printf '%s\n' \
+                    "note: build it on Linux; WSL counts as Linux" >&2
+                exit 2
+            fi
             mkdir -p "$(dirname "$output")"
             build_cli_file "$input" "$output"
             printf '%s\n' "$output"
@@ -1601,6 +1626,12 @@ $2"
         fi
         if test -z "$emitted"; then
             emitted="$BUILD_DIR/$(basename "${input%.kofun}").c"
+        fi
+        if windows_target; then
+            case $output in
+                *.[Ee][Xx][Ee]) ;;
+                *) output=$output.exe ;;
+            esac
         fi
         mkdir -p "$(dirname "$output")" "$(dirname "$emitted")"
         if "$c_abi"; then
