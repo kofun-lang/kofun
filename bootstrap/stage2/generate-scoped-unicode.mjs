@@ -17,6 +17,7 @@ let rows;
 try {
   const source=path.join(work,'project.c'), binary=path.join(work,'project');
   fs.writeFileSync(source,`#include <stdio.h>
+#define UTF8PROC_STATIC
 #include ${JSON.stringify(path.join(root,'vendor/utf8proc/utf8proc.c'))}
 int main(void) {
   for(int cp=0;cp<0x110000;cp++) {
@@ -36,7 +37,7 @@ int main(void) {
 }
 `);
   run(process.env.CC || 'cc',['-std=c11','-O2','-Wall','-Wextra','-Werror','-pedantic',source,'-o',binary]);
-  rows=run(binary,[]).trim().split('\n').map(row=>row.split(' '));
+  rows=run(binary,[]).trim().split(/\r?\n/).map(row=>row.split(' '));
 } finally {fs.rmSync(work,{recursive:true,force:true});}
 const hex=(n,width)=>n.toString(16).padStart(width,'0');
 let decomposition='', index='', ccc='', composition='';
