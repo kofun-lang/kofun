@@ -85,22 +85,26 @@ function reject(source, name, before, after, diagnostic) {
 // Color[Int, Bool] must preserve its nominal type and tag.
 execute("color", "1\n42\n");
 const color = read(path.join(directory, "color.kofun"));
-reject(color, "swapped-call", "show(picked)", "show(right)",
-    "error[E2S32]: concrete enum binding has the wrong type at byte 412");
+reject(color, "swapped-call", "show(as: picked)", "show(as: right)",
+    "error[E2S32]: concrete enum binding has the wrong type at byte 419");
 reject(color, "swapped-return", "-> Color[Int, Bool]", "-> Color[Bool, Int]",
     "error[E2S32]: concrete enum binding has the wrong type at byte 107");
 reject(color, "swapped-binding", "picked: Color[Int, Bool]", "picked: Color[Bool, Int]",
-    "error[E2S32]: constructor `keep` does not belong to enum `Color[Bool,Int]` at byte 386");
+    "error[E2S32]: constructor `keep` does not belong to enum `Color[Bool,Int]` at byte 389");
 reject(color, "after-move", "    match item {", "    take item\n    match item {",
-    "error[E2S123]: `item` was moved by `take` and cannot be used again at bytes 180..184; moved by `take` at bytes 160..169");
+    "error[E2S123]: `item` was moved by `take` and cannot be used again at bytes 183..187; moved by `take` at bytes 163..172");
 
 const emitted = execute("opt", [
     "42", "9", "17", "17", // Int, including the two ways to pass None
     "23", "29", "19", // Some(true), Some(false), None
     "52", "49", "0", // locally boxed, returned box, empty
     "13", "ready", "4", "failed", "2", "7", "1", "3", // both Event tuples
+    "hello", // Opt[Text] through a named catch-all
 ].join("\n") + "\n");
 const opt = read(path.join(directory, "opt.kofun"));
+// A guarded arm can leave a value uncovered even when every tag is named.
+reject(opt, "guarded-value", "Some(value) => { value + 1 }", "Some(value) if value > 50 => { value + 1 }",
+    "error[E2S25]: non-exhaustive enum `Opt[Int]` match; missing constructors `Some` at byte 1584");
 reject(opt, "text-for-bool", "Some(true)", 'Some("wrong")',
     "error[E2S32]: constructor payload type mismatch at byte 1786");
 reject(opt, "bool-for-text", "return Failed(message)", "return Failed(true)",

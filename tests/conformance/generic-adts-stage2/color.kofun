@@ -6,7 +6,7 @@ fn keep(item: Color[Int, Bool]) -> Color[Int, Bool] {
     return item
 }
 
-fn show(item: Color[Int, Bool]) -> Int {
+fn show(as item: Color[Int, Bool]) -> Int {
     match item {
         Red => { return 1 },
         Green => { return 2 },
@@ -18,7 +18,7 @@ fn main() -> Int {
     let left: Color[Int, Bool] = Red
     let right: Color[Bool, Int] = Green
     let picked: Color[Int, Bool] = keep(left)
-    print(show(picked))
+    print(show(as: picked))
     match right {
         Green => { print(42) },
         Red => { print(7) },
