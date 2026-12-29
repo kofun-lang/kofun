@@ -1,0 +1,7 @@
+fn pass[T](take v: T) -> T { return v }
+fn main() {
+    let item: Text = "once"
+    let used: Text = pass[Text](item)
+    print(used)
+    print(item)
+}

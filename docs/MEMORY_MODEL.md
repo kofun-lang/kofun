@@ -140,11 +140,17 @@ The parameter-declared `take` call is the transfer; a second standalone
 annotation syntax remains a UX proposal, not a second semantic transfer.
 
 Stage 2's implemented positional slice is narrower than the authority example
-above: one bare, owning `Bytes`, Int/Bool-only nominal record, or nominal
-record with a `Bytes` field binding passed to a resolved current-file function
-in straight-line source order. The element argument of
-`stage2_list_append(list, element)` is the same slice: the append writes the
-record by value into the next list slot, so the element binding is moved
+above. It covers a bare `Text` or owning `Bytes` binding, a record with only
+`Int` and `Bool` fields, or a record with a `Bytes` field. Each must be
+passed to a resolved function in the current file in straight-line code.
+For `Text`, the generic-function C11 path performs the check after
+substitution. Passing a borrowed binding to a `take` parameter or moving
+it in a `take` statement is E2S122. A valid move consumes the binding while
+the Text runtime retains responsibility for its backing storage.
+
+The element argument of `stage2_list_append(list, element)` follows the
+same rule. The append writes the record by value into the next list slot,
+so the element binding is moved
 exactly as a `take` argument is, while the list binding is edited in place and
 stays usable (#1737). Its later use or second transfer is E2S123, keyed by
 BindingId, with both source spans, and an append reports it with the same

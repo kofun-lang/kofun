@@ -7709,7 +7709,8 @@ static char *call_argument_parameter_property(
                         source,
                         token_end(source, open)
                     );
-                    int64_t positional_index = 0;
+                    /* A pipeline subject already occupies the first parameter. */
+                    int64_t positional_index = previous >= 0 && token_equal(source, previous, "|>") ? 1 : 0;
                     while (
                         argument < close &&
                         !token_equal(source, argument, ")")
@@ -7729,22 +7730,20 @@ static char *call_argument_parameter_property(
                                 );
                             }
                         }
-                        /* The Bytes emitter transfers a parenthesized binding
-                         * just as it does a bare one. Resolve the identifier
-                         * only when it occupies the entire positional slot. */
+                        /* Whole-argument grouping preserves the owner. Resolve
+                         * the parameter at the value start so labels and
+                         * positional calls use the same mode and name span. */
                         bool grouped = false;
-                        if (label < 0 && value < target && token_equal(source, value, "(") &&
+                        if (value < target && token_equal(source, value, "(") &&
                             strcmp(property, "type") != 0 &&
                             strcmp(token_kind(source, target), "identifier") == 0) {
                             int64_t bound = argument_end(source, value);
                             if (bound > target &&
                                 optional_int_coalescing_transparent_bound(source, value, bound, true) == target &&
                                 optional_int_coalescing_transparent_bound(source, value, bound, false) == token_end(source, target)) {
-                                char *callee = token_copy(source, cursor);
-                                char *type = function_parameter_type(source, callee, positional_index);
-                                grouped = strcmp(type, "Bytes") == 0;
+                                char *type = call_argument_parameter_property(source, value, "type");
+                                grouped = strcmp(type, "Text") == 0 || (label < 0 && strcmp(type, "Bytes") == 0);
                                 free(type);
-                                free(callee);
                             }
                         }
                         if (argument == target || value == target || grouped) {
@@ -10561,6 +10560,7 @@ static char *call_slot_declaration_prefix(
     const char *carrier
 ) {
     if (strcmp(carrier, "Text") == 0) return owned_text("const char *");
+    if (strcmp(carrier, "Bool") == 0) return owned_text("bool ");
     if (strcmp(carrier, "List[Int]") == 0) {
         return owned_text("KofunIntListValue ");
     }
@@ -10638,6 +10638,34 @@ static int64_t pipeline_pipe_for_call(
  */
 enum { STAGE2_FIXED_SLOT_PARAMETER_LIMIT = 8 };
 
+/* C leaves sibling arguments unsequenced. Reuse the labelled call's
+ * source-order assignments when two scalar arguments contain calls.
+ * Bare bindings and literals cannot change the order of observable calls. */
+static bool scalar_call_needs_slots(const char *source, int64_t open) {
+    int evaluated = 0, count = 0;
+    int64_t at = skip_trivia(source, token_end(source, open));
+    while (at < source_length(source) && !token_equal(source, at, ")")) {
+        if (++count > STAGE2_FIXED_SLOT_PARAMETER_LIMIT) return false;
+        int64_t end = argument_end(source, at);
+        if (end <= at || lambda_parameters_end(source, -1, at) >= 0) return false;
+        for (int64_t part = at; part < end;) {
+            int64_t next = skip_trivia(source, token_end(source, part));
+            if (next <= part) return false;
+            if (next < end && token_equal(source, next, "(") &&
+                strcmp(token_kind(source, part), "identifier") == 0) {
+                evaluated++;
+                break;
+            }
+            part = next;
+        }
+        at = skip_trivia(source, end);
+        if (token_equal(source, at, ")")) break;
+        if (!token_equal(source, at, ",")) return false;
+        at = skip_trivia(source, token_end(source, at));
+    }
+    return evaluated > 1;
+}
+
 static bool fixed_slot_call_shape(
     const char *source,
     const char *hir,
@@ -10673,15 +10701,21 @@ static bool fixed_slot_call_shape(
         if (!carries_result) return false;
     }
     bool has_list = false;
+    bool scalar = !labelled && !piped && count > 1;
+    bool carried_all = true;
     for (int64_t index = 0; index < count; ++index) {
         char *type = function_parameter_type(source, callee, index);
+        if (strcmp(type, "Int") != 0 && strcmp(type, "Text") != 0 &&
+            !(strcmp(type, "Bool") == 0 && gf_checked(hir))) scalar = false;
         bool carried = (labelled || piped)
             ? call_slot_carried(source, type)
             : strcmp(type, "Int") == 0 || strcmp(type, "List[Int]") == 0;
         if (strcmp(type, "List[Int]") == 0) has_list = true;
         free(type);
-        if (!carried) return false;
+        if (!carried) carried_all = false;
+        if (!carried_all && !scalar) return false;
     }
+    if (scalar && scalar_call_needs_slots(source, open)) return true;
     return labelled || piped || has_list;
 }
 
@@ -18918,7 +18952,12 @@ static char *emit_condition_int_steps(
         free(value);
         return out.data;
     }
+    /* Keep the per-operand failure guards. Write directly into any slots
+     * already declared in the function prologue for an all-Int call. */
+    const char *declaration = strncmp(target, "kofun_call_arg_", 15) == 0 ? "" : "int64_t ";
     if (condition_int_call(source, hir, start, end)) {
+        bool slots = scalar_call_needs_slots(source, next);
+        int64_t index = 0;
         int64_t argument = skip_trivia(source, token_end(source, next));
         Buffer arguments;
         buffer_init(&arguments);
@@ -18930,8 +18969,13 @@ static char *emit_condition_int_steps(
                 free(out.data);
                 return lower_error("E2S12", "invalid Int expression", argument);
             }
-            char local[48];
-            (void)snprintf(local, sizeof(local), "kofun_argument_%" PRId64, argument);
+            char local[64];
+            if (slots) {
+                (void)snprintf(local, sizeof(local), "kofun_call_arg_%" PRId64 "_%" PRId64, start, index);
+            } else {
+                (void)snprintf(local, sizeof(local), "kofun_argument_%" PRId64, argument);
+            }
+            index++;
             char *steps = emit_condition_int_steps(source, hir, argument, bound, local, indent, guard, 0);
             if (strncmp(steps, "error[", 6) == 0) {
                 free(out.data);
@@ -18949,7 +18993,7 @@ static char *emit_condition_int_steps(
         }
         char *name = token_copy(source, start);
         char *c_name = c_identifier_name(name);
-        buffer_format(&out, "%sint64_t %s = kofun_fn_%s(%s);\n%s", indent, target, c_name, arguments.data, guard);
+        buffer_format(&out, "%s%s%s = kofun_fn_%s(%s);\n%s", indent, declaration, target, c_name, arguments.data, guard);
         free(name);
         free(c_name);
         free(arguments.data);
@@ -18961,7 +19005,7 @@ static char *emit_condition_int_steps(
                             : emit_expression(source, hir, start, end);
     if (strncmp(leaf, "error[", 6) == 0) return leaf;
     buffer_init(&out);
-    buffer_format(&out, "%sint64_t %s = %s;\n%s", indent, target, leaf, guard);
+    buffer_format(&out, "%s%s%s = %s;\n%s", indent, declaration, target, leaf, guard);
     free(leaf);
     return out.data;
 }
@@ -36072,21 +36116,7 @@ static bool move_use_position(
  * out: `a + b |> consume()` transfers nothing, because there is no binding
  * for the move to invalidate.
  */
-static bool pipeline_subject_take(
-    const char *source,
-    int64_t cursor
-) {
-    /* `coalescing_expression_end`, not `expression_end`: since the pipeline
-     * became a production, `expression_end` swallows the whole
-     * `subject |> callee(...)` and would never equal the subject's single
-     * token. The subject's own extent is what decides bare versus compound. */
-    if (coalescing_expression_end(source, cursor) !=
-        token_end(source, cursor)) {
-        return false;
-    }
-    int64_t pipe = skip_trivia(source, token_end(source, cursor));
-    if (pipe >= source_length(source)) return false;
-    if (!token_equal(source, pipe, "|>")) return false;
+static bool pipeline_takes_first(const char *source, int64_t pipe) {
     int64_t call_end = pipeline_call_end(source, pipe);
     if (call_end < 0) return false;
     int64_t callee = skip_trivia(source, token_end(source, pipe));
@@ -36102,6 +36132,41 @@ static bool pipeline_subject_take(
     if (parameters < 0) return false;
     int64_t parameter = skip_trivia(source, token_end(source, parameters));
     return token_equal(source, parameter, "take");
+}
+
+static bool pipeline_subject_take(
+    const char *source,
+    int64_t cursor
+) {
+    /* `coalescing_expression_end`, not `expression_end`: since the pipeline
+     * became a production, `expression_end` swallows the whole
+     * `subject |> callee(...)` and would never equal the subject's single
+     * token. The subject's own extent is what decides bare versus compound. */
+    if (coalescing_expression_end(source, cursor) !=
+        token_end(source, cursor)) {
+        return false;
+    }
+    int64_t pipe = skip_trivia(source, token_end(source, cursor));
+    if (pipe >= source_length(source)) return false;
+    if (!token_equal(source, pipe, "|>")) return false;
+    return pipeline_takes_first(source, pipe);
+}
+
+/* For Text, grouping preserves a binding and a compound subject computes
+ * a new value. Inspect the whole subject even if a name ends the expression. */
+static bool move_pipeline_binding(
+    const char *source, const char *hir, int64_t cursor, int64_t after
+) {
+    if (!token_equal(source, after, "|>")) return false;
+    char *binding = hir_use_binding_id(hir, cursor);
+    char *type = hir_binding_field(hir, binding, 5);
+    bool text = strcmp(type, "Text") == 0;
+    free(type); free(binding);
+    if (!text) return pipeline_subject_take(source, cursor);
+    int64_t callee = fixed_match_next(source, after);
+    int64_t subject = pipeline_subject_for_call(source, callee);
+    return subject >= 0 && fixed_grouped_operand(source, subject) == cursor &&
+        pipeline_takes_first(source, after);
 }
 
 /* #1540. This is a type bound, not a cleanup or authority proof. */
@@ -36209,7 +36274,9 @@ static bool move_positional_binding(const char *source, const char *hir, int64_t
     free(identity);
     if (!valid_identity) return false;
     char *binding = hir_use_binding_id(hir, cursor);
-    bool admitted = move_positional_owner(source, hir, binding);
+    char *type = hir_binding_field(hir, binding, 5);
+    bool admitted = strcmp(type, "Text") == 0 || move_positional_owner(source, hir, binding);
+    free(type);
     free(binding);
     return admitted;
 }
@@ -36744,7 +36811,7 @@ static int64_t move_call_binding(
     /* Existing labelled and pipeline rules retain their type scope. Ordinary
      * positional calls add only the #1540 direct, bare, owning v1 slice, and
      * a list append's element is that same slice (#1737). */
-    if (pipeline_subject_take(source, cursor)) return 1;
+    if (move_pipeline_binding(source, hir, cursor, after)) return 1;
     if (!move_append_element(source, hir, cursor)) {
         char *mode = call_argument_expected_mode(source, cursor);
         bool taken = strcmp(mode, "take") == 0;
@@ -36908,6 +36975,43 @@ static bool moved_authority_parameter(const char *hir, int64_t target) {
     return authority;
 }
 
+/* A long binding name must not push either range out of the semantic
+ * event's fallback field. Share the wording across checked applications
+ * and regular Core, including the related span on a second move. */
+static void move_reuse_message(
+    Buffer *error, const char *name, const char *how, const char *again,
+    int64_t start, int64_t end, int64_t first, int64_t last
+) {
+    if (again != NULL) {
+        buffer_format(error, "error[E2S123]: `%s` was already moved %s at bytes %" PRId64
+            "..%" PRId64 "; first moved %s at bytes %" PRId64 "..%" PRId64,
+            name, again, start, end, how, first, last);
+    } else {
+        buffer_format(error, "error[E2S123]: `%s` was moved %s and cannot be used again "
+            "at bytes %" PRId64 "..%" PRId64 "; moved %s at bytes %" PRId64 "..%" PRId64,
+            name, how, start, end, how, first, last);
+    }
+    if (error->length >= sizeof(((Stage2StructuredDiagnostic *)0)->fallback)) {
+        error->length = 0;
+        buffer_format(error, "error[E2S123]: %s at bytes %" PRId64 "..%" PRId64
+            "; %smoved %s at bytes %" PRId64 "..%" PRId64,
+            again ? "second move" : "use after move", start, end,
+            again ? "first " : "", how, first, last);
+    }
+}
+
+static bool borrowed_text_transfer(const char *hir, int64_t target) {
+    char *binding = hir_use_binding_id(hir, target);
+    char *type = hir_binding_field(hir, binding, 5);
+    char *mode = hir_binding_field(hir, binding, 6);
+    bool borrowed = strcmp(type, "Text") == 0 &&
+        (strcmp(mode, "read") == 0 || strcmp(mode, "edit") == 0);
+    free(mode);
+    free(type);
+    free(binding);
+    return borrowed;
+}
+
 /*
  * Whole-binding move analysis for the compiler a user actually runs (#946).
  *
@@ -36920,9 +37024,8 @@ static bool moved_authority_parameter(const char *hir, int64_t target) {
  *
  * Three of the standalone record frontend's four ownership refusals are
  * reproduced here, with its exact wording: partial move, second move, and
- * use-after-move. E2S122 for moving a `read` binding remains outside this
- * bounded source-order validator; ownership-mode parameters themselves now
- * bind through the production HIR and lowering path (#881).
+ * use-after-move. For Text, taking a borrowed binding is also E2S122
+ * (#1271). The parameter mode comes from the resolved binding.
  */
 static char *validate_move_uses(const char *source, const char *hir) {
     int64_t length = source_length(source);
@@ -36943,6 +37046,20 @@ static char *validate_move_uses(const char *source, const char *hir) {
         while (scan < function_close) {
             bool explicit_move = move_statement_head(source, scan);
             int64_t call_move = move_call_binding(source, hir, scan);
+            int64_t argument = explicit_move ? skip_trivia(source, token_end(source, scan)) : scan;
+            if ((explicit_move || call_move) && borrowed_text_transfer(hir, argument)) {
+                Buffer error;
+                buffer_init(&error);
+                buffer_format(&error, "error[E2S122]: cannot pass a borrowed Text binding "
+                    "to `take` at byte %" PRId64, argument);
+                int64_t after = token_end(source, argument);
+                move_finding_keep(&best, (MoveFinding){
+                    .present = true, .code = "E2S122", .primary_start = argument,
+                    .primary_end = after, .message = error.data
+                });
+                scan = skip_trivia(source, after);
+                continue;
+            }
             if (call_move < 0) {
                 char *binding = hir_use_binding_id(hir, scan);
                 char *start = hir_binding_field(hir, binding, 8);
@@ -37066,15 +37183,8 @@ static char *validate_move_uses(const char *source, const char *hir) {
                                 candidate.related_label =
                                     "first transferred by `take`";
                             } else {
-                                buffer_format(
-                                    &error,
-                                    "error[E2S123]: `%s` was already moved %s "
-                                    "at bytes %" PRId64 "..%" PRId64
-                                    "; first moved %s at bytes %" PRId64
-                                    "..%" PRId64,
-                                    moved, again_how, use, again_end,
-                                    moved_how, move_start, move_end
-                                );
+                                move_reuse_message(&error, moved, moved_how, again_how,
+                                    use, again_end, move_start, move_end);
                                 candidate.code = "E2S123";
                                 candidate.related_label = ok_move >= 0 ?
                                     "first moved into `Ok`" :
@@ -37116,15 +37226,8 @@ static char *validate_move_uses(const char *source, const char *hir) {
                             candidate.code = "E354";
                             candidate.related_label = "transferred by `take`";
                         } else {
-                            buffer_format(
-                                &error,
-                                "error[E2S123]: `%s` was moved %s and "
-                                "cannot be used again at bytes %" PRId64
-                                "..%" PRId64 "; moved %s at bytes %"
-                                PRId64 "..%" PRId64,
-                                moved, moved_how, use, token_end(source, use),
-                                moved_how, move_start, move_end
-                            );
+                            move_reuse_message(&error, moved, moved_how, NULL,
+                                use, token_end(source, use), move_start, move_end);
                             candidate.code = "E2S123";
                             candidate.related_label = ok_move >= 0 ?
                                 "moved into `Ok`" : "moved by `take`";
@@ -41347,7 +41450,7 @@ invalid:
 }
 
 /*
- * Explicit generic functions (#1878). Work on the original token ranges until
+ * Explicit generic functions (#1878, #1271). Work on the original token ranges until
  * every body, including an unused template, has been checked. A parameter's
  * identity is its declaring function and ordinal, never its spelling. Only
  * type sites and resolved applications are substituted when replaying a
@@ -41356,16 +41459,21 @@ invalid:
 enum {
     GF_TOKENS = 8192, GF_DECLS = 128, GF_ARITY = 8, GF_CALLS = 512,
     GF_BINDINGS = 512, GF_DEPTH = 64,
+    GF_LIMIT = 8, GF_INSTANCES = GF_DECLS * GF_LIMIT,
     GF_BAD = 0, GF_INT, GF_BOOL, GF_TEXT, GF_VOID, GF_PARAMETER
 };
+enum { GF_PLAIN, GF_READ, GF_TAKE };
+typedef struct { int name, type, mode; } GfBinding;
 typedef struct {
     int64_t start, end;
     char *word;
     int type_slot; /* A resolved type reference in a template, or zero. */
     int application; /* One-based index into the call table. */
+    const GfBinding *use;
+    bool taking;
+    int moved_at; /* Reset at the declaration in each concrete body. */
 } GfToken;
 
-typedef struct { int name, type; } GfBinding;
 typedef struct {
     int first, name, binder_end, body, last;
     int binders[GF_ARITY], arity, parameters, count, result;
@@ -41374,8 +41482,12 @@ typedef struct {
 
 typedef struct {
     int caller, callee, first, bracket, last, arguments[GF_ARITY];
-    char *symbol;
 } GfCall;
+
+typedef struct {
+    int callee, arguments[GF_ARITY], depth;
+    char *symbol;
+} GfInstance;
 
 typedef struct {
     const char *source;
@@ -41383,7 +41495,8 @@ typedef struct {
     GfDecl decl[GF_DECLS];
     GfBinding params[GF_BINDINGS], locals[GF_BINDINGS];
     GfCall calls[GF_CALLS];
-    int nt, nd, np, nl, nc, nb;
+    GfInstance instances[GF_INSTANCES];
+    int nt, nd, np, nl, nc, nb, ni;
     int owner, at;
     char *error;
 } GfProgram;
@@ -41521,15 +41634,18 @@ static bool gf_header(GfProgram *p) {
     d->parameters = p->np;
     if (!gf_expect(p, "(")) return false;
     while (!gf_take(p, ")")) {
-        if (d->arity && (gf_is(p, "read") || gf_is(p, "edit") || gf_is(p, "take")) &&
-            strcmp(p->t[p->at + 1].word, ":") != 0) {
+        int mode = GF_PLAIN;
+        bool prefix = p->at < p->nt && strcmp(p->t[p->at + 1].word, ":") != 0;
+        if (prefix && gf_take(p, "read")) mode = GF_READ;
+        else if (prefix && gf_take(p, "take")) mode = GF_TAKE;
+        else if (prefix && d->arity && gf_is(p, "edit")) {
             Buffer b;
             buffer_init(&b);
-            GfToken mode = p->t[p->at];
+            GfToken edit = p->t[p->at];
             buffer_format(&b, "error[E2S175]: generic parameters do not support "
-                "ownership mode `%s` at byte %" PRId64, mode.word, mode.start);
+                "ownership mode `%s` at byte %" PRId64, edit.word, edit.start);
             p->error = b.data;
-            stage2_diagnostic_set("E2S175", mode.start, mode.end, true, p->error);
+            stage2_diagnostic_set("E2S175", edit.start, edit.end, true, p->error);
             return false;
         }
         if (!gf_identifier(p)) return false;
@@ -41541,7 +41657,7 @@ static bool gf_header(GfProgram *p) {
         for (int j = d->parameters; j < p->np; j++)
             if (strcmp(p->t[p->params[j].name].word, p->t[i].word) == 0)
                 return gf_error(p, "E2S84", i, i, "duplicate value parameter `%s` in `%s`", p->t[i].word, name);
-        p->params[p->np++] = (GfBinding){i, type};
+        p->params[p->np++] = (GfBinding){i, type, mode};
         d->count++;
         if (!gf_more(p, ")", "value parameter lists")) return false;
     }
@@ -41566,17 +41682,17 @@ static bool gf_header(GfProgram *p) {
     return true;
 }
 
-static int gf_value(const GfProgram *p, const char *name) {
+static const GfBinding *gf_value(const GfProgram *p, const char *name) {
     const GfDecl *d = &p->decl[p->owner];
     for (int i = p->nl - 1; i >= 0 && p->locals[i].name >= d->body; i--)
-        if (strcmp(p->t[p->locals[i].name].word, name) == 0) return p->locals[i].type;
+        if (strcmp(p->t[p->locals[i].name].word, name) == 0) return &p->locals[i];
     for (int i = d->parameters; i < d->parameters + d->count; i++)
-        if (strcmp(p->t[p->params[i].name].word, name) == 0) return p->params[i].type;
-    return GF_BAD;
+        if (strcmp(p->t[p->params[i].name].word, name) == 0) return &p->params[i];
+    return NULL;
 }
 
-static int gf_substitute(const GfCall *call, int type) {
-    return type < GF_PARAMETER ? type : call->arguments[(type - GF_PARAMETER) % GF_ARITY];
+static int gf_substitute(const int *arguments, int type) {
+    return type < GF_PARAMETER ? type : arguments[(type - GF_PARAMETER) % GF_ARITY];
 }
 
 static int gf_expression(GfProgram *p, int depth);
@@ -41617,9 +41733,11 @@ static int gf_call(GfProgram *p, int first, int depth) {
         int arg = p->at;
         if (count == GF_ARITY) return gf_error(p, "E2S84", arg, arg, "value argument count exceeds 8");
         int actual = gf_expression(p, depth + 1);
+        if (p->t[arg].use && count < d->count)
+            p->t[arg].taking = p->params[d->parameters + count].mode == GF_TAKE;
         if (!actual) return GF_BAD;
         if (count < d->count) {
-            int expected = gf_substitute(&call, p->params[d->parameters + count].type);
+            int expected = gf_substitute(call.arguments, p->params[d->parameters + count].type);
             if (actual != expected) {
                 Buffer text;
                 buffer_init(&text);
@@ -41646,7 +41764,7 @@ static int gf_call(GfProgram *p, int first, int depth) {
     if (p->nc == GF_CALLS) return gf_error(p, "E2S84", first, call.last, "call count exceeds 512");
     p->calls[p->nc++] = call;
     p->t[first].application = p->nc;
-    return gf_substitute(&call, d->result);
+    return gf_substitute(call.arguments, d->result);
 }
 
 static int gf_expression(GfProgram *p, int depth) {
@@ -41662,8 +41780,11 @@ static int gf_expression(GfProgram *p, int depth) {
     if (strcmp(name, "true") == 0 || strcmp(name, "false") == 0) return GF_BOOL;
     if (strcmp(kind, "identifier") != 0) return gf_error(p, "E2S84", first, first, "unsupported expression token `%s`", name);
     if (gf_is(p, "[") || gf_is(p, "(")) return gf_call(p, first, depth);
-    int type = gf_value(p, name);
-    if (type) return type;
+    const GfBinding *binding = gf_value(p, name);
+    if (binding) {
+        p->t[first].use = binding;
+        return binding->type;
+    }
     if (gf_slot(p, name) >= 0) return gf_error(p, "E2S80", first, first,
         "type parameter `%s` in `%s` cannot be used as a runtime value; use a value parameter or local binding instead",
         name, p->t[d->name].word);
@@ -41714,14 +41835,13 @@ static bool gf_body(GfProgram *p) {
         if (gf_value(p, p->t[first].word)) return gf_error(p, "E2S84", first, first,
             "duplicate local value `%s` in `%s`", p->t[first].word, name);
         if (p->nl == GF_BINDINGS) return gf_error(p, "E2S84", first, first, "local value count exceeds 512");
-        p->locals[p->nl++] = (GfBinding){first, expected};
+        p->locals[p->nl++] = (GfBinding){first, expected, GF_PLAIN};
     }
     return d->result == GF_VOID || gf_error(p, "E2S84", d->first, d->last,
         "function `%s` with a value result is missing `return`", name);
 }
 
-/* Diagnose a cycle at the edge that closes it before rejecting the more
- * general (acyclic) case of a generic body requiring another instance. */
+/* Reject a cycle at the closing edge, even in an unused template. */
 static bool gf_acyclic(GfProgram *p, int origin, int node, bool *seen) {
     seen[node] = true;
     for (int i = 0; i < p->nc; i++) {
@@ -41738,7 +41858,7 @@ static bool gf_acyclic(GfProgram *p, int origin, int node, bool *seen) {
     return true;
 }
 
-static char *gf_symbol(const GfProgram *p, const GfCall *c) {
+static char *gf_symbol(const GfProgram *p, const GfInstance *c) {
     const GfDecl *d = &p->decl[c->callee];
     const char *name = p->t[d->name].word;
     Buffer b;
@@ -41759,6 +41879,108 @@ static char *gf_symbol(const GfProgram *p, const GfCall *c) {
     return b.data;
 }
 
+/* Resolve each type slot against the enclosing declaration, not the
+ * callee's binders. The identity of an instance is independent of which
+ * concrete calls first reached it and the spelling of their type slots. */
+static GfInstance *gf_resolve(
+    GfProgram *p, const GfCall *edge, const GfInstance *caller, int depth
+) {
+    int callee = edge->callee;
+    int arity = p->decl[callee].arity;
+    GfInstance key = {.callee = callee};
+    if (depth > GF_LIMIT) {
+        gf_error(p, "E2S84", edge->first, edge->last, "generic instantiation depth exceeds 8");
+        return NULL;
+    }
+    for (int i = 0; i < arity; i++)
+        key.arguments[i] = gf_substitute(caller->arguments, edge->arguments[i]);
+    int count = 0;
+    for (int i = 0; i < p->ni; i++) {
+        GfInstance *instance = &p->instances[i];
+        if (instance->callee != callee) continue;
+        int j = 0;
+        while (j < arity && instance->arguments[j] == key.arguments[j]) j++;
+        if (j == arity) return instance;
+        count++;
+    }
+    if (!depth) {
+        gf_error(p, "E2S84", edge->first, edge->last, "unresolved generic application");
+        return NULL;
+    }
+    if (count >= GF_LIMIT) {
+        gf_error(p, "E2S84", edge->first, edge->last,
+            "generic instantiation count exceeds 8 for `%s`", p->t[p->decl[callee].name].word);
+        return NULL;
+    }
+    key.symbol = gf_symbol(p, &key);
+    p->instances[p->ni] = key;
+    return &p->instances[p->ni++];
+}
+
+/* Every ordinary declaration survives specialization. Walk its checked
+ * applications in source order. Share definitions across paths but visit
+ * a tuple once per depth, so a shortcut cannot hide a ninth step. Each
+ * declaration supplies at most eight instances, including ordinary roots. */
+static bool gf_closure(GfProgram *p) {
+    int frontier[2][GF_INSTANCES], count = 0;
+    for (int i = 0; i < p->nd; i++) {
+        if (p->decl[i].arity) continue;
+        p->instances[p->ni].callee = i;
+        frontier[0][count++] = p->ni++;
+    }
+    for (int depth = 1; count; depth++) {
+        int pending = 0;
+        for (int j = 0; j < count; j++) {
+            GfInstance *caller = &p->instances[frontier[(depth - 1) % 2][j]];
+            GfDecl *d = &p->decl[caller->callee];
+            for (int i = d->body; i < d->last; i++) {
+                if (!p->t[i].application) continue;
+                const GfCall *edge = &p->calls[p->t[i].application - 1];
+                if (!edge->bracket) continue;
+                GfInstance *child = gf_resolve(p, edge, caller, depth);
+                if (!child) return false;
+                if (child->depth == depth) continue;
+                child->depth = depth;
+                frontier[depth % 2][pending++] = (int)(child - p->instances);
+            }
+        }
+        count = pending;
+    }
+    return true;
+}
+
+/* Bare value uses point to the resolved binding in the original text.
+ * Scalars copy, but Text transfers ownership once. Keep the diagnostic
+ * sites in this text even when a template is emitted more than once. */
+static bool gf_transfers(GfProgram *p, const GfDecl *d, const GfInstance *instance) {
+    for (int i = d->first; i < d->last; i++) {
+        GfToken *t = &p->t[i];
+        t->moved_at = 0;
+        if (!t->use || gf_substitute(instance->arguments, t->use->type) != GF_TEXT) continue;
+        GfToken *binding = &p->t[t->use->name];
+        if (binding->moved_at) {
+            GfToken *site = &p->t[binding->moved_at];
+            const char *related = t->taking ? "first moved by `take`" : "moved by `take`";
+            Buffer b;
+            buffer_init(&b);
+            move_reuse_message(&b, t->word, "by `take`", t->taking ? "by `take`" : NULL,
+                t->start, t->end, site->start, site->end);
+            p->error = b.data;
+            stage2_diagnostic_set("E2S123", t->start, t->end, true, p->error);
+            stage2_diagnostic_related(site->start, site->end, related);
+            return false;
+        }
+        if (!t->taking) continue;
+        if (t->use->mode == GF_READ) {
+            p->error = lower_error("E2S122", "cannot pass a borrowed Text binding to `take`", t->start);
+            stage2_diagnostic_set("E2S122", t->start, t->end, true, p->error);
+            return false;
+        }
+        binding->moved_at = i;
+    }
+    return true;
+}
+
 static void gf_copy(Buffer *out, const char *source, int64_t start, int64_t end) {
     size_t bytes = (size_t)(end - start);
     buffer_reserve(out, bytes);
@@ -41767,7 +41989,8 @@ static void gf_copy(Buffer *out, const char *source, int64_t start, int64_t end)
     out->data[out->length] = '\0';
 }
 
-static void gf_instance(GfProgram *p, Buffer *out, const GfDecl *d, const GfCall *instance) {
+static bool gf_instance(GfProgram *p, Buffer *out, const GfDecl *d, const GfInstance *instance) {
+    if (!gf_transfers(p, d, instance)) return false;
     int64_t offset = p->t[d->first].start;
     /* The checked grammar has no expression that observes a Void result.
      * Core wants an explicit return carrier for helpers. Keep main's usual
@@ -41777,7 +42000,7 @@ static void gf_instance(GfProgram *p, Buffer *out, const GfDecl *d, const GfCall
     for (int i = d->first; i <= d->last; i++) {
         GfToken t = p->t[i];
         const char *replacement = NULL;
-        if (i == d->name && instance) {
+        if (i == d->name && instance->symbol) {
             replacement = instance->symbol;
             i = d->binder_end;
         } else if (unit && strcmp(t.word, "->") == 0) {
@@ -41788,12 +42011,14 @@ static void gf_instance(GfProgram *p, Buffer *out, const GfDecl *d, const GfCall
             replacement = " -> Int {";
         } else if (unit && !main_entry && i == d->last) {
             replacement = "\nreturn 0\n}";
-        } else if (t.type_slot && instance) {
+        } else if (t.type_slot && instance->symbol) {
             replacement = gf_display(p, instance->arguments[t.type_slot - 1]);
-        } else if (t.application && p->calls[t.application - 1].symbol) {
-            const GfCall *c = &p->calls[t.application - 1];
-            replacement = c->symbol;
-            i = c->bracket;
+        } else if (t.application && p->calls[t.application - 1].bracket) {
+            const GfCall *edge = &p->calls[t.application - 1];
+            const GfInstance *child = gf_resolve(p, edge, instance, 0);
+            if (!child) return false;
+            replacement = child->symbol;
+            i = edge->bracket;
         } else if (strcmp(t.word, ";") == 0) {
             replacement = "\n";
         }
@@ -41804,39 +42029,26 @@ static void gf_instance(GfProgram *p, Buffer *out, const GfDecl *d, const GfCall
         }
     }
     gf_copy(out, p->source, offset, p->t[d->last].end);
+    return true;
 }
 
 static char *gf_emit(GfProgram *p) {
-    /* Index by source order, including calls nested in a value argument.
-     * Call discovery itself is in evaluation order (inside-out). */
-    int unique[GF_CALLS], count = 0;
-    for (int i = 0; i < p->nt; i++) {
-        if (!p->t[i].application) continue;
-        int call = p->t[i].application - 1;
-        GfCall *c = &p->calls[call];
-        if (!p->decl[c->callee].arity) continue;
-        if (p->decl[c->caller].arity) {
-            gf_error(p, "E2S83", c->first, c->last, "nested generic calls are unsupported");
-            return p->error;
-        }
-        c->symbol = gf_symbol(p, c);
-        int j = 0;
-        while (j < count && strcmp(c->symbol, p->calls[unique[j]].symbol) != 0) j++;
-        if (j == count) unique[count++] = call;
-    }
+    if (!gf_closure(p)) return p->error;
     int64_t at = 0;
     Buffer out;
     buffer_init(&out);
     for (int n = 0; n < p->nd; n++) {
         GfDecl *d = &p->decl[n];
         gf_copy(&out, p->source, at, p->t[d->first].start);
-        if (!d->arity) gf_instance(p, &out, d, NULL);
         bool separator = false;
-        for (int j = 0; j < count; j++) {
-            GfCall *c = &p->calls[unique[j]];
+        for (int j = 0; j < p->ni; j++) {
+            GfInstance *c = &p->instances[j];
             if (c->callee != n) continue;
             if (separator) buffer_append(&out, "\n");
-            gf_instance(p, &out, d, c);
+            if (!gf_instance(p, &out, d, c)) {
+                free(out.data);
+                return p->error;
+            }
             separator = true;
         }
         at = p->t[d->last].end;
@@ -41879,7 +42091,7 @@ static char *gf_specialize(const char *source) {
     p->source = source;
     char *result = gf_check(p);
     for (int i = 0; i < p->nt; i++) free(p->t[i].word);
-    for (int i = 0; i < p->nc; i++) free(p->calls[i].symbol);
+    for (int i = 0; i < p->ni; i++) free(p->instances[i].symbol);
     free(p);
     return result;
 }
