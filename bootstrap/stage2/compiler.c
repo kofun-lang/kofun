@@ -2965,6 +2965,8 @@ static int64_t record_declaration_start(
     const char *source,
     const char *identity
 ) {
+    /* List[Int] can occur in every function even in a file without a type declaration. */
+    if (strstr(source, "type") == NULL) return -1;
     int64_t length = (int64_t)strlen(source);
     char *wanted = const_type_base(identity);
     int64_t cursor = after_optional_module_header(source, 0);
@@ -2998,6 +3000,7 @@ static int64_t adt_declaration_start(
     const char *source,
     const char *identity
 ) {
+    if (strstr(source, "type") == NULL) return -1;
     int64_t length = (int64_t)strlen(source);
     char *wanted = const_type_base(identity);
     int64_t cursor = after_optional_module_header(source, 0);

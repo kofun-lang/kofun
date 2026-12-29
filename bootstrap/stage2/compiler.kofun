@@ -2196,6 +2196,8 @@ fn adt_declaration_at(source: Text, start: Int) -> Bool {
 # so it is dropped here, and this is the single lookup funnel that makes every
 # field, layout, and C-name consumer agree on that without knowing about it.
 fn record_declaration_start(source: Text, identity: Text) -> Int {
+    # List[Int] can occur in every function even in a file without a type declaration.
+    if !contains(source, "type") { return -1 }
     let wanted = const_type_base(identity)
     let mut cursor = after_optional_module_header(source, 0)
     while cursor < len(source) {
@@ -41234,6 +41236,7 @@ fn executable_record_substitute(source: Text, at: Int, end: Int, names: Text, ar
 
 # The declaration an ADT type identity names, with any type argument removed.
 fn adt_declaration_start(source: Text, identity: Text) -> Int {
+    if !contains(source, "type") { return -1 }
     let wanted = const_type_base(identity)
     let mut cursor = after_optional_module_header(source, 0)
     while cursor < len(source) {
