@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Refusal cases for generic-ADT execution (#1270). Not yet part of `verify`.
+# Refusal cases for generic-ADT execution, run by generic-adt-hir (#1270).
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)

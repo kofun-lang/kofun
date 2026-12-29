@@ -43,14 +43,10 @@ What this document adds on top of that core:
   both halves.
 - **The declaration kind in the `TypeId`.** See *Identity*.
 
-Out of scope, and recorded as deferred rather than done: variant layout,
-matching, exhaustiveness, backend emission and execution
-([#1269](https://github.com/kofun-lang/kofun/issues/1269) /
-[#1270](https://github.com/kofun-lang/kofun/issues/1270) own layout). In
-particular this slice classifies by-value cycles on the *declaration graph*; the
-exact per-instantiation layout cycle (a phantom parameter that is never stored,
-reference-indirected recursion) is deferred to #1269/#1270. See *By-value
-cycles*.
+This document covers declarations, substitutions and the classification of
+by-value cycles on the *declaration graph*. The C11 backend owns concrete
+layouts, matching, exhaustiveness and execution. See *By-value cycles* for
+the distinction between declaration edges and stored values.
 
 ## Why a separate analysis document
 
@@ -86,12 +82,13 @@ kofun-stage2 --emit-generic-adt-hir INPUT.kofun OUTPUT.json LOGICAL-PATH
 - The document is canonical JSON on one line terminated by `\n`, with object
   keys in lexicographic order.
 
-Ordinary compilation and `--compile-outcome` refuse generic ADTs with
-`E2S148`, exit 1 and no C, IR or token tape. This includes the positive HIR
-fixture, which mixes generic ADTs and records. On record-only programs, C11
-Stage 2 supports the bounded concrete record layouts covered by
-[`task generic-records-stage2`](../../tests/conformance/generic-records-stage2/check.sh).
-The gate compiles and runs a record-only example through both halves.
+Ordinary compilation validates generic ADT declarations before emitting C.
+The positive HIR fixture declares a function but lacks `main`, so
+`--compile-outcome` reports `E2S15`. A file containing only valid type
+declarations reports `E2S04`. With a suitable entry point both halves
+construct and match concrete instances on C11 Stage 2. The executable
+checks are [`task generic-adts-stage2`](../../tests/conformance/generic-adts-stage2/check.sh)
+and [`task generic-records-stage2`](../../tests/conformance/generic-records-stage2/check.sh).
 
 ## Source surface
 
@@ -264,11 +261,8 @@ This classification is **conservative and declaration-level**. It refuses every
 by-value cycle, and also refuses one a precise per-instantiation layout would
 accept: a generic whose parameter is never stored (`type Phantom[T] = { n: Int }`
 with `type A = { p: Phantom[A] }`) holds no `A`, yet `A` writes `A` as an
-argument. Exact layout-cycle classification — and the reference-indirected
-recursion that makes some cycles legal — belongs to
-[#1269](https://github.com/kofun-lang/kofun/issues/1269) /
-[#1270](https://github.com/kofun-lang/kofun/issues/1270); this issue records the
-deferral and those issues must record the matching one.
+argument. The declaration check applies before specialization. It grants no
+exception for phantom arguments or reference-indirected recursion.
 
 ## Limits
 
@@ -370,9 +364,11 @@ requires the two halves to agree on the diagnostic text. It checks:
 - a record-only file produces the same declaration entries through
   `--emit-generic-record-hir` and `--emit-generic-adt-hir`, which is the
   executable form of "the core is reused unchanged";
-- both compiler halves refuse generic ADTs with `E2S148`, including a record
-  with a forward reference to a generic ADT, and execute a record-only
-  program that constructs and reads a `Box[Int]`;
+- both compiler halves reject all 20 negative fixtures in ordinary
+  compilation with their exact diagnostics even when a valid `main` is present;
+- the ordinary compiler diagnoses missing entry points, then executes the
+  examples with `main` added, including a forward reference from a record to
+  a generic ADT and a record-only program that reads a `Box[Int]`;
 - the boundary of every limit, with sources generated at the boundary.
 
 ### Defects this exposed in the #1674 record half
@@ -389,4 +385,5 @@ fixed here without changing any frozen golden, and both asserted by this gate:
   being lexed and read before the start of the buffer. Both entries now lex
   first and report the lexical error.
 
-No C, KIF, or capability is claimed here.
+The HIR entry publishes only the analysis document. Its success alone makes
+no claim about C11 layout, KIF or target capabilities.
