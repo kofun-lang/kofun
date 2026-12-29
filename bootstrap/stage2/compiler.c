@@ -24113,6 +24113,33 @@ static int64_t value_match_scope_end(const char *source, int64_t start) {
     return balanced_end(source, arms_open, "{", "}");
 }
 
+/* A constructor slot gets its type from substitution, not a function parameter. */
+static bool adt_payload_position(const char *source, int64_t target) {
+    char *position = call_argument_parameter_property(source, target, "callee");
+    if (!*position) { free(position); return false; }
+    char *name = token_copy(source, decimal_value(position));
+    free(position);
+    char *owner = enum_constructor_owner(source, name);
+    bool payload = *owner && function_start_named(source, name) < 0 &&
+        adt_value_type(source, owner);
+    free(owner);
+    free(name);
+    return payload;
+}
+
+/* Only a typed enum slot can fall back to a constructor once a local
+ * with the same name goes out of scope. A scalar use keeps E2S35. */
+static bool enum_value_position(
+    const char *source, int64_t cursor, const char *owner, bool returning
+) {
+    if (!*owner) return false;
+    char *expected = returning ? function_return_type_containing(source, cursor)
+        : call_argument_expected_type(source, cursor);
+    bool same = same_enum_owner(expected, owner);
+    free(expected);
+    return same || adt_payload_position(source, cursor);
+}
+
 static char *build_scope_hir_analysis_mode(
     const char *source,
     bool preserve_pattern_candidates,
@@ -25628,9 +25655,10 @@ static char *build_scope_hir_analysis_mode(
                         !unresolved_assignment
                     ) {
                         char *owner = enum_constructor_owner(source, name);
-                        /* An invisible binding cannot hide a constructor
-                         * before its initializer ends or in a sibling arm. */
-                        if (owner[0] == '\0') {
+                        if (!enum_value_position(
+                            source, cursor, owner,
+                            preceding >= 0 && token_equal(source, preceding, "return")
+                        )) {
                             char *pending = hir_pending_declaration(
                                 hir.data,
                                 scope_id,
@@ -25816,20 +25844,6 @@ static char *build_scope_hir(const char *source) {
     return build_scope_hir_mode(source, false);
 }
 
-/* A constructor slot gets its type from substitution, not a function parameter. */
-static bool adt_payload_position(const char *source, int64_t target) {
-    char *position = call_argument_parameter_property(source, target, "callee");
-    if (!*position) { free(position); return false; }
-    char *name = token_copy(source, decimal_value(position));
-    free(position);
-    char *owner = enum_constructor_owner(source, name);
-    bool payload = *owner && function_start_named(source, name) < 0 &&
-        adt_value_type(source, owner);
-    free(owner);
-    free(name);
-    return payload;
-}
-
 static char *validate_enum_uses(const char *source, const char *hir) {
     int64_t length = source_length(source);
     char *constructor_names = enum_declaration_names(source, true);
@@ -25949,29 +25963,12 @@ static char *validate_enum_uses(const char *source, const char *hir) {
                             bool match_scrutinee =
                                 strcmp(previous, "match") == 0 &&
                                 token_equal(source, after, "{");
-                            char *argument_type =
-                                call_argument_expected_type(source, cursor);
-                            char *return_type =
-                                function_return_type_containing(
-                                    source,
-                                    cursor
-                                );
-                            bool enum_argument =
-                                same_enum_owner(argument_type, binding_type);
-                            bool enum_return =
-                                strcmp(previous, "return") == 0 &&
-                                same_enum_owner(return_type, binding_type);
-                            bool bit_expression =
-                                int_bit_expression_contains(source, cursor);
-                            free(argument_type);
-                            free(return_type);
                             if (
                                 !match_scrutinee &&
-                                !enum_argument &&
-                                !enum_return &&
-                                !bit_expression &&
                                 !(strcmp(previous, "take") == 0 && strchr(binding_type, '[')) &&
-                                !adt_payload_position(source, cursor)
+                                !int_bit_expression_contains(source, cursor) &&
+                                !enum_value_position(source, cursor, binding_type,
+                                    strcmp(previous, "return") == 0)
                             ) {
                                 Buffer error;
                                 buffer_init(&error);
@@ -26013,36 +26010,11 @@ static char *validate_enum_uses(const char *source, const char *hir) {
                                     source,
                                     name
                                 );
-                                char *argument_type =
-                                    call_argument_expected_type(
-                                        source,
-                                        cursor
-                                    );
-                                char *return_type =
-                                    function_return_type_containing(
-                                        source,
-                                        cursor
-                                    );
-                                bool enum_argument =
-                                    constructor_owner[0] != '\0' &&
-                                    same_enum_owner(argument_type, constructor_owner);
-                                bool enum_return =
-                                    constructor_owner[0] != '\0' &&
-                                    strcmp(previous, "return") == 0 &&
-                                    same_enum_owner(return_type, constructor_owner);
-                                bool bit_expression =
-                                    int_bit_expression_contains(
-                                        source,
-                                        cursor
-                                    );
-                                free(argument_type);
-                                free(return_type);
                                 if (
                                     constructor_owner[0] != '\0' &&
-                                    !enum_argument &&
-                                    !enum_return &&
-                                    !bit_expression &&
-                                    !adt_payload_position(source, cursor)
+                                    !int_bit_expression_contains(source, cursor) &&
+                                    !enum_value_position(source, cursor, constructor_owner,
+                                        strcmp(previous, "return") == 0)
                                 ) {
                                     Buffer error;
                                     buffer_init(&error);

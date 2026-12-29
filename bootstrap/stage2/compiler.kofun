@@ -17810,6 +17810,28 @@ fn unknown_lexical_binding(source: Text, cursor: Int) -> Text {
         "` at byte " + to_text(cursor)
 }
 
+# A constructor slot gets its type from substitution, not a function parameter.
+fn adt_payload_position(source: Text, target: Int) -> Bool {
+    let position = call_argument_parameter_property(source, target, "callee")
+    if len(position) == 0 { return false }
+    let name = token_text(source, decimal_value(position))
+    let owner = enum_constructor_owner(source, name)
+    return len(owner) > 0 && function_start_named(source, name) < 0 && adt_value_type(source, owner)
+}
+
+# Only a typed enum slot can fall back to a constructor once a local
+# with the same name goes out of scope. A scalar use keeps E2S35.
+fn enum_value_position(source: Text, cursor: Int, owner: Text, returning: Bool) -> Bool {
+    if len(owner) == 0 { return false }
+    let mut expected = ""
+    if returning {
+        expected = function_return_type_containing(source, cursor)
+    } else {
+        expected = call_argument_expected_type(source, cursor)
+    }
+    return same_enum_owner(expected, owner) || adt_payload_position(source, cursor)
+}
+
 fn build_scope_hir_analysis_mode(
     source: Text,
     preserve_pattern_candidates: Bool,
@@ -18834,17 +18856,19 @@ fn build_scope_hir_analysis_mode(
                         to_text(token_end(source, cursor)) + "|" +
                         scope_id + "|" + name + "|" + role + "\n"
                     } else if token_text(source, after) != "(" &&
-                              !unresolved_assignment &&
-                              len(enum_constructor_owner(source, name)) == 0 {
-                        # An invisible binding cannot hide a constructor before
-                        # its initializer ends or in a sibling arm.
+                              !unresolved_assignment {
+                        let owner = enum_constructor_owner(source, name)
+                        let typed_slot = enum_value_position(
+                            source, cursor, owner,
+                            preceding >= 0 && token_text(source, preceding) == "return"
+                        )
                         let pending = hir_pending_declaration(
                             declaration_hir,
                             scope_id,
                             cursor,
                             name
                         )
-                        if len(pending) > 0 {
+                        if len(pending) > 0 && !typed_slot {
                             return "error[E2S35]: binding `" + name +
                             "` is not initialized at byte " + to_text(cursor) +
                             "; declaration at byte " + pending
@@ -18855,7 +18879,7 @@ fn build_scope_hir_analysis_mode(
                             cursor,
                             name
                         )
-                        if len(escaped) > 0 {
+                        if len(escaped) > 0 && !typed_slot {
                             return "error[E2S35]: binding `" + name +
                             "` is outside its lexical scope at byte " +
                             to_text(cursor) + "; declaration at byte " + escaped
@@ -18870,7 +18894,8 @@ fn build_scope_hir_analysis_mode(
                         # A module constant is not a lexical binding either: it
                         # is declared once at top level and is visible to every
                         # function, so no scope entry resolves it here.
-                        if !constant_is_declared(source, name) &&
+                        if len(owner) == 0 &&
+                           !constant_is_declared(source, name) &&
                            !(function_arity(source, name) >= 0 &&
                              call_argument_position(source, cursor)) {
                             let bit_error = int_bit_error_before_unresolved(
@@ -18930,15 +18955,6 @@ fn build_scope_hir_mode(source: Text, preserve_pattern_candidates: Bool) -> Text
 
 fn build_scope_hir(source: Text) -> Text {
     return build_scope_hir_mode(source, false)
-}
-
-# A constructor slot gets its type from substitution, not a function parameter.
-fn adt_payload_position(source: Text, target: Int) -> Bool {
-    let position = call_argument_parameter_property(source, target, "callee")
-    if len(position) == 0 { return false }
-    let name = token_text(source, decimal_value(position))
-    let owner = enum_constructor_owner(source, name)
-    return len(owner) > 0 && function_start_named(source, name) < 0 && adt_value_type(source, owner)
 }
 
 fn validate_enum_uses(source: Text, hir: Text) -> Text {
@@ -19018,16 +19034,10 @@ fn validate_enum_uses(source: Text, hir: Text) -> Text {
                             )
                             let match_scrutinee = previous == "match" &&
                             token_text(source, after) == "{"
-                            let enum_argument = same_enum_owner(
-                                call_argument_expected_type(source, cursor), binding_type)
-                            let enum_return = previous == "return" && same_enum_owner(
-                                function_return_type_containing(source, cursor), binding_type)
-                            let bit_expression =
-                                int_bit_expression_contains(source, cursor)
-                            if !match_scrutinee && !enum_argument &&
-                               !enum_return && !bit_expression &&
+                            if !match_scrutinee &&
                                !(previous == "take" && contains(binding_type, "[")) &&
-                               !adt_payload_position(source, cursor) {
+                               !int_bit_expression_contains(source, cursor) &&
+                               !enum_value_position(source, cursor, binding_type, previous == "return") {
                                 return "error[E2S32]: concrete enum binding `" +
                                 name +
                                 "` is match-only in this Core slice at byte " +
@@ -19047,18 +19057,9 @@ fn validate_enum_uses(source: Text, hir: Text) -> Text {
                                     source,
                                     name
                                 )
-                                let enum_argument = same_enum_owner(
-                                    call_argument_expected_type(source, cursor), constructor_owner)
-                                let enum_return = previous == "return" && same_enum_owner(
-                                    function_return_type_containing(source, cursor), constructor_owner)
-                                let bit_expression =
-                                    int_bit_expression_contains(
-                                        source,
-                                        cursor
-                                    )
                                 if len(constructor_owner) > 0 &&
-                                   !enum_argument && !enum_return &&
-                                   !bit_expression && !adt_payload_position(source, cursor) {
+                                   !int_bit_expression_contains(source, cursor) &&
+                                   !enum_value_position(source, cursor, constructor_owner, previous == "return") {
                                     return "error[E2S32]: concrete enum constructor `" +
                                     name +
                                     "` is only valid in an explicitly typed enum initializer or match pattern at byte " +
