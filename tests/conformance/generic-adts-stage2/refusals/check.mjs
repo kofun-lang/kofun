@@ -1,8 +1,8 @@
 /*
  * Each mistake is written twice: on concrete ADTs (`*.concrete.kofun`) and on
  * generic ones (`*.generic.kofun`). The generic twin must report the concrete
- * twin's code, and must compile once the one mistake is repaired. The concrete
- * twin pins its whole diagnostic.
+ * twin's code, and must compile once the one mistake is repaired. Each
+ * twin pins its whole diagnostic, including the owner and the byte offset.
  *
  * Both halves of the pair must print the same diagnostic and write no C.
  */
@@ -31,7 +31,11 @@ assert.equal(cases.length, 8, "case count");
 for (const name of cases) {
     const source = path.join(directory, name);
     const generic = name.endsWith(".generic.kofun");
-    const golden = fs.readFileSync(source.replace(/\.(generic|concrete)\.kofun$/, ".concrete.stderr"), "utf8");
+    const golden = fs.readFileSync(source.replace(/\.kofun$/, ".stderr"), "utf8");
+    if (generic) {
+        const twin = fs.readFileSync(source.replace(/\.generic\.kofun$/, ".concrete.stderr"), "utf8");
+        assert.equal(golden.split(":")[0], twin.split(":")[0], `${name}: differs from concrete error code`);
+    }
     const outputs = [".c", ".ir", ".tokens"].map(ext => path.join(work, name + ext));
     const args = [source, ...outputs];
 
@@ -39,21 +43,15 @@ for (const name of cases) {
     if (result.error) throw result.error;
     assert.equal(result.status, 1, `${name}: C half exit status`);
     assert.equal(result.stderr, "", `${name}: C half stderr`);
-    if (generic) {
-        const code = golden.slice(0, golden.indexOf(":") + 1);
-        assert.ok(result.stdout.startsWith(code), `${name}: expected ${code} got ${result.stdout}`);
-    } else {
-        assert.equal(result.stdout, golden, `${name}: C half diagnostic`);
-    }
-    const expected = result.stdout;
+    assert.equal(result.stdout, golden, `${name}: C half diagnostic`);
     assert.ok(!fs.existsSync(outputs[0]), `${name}: C half wrote C`);
 
     message = "";
     assert.equal(Number(compiler.compile_file(...args.map(bytes))), 1, `${name}: Kofun half exit status`);
-    assert.equal(message, expected, `${name}: Kofun half diagnostic`);
+    assert.equal(message, golden, `${name}: Kofun half diagnostic`);
     assert.ok(!fs.existsSync(outputs[0]), `${name}: Kofun half wrote C`);
 
-    console.log(`PASS: ${name}: ${expected.slice(0, expected.indexOf(":"))}, no C`);
+    console.log(`PASS: ${name}: ${golden.split(":")[0]}, no C`);
 }
 
 // A refusal counts only if repairing the one mistake makes the program compile.
@@ -80,8 +78,12 @@ for (const [name, [mistake, repair]] of Object.entries(repairs)) {
     const result = spawnSync(native, ["--compile-outcome", ...args], { encoding: "utf8" });
     if (result.error) throw result.error;
     assert.equal(result.status, 0, `${name}: repaired C half: ${result.stdout}`);
+    const artifacts = outputs.map(file => fs.readFileSync(file));
+    assert.ok(artifacts.every(bytes => bytes.length), `${name}: empty artifact after repair`);
+    outputs.forEach(file => fs.unlinkSync(file));
     message = "";
     assert.equal(Number(compiler.compile_file(...args.map(bytes))), 0, `${name}: repaired Kofun half: ${message}`);
+    assert.deepEqual(outputs.map(file => fs.readFileSync(file)), artifacts, `${name}: repaired artifacts differ`);
 
     console.log(`PASS: ${name}: compiles once the mistake is repaired`);
 }

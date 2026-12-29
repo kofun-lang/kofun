@@ -1,1 +1,1 @@
-error[E2S148]: type parameters on a nominal type are unsupported; `Opt` may declare `[const NAME: Int]` only at byte 9
+error[E2S32]: constructor `Just` does not belong to enum `Opt[Int]` at byte 164
