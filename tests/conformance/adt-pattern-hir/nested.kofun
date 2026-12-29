@@ -1,0 +1,29 @@
+fn classify(item: Int, read value: Envelope) -> Int {
+    match value {
+        Wrap(Present(item)) | (Wrap(Present(item))) if item > 0 => {
+            let before: Int = item
+            let item: Int = 3
+            return item
+        },
+        Wrap(Missing) | Empty => { return item },
+        Wrap(Present(0)) => { return 0 },
+        rest => { return 1 },
+    }
+}
+
+type Envelope =
+    | Empty
+    | Wrap(inner: Maybe)
+
+type Maybe =
+    | Missing
+    | Present(value: Int)
+
+fn consume(take value: Maybe) -> Int {
+    match take value {
+        Present(n) => { return n },
+        _ => { return 0 },
+    }
+}
+
+fn main() {}

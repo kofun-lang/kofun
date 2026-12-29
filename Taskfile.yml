@@ -1026,6 +1026,11 @@ tasks:
     cmds:
       - "sh spec/adt-match-v2/check.sh"
 
+  adt-pattern-hir:
+    desc: "Verify non-generic ADT pattern identities, alternatives, binding scopes and limits"
+    cmds:
+      - "sh tests/conformance/adt-pattern-hir/check.sh"
+
   wasi-host-matrix-policy:
     desc: "Validate the pinned wasm32-wasi-command1 host matrix and its refusals"
     cmds:
@@ -1906,6 +1911,7 @@ tasks:
             wasi-command-backend-shell \
             wasi-command-memory \
             adt-match-v2-contract \
+            adt-pattern-hir \
             wasi-host-matrix-policy \
             wasi-command-projection-contract \
             atomic-write-authority-contract \

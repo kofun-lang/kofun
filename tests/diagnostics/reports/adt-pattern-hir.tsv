@@ -1,0 +1,4 @@
+# code	adapter	channel	exit	primary-span	secondary-span	artifact
+E2S233	adt-pattern-hir	stdout	1	required	not-applicable	forbidden
+E2S234	adt-pattern-hir	stdout	1	required	not-applicable	forbidden
+E2S235	adt-pattern-hir	stdout	1	required	not-applicable	forbidden

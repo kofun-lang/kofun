@@ -1,6 +1,7 @@
 # adapter	command	bless	report
 adt	tests/conformance/adt/run.sh	verify	tests/diagnostics/reports/adt.tsv
 adt-exhaustiveness	tests/conformance/adt-exhaustiveness/run.sh	verify	tests/diagnostics/reports/adt-exhaustiveness.tsv
+adt-pattern-hir	tests/conformance/adt-pattern-hir/check.sh	verify	tests/diagnostics/reports/adt-pattern-hir.tsv
 affine-resource-handle	tests/ownership/affine-resource-handle/check.sh	verify	tests/diagnostics/reports/affine-resource-handle.tsv
 bytes-read-file	tests/conformance/bytes-read-file/run.sh	verify	tests/diagnostics/reports/bytes-read-file.tsv
 bytes-text	tests/conformance/bytes-text/run.sh	verify	tests/diagnostics/reports/bytes-text.tsv
