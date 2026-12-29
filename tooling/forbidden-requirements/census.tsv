@@ -102,6 +102,7 @@
 # requirement	kind	count	class	need	path
 cc	invoke	2	required-today	required	.github/workflows/native-hosts.yml
 cc	invoke	1	required-today	required	.github/workflows/stage2-linux.yml
+cc	invoke	1	required-today	required	.github/workflows/windows-stage2.yml
 cc	invoke	12	required-today	required	bin/kofun
 cc	invoke	3	required-today	required	bootstrap/c_abi/check.sh
 cc	invoke	4	required-today	required	bootstrap/native/check.sh
@@ -294,6 +295,7 @@ cargo	invoke	4	required-today	required	examples/rust-shim/check.sh
 cargo	invoke	2	required-today	required	tests/build_system.sh
 zig	-	0	-	-	-
 node	invoke	4	required-today	required	.github/workflows/pages.yml
+node	invoke	1	required-today	required	.github/workflows/windows-stage2.yml
 node	invoke	29	required-today	required	Taskfile.yml
 node	invoke	6	required-today	required	bin/kofun
 node	invoke	1	required-today	required	bootstrap/native/check-macho64-signed.sh

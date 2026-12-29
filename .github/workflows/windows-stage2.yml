@@ -1,0 +1,93 @@
+name: Stage 2 Windows
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/windows-stage2.yml
+      - bin/kofun
+      - bootstrap/stage2/**
+      - bootstrap/fixtures/answer.kofun
+      - tooling/typed-sidecar/**
+      - unicode/**
+      - vendor/utf8proc/**
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Produce Linux reference outputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      kif: ${{ steps.reference.outputs.kif }}
+      sidecar: ${{ steps.reference.outputs.sidecar }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Emit KIF and typed sidecar
+        run: |
+          mkdir -p build
+          printf 'old output' >build/answer.kif
+          ./bin/kofun check bootstrap/fixtures/answer.kofun --emit-kif build/answer.kif
+          ./bin/kofun check bootstrap/fixtures/answer.kofun --emit-typed-sidecar build/answer.semantic.json --generation 0
+          test -s build/answer.kif
+          test -s build/answer.semantic.json
+      - id: reference
+        env:
+          KIF: ${{ hashFiles('build/answer.kif') }}
+          SIDECAR: ${{ hashFiles('build/answer.semantic.json') }}
+        run: |
+          echo "kif=$KIF" >>"$GITHUB_OUTPUT"
+          echo "sidecar=$SIDECAR" >>"$GITHUB_OUTPUT"
+
+  helpers:
+    name: MinGW helpers and CLI output parity
+    needs: linux
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Preserve repository line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Compile the Stage 2 helpers
+        run: |
+          mkdir -p build
+          for unit in kif_v1 kif_v1_tool semantic_events adt_exhaustiveness \
+                      incremental_graph scoped_parallel_v1 imports_selective; do
+            gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Ibootstrap/stage2 -Iunicode \
+              -c "bootstrap/stage2/$unit.c" -o "build/$unit.o"
+          done
+      - name: Check the Windows compiler and Unicode projection
+        run: |
+          ./bin/kofun check bootstrap/fixtures/answer.kofun
+          ./bin/kofun run bootstrap/fixtures/answer.kofun | grep -Ex '42[[:space:]]*'
+          ./bin/kofun build bootstrap/fixtures/answer.kofun -o build/answer
+          ./build/answer | grep -Ex '42[[:space:]]*'
+          node bootstrap/stage2/generate-scoped-unicode.mjs --check
+      - name: Emit KIF and typed sidecar
+        run: |
+          printf 'old output' >build/answer.kif
+          ./bin/kofun check bootstrap/fixtures/answer.kofun --emit-kif build/answer.kif
+          ./bin/kofun check bootstrap/fixtures/answer.kofun --emit-typed-sidecar build/answer.semantic.json --generation 0
+          test -s build/answer.kif
+          test -s build/answer.semantic.json
+      - name: Compare both files with the Linux build
+        env:
+          KIF: ${{ hashFiles('build/answer.kif') }}
+          SIDECAR: ${{ hashFiles('build/answer.semantic.json') }}
+          LINUX_KIF: ${{ needs.linux.outputs.kif }}
+          LINUX_SIDECAR: ${{ needs.linux.outputs.sidecar }}
+        run: |
+          test -n "$KIF" && test "$KIF" = "$LINUX_KIF" || { echo 'KIF mismatch' >&2; exit 1; }
+          test -n "$SIDECAR" && test "$SIDECAR" = "$LINUX_SIDECAR" || { echo 'Typed sidecar mismatch' >&2; exit 1; }

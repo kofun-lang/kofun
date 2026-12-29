@@ -260,6 +260,7 @@ kofun_stage2_semantic_role_input_paths() {
             ;;
         semantic-events)
             printf '%s\n' \
+                bootstrap/stage2/file_publish.h \
                 bootstrap/stage2/semantic_events.c \
                 bootstrap/stage2/semantic_events.h \
                 bootstrap/stage2/semantic_events_v3.h \
@@ -273,6 +274,7 @@ kofun_stage2_semantic_role_input_paths() {
             ;;
         common-kif-v1-o2|common-kif-v1-analyzer)
             printf '%s\n' \
+                bootstrap/stage2/file_publish.h \
                 bootstrap/stage2/kif_v1.c \
                 bootstrap/stage2/kif_v1.h \
                 bootstrap/stage2/sha256.h \
@@ -311,6 +313,7 @@ kofun_stage2_semantic_source_paths() {
 
 kofun_stage2_semantic_kif_source_paths() {
     printf '%s\n' \
+        bootstrap/stage2/file_publish.h \
         bootstrap/stage2/stage2_kif_producer.c \
         bootstrap/stage2/kif_v1.c \
         bootstrap/stage2/stage2_kif_producer.h \

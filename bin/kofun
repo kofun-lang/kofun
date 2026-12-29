@@ -256,6 +256,7 @@ ensure_stage2_events_compiler() {
     elif [ ! -x "$STAGE2_EVENTS_COMPILER" ] ||
          [ "$KOFUN_STAGE2_SEMANTIC_PRODUCER_INPUT" -nt "$STAGE2_EVENTS_COMPILER" ] ||
          [ "$KOFUN_STAGE2_SEMANTIC_EVENTS_INPUT" -nt "$STAGE2_EVENTS_COMPILER" ] ||
+         [ "$ROOT/bootstrap/stage2/file_publish.h" -nt "$STAGE2_EVENTS_COMPILER" ] ||
          [ "$KOFUN_STAGE2_SEMANTIC_SHA256_INPUT" -nt "$STAGE2_EVENTS_COMPILER" ] ||
          [ "$STAGE2_SEED_C" -nt "$STAGE2_EVENTS_COMPILER" ]
     then
@@ -289,6 +290,7 @@ ensure_stage2_kif_compiler() {
          [ "$STAGE2_KIF_SOURCE" -nt "$STAGE2_KIF_COMPILER" ] ||
          [ "$KOFUN_STAGE2_SEMANTIC_PRODUCER_INPUT" -nt "$STAGE2_KIF_COMPILER" ] ||
          [ "$KOFUN_STAGE2_SEMANTIC_EVENTS_INPUT" -nt "$STAGE2_KIF_COMPILER" ] ||
+         [ "$ROOT/bootstrap/stage2/file_publish.h" -nt "$STAGE2_KIF_COMPILER" ] ||
          [ "$STAGE2_KIF_CODEC" -nt "$STAGE2_KIF_COMPILER" ] ||
          [ "$KOFUN_STAGE2_SEMANTIC_SHA256_INPUT" -nt "$STAGE2_KIF_COMPILER" ] ||
          [ "$STAGE2_SEED_C" -nt "$STAGE2_KIF_COMPILER" ]

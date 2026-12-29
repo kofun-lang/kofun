@@ -28,6 +28,11 @@
 #pragma GCC diagnostic pop
 #endif
 
+#ifdef _WIN32
+#include <direct.h>
+#endif
+#include "file_publish.h"
+
 #define INCREMENTAL_GRAPH_SCHEMA "kofun-incremental-graph/v2"
 #define INCREMENTAL_REPORT_SCHEMA "kofun-incremental-report/v3"
 
@@ -187,24 +192,26 @@ static bool write_file_atomic(
     int descriptor;
     ssize_t written;
     size_t offset = 0u;
-    if (snprintf(temporary, sizeof(temporary), "%s.tmp", path) < 0) return false;
+    int size = snprintf(temporary, sizeof(temporary), "%s.tmp", path);
+    if (size < 0 || (size_t)size >= sizeof(temporary)) return false;
     remove(temporary);
-    descriptor = open(temporary, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    descriptor = kofun_file_create(temporary);
     if (descriptor < 0) return false;
     while (offset < length) {
         written = write(descriptor, bytes + offset, length - offset);
-        if (written < 0) {
+        if (written <= 0) {
             close(descriptor);
             remove(temporary);
             return false;
         }
         offset += (size_t)written;
     }
-    if (fsync(descriptor) != 0 || close(descriptor) != 0) {
+    int flushed = kofun_file_sync(descriptor);
+    if (close(descriptor) != 0 || flushed != 0) {
         remove(temporary);
         return false;
     }
-    if (rename(temporary, path) != 0) {
+    if (kofun_file_replace(temporary, path) != 0) {
         remove(temporary);
         return false;
     }
@@ -252,7 +259,11 @@ static bool read_file_bounded(
 static bool ensure_directory(const char *path) {
     struct stat info;
     if (stat(path, &info) == 0) return S_ISDIR(info.st_mode);
+#ifdef _WIN32
+    if (_mkdir(path) == 0) return true;
+#else
     if (mkdir(path, 0700) == 0) return true;
+#endif
     return stat(path, &info) == 0 && S_ISDIR(info.st_mode);
 }
 
@@ -268,6 +279,11 @@ static bool ensure_directory_tree(const char *path) {
     if (length == 0u || length >= sizeof(buffer)) return false;
     memcpy(buffer, path, length + 1u);
     for (index = 1u; index < length; index += 1u) {
+#ifdef _WIN32
+        if (buffer[index] == '\\') buffer[index] = '/';
+        /* A drive prefix such as C: is not a directory to create. */
+        if (index == 2u && buffer[1] == ':') continue;
+#endif
         if (buffer[index] != '/') continue;
         buffer[index] = '\0';
         if (!ensure_directory(buffer)) return false;
