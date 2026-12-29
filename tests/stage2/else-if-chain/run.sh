@@ -55,8 +55,7 @@ run_case() {
         >"$work/$stem.stdout" 2>"$work/$stem.stderr"
     status=$?
     set -e
-    test "$status" -ne 124 ||
-        fail "$stem did not terminate within 120s"
+    assert_num "$stem completed within 120s" "$status" -ne 124
 }
 
 # ------------------------------------------------------------------ accepted
@@ -121,12 +120,11 @@ node "$root/tests/conformance/result-propagation/pair.mjs" \
     "$fixtures/value_chain_reached.kofun"
 "$COMPILER" --emit-scope-hir "$fixtures/value_chain.kofun" \
     "$work/value_chain.scope-hir" >"$work/value_chain.scope-stdout"
-test ! -s "$work/value_chain.scope-stdout" ||
-    fail 'value chain scope HIR was refused'
+assert_file_empty 'value chain scope HIR' "$work/value_chain.scope-stdout"
 grep '^binding|' "$work/value_chain.scope-hir" \
     >"$work/value_chain.bindings"
 cmp "$fixtures/value_chain.bindings" "$work/value_chain.bindings" ||
-    fail 'value chain binding extents differ from their golden'
+    assert_fail 'value chain binding extents differ from their golden'
 
 # #1844. Failure within *one* comparison operand stops later arguments
 # and the callee as well as the other operand and the selected branch.
@@ -174,10 +172,13 @@ node "$root/tests/conformance/callable-purity/pair.mjs" "$COMPILER" \
     "$order/pair" "$order"/*.kofun
 # Delete only the first argument's guard in a private copy. It must build,
 # fail with the same status and now write the second argument's marker.
-sed '/int64_t kofun_argument_[0-9]* = kofun_fn_trap();/ {
-    n
-    /if (kofun_failed) return /d
-}' "$order/pair/c/first_arg_left.c" >"$order/mutant.c"
+# Identify the evaluated call regardless of how argument slots are named.
+awk '
+    after_trap && /if \(kofun_failed\) return / { removed++; after_trap = 0; next }
+    { after_trap = / = kofun_fn_trap\(\);$/; print }
+    END { exit (removed != 1) }
+' "$order/pair/c/first_arg_left.c" >"$order/mutant.c" ||
+    assert_fail 'expected one failure guard immediately after the first argument'
 for opt in -O0 -O2; do
     for source in "$order/pair/c"/*.c "$order/mutant.c"; do
         case_name=$(basename "$source" .c)
@@ -199,7 +200,7 @@ for opt in -O0 -O2; do
             for marker in first earlier later callee then else; do
                 case "$case_name:$marker" in
                     first_arg_*:first|nested_*:first|second_arg_*:first|second_arg_*:earlier|mutant:first|mutant:later)
-                        test -s "$marker" || fail "$case_name lost $marker" ;;
+                        assert_file_nonempty "$case_name lost $marker" "$marker" ;;
                     *) assert_absent "$case_name wrote $marker" "$marker" ;;
                 esac
             done
