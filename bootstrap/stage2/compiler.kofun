@@ -2881,6 +2881,12 @@ fn adt_value_type(source: Text, enum_type: Text) -> Bool {
         adt_declaration_start(source, enum_type) >= 0
 }
 
+# Constructor selection compares declarations. emit_enum_value checks
+# the complete application for bindings and calls.
+fn same_enum_owner(left: Text, right: Text) -> Bool {
+    return const_type_base(left) == const_type_base(right)
+}
+
 fn enum_c_type_name(source: Text, enum_type: Text) -> Text {
     if adt_value_type(source, enum_type) { return adt_c_type_name(source, enum_type) }
     return "KofunEnumValue"
@@ -3083,11 +3089,9 @@ fn enum_declaration_names(source: Text, constructors: Bool) -> Text {
         if type_start >= 0 {
             if constructors {
                 let equals = type_equals_token(source, type_start)
-                let mut pipe = skip_trivia(
-                    source,
-                    token_end(source, equals)
-                )
                 let end = type_declaration_end(source, type_start)
+                let mut pipe = end
+                if equals >= 0 { pipe = skip_trivia(source, token_end(source, equals)) }
                 while pipe < end && token_text(source, pipe) == "|" {
                     let constructor = skip_trivia(
                         source,
@@ -5531,10 +5535,7 @@ fn emit_enum_value(
         # The binding lookup stays as the fallback, so a bare binding of the
         # wrong enum keeps its existing diagnostic and a constructor of
         # another enum still reaches the owner check below.
-        # #1270: the owner carries the binder list (`Opt[T]`) while the
-        # scrutinee type carries the arguments (`Opt[Int]`); the constructor
-        # belongs when the base names agree.
-        if const_type_base(enum_constructor_owner(source, name)) == const_type_base(enum_type) {
+        if same_enum_owner(enum_constructor_owner(source, name), enum_type) {
             let bare_tag = enum_constructor_index(source, enum_type, name)
             let bare_arity = enum_constructor_payload_arity(
                 source,
@@ -5562,11 +5563,7 @@ fn emit_enum_value(
 
     let constructor_owner = enum_constructor_owner(source, name)
     if len(constructor_owner) > 0 {
-        # #1270: an ADT's owner is its declaration identity, which carries
-        # the binder list (`Opt[T]`), while the scrutinee type carries the
-        # arguments (`Opt[Int]`). The constructor belongs to the enum when
-        # the base names agree; the arity check below substitutes.
-        if const_type_base(constructor_owner) != const_type_base(enum_type) {
+        if !same_enum_owner(constructor_owner, enum_type) {
             return "error[E2S32]: constructor belongs to a different concrete enum at byte " +
             to_text(cursor)
         }
@@ -9493,9 +9490,9 @@ fn emit_unary(source: Text, hir: Text, start: Int, end: Int) -> Text {
     }
     # Correctly typed ADT calls take the emit_enum_value path. An aggregate
     # returned here would initialize a scalar slot, e.g. print(make()).
-    if contains(source, "[") && contains(source, "type") &&
-       token_kind(source, cursor) == "identifier" &&
-       token_text(source, skip_trivia(source, token_end(source, cursor))) == "(" {
+    if token_kind(source, cursor) == "identifier" &&
+       token_text(source, skip_trivia(source, token_end(source, cursor))) == "(" &&
+       contains(source, "[") && contains(source, "type") {
         let result = function_return_type(source, token)
         if len(result) > 0 && enum_constructor_count(source, result) >= 0 && adt_value_type(source, result) {
             return lower_error("E2S32", "enum call requires an enum value position", cursor)
@@ -11949,6 +11946,9 @@ fn annotation_type_text(source: Text, type_start: Int) -> Text {
 # past only the head token here is what would leave `[2]` in the stream for
 # the next parser step to trip over.
 fn annotation_type_end(source: Text, type_start: Int) -> Int {
+    let head_end = token_end(source, type_start)
+    let bracket = skip_trivia(source, head_end)
+    if bracket >= len(source) || token_text(source, bracket) != "[" { return head_end }
     let generic_end = executable_record_application_end(source, type_start)
     if generic_end >= 0 { return generic_end }
     let adt_end = executable_adt_application_end(source, type_start)
@@ -11957,18 +11957,9 @@ fn annotation_type_end(source: Text, type_start: Int) -> Int {
     if specialization_end >= 0 {
         return specialization_end
     }
-    let head = token_text(source, type_start)
-    if !type_takes_const_argument(source, head) {
-        return token_end(source, type_start)
-    }
-    let bracket = skip_trivia(source, token_end(source, type_start))
-    if bracket >= len(source) || token_text(source, bracket) != "[" {
-        return token_end(source, type_start)
-    }
+    if !type_takes_const_argument(source, token_text(source, type_start)) { return head_end }
     let close = balanced_end(source, bracket, "[", "]")
-    if close < 0 {
-        return token_end(source, type_start)
-    }
+    if close < 0 { return head_end }
     return close
 }
 
@@ -18932,12 +18923,7 @@ fn build_scope_hir(source: Text) -> Text {
     return build_scope_hir_mode(source, false)
 }
 
-# Generic arguments and returns are checked against the complete application
-# in emit_enum_value. A constructor slot gets its type from substitution.
-fn enum_value_slot(source: Text, expected: Text, owner: Text) -> Bool {
-    return expected == owner || (contains(expected, "[") && adt_value_type(source, expected))
-}
-
+# A constructor slot gets its type from substitution, not a function parameter.
 fn adt_payload_position(source: Text, target: Int) -> Bool {
     let position = call_argument_parameter_property(source, target, "callee")
     if len(position) == 0 { return false }
@@ -19012,10 +18998,10 @@ fn validate_enum_uses(source: Text, hir: Text) -> Text {
                             )
                             let match_scrutinee = previous == "match" &&
                             token_text(source, after) == "{"
-                            let enum_argument = enum_value_slot(
-                                source, call_argument_expected_type(source, cursor), binding_type)
-                            let enum_return = previous == "return" && enum_value_slot(
-                                source, function_return_type_containing(source, cursor), binding_type)
+                            let enum_argument = same_enum_owner(
+                                call_argument_expected_type(source, cursor), binding_type)
+                            let enum_return = previous == "return" && same_enum_owner(
+                                function_return_type_containing(source, cursor), binding_type)
                             let bit_expression =
                                 int_bit_expression_contains(source, cursor)
                             if !match_scrutinee && !enum_argument &&
@@ -19041,10 +19027,10 @@ fn validate_enum_uses(source: Text, hir: Text) -> Text {
                                     source,
                                     name
                                 )
-                                let enum_argument = enum_value_slot(
-                                    source, call_argument_expected_type(source, cursor), constructor_owner)
-                                let enum_return = previous == "return" && enum_value_slot(
-                                    source, function_return_type_containing(source, cursor), constructor_owner)
+                                let enum_argument = same_enum_owner(
+                                    call_argument_expected_type(source, cursor), constructor_owner)
+                                let enum_return = previous == "return" && same_enum_owner(
+                                    function_return_type_containing(source, cursor), constructor_owner)
                                 let bit_expression =
                                     int_bit_expression_contains(
                                         source,

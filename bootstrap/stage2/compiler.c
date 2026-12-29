@@ -5860,11 +5860,8 @@ static char *enum_declaration_names(
         if (type_start >= 0) {
             if (constructors) {
                 int64_t equals = type_equals_token(source, type_start);
-                int64_t pipe = skip_trivia(
-                    source,
-                    token_end(source, equals)
-                );
                 int64_t end = type_declaration_end(source, type_start);
+                int64_t pipe = equals < 0 ? end : skip_trivia(source, token_end(source, equals));
                 while (pipe < end && token_equal(source, pipe, "|")) {
                     int64_t constructor = skip_trivia(
                         source,
@@ -6982,23 +6979,21 @@ static char *annotation_type_text(const char *source, int64_t type_start) {
  * past only the head token here is what would leave `[2]` in the stream for
  * the next parser step to trip over. */
 static int64_t annotation_type_end(const char *source, int64_t type_start) {
+    int64_t head_end = token_end(source, type_start);
+    int64_t bracket = skip_trivia(source, head_end);
+    if (bracket >= source_length(source) || !token_equal(source, bracket, "[")) return head_end;
     int64_t generic_end = gr_application_end(source, type_start);
     if (generic_end >= 0) return generic_end;
     int64_t adt_end = ga_application_end(source, type_start);
     if (adt_end >= 0) return adt_end;
     int64_t specialization_end = fixed_result_type_end(source, type_start);
     if (specialization_end >= 0) return specialization_end;
-    int64_t length = source_length(source);
     char *head = token_copy(source, type_start);
     bool parameterized = type_takes_const_argument(source, head);
     free(head);
-    if (!parameterized) return token_end(source, type_start);
-    int64_t bracket = skip_trivia(source, token_end(source, type_start));
-    if (bracket >= length || !token_equal(source, bracket, "[")) {
-        return token_end(source, type_start);
-    }
+    if (!parameterized) return head_end;
     int64_t close = balanced_end(source, bracket, "[", "]");
-    if (close < 0) return token_end(source, type_start);
+    if (close < 0) return head_end;
     return close;
 }
 
@@ -9328,6 +9323,13 @@ static bool adt_value_type(const char *source, const char *enum_type) {
         adt_declaration_start(source, enum_type) >= 0;
 }
 
+/* A constructor belongs to the declaration. Bindings and calls still
+ * require the full argument tuple when emit_enum_value lowers the slot. */
+static bool same_enum_owner(const char *left, const char *right) {
+    size_t length = strcspn(left, "[");
+    return length == strcspn(right, "[") && strncmp(left, right, length) == 0;
+}
+
 static char *enum_c_type_name(const char *source, const char *enum_type) {
     return adt_value_type(source, enum_type)
         ? adt_c_type_name(source, enum_type) : owned_text("KofunEnumValue");
@@ -10014,15 +10016,7 @@ static char *emit_enum_value(
          * another enum still reaches the owner check below.
          */
         char *bare_owner = enum_constructor_owner(source, name);
-        /* #1270: the owner carries the binder list (`Opt[T]`) while the
-         * scrutinee type carries the arguments (`Opt[Int]`); the constructor
-         * belongs when the base names agree. */
-        char *bare_owner_base = const_type_base(bare_owner);
-        char *bare_enum_base = const_type_base(enum_type);
-        bool bare_same = strcmp(bare_owner_base, bare_enum_base) == 0;
-        free(bare_owner_base);
-        free(bare_enum_base);
-        if (bare_same) {
+        if (same_enum_owner(bare_owner, enum_type)) {
             int64_t bare_tag = enum_constructor_index(source, enum_type, name);
             int64_t bare_arity = enum_constructor_payload_arity(
                 source,
@@ -10071,16 +10065,7 @@ static char *emit_enum_value(
 
     char *constructor_owner = enum_constructor_owner(source, name);
     if (constructor_owner[0] != '\0') {
-        /* #1270: an ADT's owner is its declaration identity, which carries
-         * the binder list (`Opt[T]`), while the scrutinee type carries the
-         * arguments (`Opt[Int]`). The constructor belongs to the enum when
-         * the base names agree; the arity check below substitutes. */
-        char *owner_base = const_type_base(constructor_owner);
-        char *enum_base = const_type_base(enum_type);
-        bool same_owner = strcmp(owner_base, enum_base) == 0;
-        free(owner_base);
-        free(enum_base);
-        if (!same_owner) {
+        if (!same_enum_owner(constructor_owner, enum_type)) {
             free(constructor_owner);
             free(name);
             return lower_error(
@@ -13999,9 +13984,9 @@ static char *emit_unary(
     }
     /* A correctly typed aggregate call takes the emit_enum_value path.
      * Refuse a call that instead reaches a scalar slot, e.g. print(make()). */
-    if (strchr(source, '[') && strstr(source, "type") &&
-        strcmp(token_kind(source, cursor), "identifier") == 0 &&
-        token_equal(source, skip_trivia(source, token_end(source, cursor)), "(")) {
+    if (strcmp(token_kind(source, cursor), "identifier") == 0 &&
+        token_equal(source, skip_trivia(source, token_end(source, cursor)), "(") &&
+        strchr(source, '[') && strstr(source, "type")) {
         char *name = token_copy(source, cursor);
         char *type = function_return_type(source, name);
         bool adt = *type && enum_constructor_count(source, type) >= 0 &&
@@ -25819,15 +25804,7 @@ static char *build_scope_hir(const char *source) {
     return build_scope_hir_mode(source, false);
 }
 
-/* This pass checks value positions. In a generic slot, emit_enum_value
- * checks the complete application and reports a mismatched tuple there.
- * At a constructor argument the expected type comes from substitution,
- * not the ordinary function parameter table. */
-static bool enum_value_slot(const char *source, const char *expected, const char *owner) {
-    return strcmp(expected, owner) == 0 ||
-        (strchr(expected, '[') != NULL && adt_value_type(source, expected));
-}
-
+/* A constructor slot gets its type from substitution, not a function parameter. */
 static bool adt_payload_position(const char *source, int64_t target) {
     char *position = call_argument_parameter_property(source, target, "callee");
     if (!*position) { free(position); return false; }
@@ -25957,10 +25934,10 @@ static char *validate_enum_uses(const char *source, const char *hir) {
                                     cursor
                                 );
                             bool enum_argument =
-                                enum_value_slot(source, argument_type, binding_type);
+                                same_enum_owner(argument_type, binding_type);
                             bool enum_return =
                                 strcmp(previous, "return") == 0 &&
-                                enum_value_slot(source, return_type, binding_type);
+                                same_enum_owner(return_type, binding_type);
                             bool bit_expression =
                                 int_bit_expression_contains(source, cursor);
                             free(argument_type);
@@ -26025,11 +26002,11 @@ static char *validate_enum_uses(const char *source, const char *hir) {
                                     );
                                 bool enum_argument =
                                     constructor_owner[0] != '\0' &&
-                                    enum_value_slot(source, argument_type, constructor_owner);
+                                    same_enum_owner(argument_type, constructor_owner);
                                 bool enum_return =
                                     constructor_owner[0] != '\0' &&
                                     strcmp(previous, "return") == 0 &&
-                                    enum_value_slot(source, return_type, constructor_owner);
+                                    same_enum_owner(return_type, constructor_owner);
                                 bool bit_expression =
                                     int_bit_expression_contains(
                                         source,
