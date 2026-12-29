@@ -92,5 +92,15 @@ fn main() -> Int {
     print(take_text(problem(7)))
     print(take_number(Pending))
     print(take_text(Pending))
+    let greeting: Opt[Text] = Some("hello")
+    match greeting {
+        None => { print("empty") },
+        other => {
+            match other {
+                Some(message) => { print(message) },
+                _ => { print("missing") },
+            }
+        },
+    }
     return 0
 }
