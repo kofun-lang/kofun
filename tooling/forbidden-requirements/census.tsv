@@ -103,7 +103,7 @@
 cc	invoke	2	required-today	required	.github/workflows/native-hosts.yml
 cc	invoke	1	required-today	required	.github/workflows/stage2-linux.yml
 cc	invoke	1	required-today	required	.github/workflows/windows-stage2.yml
-cc	invoke	11	required-today	required	bin/kofun
+cc	invoke	12	required-today	required	bin/kofun
 cc	invoke	3	required-today	required	bootstrap/c_abi/check.sh
 cc	invoke	4	required-today	required	bootstrap/native/check.sh
 cc	invoke	1	required-today	required	bootstrap/selfhost/build-a1-a2.sh

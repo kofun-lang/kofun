@@ -27,6 +27,10 @@ C compiler versions to select identical instruction sequences or ELF layout.
 The gate also places failing `cc`, `as`, and `ld` spies in front of the active
 application build.
 
+A Windows host (Git Bash, MSYS2 or Cygwin) could not run that file, so there
+`kofun build --framework cli` exits `2` and writes nothing. WSL reports itself
+as Linux and builds normally.
+
 This bootstrap split is intentional:
 
 - the runtime source and linker script are the reviewable reference;
