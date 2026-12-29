@@ -35,6 +35,10 @@ kofun_stage1_identify() {
     kofun_stage1_first_line=$(
         "$kofun_stage1_candidate" 2>/dev/null | sed -n 1p
     ) || kofun_stage1_first_line=
+    # The Windows CRT terminates the usage line with CRLF even in a pipe.
+    case $(uname -s) in
+        MINGW*|MSYS*) kofun_stage1_first_line=${kofun_stage1_first_line%"$(printf '\r')"} ;;
+    esac
     test "$kofun_stage1_first_line" = "$KOFUN_STAGE1_USAGE" || {
         printf '%s\n' \
             "stage1 build: $kofun_stage1_candidate is not the Stage 1 seed" >&2

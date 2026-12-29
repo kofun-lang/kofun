@@ -2,6 +2,18 @@
 
 BACKEND_NAME=native-x86_64
 
+# The target is Linux ELF even on an x86-64 Windows host. The runner
+# still builds every positive case and checks each refusal on these hosts.
+backend_check_available() {
+    case $(uname -s) in
+        MINGW*|MSYS*)
+            printf '%s\n' 'conformance: native-x86_64 requires a Linux ELF executor'
+            return 125
+            ;;
+    esac
+    return 0
+}
+
 backend_compile() {
     source=$1
     output=$2
