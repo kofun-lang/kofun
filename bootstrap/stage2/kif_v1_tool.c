@@ -11,12 +11,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#ifndef O_CLOEXEC
-#define O_CLOEXEC 0
-#endif
-#ifndef O_DIRECTORY
-#define O_DIRECTORY 0
-#endif
+#include "file_publish.h"
 
 static const char *kif_fact_kind_name(KofunKifFactKind kind) {
     switch (kind) {
@@ -838,23 +833,6 @@ static bool collect_kif_calls(
     return true;
 }
 
-static char *resolution_parent_directory(const char *path) {
-    const char *slash = strrchr(path, '/');
-    char *parent;
-    size_t length;
-    if (slash == NULL) {
-        parent = malloc(2u);
-        if (parent != NULL) memcpy(parent, ".", 2u);
-        return parent;
-    }
-    length = slash == path ? 1u : (size_t)(slash - path);
-    parent = malloc(length + 1u);
-    if (parent == NULL) return NULL;
-    memcpy(parent, path, length);
-    parent[length] = '\0';
-    return parent;
-}
-
 static bool function_signature_has_nominal_type(
     const KofunKifFact *fact
 ) {
@@ -937,10 +915,8 @@ static bool emit_kif_resolution(
 ) {
     size_t output_length = strlen(output_path);
     char *temporary = NULL;
-    char *parent = NULL;
     FILE *output = NULL;
     int descriptor = -1;
-    int directory = -1;
     bool temporary_exists = false;
     bool committed = false;
     char module_hex[65];
@@ -949,21 +925,16 @@ static bool emit_kif_resolution(
     size_t index;
     if (output_length > SIZE_MAX - 40u) return false;
     temporary = malloc(output_length + 40u);
-    parent = resolution_parent_directory(output_path);
-    if (temporary == NULL || parent == NULL) goto done;
+    if (temporary == NULL) goto done;
     formatted_length = snprintf(temporary, output_length + 40u,
         "%s.kif-resolve-tmp.XXXXXX", output_path);
     if (formatted_length < 0 ||
         (size_t)formatted_length >= output_length + 40u) {
         goto done;
     }
-    descriptor = mkstemp(temporary);
+    descriptor = kofun_file_temporary(temporary);
     if (descriptor < 0) goto done;
     temporary_exists = true;
-    if (fchmod(descriptor, S_IRUSR | S_IWUSR) != 0 ||
-        fcntl(descriptor, F_SETFD, FD_CLOEXEC) != 0) {
-        goto done;
-    }
     output = fdopen(descriptor, "wb");
     if (output == NULL) goto done;
     descriptor = -1;
@@ -1027,7 +998,7 @@ static bool emit_kif_resolution(
     {
         bool write_failed = ferror(output) != 0;
         bool flush_failed = fflush(output) != 0;
-        bool sync_failed = !flush_failed && fsync(fileno(output)) != 0;
+        bool sync_failed = !flush_failed && kofun_file_sync(fileno(output)) != 0;
         int close_status = fclose(output);
         output = NULL;
         if (write_failed || flush_failed || sync_failed ||
@@ -1043,24 +1014,15 @@ static bool emit_kif_resolution(
         }
     }
 #endif
-    if (rename(temporary, output_path) != 0) goto done;
+    if (kofun_file_replace(temporary, output_path) != 0) goto done;
     temporary_exists = false;
-    directory = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (directory < 0) goto done;
-    {
-        bool sync_failed = fsync(directory) != 0;
-        int close_status = close(directory);
-        directory = -1;
-        if (sync_failed || close_status != 0) goto done;
-    }
+    if (kofun_file_sync_parent(temporary) != 0) goto done;
     committed = true;
 done:
     if (output != NULL) (void)fclose(output);
     if (descriptor >= 0) (void)close(descriptor);
-    if (directory >= 0) (void)close(directory);
     if (temporary_exists) (void)remove(temporary);
     free(temporary);
-    free(parent);
     return committed;
 }
 
@@ -1069,32 +1031,18 @@ static bool reject_resolution_path_alias(
     const char *input_path,
     const char *output_path
 ) {
-    struct stat input_stat;
-    struct stat output_stat;
-    int input_status;
-    int input_error;
-    int output_status;
-    int output_error;
     if (strcmp(input_path, output_path) == 0) {
         set_error(program, "E2S68",
             "KIF consumer input and output paths must be distinct");
         return false;
     }
-    errno = 0;
-    input_status = stat(input_path, &input_stat);
-    input_error = errno;
-    errno = 0;
-    output_status = stat(output_path, &output_stat);
-    output_error = errno;
-    if ((input_status != 0 && input_error != ENOENT) ||
-        (output_status != 0 && output_error != ENOENT)) {
+    int alias = kofun_file_alias(input_path, output_path);
+    if (alias < 0) {
         set_error(program, "E2S68",
             "cannot validate KIF consumer input/output path identities");
         return false;
     }
-    if (input_status == 0 && output_status == 0 &&
-        input_stat.st_dev == output_stat.st_dev &&
-        input_stat.st_ino == output_stat.st_ino) {
+    if (alias > 0) {
         set_error(program, "E2S68",
             "KIF consumer input and output paths must not alias one file");
         return false;

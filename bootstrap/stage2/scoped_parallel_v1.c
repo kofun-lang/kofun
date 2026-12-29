@@ -3,7 +3,11 @@
 #include "scoped_parallel_v1.h"
 
 #include <stddef.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 /*
  * Scoped parallelism runtime (#1164). `scoped_parallel_v1.h` states the
@@ -50,7 +54,13 @@ const char *kofun_par_status_message(KofunParStatus status) {
 }
 
 uint32_t kofun_par_default_workers(void) {
+#ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    DWORD online = info.dwNumberOfProcessors;
+#else
     long online = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     if (online < 1) return 1;
     if ((unsigned long)online > KOFUN_PAR_MAX_WORKERS) {
         return KOFUN_PAR_MAX_WORKERS;

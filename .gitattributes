@@ -1,4 +1,16 @@
 *.kofun text eol=lf
+# Byte-sensitive inputs to digest and the conformance runner on Git for Windows.
+bootstrap/stage2/includes-v1.tsv text eol=lf
+bootstrap/stage2/includes-v1.files text eol=lf
+bootstrap/digest/command.kofun.in text eol=lf
+tests/conformance/capabilities.tsv text eol=lf
+# The CLI and its sourced scripts must be valid POSIX shell at checkout.
+bin/kofun text eol=lf
+bootstrap/stage1/build.sh text eol=lf
+bootstrap/stage2/build.sh text eol=lf
+bootstrap/stage2/semantic-objects.sh text eol=lf
+tests/conformance/*.sh text eol=lf
+tests/conformance/backends/*.sh text eol=lf
 examples/rust-shim/vendor/** -whitespace
 # Typed-HIR evidence records Text-literal bytes verbatim, so a literal that
 # legitimately ends in a space produces a trailing-whitespace record. These

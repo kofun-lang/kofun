@@ -13,15 +13,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#ifndef O_CLOEXEC
-#define O_CLOEXEC 0
-#endif
-#ifndef O_DIRECTORY
-#define O_DIRECTORY 0
-#endif
-#ifndef O_NOFOLLOW
-#define O_NOFOLLOW 0
-#endif
+#include "file_publish.h"
 
 #define KIF_MAJOR 2u
 #define KIF_MINOR 0u
@@ -1868,33 +1860,14 @@ static bool write_all(int descriptor, const uint8_t *bytes, size_t length) {
     return true;
 }
 
-static char *parent_directory(const char *path) {
-    const char *slash = strrchr(path, '/');
-    size_t length;
-    char *parent;
-    if (slash == NULL) {
-        parent = malloc(2u);
-        if (parent != NULL) memcpy(parent, ".", 2u);
-        return parent;
-    }
-    length = slash == path ? 1u : (size_t)(slash - path);
-    parent = malloc(length + 1u);
-    if (parent == NULL) return NULL;
-    memcpy(parent, path, length);
-    parent[length] = '\0';
-    return parent;
-}
-
 static KofunKifStatus commit_atomic(
     const char *destination,
     const uint8_t *bytes,
     size_t length
 ) {
     char *temporary;
-    char *parent;
     size_t destination_length;
     int descriptor = -1;
-    int directory = -1;
     bool renamed = false;
     bool temporary_owned = false;
     KofunKifStatus status = KOFUN_KIF_IO_FAILURE;
@@ -1903,10 +1876,7 @@ static KofunKifStatus commit_atomic(
     destination_length = strlen(destination);
     if (destination_length > SIZE_MAX - 48u) return KOFUN_KIF_LIMIT_EXHAUSTED;
     temporary = malloc(destination_length + 48u);
-    parent = parent_directory(destination);
-    if (temporary == NULL || parent == NULL) {
-        free(temporary);
-        free(parent);
+    if (temporary == NULL) {
         return KOFUN_KIF_INTERNAL_INVARIANT;
     }
     formatted = snprintf(temporary, destination_length + 48u,
@@ -1915,33 +1885,23 @@ static KofunKifStatus commit_atomic(
         status = KOFUN_KIF_INTERNAL_INVARIANT;
         goto done;
     }
-    descriptor = mkstemp(temporary);
+    descriptor = kofun_file_temporary(temporary);
     if (descriptor < 0) goto done;
     temporary_owned = true;
-    if (fchmod(descriptor, S_IRUSR | S_IWUSR) != 0 ||
-        fcntl(descriptor, F_SETFD, FD_CLOEXEC) != 0) goto done;
     {
         bool write_ok = write_all(descriptor, bytes, length);
-        bool sync_ok = write_ok && fsync(descriptor) == 0;
+        bool sync_ok = write_ok && kofun_file_sync(descriptor) == 0;
         int close_status = close(descriptor);
         descriptor = -1;
         if (!write_ok || !sync_ok || close_status != 0) goto done;
     }
-    if (rename(temporary, destination) != 0) goto done;
+    if (kofun_file_replace(temporary, destination) != 0) goto done;
     renamed = true;
     temporary_owned = false;
-    directory = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (directory < 0) goto done;
-    {
-        bool sync_ok = fsync(directory) == 0;
-        int close_status = close(directory);
-        directory = -1;
-        if (!sync_ok || close_status != 0) goto done;
-    }
+    if (kofun_file_sync_parent(temporary) != 0) goto done;
     status = KOFUN_KIF_OK;
 done:
     if (descriptor >= 0) (void)close(descriptor);
-    if (directory >= 0) (void)close(directory);
     if (status != KOFUN_KIF_OK) {
         /* After rename the complete, self-read artifact is already authoritative.
          * A directory fsync failure means durability is unknown; deleting the new
@@ -1949,7 +1909,6 @@ done:
         if (!renamed && temporary_owned) (void)remove(temporary);
     }
     free(temporary);
-    free(parent);
     return status;
 }
 

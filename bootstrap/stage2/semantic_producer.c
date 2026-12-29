@@ -4456,7 +4456,8 @@ static bool producer_run(
     ProducerV3 *sidecar_v3,
     KofunStage2SemanticResult *result
 ) {
-    Producer producer;
+    Producer *producer;
+    bool produced = false;
     Stage2AuthorityContext authority_context;
     Stage2AuthorityResult authority;
     char *owned_source;
@@ -4569,158 +4570,142 @@ static bool producer_run(
         return false;
     }
 
-    memset(&producer, 0, sizeof(producer));
-    producer.sidecar_v3 = sidecar_v3;
-    producer.input = input;
-    producer.source = owned_source;
-    producer.scope_hir = authority.scope_hir;
-    producer.declaration_observations =
+    /* The bounded projection tables exceed the default MinGW stack.
+     * Keep their lifetime local to this transaction on every host. */
+    producer = calloc(1u, sizeof(*producer));
+    if (producer == NULL) {
+        producer_set_tooling_error(
+            result, "ETS04", 0u, PRODUCER_EVENT_NONE,
+            "semantic producer workspace allocation failed"
+        );
+        goto done;
+    }
+    producer->sidecar_v3 = sidecar_v3;
+    producer->input = input;
+    producer->source = owned_source;
+    producer->scope_hir = authority.scope_hir;
+    producer->declaration_observations =
         authority.declaration_observations;
-    producer.semantic_observations = authority.semantic_observations;
-    producer.compiler_exit_class = authority.exit_class;
-    producer.reference_limit = result->diagnostic_has_byte_span ?
+    producer->semantic_observations = authority.semantic_observations;
+    producer->compiler_exit_class = authority.exit_class;
+    producer->reference_limit = result->diagnostic_has_byte_span ?
         result->diagnostic_span.start :
         (uint32_t)input->source_length;
-    if (!producer_prepare_source(&producer)) {
-        stage2_authority_result_destroy(&authority);
-        free(owned_source);
+    if (!producer_prepare_source(producer)) {
         producer_set_tooling_error(
             result, "ETS04", 0u, PRODUCER_EVENT_NONE,
             "semantic source identity preparation failed"
         );
-        return false;
+        goto done;
     }
 
     if (authority.parse_committed &&
-        (!producer_collect_types(&producer, authority.program_ir) ||
-         !producer_collect_functions(&producer, authority.program_ir))) {
-        stage2_authority_result_destroy(&authority);
-        free(owned_source);
+        (!producer_collect_types(producer, authority.program_ir) ||
+         !producer_collect_functions(producer, authority.program_ir))) {
         producer_set_tooling_error(
             result, "ETS04", 0u, PRODUCER_EVENT_NONE,
             "semantic declaration projection failed"
         );
-        return false;
+        goto done;
     }
     if (authority.scope_committed &&
-        (!producer_collect_scopes_and_bindings(&producer) ||
-         !producer_finalize_function_types(&producer) ||
-         !producer_collect_references(&producer) ||
-         !producer_finalize_control_dependencies(&producer))) {
-        stage2_authority_result_destroy(&authority);
-        free(owned_source);
+        (!producer_collect_scopes_and_bindings(producer) ||
+         !producer_finalize_function_types(producer) ||
+         !producer_collect_references(producer) ||
+         !producer_finalize_control_dependencies(producer))) {
         producer_set_tooling_error(
             result, "ETS04", 0u, PRODUCER_EVENT_NONE,
             "semantic HIR projection failed"
         );
-        return false;
+        goto done;
     }
     if (authority.diagnostic != NULL &&
-        !producer_add_failed_reference_prefix(&producer, result)) {
-        stage2_authority_result_destroy(&authority);
-        free(owned_source);
+        !producer_add_failed_reference_prefix(producer, result)) {
         producer_set_tooling_error(
             result, "ETS04", 0u, PRODUCER_EVENT_NONE,
             "semantic failed-reference projection failed"
         );
-        return false;
+        goto done;
     }
     if (authority.diagnostic != NULL &&
         !producer_add_authority_diagnostic(
-            &producer,
+            producer,
             result,
             &authority_context
         )) {
-        stage2_authority_result_destroy(&authority);
-        free(owned_source);
         producer_set_tooling_error(
             result, "ETS04", 0u, PRODUCER_EVENT_NONE,
             "semantic diagnostic projection failed"
         );
-        return false;
+        goto done;
     }
     if (authority.exit_class == 0u &&
-        !producer_add_effect_facts(&producer)) {
-        stage2_authority_result_destroy(&authority);
-        free(owned_source);
+        !producer_add_effect_facts(producer)) {
         producer_set_tooling_error(
             result, "ETS04", 0u, PRODUCER_EVENT_NONE,
             "bounded effect inference failed"
         );
-        return false;
+        goto done;
     }
     if (authority.exit_class != 0u && authority.diagnostic == NULL) {
-        stage2_authority_result_destroy(&authority);
-        free(owned_source);
         producer_set_tooling_error(
             result, "ETS04", 0u, PRODUCER_EVENT_NONE,
             "compiler failure has no source diagnostic"
         );
-        return false;
+        goto done;
     }
     if (authority.exit_class == 0u && authority.diagnostic != NULL) {
-        stage2_authority_result_destroy(&authority);
-        free(owned_source);
         producer_set_tooling_error(
             result, "ETS04", 0u, PRODUCER_EVENT_NONE,
             "successful compiler result has a source diagnostic"
         );
-        return false;
+        goto done;
     }
-    if (!producer_add_origin_facts(&producer)) {
-        stage2_authority_result_destroy(&authority);
-        free(owned_source);
+    if (!producer_add_origin_facts(producer)) {
         producer_set_tooling_error(
             result, "ETS04", 0u, PRODUCER_EVENT_NONE,
             "semantic origin projection failed"
         );
-        return false;
+        goto done;
     }
-    if (producer.resource_failed) {
-        stage2_authority_result_destroy(&authority);
-        free(owned_source);
+    if (producer->resource_failed) {
         producer_set_tooling_error(
             result, "ETS04", 0u, PRODUCER_EVENT_NONE,
             "semantic producer resource limit exceeded"
         );
-        return false;
+        goto done;
     }
     if ((snapshot != NULL || discovery_snapshot != NULL) &&
         (authority.exit_class != 0u || cancellation_observed_after_commit)) {
         if (cancellation_observed_after_commit && authority.exit_class == 0u) {
             result->source_status = KOFUN_SOURCE_CANCELLED;
         }
-        stage2_authority_result_destroy(&authority);
-        free(owned_source);
-        return false;
+        goto done;
     }
     if (snapshot != NULL &&
-        !producer_build_interface_snapshot(&producer, edition, snapshot, result)) {
-        stage2_authority_result_destroy(&authority);
-        free(owned_source);
-        return false;
+        !producer_build_interface_snapshot(producer, edition, snapshot, result)) {
+        goto done;
     }
     if (discovery_snapshot != NULL &&
-        !producer_build_discovery_snapshot(&producer, discovery_snapshot)) {
-        stage2_authority_result_destroy(&authority);
-        free(owned_source);
+        !producer_build_discovery_snapshot(producer, discovery_snapshot)) {
         producer_set_tooling_error(
             result, "ETS04", 0u, PRODUCER_EVENT_NONE,
             "discovery snapshot projection failed"
         );
-        return false;
+        goto done;
     }
     if (sink != NULL && !producer_emit(
-            &producer, sink,
+            producer, sink,
             cancellation_observed_after_commit && authority.exit_class == 0u,
             result)) {
-        stage2_authority_result_destroy(&authority);
-        free(owned_source);
-        return false;
+        goto done;
     }
+    produced = true;
+done:
+    free(producer);
     stage2_authority_result_destroy(&authority);
     free(owned_source);
-    return true;
+    return produced;
 }
 
 bool kofun_stage2_produce_semantic_events(

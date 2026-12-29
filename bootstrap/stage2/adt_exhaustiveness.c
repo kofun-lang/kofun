@@ -13,6 +13,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "file_publish.h"
+
 #define SOURCE_LIMIT (1024u * 1024u)
 #define ARTIFACT_LIMIT (8u * 1024u * 1024u)
 #define NAME_LIMIT 256u
@@ -2050,14 +2052,6 @@ static void emit_typed_hir(Program *program, Buffer *output) {
     }
 }
 
-static bool same_file(const char *left, const char *right) {
-    struct stat left_status;
-    struct stat right_status;
-    if (strcmp(left, right) == 0) return true;
-    return stat(left, &left_status) == 0 && stat(right, &right_status) == 0 &&
-        left_status.st_dev == right_status.st_dev && left_status.st_ino == right_status.st_ino;
-}
-
 static bool write_transactional(Program *program, const char *path, const char *value) {
     size_t path_length = strlen(path);
     char *temporary = malloc(path_length + 48u);
@@ -2075,7 +2069,7 @@ static bool write_transactional(Program *program, const char *path, const char *
     for (attempt = 0u; attempt < 100u; attempt += 1u) {
         (void)snprintf(temporary, path_length + 48u, "%s.adt-tmp-%ld-%u",
             path, (long)getpid(), attempt);
-        descriptor = open(temporary, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        descriptor = kofun_file_create(temporary);
         if (descriptor >= 0) break;
         if (errno != EEXIST) break;
     }
@@ -2094,9 +2088,9 @@ static bool write_transactional(Program *program, const char *path, const char *
     }
     write_ok = fwrite(value, 1u, strlen(value), output) == strlen(value);
     flush_ok = fflush(output) == 0;
-    sync_ok = fsync(descriptor) == 0;
+    sync_ok = kofun_file_sync(descriptor) == 0;
     close_ok = fclose(output) == 0;
-    if (!write_ok || !flush_ok || !sync_ok || !close_ok || rename(temporary, path) != 0) {
+    if (!write_ok || !flush_ok || !sync_ok || !close_ok || kofun_file_replace(temporary, path) != 0) {
         (void)remove(temporary);
         free(temporary);
         set_error(program, "E2S79", "cannot commit typed-match output");
@@ -2126,10 +2120,17 @@ int main(int argc, char **argv) {
         return 2;
     }
     memset(&program, 0, sizeof(program));
-    if (same_file(argv[1], argv[6]) || same_file(argv[3], argv[6]) ||
-        same_file(argv[4], argv[6]) || same_file(argv[5], argv[6])) {
-        set_error(&program, "E2S79", "typed-match output must not alias an input artifact");
-        goto done;
+    const char *inputs[] = {argv[1], argv[3], argv[4], argv[5]};
+    for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
+        int alias = strcmp(inputs[i], argv[6]) == 0 ? 1 : kofun_file_alias(inputs[i], argv[6]);
+        if (alias != 0) {
+            set_error(&program, "E2S79", alias < 0
+                ? "cannot inspect typed-match input and output paths"
+                : "typed-match output must not alias an input artifact");
+            /* No path has been authorized for stale-output cleanup yet. */
+            printf("%s\n", program.error);
+            return 1;
+        }
     }
     remove_output(argv[6]);
     if (!bounded_copy(&program, program.logical_path, sizeof(program.logical_path),

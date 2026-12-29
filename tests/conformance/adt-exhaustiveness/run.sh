@@ -75,6 +75,24 @@ expect_failure() {
     test ! -e "$WORK/$stem.typed"
 }
 
+# Unsafe output paths are refused before any stale artifact is removed.
+printf 'preserve input\n' >"$WORK/identity"
+ln "$WORK/identity" "$WORK/alias"
+for destination in "$WORK/identity" "$WORK/alias" "$WORK/identity/child"; do
+    if "$TOOL" "$WORK/identity" "$LOGICAL" "$WORK/identity" "$WORK/identity" \
+        "$WORK/identity" "$destination" >"$WORK/identity.actual" 2>&1
+    then
+        assert_fail "accepted an unsafe output path: $destination"
+    fi
+    case $destination in
+        */child) message='cannot inspect typed-match input and output paths' ;;
+        *) message='typed-match output must not alias an input artifact' ;;
+    esac
+    assert_grep 'identity diagnostic' -F "error[E2S79]: $message" "$WORK/identity.actual"
+    assert_grep 'input preserved' -Fx 'preserve input' "$WORK/identity"
+    assert_grep 'hard link preserved' -Fx 'preserve input' "$WORK/alias"
+done
+
 run_success exhaustive "$CASES/fixtures/exhaustive.kofun"
 assert_grep "exhaustive.typed" \
     -Fx 'kofun-typed-adt-match/v1' "$WORK/exhaustive.typed"

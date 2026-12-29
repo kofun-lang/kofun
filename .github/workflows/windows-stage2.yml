@@ -1,0 +1,157 @@
+name: Stage 2 Windows
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/windows-stage2.yml
+      - bin/kofun
+      - .gitattributes
+      - VERSION
+      - bootstrap/digest/**
+      - bootstrap/stage1/**
+      - bootstrap/native/**
+      - bootstrap/wasm/**
+      - tests/conformance/*.sh
+      - tests/conformance/capabilities.tsv
+      - tests/conformance/backends/**
+      - tests/conformance/numeric/**
+      - bootstrap/stage2/**
+      - bootstrap/fixtures/answer.kofun
+      - tooling/typed-sidecar/**
+      - unicode/**
+      - vendor/utf8proc/**
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Produce Linux reference outputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      kif: ${{ steps.reference.outputs.kif }}
+      sidecar: ${{ steps.reference.outputs.sidecar }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Emit KIF and typed sidecar
+        run: |
+          mkdir -p build
+          printf 'old output' >build/answer.kif
+          ./bin/kofun check bootstrap/fixtures/answer.kofun --emit-kif build/answer.kif
+          ./bin/kofun check bootstrap/fixtures/answer.kofun --emit-typed-sidecar build/answer.semantic.json --generation 0
+          test -s build/answer.kif
+          test -s build/answer.semantic.json
+      - id: reference
+        env:
+          KIF: ${{ hashFiles('build/answer.kif') }}
+          SIDECAR: ${{ hashFiles('build/answer.semantic.json') }}
+        run: |
+          echo "kif=$KIF" >>"$GITHUB_OUTPUT"
+          echo "sidecar=$SIDECAR" >>"$GITHUB_OUTPUT"
+
+  helpers:
+    name: MinGW helpers and CLI output parity
+    needs: linux
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Preserve repository line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Compile the Stage 2 helpers
+        run: |
+          mkdir -p build
+          for unit in kif_v1 kif_v1_tool semantic_events adt_exhaustiveness \
+                      incremental_graph scoped_parallel_v1 imports_selective; do
+            gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Ibootstrap/stage2 -Iunicode \
+              -c "bootstrap/stage2/$unit.c" -o "build/$unit.o"
+          done
+      - name: Check the Windows compiler and Unicode projection
+        run: |
+          ./bin/kofun check bootstrap/fixtures/answer.kofun
+          ./bin/kofun run bootstrap/fixtures/answer.kofun | grep -Ex '42[[:space:]]*'
+          ./bin/kofun build bootstrap/fixtures/answer.kofun -o build/answer
+          ./build/answer | grep -Ex '42[[:space:]]*'
+          node bootstrap/stage2/generate-scoped-unicode.mjs --check
+      - name: Emit KIF and typed sidecar
+        run: |
+          printf 'old output' >build/answer.kif
+          ./bin/kofun check bootstrap/fixtures/answer.kofun --emit-kif build/answer.kif
+          ./bin/kofun check bootstrap/fixtures/answer.kofun --emit-typed-sidecar build/answer.semantic.json --generation 0
+          test -s build/answer.kif
+          test -s build/answer.semantic.json
+      - name: Compare both files with the Linux build
+        env:
+          KIF: ${{ hashFiles('build/answer.kif') }}
+          SIDECAR: ${{ hashFiles('build/answer.semantic.json') }}
+          LINUX_KIF: ${{ needs.linux.outputs.kif }}
+          LINUX_SIDECAR: ${{ needs.linux.outputs.sidecar }}
+        run: |
+          test -n "$KIF" && test "$KIF" = "$LINUX_KIF" || { echo 'KIF mismatch' >&2; exit 1; }
+          test -n "$SIDECAR" && test "$SIDECAR" = "$LINUX_SIDECAR" || { echo 'Typed sidecar mismatch' >&2; exit 1; }
+
+  includes:
+    name: MinGW include bundle, digest and numeric conformance
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Exercise Git for Windows line ending conversion
+        run: git config --global core.autocrlf true
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build the include reader and pack a regular include tree
+        run: |
+          mkdir -p build/fixture/bootstrap/stage2
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Ibootstrap/stage2 -Iunicode \
+            -c bootstrap/stage2/include_bundle.c -o build/include_bundle.o
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
+            build/include_bundle.o bootstrap/stage2/sha256.c -o build/include-bundle.exe
+          cp -R bootstrap/stage2/includes{,-v1.files,-v1.tsv} build/fixture/bootstrap/stage2/
+          ./build/include-bundle.exe build/fixture build/regular.bundle
+          test -s build/regular.bundle
+      - name: Allow a junction as the checkout root
+        shell: pwsh
+        run: |
+          New-Item -ItemType Junction -Path build/root-link -Target (Resolve-Path build/fixture).Path
+      - name: Compare the linked checkout with the regular checkout
+        run: |
+          ./build/include-bundle.exe build/root-link build/linked.bundle
+          cmp build/regular.bundle build/linked.bundle
+      - name: Replace the includes directory with a junction to the same files
+        shell: pwsh
+        run: |
+          $includes = 'build/fixture/bootstrap/stage2/includes'
+          Move-Item $includes build/regular
+          New-Item -ItemType Junction -Path $includes -Target (Resolve-Path build/regular).Path
+      - name: Require a path refusal and preserve the previous bundle
+        run: |
+          cp build/regular.bundle build/previous.bundle
+          status=0
+          ./build/include-bundle.exe build/fixture build/regular.bundle >build/refusal.txt || status=$?
+          test "$status" = 1
+          grep -F 'error[E2S226]: cannot open regular include target' build/refusal.txt
+          cmp build/previous.bundle build/regular.bundle
+      - name: Check the default CLI digest against the C seed
+        run: |
+          unset KOFUN_DIGEST_TOOL
+          . bootstrap/stage2/build.sh
+          kofun_seed_digest_build "$PWD" "$PWD/build/seed-digest.exe"
+          expected=$(./build/seed-digest.exe VERSION | awk '{print $1}')
+          actual=$(./bin/kofun digest VERSION | awk '{print $1}')
+          test "${#expected}" = 64
+          test "$actual" = "$expected"
+      - name: Run the numeric corpus through the CLI
+        run: ./bin/kofun test tests/conformance/numeric
