@@ -3,11 +3,8 @@
 # one-`Int` payload. Every kind is covered or a catch-all follows, so the
 # closed set is checked the same way.
 #
-# This is the one fixture the pair is compared on emitted C alone, by
-# value_match_pair.mjs: on origin/main the Kofun half already refuses `return
-# match` (E2S03) and records a different binding `visible_start` for a `let`
-# bound to a value match, with a one-`Int` payload and so not because of this
-# slice. The emitted C is what this gate can hold the two halves to.
+# value_match_pair.mjs checks that each result becomes visible immediately
+# after its match closes. Keep the closing brace on its own line.
 # BEGIN kofun.http-error/v1
 type ProtocolDetail = {
     phase: Int,

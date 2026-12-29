@@ -1,17 +1,5 @@
-// Both halves of the Stage 2 pair on the value-position match fixture, compared
-// on what they agree on (#1697).
-//
-// usage: node value_match_pair.mjs STAGE2-BINARY WORK SOURCE.kofun
-//
-// On origin/main the two halves already disagree about value-position matches,
-// independently of any record payload: the Kofun half refuses `return match`
-// with E2S03, and for `let x: Int = match ...` it records the end of the whole
-// match as the binding's `visible_start` where the C half records an earlier
-// byte. So record-list/pair.mjs, which compares the IR byte for byte, cannot be
-// pointed at a source with a value match. This compares everything that is not
-// that: the exit status, the printed outcome, the emitted C (which is where the
-// record payload is lowered), and requires the IR to differ only in `binding|`
-// rows, so nothing but the known `visible_start` column can diverge unseen.
+// Match the Stage 2 pair on the HttpError record payload fixture (#1697).
+// Check the scope of each result independently of pair agreement (#1270).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -53,17 +41,19 @@ const read = file => fs.readFileSync(file, 'latin1');
 assert.equal(read(kFiles.c), read(cFiles.c), 'emitted C differs between the halves');
 assert.equal(read(kFiles.tokens), read(cFiles.tokens), 'tokens differ between the halves');
 
-const irLines = file => read(file).split('\n');
-const left = irLines(cFiles.ir);
-const right = irLines(kFiles.ir);
-assert.equal(left.length, right.length, 'IR row count differs between the halves');
-let bindingRows = 0;
-left.forEach((line, index) => {
-  if (line === right[index]) return;
-  assert(line.startsWith('binding|') && right[index].startsWith('binding|'),
-    `IR differs outside a binding row at line ${index + 1}`);
-  assert.equal(line.split('|').slice(0, -1).join('|'), right[index].split('|').slice(0, -1).join('|'),
-    `a binding row differs in more than its visible_start at line ${index + 1}`);
-  bindingRows += 1;
-});
-console.log(`PASS: ${stem} agrees in both halves on outcome, emitted C, and tokens; the IR differs only in ${bindingRows} binding visible_start columns`);
+const ir = read(cFiles.ir);
+assert.equal(read(kFiles.ir), ir, 'scope IR differs between the halves');
+
+// The fixture closes each match on its own line. Latin-1 keeps the indices
+// in bytes, so a result first enters scope just after the closing brace.
+const matches = [...read(source).matchAll(/^    let (\w+): Int = match error \{[\s\S]*?^    \}/gm)];
+assert.deepEqual(matches.map(match => match[1]), ['offset', 'late', 'safe', 'other']);
+const bindings = ir.split('\n').filter(line => line.startsWith('binding|')).map(line => line.split('|'));
+for (const match of matches) {
+  const [initializer, name] = match;
+  const rows = bindings.filter(row => row[3] === name);
+  assert.equal(rows.length, 1, `expected one binding for ${name}`);
+  assert.equal(rows[0].at(-1), String(match.index + initializer.length),
+    `${name} must become visible immediately after its match`);
+}
+console.log(`PASS: ${stem} agrees on outcome, C, tokens and scope IR, including all four match result scopes`);
