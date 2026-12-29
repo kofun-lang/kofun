@@ -1,15 +1,5 @@
-/*
- * Gate for generic-ADT execution through C11 Stage 2 (#1270).
- *
- * Verifies that both Stage 2 compiler halves can compile and run generic ADT
- * programs with zero/one substituted payload per constructor. Both halves
- * must agree on exit status, diagnostic, and emitted C. The emitted C must
- * build under strict C11 and produce the expected output.
- *
- * This gate is a work in progress. As the generic-ADT execution backend is
- * implemented, additional fixtures and assertions are added here.
- */
-
+// Exercise ordinary compilation on both halves. The companion generic-adt-hir
+// gate owns the concrete/generic refusal pairs, cycles and profile limits.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -18,87 +8,100 @@ import { fileURLToPath } from "node:url";
 import { bytes, loadCompiler, text } from "../../../bootstrap/stage2/host-driver.mjs";
 
 const directory = fileURLToPath(new URL(".", import.meta.url));
-const root = path.resolve(directory, "../../..");
 const [native, compilerSource, work] = process.argv.slice(2);
 const cc = process.env.CC || "cc";
+const read = file => fs.readFileSync(file, "utf8");
 
-function run(command, args) {
+function run(command, args, status = 0) {
     const result = spawnSync(command, args, { encoding: "utf8" });
     if (result.error) throw result.error;
-    return result;
-}
-
-function checked(command, args) {
-    const result = run(command, args);
-    assert.equal(result.status, 0, [command, ...args, result.stdout, result.stderr].join(" "));
+    const label = [command, ...args].join(" ");
+    assert.equal(result.status, status, label + "\n" + result.stdout + result.stderr);
+    assert.equal(result.stderr, "", label + " stderr");
     return result.stdout;
 }
 
 let message = "";
 const compiler = loadCompiler({
-    source: fs.readFileSync(compilerSource, "utf8"),
+    source: read(compilerSource),
     print: line => { message += text(line) + "\n"; },
     validate: () => "",
 });
 
-function compare(source, expectedError) {
+function compare(source, diagnostic) {
     const name = path.basename(source, ".kofun");
     const outputs = [".c", ".ir", ".tokens"].map(ext => path.join(work, name + ext));
+    const args = [source, ...outputs];
+    const status = diagnostic ? 1 : 0;
+    const expected = (diagnostic || outputs[0]) + "\n";
+    // Same paths in both invocations, emptied before each. A matching pair
+    // of rejections or stale outputs must never count as a successful build.
     function reset() { for (const file of outputs) fs.rmSync(file, { force: true }); }
     function snapshot() { return outputs.map(file => fs.existsSync(file) ? fs.readFileSync(file) : null); }
-    const args = [source, ...outputs];
     reset();
-    const result = run(native, ["--compile-outcome", ...args]);
-    assert.equal(result.stderr, "", name);
+    const actual = run(native, ["--compile-outcome", ...args], status);
+    assert.equal(actual, expected, name + " native diagnostic");
     const artifacts = snapshot();
+    if (diagnostic) assert.equal(artifacts[0], null, name + " refused before emitting C");
+    else assert.ok(artifacts.every(file => file?.length), name + " empty or missing artifact");
     reset();
     message = "";
     const code = Number(compiler.compile_file(...args.map(bytes)));
-    assert.equal(code, result.status, name + " exit status");
-    assert.equal(message, result.stdout, name + " diagnostic");
-    assert.deepEqual(snapshot(), artifacts, name + " C, scope IR, and token tape");
-    return outputs[0];
+    assert.equal(code, status, name + " hosted\n" + message);
+    assert.equal(message, expected, name + " hosted diagnostic");
+    assert.deepEqual(snapshot(), artifacts, name + " C, scope IR and token tape");
+    return artifacts;
 }
 
-// Positive case: non-generic ADT with payload-free constructors
-// This should compile and execute once the ADT execution backend is implemented.
-const colorSource = path.join(directory, "color.kofun");
-fs.writeFileSync(colorSource, `
-type Color =
-    | Red
-    | Green
+process.env.ASAN_OPTIONS = "detect_leaks=1:halt_on_error=1";
+process.env.UBSAN_OPTIONS = "halt_on_error=1";
 
-fn main() -> Int {
-    let c = Red
-    return 0
-}
-`);
-
-try {
-    const cArtifact = compare(colorSource);
-    console.log("PASS: color.kofun compiled and emitted C");
-} catch (error) {
-    console.log("INFO: color.kofun not yet supported (expected before backend implementation):", error.message.slice(0, 120));
-}
-
-// Positive case: generic ADT with substituted payload
-const optSource = path.join(directory, "opt.kofun");
-fs.writeFileSync(optSource, `
-type Opt[T] =
-    | None
-    | Some(value: Int)
-
-fn main() -> Int {
-    let x: Opt[Int] = Some(42)
-    return 0
-}
-`);
-
-try {
-    const cArtifact = compare(optSource);
-    console.log("PASS: opt.kofun compiled and emitted C");
-} catch (error) {
-    console.log("INFO: opt.kofun not yet supported (expected before backend implementation):", error.message.slice(0, 120));
+function execute(name, expected) {
+    const source = path.join(directory, name + ".kofun");
+    const artifacts = compare(source);
+    const program = path.join(work, name);
+    // The translations are byte-identical. Build the unmodified C before
+    // any layout assertions or other instrumentation can mask a warning.
+    const flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic"];
+    for (const mode of [["-O0"], ["-O2"], ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]]) {
+        run(cc, [...flags, ...mode, program + ".c", "-o", program]);
+        assert.equal(run(program, []), expected, name + " " + mode.join(" "));
+    }
+    assert.deepEqual(compare(source), artifacts, name + " repeat");
+    const copy = path.join(work, name + "-relocated.kofun");
+    fs.copyFileSync(source, copy);
+    assert.deepEqual(compare(copy), artifacts, name + " depends on the physical path");
+    return artifacts[0];
 }
 
-console.log("\ngeneric-adts-stage2: skeleton gate created. Add fixtures as the ADT execution backend is implemented.");
+function reject(source, name, before, after, diagnostic) {
+    assert.equal(source.split(before).length, 2, name + " mutation site");
+    const input = path.join(work, name + ".kofun");
+    fs.writeFileSync(input, source.replace(before, after));
+    compare(input, diagnostic);
+}
+
+// Phantom arguments make the layouts identical. Even here, forwarding a
+// Color[Int, Bool] must preserve its nominal type and tag.
+execute("color", "1\n42\n");
+const color = read(path.join(directory, "color.kofun"));
+reject(color, "swapped-call", "show(picked)", "show(right)",
+    "error[E2S32]: concrete enum binding has the wrong type at byte 412");
+reject(color, "swapped-return", "-> Color[Int, Bool]", "-> Color[Bool, Int]",
+    "error[E2S32]: concrete enum binding has the wrong type at byte 107");
+reject(color, "swapped-binding", "picked: Color[Int, Bool]", "picked: Color[Bool, Int]",
+    "error[E2S32]: constructor `keep` does not belong to enum `Color[Bool,Int]` at byte 386");
+reject(color, "after-move", "    match item {", "    take item\n    match item {",
+    "error[E2S123]: `item` was moved by `take` and cannot be used again at bytes 180..184; moved by `take` at bytes 160..169");
+
+const emitted = execute("opt", "42\n9\n17\n17\n49\n0\n13\nready\n4\nfailed\n2\n7\n1\n3\n");
+const opt = read(path.join(directory, "opt.kofun"));
+reject(opt, "unsupported-carrier", "number(value: Int) -> Opt[Int]", "number(value: Bytes) -> Opt[Bytes]",
+    "error[E2S201]: unsupported constructor payload type `Bytes` at byte 180");
+const event = opt.indexOf("type Event[");
+const box = opt.indexOf("type Box[");
+assert.ok(event > 0 && box > event);
+const reordered = path.join(work, "reordered.kofun");
+fs.writeFileSync(reordered, opt.slice(event, box) + opt.slice(0, event) + opt.slice(box));
+assert.deepEqual(compare(reordered)[0], emitted, "declaration order changed generated C");
+console.log("PASS: generic ADT execution at O0/O2 and ASan/UBSan, stable artifacts and exact refusals");
