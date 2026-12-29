@@ -82,6 +82,10 @@ backend_compile() {
     fi
 
     compiler=${CC:-cc}
+    set --
+    case $(uname -s) in
+        MINGW*|MSYS*) set -- "$KOFUN_ROOT/tests/conformance/backends/windows-stdio.c" ;;
+    esac
     "$compiler" -std=c11 -O2 -Wall -Wextra -Werror \
-        "$emitted" -o "$output"
+        "$emitted" "$@" -o "$output"
 }

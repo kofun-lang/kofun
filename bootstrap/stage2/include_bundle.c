@@ -14,11 +14,18 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winternl.h>
+#include <io.h>
+#else
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
 #endif
 #ifndef O_DIRECTORY
 #define O_DIRECTORY 0
+#endif
 #endif
 
 #define MAX_NAME_LENGTH 64u
@@ -86,6 +93,10 @@ static bool path_is_valid(const char *path, size_t length) {
         memchr(path, '\\', length) != NULL) {
         return false;
     }
+#ifdef _WIN32
+    /* Exclude drive prefixes and NTFS alternate data streams. */
+    if (memchr(path, ':', length) != NULL) return false;
+#endif
     while (cursor < length) {
         size_t start = cursor;
         size_t component_length;
@@ -130,6 +141,70 @@ static void parse_sha(const char *sha, uint8_t digest[32]) {
     }
 }
 
+#ifdef _WIN32
+static int checked_input(HANDLE handle, bool directory) {
+    BY_HANDLE_FILE_INFORMATION info;
+    int fd = -1;
+    if (handle == INVALID_HANDLE_VALUE) return -1;
+    if (GetFileType(handle) == FILE_TYPE_DISK &&
+        GetFileInformationByHandle(handle, &info) &&
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) == directory) {
+        fd = _open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+    }
+    if (fd < 0) CloseHandle(handle);
+    return fd;
+}
+
+static int open_root(const char *path) {
+    /* Like POSIX open(path, O_DIRECTORY), resolve the caller's checkout
+     * root once. Every component below that handle must be link-free. */
+    return checked_input(CreateFileA(path, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+        NULL), true);
+}
+
+/* NtOpenFile is the handle-relative counterpart of openat. Each request
+ * names one component, so FILE_OPEN_REPARSE_POINT covers ancestors too.
+ * Resolve it at runtime to keep the standalone packer's link command. */
+static bool open_component(int directory_fd, const char *component,
+    bool directory, int *result_fd) {
+    typedef NTSTATUS (NTAPI *OpenFileFn)(PHANDLE, ACCESS_MASK,
+        POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, ULONG, ULONG);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    OpenFileFn open_file;
+    WCHAR buffer[MAX_PATH_LENGTH + 1u];
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attributes;
+    IO_STATUS_BLOCK status;
+    HANDLE handle;
+    int length;
+    if (ntdll == NULL) return false;
+    open_file = (OpenFileFn)(void (*)(void))GetProcAddress(ntdll, "NtOpenFile");
+    if (open_file == NULL) return false;
+    length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, component,
+        -1, buffer, MAX_PATH_LENGTH + 1u);
+    if (length < 2) return false;
+    name.Buffer = buffer;
+    name.Length = (USHORT)((length - 1) * sizeof(WCHAR));
+    name.MaximumLength = (USHORT)(length * sizeof(WCHAR));
+    InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE,
+        (HANDLE)_get_osfhandle(directory_fd), NULL);
+    if (open_file(&handle, GENERIC_READ | SYNCHRONIZE, &attributes, &status,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT |
+            (directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE)) != 0) {
+        return false;
+    }
+    *result_fd = checked_input(handle, directory);
+    return *result_fd >= 0;
+}
+#else
+static int open_root(const char *path) {
+    return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+}
+
 static bool open_component(int directory_fd, const char *component,
     bool directory, int *result_fd) {
     int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
@@ -156,6 +231,7 @@ static bool open_component(int directory_fd, const char *component,
     *result_fd = descriptor;
     return true;
 }
+#endif
 
 static int open_under_root(int root_fd, const char *path, bool directory) {
     const char *cursor = path;
@@ -372,8 +448,14 @@ static bool write_bundle(const char *output_path, const IncludeRow *rows,
         free(temporary);
         return refuse_path("cannot create adjacent output file");
     }
+#ifdef _WIN32
+    if (_setmode(descriptor, _O_BINARY) < 0 ||
+        !SetHandleInformation((HANDLE)_get_osfhandle(descriptor),
+            HANDLE_FLAG_INHERIT, 0)) {
+#else
     if (fchmod(descriptor, S_IRUSR | S_IWUSR) != 0 ||
         fcntl(descriptor, F_SETFD, FD_CLOEXEC) != 0) {
+#endif
         ok = false;
     }
     if (ok && !write_all(descriptor, "KOFUN-INCLUDES-1\n", 17u)) ok = false;
@@ -392,14 +474,23 @@ static bool write_bundle(const char *output_path, const IncludeRow *rows,
             ok = false;
         }
     }
+#ifdef _WIN32
+    if (ok && _commit(descriptor) != 0) ok = false;
+#else
     if (ok && fsync(descriptor) != 0) ok = false;
+#endif
     if (close(descriptor) != 0) ok = false;
     if (!ok) {
         unlink(temporary);
         free(temporary);
         return refuse_path("cannot write include bundle");
     }
+#ifdef _WIN32
+    if (!MoveFileExA(temporary, output_path,
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+#else
     if (rename(temporary, output_path) != 0) {
+#endif
         unlink(temporary);
         free(temporary);
         return refuse_path("cannot publish include bundle");
@@ -427,7 +518,14 @@ static int run(int argc, char **argv) {
     root_path = argv[1];
     output_path = argv[2];
 
-    root_fd = open(root_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#ifdef _WIN32
+    /* Read the Git inventory with the same byte rules as the archive. */
+    if (git_inventory && _setmode(_fileno(stdin), _O_BINARY) < 0) {
+        refuse_path("cannot read tracked path inventory");
+        goto done;
+    }
+#endif
+    root_fd = open_root(root_path);
     if (root_fd < 0) {
         refuse_path("cannot open checkout root");
         goto done;
