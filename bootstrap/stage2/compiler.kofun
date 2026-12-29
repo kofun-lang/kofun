@@ -5071,10 +5071,6 @@ fn primary_end(source: Text, start: Int) -> Int {
            open < len(source) && token_text(source, open) == "(" {
             return int_bit_postfix_end(source, primary)
         }
-        # #1270: a bare Bool literal is a whole expression -- an ADT payload
-        # such as Some(true) needs its span, exactly as an Int literal gets
-        # the field postfix.
-        if name < 0 { return field_postfix_end(source, primary) }
         return -1
     }
     if kind == "identifier" {
@@ -5465,6 +5461,19 @@ fn enum_int_payload_value(
     )
 }
 
+fn enum_payload_end(source: Text, enum_type: Text, start: Int) -> Int {
+    if adt_value_type(source, enum_type) &&
+       (token_text(source, start) == "true" || token_text(source, start) == "false") {
+        return token_end(source, start)
+    }
+    return expression_end(source, start)
+}
+
+fn enum_payload_spelling(source: Text, enum_type: Text, constructor: Text) -> Text {
+    if adt_value_type(source, enum_type) { return adt_payload_type(source, enum_type, constructor) }
+    return "Int"
+}
+
 # Constructors in locals, calls and returns share the same argument check.
 fn enum_payload_value(
     source: Text, hir: Text, enum_type: Text, constructor: Text, start: Int, end: Int
@@ -5546,8 +5555,8 @@ fn emit_enum_value(
             if bare_tag >= 0 {
                 # Named without its payload. The arity message below has
                 # always been the right one for this; it was unreachable.
-                return "error[E2S32]: constructor takes one Int payload at byte " +
-                to_text(cursor)
+                return "error[E2S32]: constructor takes one " +
+                enum_payload_spelling(source, enum_type, name) + " payload at byte " + to_text(cursor)
             }
         }
         let binding_id = hir_use_binding_id(hir, cursor)
@@ -5598,15 +5607,15 @@ fn emit_enum_value(
                 to_text(cursor)
             }
             if arity == 1 {
-                return "error[E2S32]: constructor takes one Int payload at byte " +
-                to_text(cursor)
+                return "error[E2S32]: constructor takes one " +
+                enum_payload_spelling(source, enum_type, name) + " payload at byte " + to_text(cursor)
             }
             return "error[E2S32]: constructor takes no payload at byte " +
             to_text(cursor)
         }
         let mut payload = ""
         if arity == 1 {
-            let payload_end = expression_end(source, payload_start)
+            let payload_end = enum_payload_end(source, enum_type, payload_start)
             let mut close = -1
             if payload_end >= 0 {
                 close = skip_trivia(source, payload_end)
@@ -5632,8 +5641,8 @@ fn emit_enum_value(
             }
             if payload_end < 0 || close >= len(source) ||
                token_text(source, close) != ")" {
-                return "error[E2S32]: concrete enum payload must be one Int expression at byte " +
-                to_text(payload_start)
+                return "error[E2S32]: concrete enum payload must be one " +
+                enum_payload_spelling(source, enum_type, name) + " expression at byte " + to_text(payload_start)
             }
             payload = enum_payload_value(source, hir, enum_type, name, payload_start, payload_end)
             if starts_with(payload, "error[") {
@@ -14428,7 +14437,8 @@ fn validate_value_enum_match(
                     "` record payload or use `_`"
                 } else if arity == 1 {
                     arity_message = "constructor pattern `" + pattern +
-                    "` must bind its one `Int` payload or use `_`"
+                    "` must bind its one `" + enum_payload_spelling(source, enum_type, pattern) +
+                    "` payload or use `_`"
                 }
                 return "error[E2S32]: " + arity_message + " at byte " +
                 to_text(pattern_start)
@@ -18799,16 +18809,15 @@ fn build_scope_hir_analysis_mode(
                     # the token that decides call-versus-use is the one after
                     # the argument list. Stopping at `Name` would resolve the
                     # type as a lexical binding and report it unknown.
-                    let after = skip_trivia(
+                    let mut after = skip_trivia(
                         source,
                         annotation_type_end(source, cursor)
                     )
                     # Skip constructor type arguments: `Some[Int](value: 42)`.
                     # Without this, the walker would step into `[Int]` and
                     # report `Int` as an unknown lexical binding.
-                    if len(enum_constructor_owner(source, name)) > 0 &&
-                       after < len(source) &&
-                       token_text(source, after) == "[" {
+                    if after < len(source) && token_text(source, after) == "[" &&
+                       len(enum_constructor_owner(source, name)) > 0 {
                         let bracket_end = balanced_end(source, after, "[", "]")
                         if bracket_end >= 0 {
                             after = skip_trivia(source, bracket_end)
@@ -18900,14 +18909,8 @@ fn build_scope_hir_analysis_mode(
                             if unbound_print < 0 { unbound_print = cursor }
                         }
                     }
-                    # Advance past type arguments that annotation_type_end skipped
-                    # over (e.g. `Option[Int]`, `Some[Int]`), so the walker does not
-                    # step into `[Int]` and report `Int` as an unknown binding.
-                    if after > token_end(source, cursor) {
-                        cursor = skip_trivia(source, after)
-                    } else {
-                        cursor = skip_trivia(source, token_end(source, cursor))
-                    }
+                    # A type argument names a type, not a lexical use.
+                    cursor = after
                 } else {
                     cursor = skip_trivia(source, token_end(source, cursor))
                 }
@@ -19208,7 +19211,8 @@ fn lower_enum_match(
                     "` record payload or use `_`"
                 } else if arity == 1 {
                     arity_message = "constructor pattern `" + pattern +
-                    "` must bind its one `Int` payload or use `_`"
+                    "` must bind its one `" + enum_payload_spelling(source, enum_type, pattern) +
+                    "` payload or use `_`"
                 }
                 return "error[E2S32]: " + arity_message + " at byte " +
                 to_text(pattern_start)
@@ -21454,7 +21458,8 @@ fn lower_body(
                     }
                     emitted = emitted + "    " + enum_c_type_name(source, binding_type) +
                     " " + storage + " = " + value + ";\n" +
-                    "    if (kofun_failed) return " + failure_result + ";\n"
+                    "    if (kofun_failed) return " + failure_result + ";\n" +
+                    unused_binding_discard(hir, binding_id)
                     cursor = skip_trivia(source, value_end)
                 } else {
                 let tag = enum_constructor_index(
@@ -21494,7 +21499,7 @@ fn lower_body(
                         "` takes one `" + payload_record + "` record payload"
                     } else if arity == 1 {
                         arity_message = "constructor `" + constructor +
-                        "` takes one `Int` payload"
+                        "` takes one `" + enum_payload_spelling(source, binding_type, constructor) + "` payload"
                     } else {
                         arity_byte = ctor_open
                     }
@@ -21508,7 +21513,7 @@ fn lower_body(
                         source,
                         token_end(source, ctor_open)
                     )
-                    let payload_end = expression_end(source, payload_start)
+                    let payload_end = enum_payload_end(source, binding_type, payload_start)
                     let mut close = -1
                     if payload_end >= 0 {
                         close = skip_trivia(source, payload_end)
@@ -21524,8 +21529,9 @@ fn lower_body(
                     } else {
                         if payload_end < 0 || close >= len(source) ||
                            token_text(source, close) != ")" {
-                            return "error[E2S32]: concrete enum payload must be one Int expression at byte " +
-                            to_text(payload_start)
+                            return "error[E2S32]: concrete enum payload must be one " +
+                            enum_payload_spelling(source, binding_type, constructor) +
+                            " expression at byte " + to_text(payload_start)
                         }
                         payload = enum_payload_value(
                             source, hir, binding_type, constructor, payload_start, payload_end
@@ -38413,8 +38419,7 @@ fn generic_record_declaration(source: Text, name: Text) -> Int {
     let mut cursor = after_optional_module_header(source, 0)
     while cursor < len(source) {
         let start = type_declaration_start(source, cursor)
-        # Nominal references can cross from a record field to an ADT.
-        if start >= 0 && (record_declaration_at(source, start) || adt_declaration_at(source, start)) &&
+        if start >= 0 && record_declaration_at(source, start) &&
            type_name(source, start) == name {
             return start
         }
@@ -41542,18 +41547,21 @@ fn executable_record_instances(source: Text) -> Text {
         if end <= declaration { break }
         declaration = skip_trivia(source, end)
     }
+    let mut table = ""
     if has_adt {
         let checked = generic_adt_document(source, "main.kofun")
         if starts_with(checked, "error[") { return checked }
+        table = generic_adt_table(source, "main.kofun")
     }
     let mut rows = ""
+    let mut previous = ""
     let mut cursor = first
     while cursor < len(source) {
         let start = type_declaration_start(source, cursor)
         if start >= 0 {
             let end = type_declaration_end(source, start)
             if end < 0 { return generic_record_refusal("E2S201", "malformed record declaration", start) }
-            if executable_record_generic(source, start) {
+            if !has_adt && executable_record_generic(source, start) {
                 let fields = generic_record_fields_json(source, start, "main.kofun", "", "")
                 if starts_with(fields, "error[") { return fields }
             }
@@ -41563,10 +41571,11 @@ fn executable_record_instances(source: Text) -> Text {
             }
             # #1270: binder-free ADT declarations build layouts too; generic
             # ADTs arrive through their applications below.
-            if adt_declaration_at(source, start) && type_parameter_open(source, start) < 0 {
+            if has_adt && adt_declaration_at(source, start) && type_parameter_open(source, start) < 0 {
                 rows = executable_adt_visit(source, type_name(source, start), rows, "|", start)
                 if starts_with(rows, "error[") { return rows }
             }
+            previous = ""
             cursor = skip_trivia(source, end)
         } else {
             if token_kind(source, cursor) == "identifier" {
@@ -41575,10 +41584,23 @@ fn executable_record_instances(source: Text) -> Text {
                     let identity = executable_adt_substitute(source, cursor, adt_end, "", "")
                     rows = executable_adt_visit(source, identity, rows, "|", cursor)
                     if starts_with(rows, "error[") { return rows }
+                    # A phantom argument still has to be a closed type.
+                    let checked = generic_adt_type(source, table, cursor, adt_end, "", "", "", "", -1)
+                    if starts_with(checked, "error[") { return checked }
                 } else {
+                    if has_adt && (previous == ":" || previous == "->") &&
+                       executable_adt_generic(source, adt_declaration_start(source, token_text(source, cursor))) {
+                        let missing = generic_adt_type(source, table, cursor, token_end(source, cursor), "", "", "", "", 0)
+                        if starts_with(missing, "error[") { return missing }
+                    }
                     let end = executable_record_application_end(source, cursor)
                     if end >= 0 {
-                        let checked = generic_record_type(source, cursor, end, "", "", "main.kofun", "", "", 0)
+                        let mut checked = ""
+                        if has_adt {
+                            checked = generic_adt_type(source, table, cursor, end, "", "", "", "", -1)
+                        } else {
+                            checked = generic_record_type(source, cursor, end, "", "", "main.kofun", "", "", 0)
+                        }
                         if starts_with(checked, "error[") { return checked }
                         let identity = executable_record_substitute(source, cursor, end, "", "")
                         rows = executable_record_visit(source, identity, rows, "|", cursor)
@@ -41586,6 +41608,7 @@ fn executable_record_instances(source: Text) -> Text {
                     }
                 }
             }
+            previous = token_text(source, cursor)
             cursor = skip_trivia(source, token_end(source, cursor))
         }
     }
@@ -41609,9 +41632,8 @@ fn executable_record_enabled(source: Text) -> Bool {
 
 # Each row records an already classified complete C type. Nested record size
 # and alignment are read from the completed row, never guessed from a name.
-# ADT rows (#1270) emit a tag plus, when any constructor carries a payload,
-# a union whose members are the distinct substituted payload types; a
-# payload-free ADT has no payload member, so sizeof stays 8.
+# Each ADT instance has a one-byte tag. Only variants with stored
+# payloads need additional space, shared by all branches.
 fn executable_record_layouts(source: Text, rows: Text) -> Text {
     let mut output = ""
     let mut facts = ""

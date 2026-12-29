@@ -814,6 +814,32 @@ function ordinary(name, input, diagnostic = null) {
     ordinary("forward", forward, noFunctions);
     ordinary("box", box, noFunctions);
 
+    // Only the joint entry accepts a record field naming an ADT.
+    for (const [name, input, diagnostic] of [
+        ["applied", forward, "error[E2S196]: unknown nominal type `Opt` at byte 27\n"],
+        ["bare", "type Wrapper[T] = { inner: Color }\ntype Color = | Red | Blue\n",
+            "error[E2S194]: unbound type parameter `Color` at byte 27\n"],
+    ]) {
+        const file = `${WORK}/record-with-${name}-adt.kofun`;
+        fs.writeFileSync(file, input);
+        const records = both("record", file);
+        check(records.agree && !records.k.ok && records.k.printed === diagnostic && records.k.artifact === null,
+            `record-only entry with ${name} ADT`, "expected " + diagnostic + "got " + records.c.stdout + records.k.printed);
+        const joint = both("adt", file);
+        check(joint.agree && joint.k.ok && joint.k.artifact !== null,
+            `joint entry with ${name} ADT`, joint.c.stdout + joint.k.printed);
+    }
+
+    const opt = "type Opt[T] = | None | Some(value: T)\n";
+    const main = "fn main() -> Int { return 0 }\n";
+    ordinary("missing-arguments", opt + "fn f() -> Opt { return None }\n" + main,
+        "error[E2S206]: `Opt` expects 1 arguments, got 0 at byte 48\n");
+    ordinary("unknown-phantom", opt + "type Flag[T] = | On | Off\nfn f() -> Flag[Foo] { return On }\n" + main,
+        "error[E2S205]: unbound type parameter `Foo` at byte 79\n");
+    ordinary("unsupported-nested", opt + "type Box[T] = { value: T }\n" +
+        "fn f(v: Box[Bytes]) -> Opt[Box[Bytes]] { return Some(v) }\n" + main,
+        "error[E2S205]: unbound type parameter `Bytes` at byte 77\n");
+
     const useOpt = `
 fn main() -> Int {
     let item: Opt[Int] = Some(42)
@@ -826,6 +852,16 @@ fn main() -> Int {
 `;
     ordinary("mixed-main", mixed + useOpt);
     ordinary("forward-main", forward + useOpt);
+    ordinary("mixed-application", opt + `
+type Box[T] = { value: T }
+fn inspect(b: Box[Opt[Int]]) -> Int { return 7 }
+fn produce() -> Opt[Int] { return Some(1) }
+fn main() -> Int {
+    let unused: Opt[Int] = produce()
+    print(42)
+    return 0
+}
+`);
     ordinary("box-main", box + `
 fn main() -> Int {
     let item: Box[Int] = Full(42)
