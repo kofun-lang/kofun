@@ -6172,6 +6172,7 @@ static int64_t numeric_member_argument(
     int64_t wanted
 );
 static bool decimal_rounding_mode_name(const char *name);
+static bool decimal_rounding_mode_slot(const char *source, int64_t open, int64_t target);
 static const char *decimal_rounding_c_name(const char *name);
 static char *emit_arithmetic_expression(
     const char *source,
@@ -20435,33 +20436,24 @@ static int64_t block_depth_at(
  * reported them before.
  */
 /*
- * Whether `target` begins a match arm's pattern.
- *
- * `IDENT => expr` is both an arm and a bare lambda, and arms are
- * comma-separated, so the token before it cannot separate them: `,` precedes
- * both `Debug => 1,` and the lambda in `map(xs, x => x * 2)`. Neither can one
- * token of lookahead, which is what #547 assumed. What separates them is
- * position — an arm pattern begins directly inside a `match` block's braces at
- * an arm boundary, and everything else is expression position.
- *
- * Walking arms is what makes this exact rather than approximate. A lambda may
- * appear inside an arm body (`Some(v) => map(xs, y => y + v)`), so "inside a
- * match block" would be wrong; only the arm's own first token is a pattern.
- *
- * The walk restarts at every `match` token, so a nested match is reached by its
- * own iteration rather than by recursion here.
+ * Return the start of the arm whose arrow is at target, or -1 for a
+ * lambda. An arm can end its guard in an identifier or a parenthesized
+ * expression, as in `Some(x) if 0 < x => x`. Checking only the first
+ * token of the pattern would turn that final x into a lambda parameter.
+ * Walking the arm boundaries leaves lambdas inside the body alone.
  */
-static bool match_arm_pattern_start(const char *source, int64_t target) {
+static int64_t match_arm_pattern_start(const char *source, int64_t target) {
     /*
      * The answer depends only on the source, and every identifier resolution
-     * asks it, so the arm starts are collected once per source and then looked
+     * asks it, so the arm arrows are collected once per source and then looked
      * up. Re-walking the arms per candidate is what makes the compiler
      * quadratic on a real file: `lambda_scope_open` already consults
      * `lambda_parameters_end` for every token of every function.
      */
     static const char *cached_source = NULL;
     static int64_t cached_length = -1;
-    static int64_t *starts = NULL;
+    typedef struct { int64_t start, arrow; } ArmHead;
+    static ArmHead *starts = NULL;
     static int64_t start_count = 0;
     int64_t length = source_length(source);
     if (source != cached_source || length != cached_length) {
@@ -20469,7 +20461,7 @@ static bool match_arm_pattern_start(const char *source, int64_t target) {
         starts = NULL;
         start_count = 0;
         int64_t capacity = 0;
-        int64_t cursor = 0;
+        int64_t cursor = skip_lexical_trivia(source, 0);
         while (cursor < length) {
             if (token_equal(source, cursor, "match")) {
                 int64_t open = pattern_match_open(source, cursor);
@@ -20479,10 +20471,12 @@ static bool match_arm_pattern_start(const char *source, int64_t target) {
                     int64_t close = match_end - 1;
                     int64_t arm = skip_trivia(source, token_end(source, open));
                     while (arm < close && !token_equal(source, arm, "}")) {
+                        int64_t arrow = pattern_arm_arrow(source, arm, close);
+                        if (arrow < 0) break;
                         if (start_count == capacity) {
                             int64_t grown_capacity =
                                 capacity == 0 ? 64 : capacity * 2;
-                            int64_t *grown = realloc(
+                            ArmHead *grown = realloc(
                                 starts,
                                 (size_t)grown_capacity * sizeof(*starts)
                             );
@@ -20490,13 +20484,12 @@ static bool match_arm_pattern_start(const char *source, int64_t target) {
                             starts = grown;
                             capacity = grown_capacity;
                         }
-                        starts[start_count++] = arm;
-                        int64_t arrow = pattern_arm_arrow(source, arm, close);
-                        if (arrow < 0) break;
+                        starts[start_count++] = (ArmHead){ arm, arrow };
                         int64_t body =
                             skip_trivia(source, token_end(source, arrow));
-                        int64_t body_end = expression_end(source, body);
-                        if (body_end < 0) break;
+                        int64_t body_end = token_equal(source, body, "{")
+                            ? balanced_end(source, body, "{", "}") : pattern_recovery_end(source, body);
+                        if (body_end <= body) break;
                         int64_t next = skip_trivia(source, body_end);
                         if (next < close && token_equal(source, next, ",")) {
                             next = skip_trivia(source, token_end(source, next));
@@ -20512,9 +20505,9 @@ static bool match_arm_pattern_start(const char *source, int64_t target) {
         cached_length = length;
     }
     for (int64_t index = 0; index < start_count; ++index) {
-        if (starts[index] == target) return true;
+        if (starts[index].arrow == target) return starts[index].start;
     }
-    return false;
+    return -1;
 }
 
 /*
@@ -20609,7 +20602,7 @@ static int64_t lambda_parameters_end_mode(
             !token_equal(source, bare_arrow, "=>")) {
             return -1;
         }
-        if (match_arm_pattern_start(source, open)) return -1;
+        if (match_arm_pattern_start(source, bare_arrow) >= 0) return -1;
         return expression_end(
             source,
             skip_trivia(source, token_end(source, bare_arrow))
@@ -20644,6 +20637,7 @@ static int64_t lambda_parameters_end_mode(
         return balanced_end(source, arrow, "{", "}");
     }
     if (!token_equal(source, arrow, "=>")) return -1;
+    if (match_arm_pattern_start(source, arrow) >= 0) return -1;
     if (scoped_analysis && lambda_fn_keyword_before(source, open)) {
         return scoped_arrow_end(source, skip_trivia(source, token_end(source, arrow)));
     }
@@ -21162,13 +21156,11 @@ static bool enum_match_pattern_token(
                             source,
                             token_end(source, arrow)
                         );
-                        int64_t arm_end = balanced_end(
-                            source,
-                            arm_open,
-                            "{",
-                            "}"
-                        );
-                        if (arm_end < 0) {
+                        /* An expression arm ends at its comma or the match close. */
+                        int64_t arm_end = token_equal(source, arm_open, "{")
+                            ? balanced_end(source, arm_open, "{", "}")
+                            : pattern_recovery_end(source, arm_open);
+                        if (arm_end <= arm_open) {
                             arm_cursor = target + 1;
                         } else if (arm_end <= target) {
                             arm_cursor = skip_trivia(source, arm_end);
@@ -24161,10 +24153,23 @@ static bool enum_value_position(
     return same || adt_payload_position(source, cursor);
 }
 
+static char *build_scope_hir_candidates(const char *, bool, bool, bool);
+
 static char *build_scope_hir_analysis_mode(
     const char *source,
     bool preserve_pattern_candidates,
     bool scoped_analysis
+) {
+    return build_scope_hir_candidates(source, preserve_pattern_candidates, scoped_analysis, false);
+}
+
+/* Ordinary HIR defers unresolved call heads to call lowering. Pattern HIR
+ * must check names in guards and arms before that lowering exists. */
+static char *build_scope_hir_candidates(
+    const char *source,
+    bool preserve_pattern_candidates,
+    bool scoped_analysis,
+    bool check_pattern_calls
 ) {
     hir_index_invalidate();
     int64_t length = source_length(source);
@@ -25533,9 +25538,13 @@ static char *build_scope_hir_analysis_mode(
                 bool print_head = strcmp(name, "print") == 0 &&
                     (token_equal(source, skip_trivia(source, token_end(source, cursor)), "(") ||
                      bytes_private_result_statement_boundary(source, preceding, cursor));
+                /* A typed enum initializer in an arm may read its payload.
+                 * Ordinary lowering checks these tokens separately. */
+                bool arm_value = check_pattern_calls && preceding >= 0 &&
+                    token_equal(source, preceding, "=");
                 if (
-                    !declaration_token && !record_token &&
-                    !initializer_token &&
+                    (arm_value || (!declaration_token && !initializer_token)) &&
+                    !record_token &&
                     !pattern_token && !lambda_token &&
                     !list_int_local_type_token(source, cursor) &&
                     !type_annotation_token(source, function_open, cursor) &&
@@ -25543,14 +25552,16 @@ static char *build_scope_hir_analysis_mode(
                     !fixed_conversion_head(source, cursor) &&
                     !move_assertion_head(source, cursor) &&
                     !move_statement_head(source, cursor) &&
-                    !decimal_rounding_mode_name(name) &&
+                    !(decimal_rounding_mode_name(name) &&
+                      decimal_rounding_mode_slot(source, function_open, cursor)) &&
                     /* #924: in an `Int?` context `null` is the absence
                      * literal, not a name, and reporting it as an unknown
                      * binding would make the only spelling of absence an
                      * error. Everywhere else it stays exactly what it was. */
                     !optional_int_null_context(source, cursor) &&
                     !print_head &&
-                    !token_equal(source, cursor, "_")
+                    !(token_equal(source, cursor, "_") &&
+                      token_equal(source, fixed_match_next(source, cursor), "=>"))
                 ) {
                     int64_t scope_open = lambda_scope_open_mode(source, function_open, cursor, scoped_analysis);
                     if (scope_open >= 0) {
@@ -25654,7 +25665,8 @@ static char *build_scope_hir_analysis_mode(
                         unresolved_assignment = true;
                     } else if (
                         preserve_pattern_candidates &&
-                        !token_equal(source, after, "(")
+                        (!token_equal(source, after, "(") ||
+                         (check_pattern_calls && propagation_unresolved_callee(source, hir.data, cursor)))
                     ) {
                         ++use_count;
                         if (use_count > 4096) {
@@ -34987,6 +34999,32 @@ static int64_t numeric_member_mode_index(const char *member) {
     if (strcmp(member, "Decimal.round") == 0) return 2;
     if (strcmp(member, "Decimal.divide") == 0) return 3;
     return -1;
+}
+
+/* Rounding words are contextual, including in guards and match bodies. */
+static bool decimal_rounding_mode_slot(const char *source, int64_t open, int64_t target) {
+    for (int64_t cursor = fixed_match_next(source, open); cursor < target;
+         cursor = fixed_match_next(source, cursor)) {
+        if (!token_equal(source, cursor, "Decimal") && !token_equal(source, cursor, "Fixed")) continue;
+        int64_t member = fixed_match_next(source, fixed_match_next(source, cursor));
+        int64_t args = fixed_match_next(source, member);
+        if (args >= target || !token_equal(source, args, "(")) continue;
+        char *conversion = numeric_conversion_at(source, cursor);
+        int64_t slot = numeric_member_mode_index(conversion);
+        free(conversion);
+        if (fixed_conversion_head(source, cursor) &&
+            token_equal(source, member, "from_decimal")) slot = 1;
+        if (slot < 0) continue;
+        int64_t at = numeric_member_argument(source, args, slot);
+        if (at == target) return true;
+        /* The numeric checker diagnoses an unsupported mode label. */
+        if (at >= 0 && at < target) {
+            int64_t colon = fixed_match_next(source, at);
+            if (token_equal(source, colon, ":") &&
+                fixed_match_next(source, colon) == target) return true;
+        }
+    }
+    return false;
 }
 
 /*
@@ -51677,6 +51715,693 @@ static int emit_generic_adt_hir_file(const char *input, const char *output,
     return 0;
 }
 
+/* #1877. Project the lossless pattern syntax into resolved HIR. The flat
+ * exhaustiveness adapter keeps its own artifact and its own budgets. */
+#ifndef KOFUN_ADT_PATTERN_CELL_LIMIT
+#define KOFUN_ADT_PATTERN_CELL_LIMIT 65536
+#endif
+
+typedef struct {
+    char *name, *owner, *payload;
+    int64_t ordinal;
+} ApConstructor;
+
+typedef struct {
+    const char *source, *table, *hir;
+    ApConstructor *constructors;
+    size_t count;
+} ApUnit;
+
+/* A unary alternative ends in either no binding or a single binding role.
+ * Defer use resolution until nested matches have contributed their roles. */
+typedef struct ApArm {
+    struct ApArm *next;
+    int64_t from, to, declaration, declaration_end;
+    char *id, *name, *type_name, *type_id, *path;
+    const char *mode;
+    Buffer rows;
+} ApArm;
+
+typedef struct {
+    const ApUnit *unit;
+    const char *owner;
+    int64_t local_base;
+    ApArm *first, *last;
+} ApFunction;
+
+typedef struct {
+    const ApUnit *unit;
+    int64_t start, nodes, cells;
+    const char *mode;
+} ApMatch;
+
+typedef struct {
+    ApMatch *match;
+    ApArm *arm;
+    const char *arm_id;
+    int64_t start, alternatives;
+    const char *node[PATTERN_NODE_LIMIT];
+    Buffer leaves;
+    char *role_error;
+} ApTree;
+
+static char *ap_invalid(const char *reason, int64_t at) {
+    return lower_error("E2S233", reason, at);
+}
+
+static char *ap_budget(const char *reason, int64_t at) {
+    return lower_error("E2S235", reason, at);
+}
+
+static char *ap_id(const char *owner, char kind, int64_t ordinal) {
+    Buffer id;
+    buffer_init(&id);
+    buffer_format(&id, "%s.%c%" PRId64, owner, kind, ordinal);
+    return id.data;
+}
+
+static int64_t ap_number(const char *line, int field) {
+    char *value = pattern_record_field(line, field);
+    int64_t result = decimal_value(value);
+    free(value);
+    return result;
+}
+
+static int64_t ap_next(const char *source, int64_t start) {
+    return skip_lexical_trivia(source, token_end(source, start));
+}
+
+/* ga_table reports an overfull enum at the declaration. This projection
+ * points at the first constructor outside the profile instead. */
+static int64_t ap_excess_constructor(const char *source) {
+    int64_t at = after_optional_module_header(source, 0);
+    while (at < source_length(source)) {
+        int64_t end = top_level_end(source, at);
+        if (end == -2) {
+            int64_t decl = type_declaration_start(source, at);
+            int64_t pipe = ap_next(source, type_equals_token(source, decl));
+            for (int i = 0; i < 64; ++i) {
+                pipe = skip_trivia(source, enum_constructor_token_end(source, ap_next(source, pipe)));
+            }
+            return ap_next(source, pipe);
+        }
+        if (end <= at) break;
+        at = skip_trivia(source, end);
+    }
+    return -1;
+}
+
+static char *ap_constructors(ApUnit *unit) {
+    const char *source = unit->source;
+    int64_t count = ga_count(unit->table);
+    unit->constructors = allocate((size_t)count * 64 * sizeof(ApConstructor));
+    for (int64_t i = 0; i < count; ++i) {
+        char *row = ga_row_at(unit->table, i);
+        char *kind = ga_field(row, 1);
+        int64_t decl = ga_number(row, 2);
+        char *name = ga_field(row, 0);
+        bool primitive = gr_primitive(name);
+        free(name);
+        if (primitive) {
+            free(row); free(kind);
+            return ap_invalid("pattern type redeclares a primitive", decl);
+        }
+        bool concrete = strcmp(kind, "adt") == 0 && type_parameter_open(source, decl) < 0;
+        free(kind);
+        if (!concrete) { free(row); continue; }
+        char *shape = ga_shape(source, decl);
+        if (*shape) { free(row); return shape; }
+        free(shape);
+        int64_t pipe = ap_next(source, type_equals_token(source, decl));
+        for (int64_t j = 0; j < 64 && token_equal(source, pipe, "|"); ++j) {
+            int64_t head = ap_next(source, pipe);
+            int64_t after = ap_next(source, head);
+            ApConstructor *ctor = &unit->constructors[unit->count++];
+            ctor->owner = ga_field(row, 4);
+            ctor->ordinal = j;
+            ctor->name = token_copy(source, head);
+            ctor->payload = NULL;
+            if (token_equal(source, after, "(")) {
+                int64_t field = ap_next(source, after);
+                int64_t type = ap_next(source, ap_next(source, field));
+                int64_t close = balanced_end(source, after, "(", ")");
+                int64_t stop = ga_type_stop(source, type, close - 1);
+                if (stop <= type || stop >= close) {
+                    free(row);
+                    return ap_invalid("invalid pattern payload type", type);
+                }
+                ctor->payload = copy_span(source, type, stop);
+                if (!strchr(ctor->payload, '[') && !gr_primitive(ctor->payload)) {
+                    char *nominal = ga_row(unit->table, ctor->payload);
+                    bool known = *nominal != '\0';
+                    free(nominal);
+                    if (!known) {
+                        free(row);
+                        return ap_invalid("unknown pattern type", type);
+                    }
+                }
+            }
+            pipe = skip_trivia(source, enum_constructor_token_end(source, head));
+        }
+        free(row);
+    }
+    return NULL;
+}
+
+static const ApConstructor *ap_constructor(const ApUnit *unit, const char *owner,
+                                            const char *name, bool *foreign) {
+    *foreign = false;
+    for (size_t i = 0; i < unit->count; ++i) {
+        const ApConstructor *ctor = &unit->constructors[i];
+        if (strcmp(ctor->name, name) != 0) continue;
+        if (strcmp(ctor->owner, owner) == 0) return ctor;
+        *foreign = true;
+    }
+    return NULL;
+}
+
+/* The nominal table contains all declarations, including forward references.
+ * No constructed type is silently reduced to its bare declaration. */
+static char *ap_type(const ApUnit *unit, const char *name, int64_t start,
+                     bool scrutinee, char **type_id, bool *adt) {
+    if (strchr(name, '[')) return ap_invalid("generic ADT patterns require substitution", start);
+    char *row = ga_row(unit->table, name);
+    char *kind = ga_field(row, 1);
+    *adt = strcmp(kind, "adt") == 0;
+    char *error = NULL;
+    if (*row && type_parameter_open(unit->source, ga_number(row, 2)) >= 0)
+        error = ap_invalid("generic ADT patterns require substitution", start);
+    else if (scrutinee && !*adt)
+        error = ap_invalid("match scrutinee must have an ADT type", start);
+    else if (*row)
+        *type_id = ga_field(row, 4);
+    else if (gr_primitive(name))
+        *type_id = gr_primitive_id(name);
+    else
+        error = ap_invalid("unknown pattern type", start);
+    free(kind); free(row);
+    return error;
+}
+
+static char *ap_leaf(ApTree *tree, const char *id, const char *name, const char *type,
+                     const char *type_id, const char *path, int64_t start, int64_t end,
+                     int64_t columns) {
+    ApMatch *match = tree->match;
+    ApArm *arm = tree->arm;
+    if (tree->alternatives >= 8)
+        return ap_budget("alternative count exceeds 8", match->start);
+    if (columns > KOFUN_ADT_PATTERN_CELL_LIMIT - match->cells)
+        return ap_budget("pattern matrix cell budget exhausted", match->start);
+    match->cells += columns;
+    if (tree->alternatives == 0 && name) {
+        arm->name = owned_text(name);
+        arm->type_name = owned_text(type);
+        arm->type_id = owned_text(type_id);
+        arm->path = owned_text(path);
+        arm->mode = match->mode;
+        arm->declaration = start;
+        arm->declaration_end = end;
+    }
+    if ((arm->name == NULL) != (name == NULL) ||
+        (name && (strcmp(name, arm->name) != 0 || strcmp(type_id, arm->type_id) != 0 ||
+                  strcmp(path, arm->path) != 0 || strcmp(match->mode, arm->mode) != 0))) {
+        return lower_error("E2S234", "alternatives must bind the same name, type, field path and mode",
+                           tree->start);
+    }
+    buffer_format(&tree->leaves, "alternative|%s.o%" PRId64 "|%s|%s\n",
+                  tree->arm_id, tree->alternatives++, id, name ? arm->id : "-");
+    return NULL;
+}
+
+/* Records arrive in postorder. Walk the child ids from the root so the
+ * resolved expected type and the selected constructor path flow downward. */
+static char *ap_node(ApTree *tree, int64_t number, const char *parent, const char *type,
+                     const char *path, int depth, int columns) {
+    ApMatch *match = tree->match;
+    if (depth > 16) return ap_budget("pattern depth exceeds 16", match->start);
+    if (number < 0 || number >= PATTERN_NODE_LIMIT || !tree->node[number])
+        return ap_invalid("missing pattern node", tree->start);
+    const char *record = tree->node[number];
+    int64_t start = ap_number(record, 3), end = ap_number(record, 4);
+    char *type_id = NULL;
+    bool adt;
+    char *error = ap_type(match->unit, type, start, false, &type_id, &adt);
+    if (error) return error;
+    char *id = ap_id(tree->arm_id, 'p', number);
+    char *syntax = pattern_record_field(record, 2);
+    char *display = NULL, *ctor_id = NULL, *children = NULL;
+    const char *kind = NULL;
+    const ApConstructor *ctor = NULL;
+    bool binding = false;
+    if (strcmp(syntax, "OrPattern") == 0) {
+        kind = "or";
+        children = pattern_record_field(record, 6);
+    } else if (strcmp(syntax, "ParenthesizedPattern") == 0) {
+        kind = "parenthesized";
+        children = pattern_record_field(record, 9);
+    } else if (strcmp(syntax, "WildcardPattern") == 0) {
+        kind = "wildcard";
+        display = owned_text("_");
+    } else if (strcmp(syntax, "LiteralPattern") == 0) {
+        kind = "int-literal";
+        char *literal = pattern_record_field(record, 5);
+        if (strcmp(type, "Int") != 0 || strcmp(literal, "Int") != 0) {
+            error = ap_invalid("pattern does not match its expected type", start);
+        } else {
+            /* Keep spelling in the syntax tree. Resolve the same checked
+             * decimal value as a constant bound before publishing HIR. */
+            CheckedPlaceArena arena = {0};
+            const char *value = cp_constant(&arena, match->unit->source, start, end);
+            if (!*value || cp_error_p(value))
+                error = ap_invalid("pattern literal exceeds the Int range", start);
+            else
+                display = owned_text(value);
+            capture_release(&arena, NULL);
+        }
+        free(literal);
+    } else {
+        bool explicit_payload = strcmp(syntax, "ConstructorPattern") == 0;
+        bool foreign;
+        display = pattern_record_field(record, 5);
+        ctor = ap_constructor(match->unit, type_id, display, &foreign);
+        if (ctor) {
+            kind = "constructor";
+            ctor_id = ap_id(type_id, 'c', ctor->ordinal);
+            if ((explicit_payload ? ap_number(record, 12) : 0) != (ctor->payload ? 1 : 0))
+                error = ap_invalid("wrong constructor payload arity", start);
+            else if (explicit_payload)
+                children = pattern_record_field(record, 13);
+        } else if (foreign) {
+            error = ap_invalid(adt ? "constructor belongs to another ADT" :
+                               "pattern does not match its expected type", start);
+        } else if (explicit_payload || (adt && !enum_binding_catchall_name(display))) {
+            error = ap_invalid("unknown pattern constructor", start);
+        } else {
+            kind = "binding";
+            binding = true;
+        }
+    }
+    if (!error) {
+        buffer_format(&tree->arm->rows, "node|%s|%s|%s|%s|%s|%s|%s|%s|%s|%" PRId64 "|%" PRId64 "\n",
+                      id, parent, kind, type_id, ctor_id ? ctor_id : "-", path, match->mode,
+                      binding ? tree->arm->id : "-", display ? display : "-", start, end);
+        if (!children) {
+            /* Resolve the whole arm before reporting unequal alternatives. */
+            if (!tree->role_error)
+                tree->role_error = ap_leaf(tree, id, binding ? display : NULL, type, type_id,
+                                           path, start, end, columns);
+        } else if (ctor) {
+            Buffer next;
+            buffer_init(&next);
+            if (strcmp(path, "-") != 0) buffer_format(&next, "%s,", path);
+            buffer_format(&next, "%s:0", ctor_id);
+            error = ap_node(tree, decimal_value(children), id, ctor->payload, next.data, depth + 1, columns + 1);
+            free(next.data);
+        } else {
+            char *cursor = children;
+            while (*cursor && !error) {
+                char *next;
+                int64_t child = strtoll(cursor, &next, 10);
+                if (next == cursor) { error = ap_invalid("missing pattern node", start); break; }
+                error = ap_node(tree, child, id, type, path, depth + 1, columns);
+                cursor = *next == ',' ? next + 1 : next;
+            }
+        }
+    }
+    free(children); free(ctor_id); free(display); free(syntax); free(id); free(type_id);
+    return error;
+}
+
+static ApArm *ap_arm(ApFunction *fn, const char *id) {
+    ApArm *arm = allocate(sizeof(*arm));
+    *arm = (ApArm){ .id = ap_id(id, 'b', 0) };
+    buffer_init(&arm->rows);
+    if (fn->last) fn->last->next = arm;
+    else fn->first = arm;
+    fn->last = arm;
+    return arm;
+}
+
+/* Drop trailing whitespace and comments without trimming any token bytes. */
+static int64_t ap_token_stop(const char *source, int64_t start, int64_t limit) {
+    int64_t end = -1;
+    for (int64_t at = start; at < limit; at = skip_lexical_trivia(source, end))
+        end = token_end(source, at);
+    return end;
+}
+
+static char *ap_project_arm(ApMatch *match, ApArm *arm, const char *arm_id,
+                            const char *type, int64_t start, int64_t close) {
+    const char *source = match->unit->source;
+    /* Reset the syntax parser at every arm. Its v1 file-wide budget is
+     * independent of the v2 per-match node budget. */
+    PatternParser parser = { .source = source, .limit_error_id = -1 };
+    ParsedPattern syntax = parse_pattern_or(&parser, start, 1);
+    char *error = pattern_first_error(syntax.records.data);
+    if (*error) {
+        free(syntax.records.data);
+        if (strstr(error, "(depth-limit)") || strstr(error, "(node-limit)")) {
+            const char *reason = strstr(error, "(depth-limit)") ?
+                "pattern depth exceeds 16" : "pattern node count exceeds 512";
+            free(error);
+            return ap_budget(reason, match->start);
+        }
+        return error;
+    }
+    free(error);
+    error = NULL;
+    match->nodes += parser.nodes;
+    if (match->nodes > 512) {
+        free(syntax.records.data);
+        return ap_budget("pattern node count exceeds 512", match->start);
+    }
+    int64_t next = skip_lexical_trivia(source, syntax.end);
+    int64_t guard = -1, guard_end = -1;
+    if (token_equal(source, next, "if")) {
+        guard = next;
+        next = ap_next(source, next);
+        int64_t arrow = pattern_arm_arrow(source, next, close);
+        guard_end = ap_token_stop(source, next, arrow);
+        if (guard_end < 0) {
+            free(syntax.records.data);
+            return ap_invalid("malformed match guard", guard);
+        }
+        next = arrow;
+    }
+    if (next >= close || !token_equal(source, next, "=>")) {
+        free(syntax.records.data);
+        return ap_invalid("malformed match arm", start);
+    }
+    int64_t body = ap_next(source, next);
+    bool block = token_equal(source, body, "{");
+    int64_t boundary = block ? -1 : pattern_recovery_end(source, body);
+    int64_t end = block ? balanced_end(source, body, "{", "}") : ap_token_stop(source, body, boundary);
+    if (end < 0 || end > close || (!block && boundary != close && !token_equal(source, boundary, ","))) {
+        free(syntax.records.data);
+        return ap_invalid("malformed match arm", start);
+    }
+
+    arm->from = guard >= 0 ? guard : body;
+    arm->to = end;
+    buffer_format(&arm->rows, "arm|%s|%s.p%" PRId64 "|%" PRId64 "|%" PRId64 "\n",
+                  arm_id, arm_id, syntax.root, start, end);
+    ApTree tree = { .match = match, .arm = arm, .arm_id = arm_id, .start = start };
+    for (const char *line = syntax.records.data; line && *line;) {
+        if (strncmp(line, "node|", 5) == 0) {
+            int64_t number = ap_number(line, 1);
+            if (number >= 0 && number < PATTERN_NODE_LIMIT) tree.node[number] = line;
+        }
+        line = strchr(line, '\n');
+        if (line) ++line;
+    }
+    buffer_init(&tree.leaves);
+    error = ap_node(&tree, syntax.root, "-", type, "-", 1, 1);
+    if (error) free(tree.role_error);
+    else error = tree.role_error;
+    if (!error) {
+        buffer_append(&arm->rows, tree.leaves.data);
+        if (arm->name)
+            buffer_format(&arm->rows, "binding|%s|%s|%s|%s|%s|%" PRId64 "|%" PRId64 "\n",
+                          arm->id, arm->name, arm->type_id, arm->path, arm->mode,
+                          arm->declaration, arm->declaration_end);
+        if (guard >= 0)
+            buffer_format(&arm->rows, "guard|%s.g0|%" PRId64 "|%" PRId64 "\n", arm_id, guard, guard_end);
+    }
+    free(tree.leaves.data);
+    free(syntax.records.data);
+    return error;
+}
+
+/* A use in the preserved scope HIR can already refer to an outer local.
+ * An intervening pattern takes precedence, until an inner let is visible. */
+static ApArm *ap_resolve(const ApFunction *fn, int64_t at, const char *name,
+                         int64_t local_start, bool *in_arm) {
+    ApArm *found = NULL;
+    *in_arm = false;
+    for (ApArm *arm = fn->first; arm; arm = arm->next) {
+        if (at < arm->from || at >= arm->to) continue;
+        *in_arm = true;
+        if (arm->name && local_start < arm->from && strcmp(name, arm->name) == 0 &&
+            (!found || found->from < arm->from))
+            found = arm;
+    }
+    return found;
+}
+
+/* Follow unannotated aliases to a pattern binding before consulting
+ * ordinary inference. Each link goes to an earlier declaration. */
+static char *ap_local_type(const ApFunction *fn, const char *binding, int64_t declared) {
+    const char *source = fn->unit->source, *hir = fn->unit->hir;
+    while (declared >= 0) {
+        int64_t equal = ap_next(source, declared);
+        if (!token_equal(source, equal, "=")) break;
+        int64_t value = ap_next(source, equal);
+        int64_t end = expression_end(source, value);
+        if (end <= value) break;
+        int64_t at = optional_int_coalescing_transparent_bound(source, value, end, true);
+        if (strcmp(token_kind(source, at), "identifier") ||
+            optional_int_coalescing_transparent_bound(source, value, end, false) != token_end(source, at)) break;
+        char *id = hir_use_binding_id(hir, at);
+        int64_t earlier = hir_binding_declaration_start(hir, id);
+        free(id);
+        char *name = token_copy(source, at);
+        bool inside;
+        ApArm *arm = ap_resolve(fn, at, name, earlier, &inside);
+        free(name);
+        if (arm) return owned_text(arm->type_name);
+        if (earlier >= declared) break;
+        declared = earlier;
+    }
+    return hir_binding_field(hir, binding, 5);
+}
+
+static char *ap_match(ApFunction *fn, int64_t start, int64_t index) {
+    const ApUnit *unit = fn->unit;
+    const char *source = unit->source;
+    int64_t subject = ap_next(source, start);
+    const char *mode = "read";
+    if (token_equal(source, subject, "take")) {
+        mode = "take";
+        subject = ap_next(source, subject);
+    }
+    int64_t open = ap_next(source, subject);
+    if (!token_equal(source, open, "{") &&
+        (token_equal(source, subject, "edit") || token_equal(source, subject, "read")))
+        return ap_invalid("unsupported match access mode", subject);
+    if (strcmp(token_kind(source, subject), "identifier") != 0 || !token_equal(source, open, "{"))
+        return ap_invalid("match scrutinee must have an ADT type", subject);
+    int64_t end = balanced_end(source, open, "{", "}");
+    if (end < 0) return ap_invalid("malformed match arm", start);
+    char *name = token_copy(source, subject);
+    char *binding = hir_use_binding_id(unit->hir, subject);
+    int64_t local = hir_binding_declaration_start(unit->hir, binding);
+    bool in_arm;
+    ApArm *outer = ap_resolve(fn, subject, name, local, &in_arm);
+    free(name);
+    if (!outer && local < 0) {
+        free(binding);
+        return ap_invalid("unbound match scrutinee", subject);
+    }
+    char *type = outer ? owned_text(outer->type_name) : ap_local_type(fn, binding, local);
+    char *subject_id = outer ? owned_text(outer->id) :
+        ap_id(fn->owner, 'l', decimal_value(binding) - fn->local_base);
+    free(binding);
+    bool adt;
+    char *type_id = NULL;
+    char *error = ap_type(unit, type, subject, true, &type_id, &adt);
+    char *id = ap_id(fn->owner, 'm', index);
+    ApMatch match = { .unit = unit, .start = start, .mode = mode };
+    int64_t cursor = ap_next(source, open), arms = 0;
+    while (!error && cursor < end - 1) {
+        if (arms == 64) { error = ap_budget("arm count exceeds 64", start); break; }
+        char *arm_id = ap_id(id, 'a', arms);
+        ApArm *arm = ap_arm(fn, arm_id);
+        if (arms == 0)
+            buffer_format(&arm->rows, "match|%s|%s|%s|%s|%" PRId64 "|%" PRId64 "\n",
+                          id, type_id, mode, subject_id, start, end);
+        error = ap_project_arm(&match, arm, arm_id, type, cursor, end - 1);
+        free(arm_id);
+        if (error) break;
+        ++arms;
+        cursor = skip_lexical_trivia(source, arm->to);
+        if (token_equal(source, cursor, ",")) cursor = ap_next(source, cursor);
+    }
+    if (!error && arms == 0) error = ap_invalid("empty match", start);
+    free(subject_id); free(type); free(type_id); free(id);
+    return error;
+}
+
+/* Consume the function's use records in source order. Constructor references
+ * in ordinary expressions are not unbound locals. */
+static char *ap_uses(ApFunction *fn, const char *facts) {
+    const char *hir = fn->unit->hir;
+    for (const char *row = facts; row && *row && strncmp(row, "hir-function|", 13) != 0;) {
+        bool candidate = strncmp(row, "candidate-use|", 14) == 0;
+        if (candidate || strncmp(row, "use|", 4) == 0) {
+            int64_t start = ap_number(row, 1), end = ap_number(row, 2);
+            char *name = token_copy(fn->unit->source, start);
+            char *binding = pattern_record_field(row, 4);
+            int64_t local = candidate ? -1 : hir_binding_declaration_start(hir, binding);
+            bool inside;
+            ApArm *arm = ap_resolve(fn, start, name, local, &inside);
+            free(binding);
+            if (arm) {
+                buffer_format(&arm->rows, "use|%s|%" PRId64 "|%" PRId64 "\n", arm->id, start, end);
+            } else if (local < 0) {
+                bool escaped = false;
+                for (ApArm *prior = fn->first; !inside && prior; prior = prior->next) {
+                    if (prior->from <= start && prior->name && !strcmp(prior->name, name)) {
+                        escaped = true;
+                        break;
+                    }
+                }
+                bool constructor;
+                (void)ap_constructor(fn->unit, "", name, &constructor);
+                if ((inside || escaped) && !constructor && !constant_is_declared(fn->unit->source, name) &&
+                    !(function_arity(fn->unit->source, name) >= 0 &&
+                      call_argument_position(fn->unit->source, start))) {
+                    free(name);
+                    return ap_invalid(inside ? "unbound name in match arm" :
+                                      "pattern binding outside its arm", start);
+                }
+            }
+            free(name);
+        }
+        row = strchr(row, '\n');
+        if (row) ++row;
+    }
+    return NULL;
+}
+
+static char *ap_function(const ApUnit *unit, const char *facts, int64_t start,
+                         Buffer *out, char **use_error) {
+    const char *source = unit->source;
+    int64_t end = function_end(source, start);
+    char *name = function_name(source, start);
+    char *root = scoped_hir_text_hex("unit.kofun\n");
+    char *hex = scoped_hir_text_hex(name);
+    char *owner = scoped_hir_hash_frame("kofun.stage2.pattern-owner/v1", root, hex, "", "");
+    free(root); free(hex);
+    const char *binding = strstr(facts, "\nbinding|");
+    ApFunction fn = { .unit = unit, .owner = owner, .local_base = binding ? ap_number(binding + 1, 1) : 0 };
+    int64_t index = 0;
+    char *error = NULL;
+    for (int64_t at = start; at < end; at = ap_next(source, at)) {
+        if (token_equal(source, at, "match")) {
+            if (index == 0 && function_arity(source, name) == -2) {
+                error = ap_invalid("duplicate match owner", start);
+                break;
+            }
+            error = ap_match(&fn, at, index++);
+            if (error) break;
+        }
+    }
+    /* Check all patterns before reporting the first unresolved use, even
+     * when it belongs to an earlier function. */
+    if (!error && fn.first && !*use_error) *use_error = ap_uses(&fn, facts);
+    while (fn.first) {
+        ApArm *arm = fn.first;
+        fn.first = arm->next;
+        if (!error && !*use_error) buffer_append(out, arm->rows.data);
+        free(arm->rows.data); free(arm->id); free(arm->name); free(arm->type_name);
+        free(arm->type_id); free(arm->path); free(arm);
+    }
+    free(name); free(owner);
+    return error;
+}
+
+static char *adt_pattern_document(const char *source, const char *logical_path) {
+    char *tokens = lex_source(source);
+    if (strncmp(tokens, "error[", 6) == 0) return tokens;
+    free(tokens);
+    char *table = ga_table(source, "unit.kofun");
+    if (strncmp(table, "error[", 6) == 0) {
+        int64_t excess = ap_excess_constructor(source);
+        if (excess < 0) return table;
+        free(table);
+        return ap_budget("constructor count exceeds 64", excess);
+    }
+    char *cycle = ga_cycle(source, table);
+    if (*cycle) { free(table); return cycle; }
+    free(cycle);
+    ApUnit unit = { .source = source, .table = table };
+    char *error = ap_constructors(&unit);
+    char *hir = NULL;
+    if (!error) {
+        hir = build_scope_hir_candidates(source, true, false, true);
+        if (strncmp(hir, "error[", 6) == 0) {
+            error = hir;
+            hir = NULL;
+        }
+        unit.hir = hir;
+    }
+    Buffer out;
+    buffer_init(&out);
+    if (!error) {
+        char *file = scoped_hir_file_id(logical_path);
+        buffer_format(&out, "kofun-adt-pattern-hir/v1\nfile|%s\n", file);
+        free(file);
+        char *use_error = NULL;
+        for (int64_t at = hir_record_start(hir, "hir-function", 0); at >= 0;
+             at = hir_record_start(hir, "hir-function", at + 1)) {
+            const char *facts = strchr(hir + at, '\n');
+            if (!facts) break;
+            error = ap_function(&unit, facts + 1, ap_number(hir + at, 1), &out, &use_error);
+            if (error) break;
+        }
+        if (error) free(use_error);
+        else error = use_error;
+    }
+    for (size_t i = 0; i < unit.count; ++i) {
+        free(unit.constructors[i].name);
+        free(unit.constructors[i].owner);
+        free(unit.constructors[i].payload);
+    }
+    free(unit.constructors);
+    hir_index_invalidate();
+    free(hir); free(table);
+    if (error) { free(out.data); return error; }
+    return out.data;
+}
+
+static int emit_adt_pattern_hir_file(const char *input, const char *output, const char *logical_path) {
+    Stage2FileIdentity identity = stage2_same_file(input, output);
+    if (identity == STAGE2_FILE_LOOKUP_ERROR) { stage2_host_lookup_error(); return 2; }
+    if (identity == STAGE2_FILE_SAME) {
+        puts("error[E2S235]: ADT pattern HIR input and output must be distinct");
+        return 1;
+    }
+    if (!scoped_hir_logical_path(logical_path)) {
+        puts("error[E2S235]: ADT pattern HIR logical path must be canonical relative UTF-8 (1..4096 bytes)");
+        return 1;
+    }
+    size_t source_bytes = 0;
+    char *source = read_file_with_length(input, &source_bytes);
+    if (source_bytes > UINT32_MAX) {
+        puts("error[E2S235]: ADT pattern HIR source span exceeds u32");
+        free(source);
+        return 1;
+    }
+    /* Validate the complete byte span before lexing can stop at a NUL. */
+    if (memchr(source, 0, source_bytes)) {
+        KofunUnicodeError error;
+        if (!kofun_unicode_validate_source((const uint8_t *)source, source_bytes, &error)) {
+            char message[1024];
+            kofun_unicode_format_error(&error, getenv("KOFUN_DIAGNOSTIC_LOCALE"), message, sizeof(message));
+            puts(message);
+            free(source);
+            return 1;
+        }
+    }
+    char *document = adt_pattern_document(source, logical_path);
+    free(source);
+    if (strncmp(document, "error[", 6) == 0) { puts(document); free(document); return 1; }
+    bool written = write_file_transactional(output, document);
+    free(document);
+    if (!written) { puts("error[E2S235]: cannot commit ADT pattern HIR output"); return 1; }
+    return 0;
+}
+
 static int emit_scope_hir_v2_file(const char *input, const char *output, const char *logical_path) {
     Stage2FileIdentity identity = stage2_same_file(input, output);
     if (identity == STAGE2_FILE_LOOKUP_ERROR) { stage2_host_lookup_error(); return 2; }
@@ -53673,6 +54398,9 @@ int main(int argc, char **argv) {
     if (argc == 5 && strcmp(argv[1], "--emit-generic-adt-hir") == 0) {
         return emit_generic_adt_hir_file(argv[2], argv[3], argv[4]);
     }
+    if (argc == 5 && strcmp(argv[1], "--emit-adt-pattern-hir") == 0) {
+        return emit_adt_pattern_hir_file(argv[2], argv[3], argv[4]);
+    }
     if (argc == 4 && strcmp(argv[1], "--emit-scope-hir") == 0) {
         return emit_scope_hir_file(argv[2], argv[3]);
     }
@@ -53700,6 +54428,7 @@ int main(int argc, char **argv) {
             "       kofun-stage2 --emit-law-operation-bodies INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --emit-generic-record-hir INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --emit-generic-adt-hir INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
+            "       kofun-stage2 --emit-adt-pattern-hir INPUT.kofun OUTPUT.hir LOGICAL-PATH\n"
             "       kofun-stage2 --emit-capture-hir-v2 INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --emit-complete-capture-hir-v2 INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --check-scoped-ownership INPUT.kofun OUTPUT.json LOGICAL-PATH\n"

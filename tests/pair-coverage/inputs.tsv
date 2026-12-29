@@ -389,6 +389,7 @@ tests/conformance/adt-exhaustiveness/fixtures/redundant_catchall.kofun
 tests/conformance/adt-exhaustiveness/fixtures/same_other.kofun
 tests/conformance/adt-exhaustiveness/fixtures/same_target.kofun
 tests/conformance/adt-exhaustiveness/fixtures/wildcard.kofun
+tests/conformance/adt-pattern-hir/nested.kofun
 tests/conformance/adt/ambiguous_constructor.kofun
 tests/conformance/adt/arithmetic_payload.kofun
 tests/conformance/adt/duplicate_constructor.kofun
