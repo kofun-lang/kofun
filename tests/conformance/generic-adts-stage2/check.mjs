@@ -189,4 +189,62 @@ reject(nestedOpt, "outer-as-inner", "keep(inner)", "keep(item)",
 reject(nestedOpt, "inner-as-outer", "-> Opt[Int] { return value", "-> Opt[Opt[Int]] { return value",
     "error[E2S32]: concrete enum binding has the wrong type at byte 151");
 
+// The same bare ADT appears inside an application, as a parameter, in
+// return position, and in both statement and value matches.
+execute("flat-color", "44\n33\n55\n", `type Opt[T] = | None | Some(value: T)
+type Color = | Red | Blue
+fn wrap(x: Color) -> Opt[Color] { return Some(x) }
+fn pass(x: Color) -> Color { return x }
+fn read(w: Opt[Color]) -> Int {
+    match w {
+        Some(c) => {
+            let x: Color = pass(c)
+            let n: Int = match x { Red => { 33 }, Blue => { 44 }, }
+            return n
+        },
+        None => { return 55 },
+    }
+    return 0
+}
+fn main() -> Int {
+    let c: Color = Blue
+    print(read(wrap(c)))
+    print(read(Some(Red)))
+    print(read(None))
+    return 0
+}
+`);
+
+// Declaration order and an unrelated flat ADT must not determine whether
+// a generic constructor or binding can reach a scalar C slot.
+const positions = `type Opt[T] = | None | Some(value: T)
+fn make() -> Opt[Int] { return Some(9) }
+fn echo(a: Int) -> Int { return a }
+fn main() -> Int {
+    let a: Opt[Int] = make()
+    match a { Some(v) => { print(v) }, None => { print(0) }, }
+    return 0
+}
+`;
+const inspect = "match a { Some(v) => { print(v) }, None => { print(0) }, }";
+const onlyTyped = "is only valid in an explicitly typed enum initializer or match pattern";
+for (const [name, input, at] of [
+    ["generic", positions, 173],
+    ["mixed", positions.replace("fn make()", "type Color = | Red | Blue\nfn make()"), 199],
+]) {
+    compare(fixture(name + "-value", input));
+    for (const [label, statement, diagnostic, byte] of [
+        ["binding", "print(a)", "concrete enum binding `a` is match-only in this Core slice", at],
+        ["empty", "print(None)", "concrete enum constructor `None` " + onlyTyped, at],
+        ["full", "print(Some(1))", "concrete enum constructor `Some` " + onlyTyped, at],
+        ["call", "print(make())", "enum call requires an enum value position", at],
+        ["argument", "print(echo(make()))", "enum call requires an enum value position", at + 5],
+        ["match-take", inspect.replace("match a", "match take a"),
+            "`match take` scrutinee must be the bounded Result[Fixed[S], DecimalError]", at + 5],
+    ]) {
+        reject(input, name + "-bad-" + label, inspect, statement,
+            "error[E2S32]: " + diagnostic + " at byte " + byte);
+    }
+}
+
 console.log("PASS: generic ADT execution at O0/O2 and ASan/UBSan, stable artifacts and exact refusals");

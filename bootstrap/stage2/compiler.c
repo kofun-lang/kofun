@@ -3059,7 +3059,8 @@ static char *gr_substitute_tokens(const char *, int64_t, int64_t, const char *, 
 static char *gr_field_substitution(const char *, int64_t, int64_t, int64_t, const char *);
 static char *gr_binder_names(const char *, int64_t);
 static char *aggregate_symbol(const char *, const char *, const char *);
-static bool gr_executable_enabled(const char *);
+static bool aggregate_layout_enabled(const char *, bool);
+static bool adt_value_type(const char *, const char *);
 static char *gr_executable_layouts(const char *);
 static int64_t annotation_type_end(const char *source, int64_t type_start);
 static char *annotation_type_text(const char *source, int64_t type_start);
@@ -3663,8 +3664,6 @@ static int64_t enum_constructor_payload_arity(
      * substituted argument types, so Some(value: T) under Opt[Bool] is one
      * Bool payload, and Left(left: L) under Either[Nine[Bool],Int] is one
      * record payload. The substituted spelling decides. */
-    bool adt_app = strchr(enum_type, '[') != NULL &&
-        adt_declaration_start(source, enum_type) >= 0;
     while (pipe < end && token_equal(source, pipe, "|")) {
         int64_t constructor = skip_trivia(source, token_end(source, pipe));
         if (token_equal(source, constructor, wanted)) {
@@ -3674,7 +3673,7 @@ static int64_t enum_constructor_payload_arity(
             );
             if (open >= end || !token_equal(source, open, "(")) return 0;
             if (enum_payload_field_supported(source, open)) return 1;
-            if (adt_app) {
+            if (adt_value_type(source, enum_type)) {
                 char *c_text = adt_payload_c_text(source, enum_type, wanted);
                 bool substituted = c_text[0] != '\0';
                 free(c_text);
@@ -4934,7 +4933,7 @@ static char *parse_program(const char *source) {
     /* Const generic surface (#916). Both checks run before any declaration is
      * recorded, so a refused source never reaches layout, IR, or an
      * artifact. */
-    if (gr_executable_enabled(source)) {
+    if (aggregate_layout_enabled(source, false)) {
         char *checked = gr_executable_layouts(source);
         if (strncmp(checked,"error[",6) == 0) return checked;
         free(checked);
@@ -5860,14 +5859,7 @@ static char *enum_declaration_names(
         int64_t type_start = type_declaration_start(source, cursor);
         if (type_start >= 0) {
             if (constructors) {
-                int64_t type_cursor = skip_trivia(
-                    source,
-                    token_end(source, type_start)
-                );
-                int64_t equals = skip_trivia(
-                    source,
-                    token_end(source, type_cursor)
-                );
+                int64_t equals = type_equals_token(source, type_start);
                 int64_t pipe = skip_trivia(
                     source,
                     token_end(source, equals)
@@ -9328,14 +9320,14 @@ static char *enum_record_value_braces(
 }
 
 
-/* #1270: whether `enum_type` names an ADT instantiation, whose value braces
- * name the substituted backend type and whose payload is a union member. */
+/* The joint layout pass emits one type per ADT, including binder-free ones.
+ * Color must have the same C type inside Opt[Color] and in a parameter or
+ * match. Programs without generic ADTs retain the flat enum carrier. */
 static bool adt_value_type(const char *source, const char *enum_type) {
-    return strchr(enum_type, '[') != NULL &&
+    return (strchr(enum_type, '[') != NULL || aggregate_layout_enabled(source, true)) &&
         adt_declaration_start(source, enum_type) >= 0;
 }
 
-/* Keep the legacy carrier and braces byte-stable for flat enums. */
 static char *enum_c_type_name(const char *source, const char *enum_type) {
     return adt_value_type(source, enum_type)
         ? adt_c_type_name(source, enum_type) : owned_text("KofunEnumValue");
@@ -9442,11 +9434,7 @@ static char *enum_payload_declaration(
     );
     Buffer output;
     buffer_init(&output);
-    /* #1270: an ADT instantiation's payload lives in the union member named
-     * after the constructor's payload field, typed by the substituted type. */
-    bool adt_scrutinee = strchr(enum_type, '[') != NULL &&
-        adt_declaration_start(source, enum_type) >= 0;
-    if (adt_scrutinee) {
+    if (adt_value_type(source, enum_type)) {
         /* spec/aggregate-layout-v1: the payload member is named after the
          * constructor, not after the source field. */
         char *ctor_ident = c_identifier_name(constructor);
@@ -14009,6 +13997,19 @@ static char *emit_unary(
         free(value);
         return output.data;
     }
+    /* A correctly typed aggregate call takes the emit_enum_value path.
+     * Refuse a call that instead reaches a scalar slot, e.g. print(make()). */
+    if (strchr(source, '[') && strstr(source, "type") &&
+        strcmp(token_kind(source, cursor), "identifier") == 0 &&
+        token_equal(source, skip_trivia(source, token_end(source, cursor)), "(")) {
+        char *name = token_copy(source, cursor);
+        char *type = function_return_type(source, name);
+        bool adt = *type && enum_constructor_count(source, type) >= 0 &&
+            adt_value_type(source, type);
+        free(type);
+        free(name);
+        if (adt) return lower_error("E2S32", "enum call requires an enum value position", cursor);
+    }
     return emit_primary(source, hir, cursor, end);
 }
 
@@ -17703,41 +17704,16 @@ static char *core_parameters(
             strcmp(token_kind(source, type_cursor), "identifier") == 0
         ) {
             char *parameter_type = token_copy(source, type_cursor);
-            /* #1270: a generic ADT instantiation parameter carries the
-             * substituted tagged-union backend type, and its span is the
-             * whole application -- taking only the head token would read
-             * the first argument as the next parameter's name. */
-            int64_t adt_app_end = ga_application_end(source, type_cursor);
-            if (adt_app_end >= 0) {
-                type_end = adt_app_end;
-                char *parameter_identity = gr_substitute_tokens(
-                    source,
-                    type_cursor,
-                    adt_app_end,
-                    "",
-                    ""
-                );
-                char *c_type = adt_c_type_name(source, parameter_identity);
-                free(parameter_identity);
+            if (enum_constructor_count(source, parameter_type) >= 0) {
+                /* Consume the whole application, including nested arguments. */
+                type_end = annotation_type_end(source, type_cursor);
+                char *identity = annotation_type_text(source, type_cursor);
+                char *c_type = enum_c_type_name(source, identity);
+                free(identity);
                 Buffer aggregate;
                 buffer_init(&aggregate);
-                buffer_format(
-                    &aggregate,
-                    "%s k_b%s",
-                    c_type,
-                    binding_id
-                );
+                buffer_format(&aggregate, "%s k_b%s", c_type, binding_id);
                 free(c_type);
-                declarator = aggregate.data;
-            } else if (enum_constructor_count(source, parameter_type) >= 0) {
-                type_end = token_end(source, type_cursor);
-                Buffer aggregate;
-                buffer_init(&aggregate);
-                buffer_format(
-                    &aggregate,
-                    "KofunEnumValue k_b%s",
-                    binding_id
-                );
                 declarator = aggregate.data;
             } else if (
                 record_declaration_start(source, parameter_type) >= 0
@@ -20977,10 +20953,7 @@ static bool enum_declaration_syntax_token(
                     token_end(source, colon)
                 );
                 if (type_cursor == target) return true;
-                int64_t equals = skip_trivia(
-                    source,
-                    token_end(source, type_cursor)
-                );
+                int64_t equals = skip_trivia(source, annotation_type_end(source, type_cursor));
                 int64_t initializer = skip_trivia(
                     source,
                     token_end(source, equals)
@@ -21084,6 +21057,18 @@ static bool record_initializer_constructor_token(
     return false;
 }
 
+/* Keep bracketed constructor arguments out of lexical use resolution.
+ * The constructor lowerer owns the diagnostic for explicit arguments. */
+static int64_t after_constructor_arguments(const char *source, const char *name, int64_t after) {
+    if (token_equal(source, after, "[")) {
+        char *owner = enum_constructor_owner(source, name);
+        int64_t end = *owner ? balanced_end(source, after, "[", "]") : -1;
+        free(owner);
+        if (end >= 0) return skip_trivia(source, end);
+    }
+    return after;
+}
+
 static bool enum_initializer_constructor_token(
     const char *source,
     int64_t function_open,
@@ -21102,10 +21087,7 @@ static bool enum_initializer_constructor_token(
                     source,
                     token_end(source, colon)
                 );
-                int64_t equals = skip_trivia(
-                    source,
-                    token_end(source, type_cursor)
-                );
+                int64_t equals = skip_trivia(source, annotation_type_end(source, type_cursor));
                 int64_t initializer = skip_trivia(
                     source,
                     token_end(source, equals)
@@ -25575,17 +25557,7 @@ static char *build_scope_hir_analysis_mode(
                         source,
                         annotation_type_end(source, cursor)
                     );
-                    /* Skip constructor type arguments: `Some[Int](value: 42)`.
-                     * Without this, the walker would step into `[Int]` and
-                     * report `Int` as an unknown lexical binding. */
-                    if (after < length && token_equal(source, after, "[")) {
-                        char *owner = enum_constructor_owner(source, name);
-                        if (owner[0] != '\0') {
-                            int64_t bracket_end = balanced_end(source, after, "[", "]");
-                            if (bracket_end >= 0) after = skip_trivia(source, bracket_end);
-                        }
-                        free(owner);
-                    }
+                    after = after_constructor_arguments(source, name, after);
                     const char *role = token_equal(source, after, "=") ?
                         "assign" : "read";
                     if (binding_id[0] != '\0') {
@@ -25788,10 +25760,10 @@ static char *build_scope_hir_analysis_mode(
                     }
                     free(scope_id);
                     free(binding_id);
-                    /* A type argument names a type, not a lexical use. */
                     cursor = after;
                 } else {
                     cursor = skip_trivia(source, token_end(source, cursor));
+                    if (initializer_token) cursor = after_constructor_arguments(source, name, cursor);
                 }
                 free(name);
             } else {
@@ -25845,6 +25817,28 @@ static char *build_scope_hir_mode(const char *source, bool preserve_pattern_cand
 
 static char *build_scope_hir(const char *source) {
     return build_scope_hir_mode(source, false);
+}
+
+/* This pass checks value positions. In a generic slot, emit_enum_value
+ * checks the complete application and reports a mismatched tuple there.
+ * At a constructor argument the expected type comes from substitution,
+ * not the ordinary function parameter table. */
+static bool enum_value_slot(const char *source, const char *expected, const char *owner) {
+    return strcmp(expected, owner) == 0 ||
+        (strchr(expected, '[') != NULL && adt_value_type(source, expected));
+}
+
+static bool adt_payload_position(const char *source, int64_t target) {
+    char *position = call_argument_parameter_property(source, target, "callee");
+    if (!*position) { free(position); return false; }
+    char *name = token_copy(source, decimal_value(position));
+    free(position);
+    char *owner = enum_constructor_owner(source, name);
+    bool payload = *owner && function_start_named(source, name) < 0 &&
+        adt_value_type(source, owner);
+    free(owner);
+    free(name);
+    return payload;
 }
 
 static char *validate_enum_uses(const char *source, const char *hir) {
@@ -25963,10 +25957,10 @@ static char *validate_enum_uses(const char *source, const char *hir) {
                                     cursor
                                 );
                             bool enum_argument =
-                                strcmp(argument_type, binding_type) == 0;
+                                enum_value_slot(source, argument_type, binding_type);
                             bool enum_return =
                                 strcmp(previous, "return") == 0 &&
-                                strcmp(return_type, binding_type) == 0;
+                                enum_value_slot(source, return_type, binding_type);
                             bool bit_expression =
                                 int_bit_expression_contains(source, cursor);
                             free(argument_type);
@@ -25975,7 +25969,9 @@ static char *validate_enum_uses(const char *source, const char *hir) {
                                 !match_scrutinee &&
                                 !enum_argument &&
                                 !enum_return &&
-                                !bit_expression
+                                !bit_expression &&
+                                !(strcmp(previous, "take") == 0 && strchr(binding_type, '[')) &&
+                                !adt_payload_position(source, cursor)
                             ) {
                                 Buffer error;
                                 buffer_init(&error);
@@ -26029,17 +26025,11 @@ static char *validate_enum_uses(const char *source, const char *hir) {
                                     );
                                 bool enum_argument =
                                     constructor_owner[0] != '\0' &&
-                                    strcmp(
-                                        argument_type,
-                                        constructor_owner
-                                    ) == 0;
+                                    enum_value_slot(source, argument_type, constructor_owner);
                                 bool enum_return =
                                     constructor_owner[0] != '\0' &&
                                     strcmp(previous, "return") == 0 &&
-                                    strcmp(
-                                        return_type,
-                                        constructor_owner
-                                    ) == 0;
+                                    enum_value_slot(source, return_type, constructor_owner);
                                 bool bit_expression =
                                     int_bit_expression_contains(
                                         source,
@@ -26051,7 +26041,8 @@ static char *validate_enum_uses(const char *source, const char *hir) {
                                     constructor_owner[0] != '\0' &&
                                     !enum_argument &&
                                     !enum_return &&
-                                    !bit_expression
+                                    !bit_expression &&
+                                    !adt_payload_position(source, cursor)
                                 ) {
                                     Buffer error;
                                     buffer_init(&error);
@@ -26803,15 +26794,7 @@ static char *lower_enum_match(
     }
 
     char *binding_id = hir_use_binding_id(hir, value_start);
-    /* #1270: an ADT instantiation scrutinee declares the substituted
-     * tagged-union type; a concrete enum keeps KofunEnumValue. */
-    char *scrutinee_type = hir_binding_field(hir, binding_id, 5);
-    char *match_c_type = "KofunEnumValue";
-    char *match_c_owned = NULL;
-    if (scrutinee_type != NULL && strchr(scrutinee_type, '[') != NULL &&
-        adt_declaration_start(source, scrutinee_type) >= 0) {
-        match_c_type = match_c_owned = adt_c_type_name(source, scrutinee_type);
-    }
+    char *match_c_type = enum_c_type_name(source, enum_type);
     Buffer emitted;
     buffer_init(&emitted);
     if (dense_eligible && !seen_catchall) {
@@ -26842,8 +26825,7 @@ static char *lower_enum_match(
             dispatch.data
         );
     }
-    free(match_c_owned);
-    free(scrutinee_type);
+    free(match_c_type);
     free(binding_id);
     free(covered.data);
     free(dispatch.data);
@@ -27543,15 +27525,7 @@ static char *emit_value_enum_match_into(
         }
     }
     char *binding_id = hir_use_binding_id(hir, value_start);
-    /* #1270: an ADT instantiation scrutinee declares the substituted
-     * tagged-union type; a concrete enum keeps KofunEnumValue. */
-    char *scrutinee_type = hir_binding_field(hir, binding_id, 5);
-    char *match_c_type = "KofunEnumValue";
-    char *match_c_owned = NULL;
-    if (scrutinee_type != NULL && strchr(scrutinee_type, '[') != NULL &&
-        adt_declaration_start(source, scrutinee_type) >= 0) {
-        match_c_type = match_c_owned = adt_c_type_name(source, scrutinee_type);
-    }
+    char *match_c_type = enum_c_type_name(source, enum_type);
     Buffer emitted;
     buffer_init(&emitted);
     buffer_format(
@@ -27566,8 +27540,7 @@ static char *emit_value_enum_match_into(
         binding_id,
         dispatch.data
     );
-    free(match_c_owned);
-    free(scrutinee_type);
+    free(match_c_type);
     free(binding_id);
     free(dispatch.data);
     return emitted.data;
@@ -35752,7 +35725,7 @@ static bool record_used_as_list_element(
 }
 
 static char *emit_record_c_declarations(const char *source) {
-    bool generic = gr_executable_enabled(source);
+    bool generic = aggregate_layout_enabled(source, false);
     int64_t length = (int64_t)strlen(source);
     int64_t cursor = after_optional_module_header(source, 0);
     Buffer declarations;
@@ -53873,12 +53846,12 @@ static char *gr_build_layout(const char *source, const char *identity, int64_t a
     return error;
 }
 
-static bool gr_executable_enabled(const char *source) {
+static bool aggregate_layout_enabled(const char *source, bool adt_only) {
     if (!strchr(source,'[') || !strstr(source,"type")) return false;
     int64_t length = source_length(source);
     for (int64_t at = after_optional_module_header(source,0); at < length;) {
         int64_t decl = type_declaration_start(source,at);
-        if (gr_executable_decl(source, decl)) return true;
+        if (!adt_only && gr_executable_decl(source, decl)) return true;
         /* #1270: an executable generic ADT enables the layout pass too. */
         if (ga_executable_decl(source, decl)) return true;
         int64_t end = top_level_end(source,at);
