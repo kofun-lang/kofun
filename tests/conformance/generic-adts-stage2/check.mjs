@@ -56,8 +56,14 @@ function compare(source, diagnostic) {
 process.env.ASAN_OPTIONS = "detect_leaks=1:halt_on_error=1";
 process.env.UBSAN_OPTIONS = "halt_on_error=1";
 
-function execute(name, expected) {
-    const source = path.join(directory, name + ".kofun");
+function fixture(name, source) {
+    const input = path.join(work, name + ".kofun");
+    fs.writeFileSync(input, source);
+    return input;
+}
+
+function execute(name, expected, input) {
+    const source = input === undefined ? path.join(directory, name + ".kofun") : fixture(name, input);
     const artifacts = compare(source);
     const program = path.join(work, name);
     // The translations are byte-identical. Build the unmodified C before
@@ -76,9 +82,7 @@ function execute(name, expected) {
 
 function reject(source, name, before, after, diagnostic) {
     assert.equal(source.split(before).length, 2, name + " mutation site");
-    const input = path.join(work, name + ".kofun");
-    fs.writeFileSync(input, source.replace(before, after));
-    compare(input, diagnostic);
+    compare(fixture(name, source.replace(before, after)), diagnostic);
 }
 
 // Phantom arguments make the layouts identical. Even here, forwarding a
@@ -134,9 +138,7 @@ fn main() -> Int {
     return 0
 }
 `;
-const control = path.join(work, "text-opt.kofun");
-fs.writeFileSync(control, textOpt);
-compare(control);
+compare(fixture("text-opt", textOpt));
 reject(textOpt, "bare-local", 'Some("local")', "Some",
     "error[E2S32]: constructor `Some` takes one `Text` payload at byte 259");
 reject(textOpt, "empty-local", 'Some("local")', "Some()",
@@ -155,4 +157,36 @@ reject(textOpt, "bare-statement-pattern", "Some(_) => { return 1 }", "Some => { 
     missingBinding + " at byte 149");
 reject(textOpt, "bare-value-pattern", "Some(_) => { 3 }", "Some => { 3 }",
     missingBinding + " at byte 304");
+
+// Pass the bound inner application through a function before inspecting
+// its tag. Both inner None and outer None must reach distinct arms.
+const nestedOpt = opt.slice(0, event) + `fn make() -> Opt[Opt[Int]] { return Some(Some(51)) }
+fn keep(value: Opt[Int]) -> Opt[Int] { return value }
+fn read(item: Opt[Opt[Int]]) -> Int {
+    match item {
+        Some(inner) => {
+            let copy: Opt[Int] = keep(inner)
+            match copy {
+                Some(number) => { return number },
+                None => { return 2 },
+            }
+        },
+        None => { return 3 },
+    }
+    return 4
+}
+fn main() -> Int {
+    let full: Opt[Opt[Int]] = make()
+    print(read(full))
+    print(read(Some(None)))
+    print(read(None))
+    return 0
+}
+`;
+execute("nested-opt", "51\n2\n3\n", nestedOpt);
+reject(nestedOpt, "outer-as-inner", "keep(inner)", "keep(item)",
+    "error[E2S32]: concrete enum binding has the wrong type at byte 272");
+reject(nestedOpt, "inner-as-outer", "-> Opt[Int] { return value", "-> Opt[Opt[Int]] { return value",
+    "error[E2S32]: concrete enum binding has the wrong type at byte 151");
+
 console.log("PASS: generic ADT execution at O0/O2 and ASan/UBSan, stable artifacts and exact refusals");
