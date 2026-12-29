@@ -2229,6 +2229,8 @@ fn record_field_type_end(source: Text, field_type: Int, limit: Int) -> Int {
     }
     let generic_end = executable_record_application_end(source, field_type)
     if generic_end >= 0 { return generic_end }
+    let adt_end = executable_adt_application_end(source, field_type)
+    if adt_end >= 0 { return adt_end }
     let list_end = parameter_list_type_end(source, field_type, limit)
     if list_end >= 0 {
         return list_end
@@ -2361,7 +2363,8 @@ fn record_field_count(source: Text, record_type: Text) -> Int {
             }
         } else if !admissible_record_field_token(source, field_type) &&
                   !executable_record_generic(source, declaration) &&
-                  executable_record_application_end(source, field_type) < 0 {
+                  executable_record_application_end(source, field_type) < 0 &&
+                  executable_adt_application_end(source, field_type) < 0 {
             return -2
         }
         count = count + 1
@@ -2414,7 +2417,8 @@ fn record_field_text(
                     return annotation_type_text(source, field_type)
                 }
                 if executable_record_generic(source, declaration) ||
-                   executable_record_application_end(source, field_type) >= 0 {
+                   executable_record_application_end(source, field_type) >= 0 ||
+                   executable_adt_application_end(source, field_type) >= 0 {
                     let end = generic_record_type_end(source, field_type, close)
                     return executable_record_substitute(source, field_type, end, generic_record_binder_names(source, declaration),
                         executable_record_arguments(record_type))
@@ -3112,8 +3116,8 @@ fn enum_constructors_covered(
     if declaration < 0 {
         return false
     }
-    let name = skip_trivia(source, token_end(source, declaration))
-    let equals = skip_trivia(source, token_end(source, name))
+    let equals = type_equals_token(source, declaration)
+    if equals < 0 { return false }
     let mut pipe = skip_trivia(source, token_end(source, equals))
     let end = type_declaration_end(source, declaration)
     while pipe < end && token_text(source, pipe) == "|" {
@@ -3136,8 +3140,9 @@ fn enum_missing_constructors(
     covered: Text
 ) -> Text {
     let declaration = enum_declaration_start(source, enum_type)
-    let name = skip_trivia(source, token_end(source, declaration))
-    let equals = skip_trivia(source, token_end(source, name))
+    if declaration < 0 { return "" }
+    let equals = type_equals_token(source, declaration)
+    if equals < 0 { return "" }
     let mut pipe = skip_trivia(source, token_end(source, equals))
     let end = type_declaration_end(source, declaration)
     let mut missing = ""
@@ -4076,8 +4081,7 @@ fn parse_program(source: Text) -> Text {
             to_text(type_start) + "|" + to_text(end) + "|" +
             visibility_level(source, declaration_start) + "|" + origin + "|" +
             to_text(modifier_start) + "|" + to_text(modifier_end) + "\n"
-            let name_cursor = skip_trivia(source, token_end(source, type_start))
-            let equals = skip_trivia(source, token_end(source, name_cursor))
+            let equals = type_equals_token(source, type_start)
             let mut pipe = skip_trivia(source, token_end(source, equals))
             let mut tag = 0
             while pipe < end && token_text(source, pipe) == "|" {
@@ -4130,7 +4134,8 @@ fn parse_program(source: Text) -> Text {
                         token_end(source, payload_open)
                     )
                     let mut ordinal = 0
-                    let mut scanning = payload_close > 0
+                    # The ADT HIR pass validates binder scope and nested payload references.
+                    let mut scanning = payload_close > 0 && !executable_adt_generic(source, type_start)
                     while scanning {
                         if member >= payload_close {
                             scanning = false
@@ -4201,6 +4206,10 @@ fn parse_program(source: Text) -> Text {
                     )
                     if payload_type_start < end {
                         payload_type = token_text(source, payload_type_start)
+                        if executable_adt_generic(source, type_start) {
+                            let payload_end = generic_record_type_end(source, payload_type_start, end)
+                            payload_type = executable_adt_substitute(source, payload_type_start, payload_end, "", "")
+                        }
                     }
                 }
                 ir = ir + "constructor|" + constructor_name + "|" +
@@ -6200,6 +6209,7 @@ fn call_slot_declaration_prefix(source: Text, carrier: Text) -> Text {
         return "KofunOptionalInt "
     }
     if enum_constructor_count(source, carrier) >= 0 {
+        if adt_value_type(source, carrier) { return adt_c_type_name(carrier) + " " }
         return "KofunEnumValue "
     }
     if record_declaration_start(source, carrier) >= 0 {
@@ -6439,7 +6449,7 @@ fn bytes_parameter_releases(
                 out = out + record_c_type_name(ty) + "_drop(&k_b" + id + ")" + suffix
             }
         }
-        let mut separator = skip_trivia(source, type_cursor)
+        let mut separator = skip_trivia(source, annotation_type_end(source, type_cursor))
         while separator < parameters_end &&
               token_text(source, separator) != "," {
             separator = skip_trivia(source, token_end(source, separator))
@@ -6537,7 +6547,7 @@ fn unused_parameter_discards(
         }
         let binding_id = hir_definition_id_at(hir, name_at)
         out = out + unused_binding_discard(hir, binding_id)
-        let mut separator = skip_trivia(source, type_cursor)
+        let mut separator = skip_trivia(source, annotation_type_end(source, type_cursor))
         while separator < parameters_end &&
               token_text(source, separator) != "," {
             separator = skip_trivia(source, token_end(source, separator))
@@ -14832,7 +14842,7 @@ fn emit_value_enum_match_into(
                 to_text(catchall_name_start)
             }
             payload_declaration =
-            "            KofunEnumValue k_b" + catchall_id +
+            "            " + call_slot_declaration_prefix(source, enum_type) + "k_b" + catchall_id +
             " = kofun_match_value;\n" +
             "            (void)k_b" + catchall_id + ";\n"
         }
@@ -19314,7 +19324,7 @@ fn lower_enum_match(
                 to_text(catchall_name_start)
             }
             payload_declaration =
-            "            KofunEnumValue k_b" + catchall_id +
+            "            " + call_slot_declaration_prefix(source, enum_type) + "k_b" + catchall_id +
             " = kofun_match_value;\n" +
             "            (void)k_b" + catchall_id + ";\n"
         }
@@ -38493,7 +38503,8 @@ fn generic_record_declaration(source: Text, name: Text) -> Int {
     let mut cursor = after_optional_module_header(source, 0)
     while cursor < len(source) {
         let start = type_declaration_start(source, cursor)
-        if start >= 0 && record_declaration_at(source, start) &&
+        # Nominal references can cross from a record field to an ADT.
+        if start >= 0 && (record_declaration_at(source, start) || adt_declaration_at(source, start)) &&
            type_name(source, start) == name {
             return start
         }
@@ -41831,7 +41842,11 @@ fn executable_record_layouts(source: Text, rows: Text) -> Text {
                 let split = find(tail, "|")
                 width = decimal_value(text_slice(tail, 0, split))
                 boundary = decimal_value(text_slice(tail, split + 1, find(tail, "\n")))
-                c = record_c_type_name(stored)
+                if adt_declaration_start(source, stored) >= 0 {
+                    c = adt_c_type_name(stored)
+                } else {
+                    c = record_c_type_name(stored)
+                }
             }
             size = record_align_up(size, boundary)
             declarations = declarations + "    " + c + " " + name + ";\n"

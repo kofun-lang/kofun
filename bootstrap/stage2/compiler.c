@@ -3048,6 +3048,7 @@ static char *parameter_list_type_text(
  * disagreeing.
  */
 static bool gr_executable_decl(const char *, int64_t);
+static int64_t gr_type_end(const char *source, int64_t at, int64_t limit);
 static bool ga_executable_decl(const char *, int64_t);
 static char *ga_binder_names(const char *, int64_t, const char *);
 static int64_t adt_declaration_start(const char *, const char *);
@@ -3249,7 +3250,8 @@ static int64_t record_field_count(
                 return -2;
             }
         } else if (!admissible_record_field_token(source, field_type) &&
-                   !gr_executable_decl(source, declaration) && gr_application_end(source, field_type) < 0) {
+                   !gr_executable_decl(source, declaration) && gr_application_end(source, field_type) < 0 &&
+                   ga_application_end(source, field_type) < 0) {
             free(covered.data);
             return -2;
         }
@@ -3296,7 +3298,8 @@ static char *record_field_text(
             if (want_type && token_equal(source, field_type, "Fixed"))
                 return annotation_type_text(source, field_type);
             if (want_type && (gr_executable_decl(source, declaration) ||
-                              gr_application_end(source, field_type) >= 0))
+                              gr_application_end(source, field_type) >= 0 ||
+                              ga_application_end(source, field_type) >= 0))
                 return gr_field_substitution(source, declaration, field_type, close, record_type);
             /*
              * #1183: a `List[Int]` field's type is its canonical name, not its
@@ -3764,8 +3767,8 @@ static bool enum_constructors_covered(
 ) {
     int64_t declaration = enum_declaration_start(source, enum_type);
     if (declaration < 0) return false;
-    int64_t name = skip_trivia(source, token_end(source, declaration));
-    int64_t equals = skip_trivia(source, token_end(source, name));
+    int64_t equals = type_equals_token(source, declaration);
+    if (equals < 0) return false;
     int64_t pipe = skip_trivia(source, token_end(source, equals));
     int64_t end = type_declaration_end(source, declaration);
     while (pipe < end && token_equal(source, pipe, "|")) {
@@ -3788,8 +3791,9 @@ static char *enum_missing_constructors(
     const char *covered
 ) {
     int64_t declaration = enum_declaration_start(source, enum_type);
-    int64_t name = skip_trivia(source, token_end(source, declaration));
-    int64_t equals = skip_trivia(source, token_end(source, name));
+    if (declaration < 0) return owned_text("");
+    int64_t equals = type_equals_token(source, declaration);
+    if (equals < 0) return owned_text("");
     int64_t pipe = skip_trivia(source, token_end(source, equals));
     int64_t end = type_declaration_end(source, declaration);
     Buffer missing;
@@ -5316,14 +5320,7 @@ static char *parse_program(const char *source) {
                 modifier_start,
                 modifier_end
             );
-            int64_t name_cursor = skip_trivia(
-                source,
-                token_end(source, type_start)
-            );
-            int64_t equals = skip_trivia(
-                source,
-                token_end(source, name_cursor)
-            );
+            int64_t equals = type_equals_token(source, type_start);
             int64_t pipe = skip_trivia(source, token_end(source, equals));
             int64_t tag = 0;
             while (pipe < end && token_equal(source, pipe, "|")) {
@@ -5436,7 +5433,8 @@ static char *parse_program(const char *source) {
                  * rather than by logic -- which is how the first version of
                  * this failed `task stage2-events`, at char 160 exactly.
                  */
-                if (payload_count != 0) {
+                /* Generic payloads are checked with their binders by ga_document. */
+                if (payload_count != 0 && !ga_executable_decl(source, type_start)) {
                     int64_t payload_close =
                         balanced_end(source, payload_open, "(", ")");
                     int64_t member = skip_trivia(
@@ -5525,7 +5523,10 @@ static char *parse_program(const char *source) {
                     );
                     if (payload_type_start < end) {
                         free(payload_type);
-                        payload_type = token_copy(source, payload_type_start);
+                        payload_type = ga_executable_decl(source, type_start)
+                            ? ga_substitute_tokens(source, payload_type_start,
+                                gr_type_end(source, payload_type_start, end), "", "")
+                            : token_copy(source, payload_type_start);
                     }
                 }
                 buffer_format(
@@ -9376,7 +9377,6 @@ static char *adt_value_braces(
 
 /* Use the same substituted source type for pattern bindings and C emission. */
 static char *gr_executable_args(const char *identity);
-static int64_t gr_type_end(const char *source, int64_t at, int64_t limit);
 static char *adt_payload_type(
     const char *source,
     const char *enum_type,
@@ -10639,11 +10639,12 @@ static char *call_slot_declaration_prefix(
     if (strcmp(carrier, "Int?") == 0) {
         return owned_text("KofunOptionalInt ");
     }
-    if (enum_constructor_count(source, carrier) >= 0) {
+    bool is_adt = adt_value_type(source, carrier);
+    if (!is_adt && enum_constructor_count(source, carrier) >= 0) {
         return owned_text("KofunEnumValue ");
     }
-    if (record_declaration_start(source, carrier) >= 0) {
-        char *c_type = record_c_type_name(carrier);
+    if (is_adt || record_declaration_start(source, carrier) >= 0) {
+        char *c_type = is_adt ? adt_c_type_name(carrier) : record_c_type_name(carrier);
         Buffer prefix;
         buffer_init(&prefix);
         buffer_format(&prefix, "%s ", c_type);
@@ -26720,14 +26721,17 @@ static char *lower_enum_match(
                     catchall_name_start
                 );
             }
+            char *prefix = call_slot_declaration_prefix(source, enum_type);
             buffer_format(
                 &payload_declaration,
-                "            KofunEnumValue k_b%s = "
+                "            %sk_b%s = "
                 "kofun_match_value;\n"
                 "            (void)k_b%s;\n",
+                prefix,
                 catchall_id,
                 catchall_id
             );
+            free(prefix);
             free(catchall_id);
         }
         if (guarded) {
@@ -27510,14 +27514,17 @@ static char *emit_value_enum_match_into(
                     catchall_name_start
                 );
             }
+            char *prefix = call_slot_declaration_prefix(source, enum_type);
             buffer_format(
                 &payload_declaration,
-                "            KofunEnumValue k_b%s = "
+                "            %sk_b%s = "
                 "kofun_match_value;\n"
                 "            (void)k_b%s;\n",
+                prefix,
                 catchall_id,
                 catchall_id
             );
+            free(prefix);
             free(catchall_id);
         }
         char *arm_body = emit_value_into(
@@ -28374,7 +28381,7 @@ static char *unused_parameter_discards(
         buffer_format(&out, "%s", discard);
         free(discard);
         free(binding_id);
-        int64_t separator = skip_trivia(source, type_cursor);
+        int64_t separator = skip_trivia(source, annotation_type_end(source, type_cursor));
         while (
             separator < parameters_end &&
             !token_equal(source, separator, ",")
@@ -28451,7 +28458,7 @@ static char *bytes_parameter_releases(
             free(id);
             free(type);
         }
-        int64_t separator = skip_trivia(source, type_cursor);
+        int64_t separator = skip_trivia(source, annotation_type_end(source, type_cursor));
         while (
             separator < parameters_end &&
             !token_equal(source, separator, ",")
