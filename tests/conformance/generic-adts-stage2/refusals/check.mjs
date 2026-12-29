@@ -51,6 +51,12 @@ for (const name of cases) {
     assert.equal(message, golden, `${name}: Kofun half diagnostic`);
     assert.ok(!fs.existsSync(outputs[0]), `${name}: Kofun half wrote C`);
 
+    if (name === "foreign_pattern.generic.kofun") {
+        const hir = text(compiler.build_scope_hir(bytes(fs.readFileSync(source, "utf8"))));
+        assert.match(hir, /^binding\|\d+\|\d+\|v\|immutable\|unavailable\|/m,
+            "a foreign constructor supplies no type for the recovery binding");
+    }
+
     console.log(`PASS: ${name}: ${golden.split(":")[0]}, no C`);
 }
 

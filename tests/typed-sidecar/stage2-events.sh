@@ -109,7 +109,8 @@ kofun_stage2_semantic_inputs "$ROOT" library
     "$ROOT/bootstrap/stage2/fixtures/borrowed_move_text.kofun" \
     "$ROOT/tests/conformance/modules/shadowing/duplicate_parameter.kofun" \
     "$ROOT/tests/typed-sidecar/fixtures/stage2_type_error.kofun" \
-    "$ROOT/tests/typed-sidecar/fixtures/stage2_dependency_events.kofun"
+    "$ROOT/tests/typed-sidecar/fixtures/stage2_dependency_events.kofun" \
+    "$ROOT/tests/conformance/generic-adts-stage2/refusals/foreign_pattern.generic.kofun"
 "$WORK/plain/kofun-stage2-semantic-events" \
     "$FIXTURE" src/main.kofun "$WORK/plain/producer-repeat.kse" 42
 cmp "$WORK/plain/producer-complete.kse" "$WORK/plain/producer-repeat.kse"

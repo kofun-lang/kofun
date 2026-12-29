@@ -25173,6 +25173,13 @@ static char *build_scope_hir_analysis_mode(
                                     pattern_binding_type = adt_payload_type(
                                         source, scrutinee_type, pattern_constructor
                                     );
+                                    /* A foreign or payload-free constructor has
+                                     * no field to substitute. Preserve the name
+                                     * for recovery without claiming a type. */
+                                    if (pattern_binding_type[0] == '\0') {
+                                        free(pattern_binding_type);
+                                        pattern_binding_type = owned_text("unavailable");
+                                    }
                                 } else if (pattern_owner[0] == '\0' &&
                                     strncmp(
                                         scrutinee_type,

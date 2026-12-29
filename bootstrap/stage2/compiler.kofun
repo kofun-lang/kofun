@@ -18505,6 +18505,12 @@ fn build_scope_hir_analysis_mode(
                                             pattern_binding_type = adt_payload_type(
                                                 source, scrutinee_type, pattern_constructor
                                             )
+                                            # A foreign or payload-free constructor has
+                                            # no field to substitute. Preserve the name
+                                            # for recovery without claiming a type.
+                                            if len(pattern_binding_type) == 0 {
+                                                pattern_binding_type = "unavailable"
+                                            }
                                         } else if len(pattern_owner) == 0 && starts_with(
                                             scrutinee_type,
                                             "Result[Fixed["

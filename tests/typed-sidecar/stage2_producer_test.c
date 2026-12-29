@@ -864,7 +864,8 @@ static void test_failed_prefix_content(
     const char *scope_path,
     const char *ownership_path,
     const char *duplicate_parameter_path,
-    const char *type_error_path
+    const char *type_error_path,
+    const char *pattern_path
 ) {
     uint8_t *source;
     size_t length;
@@ -929,6 +930,30 @@ static void test_failed_prefix_content(
     CHECK(audit.node_kinds[KOFUN_SEMANTIC_NODE_PARAMETER] == 1u);
     CHECK(audit.diagnostic_related != 0u);
     CHECK(audit.diagnostic_remedies != 0u);
+    audit_destroy(&audit);
+    free(source);
+
+    /* A foreign constructor leaves a recovery binding. Its missing payload
+     * type must not turn the compiler's E2S32 into a tooling failure. */
+    source = read_file(pattern_path, &length);
+    memset(&audit, 0, sizeof(audit));
+    CHECK(produce(
+        source, length, "src/foreign-pattern.kofun", &audit, &result
+    ));
+    CHECK(result.compiler_exit_class == 1u);
+    CHECK(strcmp(result.diagnostic_code, "E2S32") == 0);
+    CHECK(result.source_status == KOFUN_SOURCE_FAILED);
+    CHECK(result.completeness == KOFUN_SEMANTIC_PARTIAL);
+    {
+        const AuditNode *payload = audit_node_at(
+            &audit, KOFUN_SEMANTIC_NODE_LOCAL, source_offset(source, "v) =>")
+        );
+        const AuditFact *type;
+        CHECK(payload != NULL);
+        type = audit_fact_for(&audit, &payload->id, KOFUN_SEMANTIC_FACT_TYPE);
+        CHECK(type != NULL);
+        CHECK(type->status == KOFUN_SEMANTIC_UNAVAILABLE);
+    }
     audit_destroy(&audit);
     free(source);
 
@@ -1148,7 +1173,7 @@ int main(int argc, char **argv) {
     size_t invalid_length;
     size_t path_index;
     unsigned phase;
-    CHECK(argc == 9);
+    CHECK(argc == 10);
     valid_source = read_file(argv[1], &valid_length);
     invalid_source = read_file(argv[2], &invalid_length);
 
@@ -1178,7 +1203,7 @@ int main(int argc, char **argv) {
         AUDIT_DIAGNOSTIC
     );
     test_failed_prefix_content(
-        argv[3], argv[4], argv[5], argv[6], argv[7]
+        argv[3], argv[4], argv[5], argv[6], argv[7], argv[9]
     );
     test_exact_dependencies(argv[8]);
 
