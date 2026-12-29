@@ -117,4 +117,42 @@ assert.ok(event > 0 && box > event);
 const reordered = path.join(work, "reordered.kofun");
 fs.writeFileSync(reordered, opt.slice(event, box) + opt.slice(0, event) + opt.slice(box));
 assert.deepEqual(compare(reordered)[0], emitted, "declaration order changed generated C");
+
+// The expected payload comes from the instantiation in every position.
+// Vary one constructor or pattern at a time from a valid control.
+const textOpt = opt.slice(0, event) + `fn make() -> Opt[Text] { return Some("returned") }
+fn show(item: Opt[Text]) -> Int {
+    match item { Some(_) => { return 1 }, None => { return 0 }, }
+    return 2
+}
+fn main() -> Int {
+    let local: Opt[Text] = Some("local")
+    let x: Int = match local { Some(_) => { 3 }, None => { 4 }, }
+    print(x)
+    print(show(make()))
+    print(show(Some("call")))
+    return 0
+}
+`;
+const control = path.join(work, "text-opt.kofun");
+fs.writeFileSync(control, textOpt);
+compare(control);
+reject(textOpt, "bare-local", 'Some("local")', "Some",
+    "error[E2S32]: constructor `Some` takes one `Text` payload at byte 259");
+reject(textOpt, "empty-local", 'Some("local")', "Some()",
+    "error[E2S32]: concrete enum payload must be one Text expression at byte 264");
+// Explicit constructor arguments must also be refused by the hosted path.
+reject(textOpt, "explicit-constructor", 'Opt[Text] = Some("local")', "Opt[Int] = Some[Bool](1)",
+    "error[E2S32]: constructor `Some` takes one `Int` payload at byte 258");
+reject(textOpt, "bare-argument", 'Some("call")', "Some",
+    "error[E2S32]: constructor takes one Text payload at byte 391");
+reject(textOpt, "extra-argument", 'Some("call")', 'Some("call", "x")',
+    "error[E2S32]: concrete enum payload must be one Text expression at byte 396");
+reject(textOpt, "empty-return", 'Some("returned")', "Some()",
+    "error[E2S32]: constructor takes one Text payload at byte 79");
+const missingBinding = "error[E2S32]: constructor pattern `Some` must bind its one `Text` payload or use `_`";
+reject(textOpt, "bare-statement-pattern", "Some(_) => { return 1 }", "Some => { return 1 }",
+    missingBinding + " at byte 149");
+reject(textOpt, "bare-value-pattern", "Some(_) => { 3 }", "Some => { 3 }",
+    missingBinding + " at byte 304");
 console.log("PASS: generic ADT execution at O0/O2 and ASan/UBSan, stable artifacts and exact refusals");
