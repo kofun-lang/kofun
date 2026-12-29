@@ -2826,7 +2826,7 @@ fn enum_record_payload_members(source: Text) -> Text {
                     let record_type = enum_payload_field_record(source, open)
                     if len(record_type) > 0 {
                         members = members + "        " +
-                        record_c_type_name(record_type) + " payload_" +
+                        record_c_type_name(source, record_type) + " payload_" +
                         c_identifier_name(token_text(source, constructor)) +
                         ";\n"
                     }
@@ -2884,7 +2884,7 @@ fn adt_value_type(source: Text, enum_type: Text) -> Bool {
 # Every value in the same instantiation uses the same C type. Flat enums
 # retain the shared carrier and their original positional/designated braces.
 fn enum_c_type_name(source: Text, enum_type: Text) -> Text {
-    if adt_value_type(source, enum_type) { return adt_c_type_name(enum_type) }
+    if adt_value_type(source, enum_type) { return adt_c_type_name(source, enum_type) }
     return "KofunEnumValue"
 }
 
@@ -2929,7 +2929,7 @@ fn adt_payload_type(source: Text, enum_type: Text, constructor: Text) -> Text {
                 let type_at = skip_trivia(source, token_end(source, colon))
                 let type_end = generic_record_type_end(source, type_at, end)
                 if type_end > type_at {
-                    out = executable_adt_substitute(source, type_at, type_end, binders, args)
+                    out = executable_record_substitute(source, type_at, type_end, binders, args)
                 }
             }
             break
@@ -2944,8 +2944,8 @@ fn adt_payload_c_text(source: Text, enum_type: Text, constructor: Text) -> Text 
     if stored == "Int" { return "int64_t" }
     if stored == "Text" { return "const char *" }
     if stored == "Bool" { return "bool" }
-    if record_declaration_start(source, stored) >= 0 { return record_c_type_name(stored) }
-    if adt_declaration_start(source, stored) >= 0 { return adt_c_type_name(stored) }
+    if record_declaration_start(source, stored) >= 0 { return record_c_type_name(source, stored) }
+    if adt_declaration_start(source, stored) >= 0 { return adt_c_type_name(source, stored) }
     return ""
 }
 
@@ -2978,7 +2978,7 @@ fn enum_payload_declaration(
         return "            (void)kofun_match_value.tag;\n"
     }
     if len(record_type) > 0 {
-        return "            " + record_c_type_name(record_type) + " k_b" +
+        return "            " + record_c_type_name(source, record_type) + " k_b" +
         payload_id + " = kofun_match_value.payload_" +
         c_identifier_name(constructor) + ";\n" +
         "            (void)k_b" + payload_id + ";\n"
@@ -4222,7 +4222,7 @@ fn parse_program(source: Text) -> Text {
                         payload_type = token_text(source, payload_type_start)
                         if executable_adt_generic(source, type_start) {
                             let payload_end = generic_record_type_end(source, payload_type_start, end)
-                            payload_type = executable_adt_substitute(source, payload_type_start, payload_end, "", "")
+                            payload_type = executable_record_substitute(source, payload_type_start, payload_end, "", "")
                         }
                     }
                 }
@@ -5461,9 +5461,10 @@ fn enum_int_payload_value(
     )
 }
 
-fn enum_payload_end(source: Text, enum_type: Text, start: Int) -> Int {
+fn enum_payload_end(source: Text, enum_type: Text, constructor: Text, start: Int) -> Int {
     if adt_value_type(source, enum_type) &&
        (token_text(source, start) == "true" || token_text(source, start) == "false") {
+        if adt_payload_type(source, enum_type, constructor) == "Int" { return -1 }
         return token_end(source, start)
     }
     return expression_end(source, start)
@@ -5615,7 +5616,7 @@ fn emit_enum_value(
         }
         let mut payload = ""
         if arity == 1 {
-            let payload_end = enum_payload_end(source, enum_type, payload_start)
+            let payload_end = enum_payload_end(source, enum_type, name, payload_start)
             let mut close = -1
             if payload_end >= 0 {
                 close = skip_trivia(source, payload_end)
@@ -5679,10 +5680,10 @@ fn const_argument_of(identity: Text) -> Text {
 # `tests/conformance/capabilities.tsv` claimed the backend did not support the
 # construct at all. `validate_struct_identity` now refuses that collapse
 # instead of a comment asserting it is fine.
-fn record_c_type_name(record_type: Text) -> Text {
+fn record_c_type_name(source: Text, record_type: Text) -> Text {
     let args = const_argument_of(record_type)
     if len(args) > 0 && !is_digit(text_slice(args, 0, 1)) {
-        return executable_record_symbol(record_type, "main.kofun")
+        return aggregate_symbol(source, record_type, "record")
     }
     let argument = const_argument_of(record_type)
     if len(argument) == 0 {
@@ -5930,7 +5931,7 @@ fn fixed_crossing(
     }
     if field { return "&k_b" + id + "." + member }
     if !starts_with(expected, "Fixed[") {
-        if take_value { return record_c_type_name(expected) + "_move(&k_b" + id + ")" }
+        if take_value { return record_c_type_name(source, expected) + "_move(&k_b" + id + ")" }
         return "k_b" + id
     }
     if take_value { return "kofun_fixed_move__" + const_argument_of(expected) + "(&k_b" + id + ")" }
@@ -6219,7 +6220,7 @@ fn call_slot_declaration_prefix(source: Text, carrier: Text) -> Text {
         return enum_c_type_name(source, carrier) + " "
     }
     if record_declaration_start(source, carrier) >= 0 {
-        return record_c_type_name(carrier) + " "
+        return record_c_type_name(source, carrier) + " "
     }
     return "int64_t "
 }
@@ -6239,12 +6240,12 @@ fn call_slot_zero(source: Text, carrier: Text) -> Text {
     }
     if enum_constructor_count(source, carrier) >= 0 {
         if adt_value_type(source, carrier) {
-            return "((" + adt_c_type_name(carrier) + "){0})"
+            return "((" + adt_c_type_name(source, carrier) + "){0})"
         }
         return "KOFUN_ENUM_ZERO"
     }
     if record_declaration_start(source, carrier) >= 0 {
-        return "((" + record_c_type_name(carrier) + "){0})"
+        return "((" + record_c_type_name(source, carrier) + "){0})"
     }
     return "INT64_C(0)"
 }
@@ -6452,7 +6453,7 @@ fn bytes_parameter_releases(
             if starts_with(ty, "Fixed[") {
                 out = out + "kofun_fixed_drop(&k_b" + id + ".value)" + suffix
             } else if record_has_fixed_field(source, ty) {
-                out = out + record_c_type_name(ty) + "_drop(&k_b" + id + ")" + suffix
+                out = out + record_c_type_name(source, ty) + "_drop(&k_b" + id + ")" + suffix
             }
         }
         let mut separator = skip_trivia(source, annotation_type_end(source, type_cursor))
@@ -11461,8 +11462,8 @@ fn core_parameters(
             # whole application -- taking only the head token would read
             # the first argument as the next parameter's name.
             type_end = executable_adt_application_end(source, type_cursor)
-            declarator = adt_c_type_name(
-                executable_adt_substitute(source, type_cursor, type_end, "", "")
+            declarator = adt_c_type_name(source,
+                executable_record_substitute(source, type_cursor, type_end, "", "")
             ) + " k_b" + hir_definition_id_at(hir, name_at)
         } else if enum_constructor_count(
             source,
@@ -11476,7 +11477,7 @@ fn core_parameters(
             token_text(source, type_cursor)
         ) >= 0 {
             type_end = annotation_type_end(source, type_cursor)
-            declarator = record_c_type_name(
+            declarator = record_c_type_name(source,
                 annotation_type_text(source, type_cursor)
             ) + " k_b" + hir_definition_id_at(hir, name_at)
         }
@@ -11929,7 +11930,7 @@ fn annotation_type_text(source: Text, type_start: Int) -> Text {
     let generic_end = executable_record_application_end(source, type_start)
     if generic_end >= 0 { return executable_record_substitute(source, type_start, generic_end, "", "") }
     let adt_end = executable_adt_application_end(source, type_start)
-    if adt_end >= 0 { return executable_adt_substitute(source, type_start, adt_end, "", "") }
+    if adt_end >= 0 { return executable_record_substitute(source, type_start, adt_end, "", "") }
     let specialization = fixed_result_type_text(source, type_start)
     if len(specialization) > 0 {
         return specialization
@@ -14907,7 +14908,7 @@ fn emit_value_enum_match_into(
     let mut match_c_type = "KofunEnumValue"
     if contains(scrutinee_type, "[") &&
        adt_declaration_start(source, const_type_base(scrutinee_type)) >= 0 {
-        match_c_type = adt_c_type_name(scrutinee_type)
+        match_c_type = adt_c_type_name(source, scrutinee_type)
     }
     return "    {\n" +
     "        " + match_c_type + " kofun_match_value = k_b" + scrutinee_id +
@@ -19394,7 +19395,7 @@ fn lower_enum_match(
     let mut match_c_type = "KofunEnumValue"
     if contains(scrutinee_type, "[") &&
        adt_declaration_start(source, const_type_base(scrutinee_type)) >= 0 {
-        match_c_type = adt_c_type_name(scrutinee_type)
+        match_c_type = adt_c_type_name(source, scrutinee_type)
     }
     if dense_eligible && !seen_catchall {
         return "    {\n" +
@@ -19477,7 +19478,7 @@ fn lower_record_binding(
         return "error[E2S32]: unterminated nominal record construction at byte " +
         to_text(open)
     }
-    let mut emitted = "    " + record_c_type_name(record_type) +
+    let mut emitted = "    " + record_c_type_name(source, record_type) +
     " k_b" + binding_id + " = {0};\n"
     let mut covered = "|"
     let mut cursor = skip_trivia(source, token_end(source, open))
@@ -20616,7 +20617,7 @@ fn inferred_local_c_type(source: Text, inferred_type: Text) -> Text {
     } else if inferred_type == "Bytes" {
         c_type = "KofunBytesValue"
     } else if record_declaration_start(source, inferred_type) >= 0 {
-        c_type = record_c_type_name(inferred_type)
+        c_type = record_c_type_name(source, inferred_type)
     }
     return c_type
 }
@@ -20979,7 +20980,7 @@ fn lower_body(
     } else if returns_enum {
         failure_result = call_slot_zero(source, result_type)
     } else if returns_record {
-        failure_result = "((" + record_c_type_name(result_type) + "){0})"
+        failure_result = "((" + record_c_type_name(source, result_type) + "){0})"
     } else if starts_with(result_type, "Fixed[") {
         failure_result = "((" + fixed_c_type_name(result_type) + "){0})"
     } else if returns_fixed_result {
@@ -21383,7 +21384,7 @@ fn lower_body(
                         to_text(value_start)
                     }
                     if record_has_fixed_field(source, binding_type) {
-                        let drop = record_c_type_name(binding_type) + "_drop(&k_b" + binding_id + ")"
+                        let drop = record_c_type_name(source, binding_type) + "_drop(&k_b" + binding_id + ")"
                         bytes_cleanup = bytes_cleanup + drop + "; "
                         bytes_comma = bytes_comma + drop + ", "
                         fixed_release = "    " + drop + ";\n" + fixed_release
@@ -21403,7 +21404,7 @@ fn lower_body(
                             return value
                         }
                         emitted = emitted + "    " +
-                        record_c_type_name(binding_type) + " " + storage +
+                        record_c_type_name(source, binding_type) + " " + storage +
                         " = " + value + ";\n" +
                         "    if (kofun_failed) return " + failure_result + ";\n"
                         cursor = skip_trivia(source, value_end)
@@ -21513,7 +21514,7 @@ fn lower_body(
                         source,
                         token_end(source, ctor_open)
                     )
-                    let payload_end = enum_payload_end(source, binding_type, payload_start)
+                    let payload_end = enum_payload_end(source, binding_type, constructor, payload_start)
                     let mut close = -1
                     if payload_end >= 0 {
                         close = skip_trivia(source, payload_end)
@@ -22403,7 +22404,7 @@ fn lower_body(
                 }
                 emitted = emitted +
                 "    {\n" +
-                "        " + record_c_type_name(result_type) +
+                "        " + record_c_type_name(source, result_type) +
                 " kofun_result = " + value + ";\n" +
                 "        if (kofun_failed) return " + failure_result + ";\n" +
                 "        " + bytes_cleanup + "return kofun_result;\n" +
@@ -24641,7 +24642,7 @@ fn emit_record_c_declarations(source: Text) -> Text {
                     declarations = declarations + emit_record_c_declaration(
                         source,
                         record_type,
-                        record_c_type_name(
+                        record_c_type_name(source,
                             const_instantiation_at(
                                 source,
                                 record_type,
@@ -24652,7 +24653,7 @@ fn emit_record_c_declarations(source: Text) -> Text {
                     instance = instance + 1
                 }
             } else {
-                let c_type = record_c_type_name(record_type)
+                let c_type = record_c_type_name(source, record_type)
                 if !generic {
                     declarations = declarations + emit_record_c_declaration(source, record_type, c_type)
                 }
@@ -24854,7 +24855,7 @@ fn validate_struct_identity(source: Text) -> Text {
                         instance
                     )
                 }
-                let c_type = record_c_type_name(identity)
+                let c_type = record_c_type_name(source, identity)
                 if contains(names, "|" + c_type + "|") {
                     return "error[E2S153]: `" + identity +
                     "` lowers to `" + c_type +
@@ -26403,12 +26404,12 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
             # #1270: a function returning an ADT instantiation returns the
             # substituted tagged-union backend type, not KofunEnumValue.
             if adt_value_type(source, function_return_type(source, name)) {
-                c_result = adt_c_type_name(function_return_type(source, name))
+                c_result = adt_c_type_name(source, function_return_type(source, name))
             } else {
                 c_result = "KofunEnumValue"
             }
         } else if function_result_is_record(source, name) {
-            c_result = record_c_type_name(
+            c_result = record_c_type_name(source,
                 function_return_type(source, name)
             )
         } else if function_result_is_text(source, name) {
@@ -41276,24 +41277,6 @@ fn executable_adt_application_end(source: Text, at: Int) -> Int {
     return balanced_end(source, bracket, "[", "]")
 }
 
-# Substitute binder names with argument spellings inside `at..end`. With empty
-# names/arguments this is a pass-through that returns the authored text.
-fn executable_adt_substitute(source: Text, at: Int, end: Int, names: Text, arguments: Text) -> Text {
-    let mut cursor = at
-    let mut out = ""
-    while cursor < end {
-        let token = token_text(source, cursor)
-        let ordinal = generic_record_binder_ordinal(names, token)
-        if ordinal >= 0 && len(arguments) > 0 {
-            out = out + generic_record_line(arguments, ordinal)
-        } else {
-            out = out + token
-        }
-        cursor = skip_trivia(source, token_end(source, cursor))
-    }
-    return out
-}
-
 fn executable_record_arguments(identity: Text) -> Text {
     let open = find(identity, "[")
     if open < 0 { return "" }
@@ -41310,7 +41293,8 @@ fn executable_record_arguments(identity: Text) -> Text {
     return rows
 }
 
-fn executable_record_argument_hexes(identity: Text, path: Text) -> Text {
+# Resolve the declaration kind of each nested argument independently.
+fn aggregate_argument_hexes(source: Text, identity: Text, path: Text) -> Text {
     let arguments = executable_record_arguments(identity)
     let total = generic_record_lines(arguments)
     let mut rows = ""
@@ -41321,8 +41305,11 @@ fn executable_record_argument_hexes(identity: Text, path: Text) -> Text {
         if generic_record_primitive(item) {
             hex = "01" + generic_record_primitive_id(item)
         } else {
-            let children = executable_record_argument_hexes(item, path)
-            hex = "03" + generic_record_type_id(path, const_type_base(item)) +
+            let children = aggregate_argument_hexes(source, item, path)
+            let base = const_type_base(item)
+            let mut kind = "record"
+            if adt_declaration_start(source, base) >= 0 { kind = "adt" }
+            hex = "03" + generic_adt_type_id(path, base, kind) +
                 scoped_hir_hex(generic_record_lines(children), 4) + generic_record_flatten(children)
         }
         if index > 0 { rows = rows + "\n" }
@@ -41332,11 +41319,12 @@ fn executable_record_argument_hexes(identity: Text, path: Text) -> Text {
     return rows
 }
 
-fn executable_record_symbol(identity: Text, path: Text) -> Text {
-    let id = generic_record_constructed_id(generic_record_type_id(path, const_type_base(identity)),
-        executable_record_argument_hexes(identity, path))
+fn aggregate_symbol(source: Text, identity: Text, kind: Text) -> Text {
+    let path = "main.kofun"
+    let id = generic_record_constructed_id(generic_adt_type_id(path, const_type_base(identity), kind),
+        aggregate_argument_hexes(source, identity, path))
     let target = "x86_64-linux"
-    let backend = "record-c11/v1"
+    let backend = kind + "-c11/v1"
     let layout = "aggregate-layout-v1"
     let hash = scoped_hir_hash_frame("kofun.id.backend-symbol/v1",
         scoped_hir_text_hex(target) + "00", id,
@@ -41344,6 +41332,7 @@ fn executable_record_symbol(identity: Text, path: Text) -> Text {
     let alphabet = "abcdefghijklmnopqrstuvwxyz234567"
     let one = 1
     let mut out = "KofunGR_"
+    if kind == "adt" { out = "KofunADT_" }
     let mut bits = 0
     let mut value = 0
     let mut index = 0
@@ -41366,45 +41355,22 @@ fn executable_record_symbol(identity: Text, path: Text) -> Text {
     return out
 }
 
-# The backend C symbol of one concrete ADT instantiation (#1270). Same frame
-# as executable_record_symbol, with the ADT declaration kind in the owner
-# TypeId and an "adt-c11/v1" kind tag, so a record and an ADT never collide.
-fn executable_adt_symbol(identity: Text, path: Text) -> Text {
-    let id = generic_record_constructed_id(generic_adt_type_id(path, const_type_base(identity), "adt"),
-        executable_record_argument_hexes(identity, path))
-    let target = "x86_64-linux"
-    let backend = "adt-c11/v1"
-    let layout = "aggregate-layout-v1"
-    let hash = scoped_hir_hash_frame("kofun.id.backend-symbol/v1",
-        scoped_hir_text_hex(target) + "00", id,
-        "00" + scoped_hir_text_hex(backend) + "00", scoped_hir_text_hex(layout))
-    let alphabet = "abcdefghijklmnopqrstuvwxyz234567"
-    let one = 1
-    let mut out = "KofunADT_"
-    let mut bits = 0
-    let mut value = 0
-    let mut index = 0
-    while index < len(hash) {
-        value = value * 16 + scoped_hir_hex_digit(text_slice(hash, index, index + 1))
-        bits = bits + 4
-        if bits >= 5 {
-            bits = bits - 5
-            let divisor = one.shl(bits)
-            let digit = value // divisor
-            out = out + text_slice(alphabet, digit, digit + 1)
-            value = value % divisor
-        }
-        index = index + 1
-    }
-    if bits > 0 {
-        let digit = value.shl(5 - bits)
-        out = out + text_slice(alphabet, digit, digit + 1)
-    }
-    return out
+fn adt_c_type_name(source: Text, adt_type: Text) -> Text {
+    return aggregate_symbol(source, adt_type, "adt")
 }
 
-fn adt_c_type_name(adt_type: Text) -> Text {
-    return executable_adt_symbol(adt_type, "main.kofun")
+# Count rows after resolving dependencies introduced by substitution.
+fn aggregate_append_instance(rows: Text, identity: Text, decl: Int, code: Text) -> Text {
+    let base = const_type_base(identity)
+    let mut found = 0
+    let mut index = 0
+    while index < generic_record_lines(rows) {
+        if const_type_base(generic_record_line(rows, index)) == base { found = found + 1 }
+        index = index + 1
+    }
+    if found >= 8 { return generic_record_refusal(code, "`" + base + "` has more than 8 instantiations", decl) }
+    if len(rows) == 0 { return identity }
+    return rows + "\n" + identity
 }
 
 # Order dependencies by substituted stored fields. An argument ignored by
@@ -41449,15 +41415,7 @@ fn executable_record_visit(source: Text, identity: Text, rows: Text, stack: Text
         }
         index = index + 1
     }
-    let mut found = 0
-    index = 0
-    while index < generic_record_lines(result) {
-        if const_type_base(generic_record_line(result, index)) == base { found = found + 1 }
-        index = index + 1
-    }
-    if found >= 8 { return generic_record_refusal("E2S197", "`" + base + "` has more than 8 instantiations", decl) }
-    if len(result) > 0 { result = result + "\n" }
-    return result + identity
+    return aggregate_append_instance(result, identity, decl, "E2S197")
 }
 
 # Generic-ADT layout row validation (#1270). Mirrors executable_record_visit
@@ -41501,7 +41459,7 @@ fn executable_adt_visit(source: Text, identity: Text, rows: Text, stack: Text, a
                 if type_end <= type_at {
                     return generic_record_refusal("E2S213", "malformed constructor payload type", type_at)
                 }
-                let stored = executable_adt_substitute(source, type_at, type_end, names, args)
+                let stored = executable_record_substitute(source, type_at, type_end, names, args)
                 if record_declaration_start(source, stored) >= 0 {
                     result = executable_record_visit(source, stored, result, stack + identity + "|", at)
                     if starts_with(result, "error[") { return result }
@@ -41515,15 +41473,7 @@ fn executable_adt_visit(source: Text, identity: Text, rows: Text, stack: Text, a
         }
         pipe = skip_trivia(source, enum_constructor_token_end(source, constructor))
     }
-    let mut found = 0
-    let mut index = 0
-    while index < generic_record_lines(result) {
-        if const_type_base(generic_record_line(result, index)) == base { found = found + 1 }
-        index = index + 1
-    }
-    if found >= 8 { return generic_record_refusal("E2S217", "`" + base + "` has more than 8 instantiations", decl) }
-    if len(result) > 0 { result = result + "\n" }
-    return result + identity
+    return aggregate_append_instance(result, identity, decl, "E2S208")
 }
 
 fn executable_record_instances(source: Text) -> Text {
@@ -41581,7 +41531,7 @@ fn executable_record_instances(source: Text) -> Text {
             if token_kind(source, cursor) == "identifier" {
                 let adt_end = executable_adt_application_end(source, cursor)
                 if adt_end >= 0 {
-                    let identity = executable_adt_substitute(source, cursor, adt_end, "", "")
+                    let identity = executable_record_substitute(source, cursor, adt_end, "", "")
                     rows = executable_adt_visit(source, identity, rows, "|", cursor)
                     if starts_with(rows, "error[") { return rows }
                     # A phantom argument still has to be a closed type.
@@ -41642,7 +41592,7 @@ fn executable_record_layouts(source: Text, rows: Text) -> Text {
         let identity = generic_record_line(rows, index)
         let adt_decl = adt_declaration_start(source, const_type_base(identity))
         if adt_decl >= 0 && adt_declaration_at(source, adt_decl) {
-            let type = adt_c_type_name(identity)
+            let type = adt_c_type_name(source, identity)
             # spec/aggregate-layout-v1: the tag is one byte through 256
             # constructors, and every payload member is named after its
             # constructor. One payload constructor is a direct member; two or
@@ -41670,7 +41620,7 @@ fn executable_record_layouts(source: Text, rows: Text) -> Text {
                     let colon = skip_trivia(source, token_end(source, field_name_at))
                     let type_at = skip_trivia(source, token_end(source, colon))
                     let type_end = generic_record_type_end(source, type_at, decl_end)
-                    let stored = executable_adt_substitute(source, type_at, type_end, names, args)
+                    let stored = executable_record_substitute(source, type_at, type_end, names, args)
                     let mut c = ""
                     let mut width = 8
                     let mut boundary = 8
@@ -41686,9 +41636,9 @@ fn executable_record_layouts(source: Text, rows: Text) -> Text {
                         width = decimal_value(text_slice(tail, 0, split))
                         boundary = decimal_value(text_slice(tail, split + 1, find(tail, "\n")))
                         if record_declaration_start(source, stored) >= 0 {
-                            c = record_c_type_name(stored)
+                            c = record_c_type_name(source, stored)
                         } else {
-                            c = adt_c_type_name(stored)
+                            c = adt_c_type_name(source, stored)
                         }
                     }
                     if width > payload_width { payload_width = width }
@@ -41749,7 +41699,7 @@ fn executable_record_layouts(source: Text, rows: Text) -> Text {
                 "_Static_assert(sizeof(" + type + ") == " + to_text(size) + ", \"AggregateLayout ADT size\");\n" +
                 "_Static_assert(_Alignof(" + type + ") == " + to_text(align) + ", \"AggregateLayout ADT alignment\");\n\n"
         } else {
-        let type = record_c_type_name(identity)
+        let type = record_c_type_name(source, identity)
         let fields = record_field_count(source, identity)
         let mut declarations = "typedef struct {\n"
         let mut assertions = ""
@@ -41775,9 +41725,9 @@ fn executable_record_layouts(source: Text, rows: Text) -> Text {
                 width = decimal_value(text_slice(tail, 0, split))
                 boundary = decimal_value(text_slice(tail, split + 1, find(tail, "\n")))
                 if adt_declaration_start(source, stored) >= 0 {
-                    c = adt_c_type_name(stored)
+                    c = adt_c_type_name(source, stored)
                 } else {
-                    c = record_c_type_name(stored)
+                    c = record_c_type_name(source, stored)
                 }
             }
             size = record_align_up(size, boundary)

@@ -753,6 +753,30 @@ if (refused === negatives.length) {
     }
 }
 
+// Recompute C identifiers from the HIR application IDs, independently of
+// the backend's recursive walk over nominal arguments. An Opt[Int] nested
+// in another ADT or record must retain the ADT declaration kind.
+function checkBackendSymbols(source, c) {
+    const hir = both("adt", source, "main.kofun");
+    if (!check(hir.agree && hir.k.ok && hir.k.artifact, source, "missing joint HIR")) return;
+    for (const decl of JSON.parse(hir.k.artifact).declarations) {
+        for (const app of decl.applications) {
+            const bytes = Buffer.concat([
+                Buffer.from("x86_64-linux\0", "ascii"), Buffer.from(app.id, "hex"),
+                Buffer.from(`\0${decl.kind}-c11/v1\0aggregate-layout-v1`, "ascii"),
+            ]);
+            const hash = recordModel.framedHash("kofun.id.backend-symbol/v1", bytes);
+            const bits = [...Buffer.from(hash, "hex")].map(b => b.toString(2).padStart(8, "0")).join("");
+            const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
+            const prefix = decl.kind === "adt" ? "KofunADT_" : "KofunGR_";
+            const symbol = prefix + bits.padEnd(260, "0").match(/.{5}/g)
+                .map(word => alphabet[Number.parseInt(word, 2)]).join("");
+            check(c.split(`} ${symbol};`).length === 2, decl.name + " backend symbol",
+                "expected one C definition for " + app.id);
+        }
+    }
+}
+
 /* Exercise the ordinary compiler independently of the analysis entry.
  * Fresh paths per half keep one run from masking missing or stale outputs. */
 function ordinary(name, input, diagnostic = null) {
@@ -784,6 +808,9 @@ function ordinary(name, input, diagnostic = null) {
             continue;
         }
         if (!check(artifacts.every(data => data?.length), label, "missing or empty artifact")) continue;
+        if (half === "C" && (name === "mixed-main" || name === "mixed-application")) {
+            checkBackendSymbols(source, artifacts[0]);
+        }
         const flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic"];
         const build = spawnSync(process.env.CC || "cc", [...flags, outputs[0], "-o", base], { encoding: "utf8" });
         if (!check(!build.error && build.status === 0, label + " link", build.error?.message ?? build.stderr)) continue;
@@ -839,6 +866,14 @@ function ordinary(name, input, diagnostic = null) {
     ordinary("unsupported-nested", opt + "type Box[T] = { value: T }\n" +
         "fn f(v: Box[Bytes]) -> Opt[Box[Bytes]] { return Some(v) }\n" + main,
         "error[E2S205]: unbound type parameter `Bytes` at byte 77\n");
+
+    // Eight Opt applications are written explicitly. The ninth is reached
+    // only by substituting T into the payload of Wrapped[T].
+    const viaPayload = fs.readFileSync(`${FIX}instantiation_limit.kofun`, "utf8")
+        .replace("fn consume(", "type Wrapped[T] = | Empty | Held(value: Opt[T])\nfn consume(")
+        .replace("i: Opt[Opt[Opt[Int]]]", "i: Wrapped[Opt[Opt[Int]]]");
+    ordinary("transitive-limit", viaPayload + main,
+        "error[E2S208]: `Opt` has more than 8 instantiations at byte 0\n");
 
     const useOpt = `
 fn main() -> Int {
