@@ -301,20 +301,15 @@ tasks:
   # and ConstructedTypeId from its preimage, checks the constructor payload
   # substitution, the by-value cycle classes (ADT, record, mixed), the limits
   # and the refusals. Both halves of `--emit-generic-adt-hir` must reproduce
-  # the golden byte for byte and agree with each other, with the record entry
-  # on a record-only file, and with ordinary compilation still refusing with
-  # E2S148.
+  # the golden byte for byte and agree with each other and with the record
+  # entry on a record-only file.
   generic-adt-hir:
     desc: "Verify the generic-ADT HIR v1 identities, cycle classes, limits, and refusals"
     cmds:
       - "sh spec/generic-adt-hir-v1/check.sh"
 
-  # #1270: generic-ADT execution through C11 Stage 2. Verifies constructor
-  # lowering, tag dispatch, match/exhaustiveness, ownership/cleanup, and
-  # refused-layout cases for nominal generic ADTs with zero/one substituted
-  # payload per constructor.
   generic-adts-stage2:
-    desc: "Verify executable generic ADTs through C11 Stage 2 (constructor lowering, tags, match, ownership)"
+    desc: "Verify generic ADT layouts and execution across both Stage 2 compilers"
     cmds:
       - "sh tests/conformance/generic-adts-stage2/check.sh"
 
@@ -1784,6 +1779,7 @@ tasks:
             generic-records-stage2 \
             generic-record-hir \
             generic-adt-hir \
+            generic-adts-stage2 \
             law-declaration-hir \
             law-case-plan \
             law-operation-bodies \
