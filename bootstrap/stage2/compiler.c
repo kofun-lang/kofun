@@ -2947,6 +2947,16 @@ static bool record_declaration_at(const char *source, int64_t start) {
            token_equal(source, open, "{");
 }
 
+/* `type Name[T] = | ... | ...` with type binders (not `[const NAME: Int]`). */
+static bool adt_declaration_at(const char *source, int64_t start) {
+    if (!token_equal(source, start, "type")) return false;
+    int64_t equals = type_equals_token(source, start);
+    if (equals < 0) return false;
+    int64_t open = skip_trivia(source, token_end(source, equals));
+    return token_equal(source, equals, "=") &&
+           token_equal(source, open, "|");
+}
+
 /* The declaration a record type identity names. A const argument selects no
  * separate declaration — it is part of the *type*, never of the *declaration* —
  * so it is dropped here, and this is the single lookup funnel that makes every
@@ -2955,6 +2965,8 @@ static int64_t record_declaration_start(
     const char *source,
     const char *identity
 ) {
+    /* List[Int] can occur in every function even in a file without a type declaration. */
+    if (strstr(source, "type") == NULL) return -1;
     int64_t length = (int64_t)strlen(source);
     char *wanted = const_type_base(identity);
     int64_t cursor = after_optional_module_header(source, 0);
@@ -2963,6 +2975,40 @@ static int64_t record_declaration_start(
         if (
             type_start >= 0 &&
             record_declaration_at(source, type_start)
+        ) {
+            char *name = type_name(source, type_start);
+            bool found = strcmp(name, wanted) == 0;
+            free(name);
+            if (found) {
+                free(wanted);
+                return type_start;
+            }
+        }
+        int64_t end = top_level_end(source, cursor);
+        if (end <= cursor) {
+            free(wanted);
+            return -1;
+        }
+        cursor = skip_trivia(source, end);
+    }
+    free(wanted);
+    return -1;
+}
+
+/* The declaration an ADT type identity names, with any type argument removed. */
+static int64_t adt_declaration_start(
+    const char *source,
+    const char *identity
+) {
+    if (strstr(source, "type") == NULL) return -1;
+    int64_t length = (int64_t)strlen(source);
+    char *wanted = const_type_base(identity);
+    int64_t cursor = after_optional_module_header(source, 0);
+    while (cursor < length) {
+        int64_t type_start = type_declaration_start(source, cursor);
+        if (
+            type_start >= 0 &&
+            adt_declaration_at(source, type_start)
         ) {
             char *name = type_name(source, type_start);
             bool found = strcmp(name, wanted) == 0;
@@ -3005,12 +3051,19 @@ static char *parameter_list_type_text(
  * disagreeing.
  */
 static bool gr_executable_decl(const char *, int64_t);
+static int64_t gr_type_end(const char *source, int64_t at, int64_t limit);
+static bool ga_executable_decl(const char *, int64_t);
+static char *ga_binder_names(const char *, int64_t, const char *);
+static int64_t adt_declaration_start(const char *, const char *);
+static int64_t ga_application_end(const char *, int64_t);
+static char *adt_c_type_name(const char *source, const char *adt_type);
 static int64_t gr_application_end(const char *, int64_t);
 static char *gr_substitute_tokens(const char *, int64_t, int64_t, const char *, const char *);
 static char *gr_field_substitution(const char *, int64_t, int64_t, int64_t, const char *);
 static char *gr_binder_names(const char *, int64_t);
-static char *gr_record_symbol(const char *, const char *);
-static bool gr_executable_enabled(const char *);
+static char *aggregate_symbol(const char *, const char *, const char *);
+static bool aggregate_layout_enabled(const char *, bool);
+static bool adt_value_type(const char *, const char *);
 static char *gr_executable_layouts(const char *);
 static int64_t annotation_type_end(const char *source, int64_t type_start);
 static char *annotation_type_text(const char *source, int64_t type_start);
@@ -3024,6 +3077,8 @@ static int64_t record_field_type_end(
         return annotation_type_end(source, field_type);
     int64_t generic_end = gr_application_end(source, field_type);
     if (generic_end >= 0) return generic_end;
+    int64_t adt_end = ga_application_end(source, field_type);
+    if (adt_end >= 0) return adt_end;
     int64_t list_end = parameter_list_type_end(source, field_type, limit);
     return list_end >= 0 ? list_end : token_end(source, field_type);
 }
@@ -3198,7 +3253,8 @@ static int64_t record_field_count(
                 return -2;
             }
         } else if (!admissible_record_field_token(source, field_type) &&
-                   !gr_executable_decl(source, declaration) && gr_application_end(source, field_type) < 0) {
+                   !gr_executable_decl(source, declaration) && gr_application_end(source, field_type) < 0 &&
+                   ga_application_end(source, field_type) < 0) {
             free(covered.data);
             return -2;
         }
@@ -3245,7 +3301,8 @@ static char *record_field_text(
             if (want_type && token_equal(source, field_type, "Fixed"))
                 return annotation_type_text(source, field_type);
             if (want_type && (gr_executable_decl(source, declaration) ||
-                              gr_application_end(source, field_type) >= 0))
+                              gr_application_end(source, field_type) >= 0 ||
+                              ga_application_end(source, field_type) >= 0))
                 return gr_field_substitution(source, declaration, field_type, close, record_type);
             /*
              * #1183: a `List[Int]` field's type is its canonical name, not its
@@ -3427,6 +3484,7 @@ static int64_t enum_declaration_start(
     const char *source,
     const char *wanted
 ) {
+    char *base = const_type_base(wanted);
     int64_t length = source_length(source);
     int64_t cursor = after_optional_module_header(source, 0);
     while (cursor < length) {
@@ -3434,15 +3492,22 @@ static int64_t enum_declaration_start(
         if (type_start >= 0) {
             char *name = type_name(source, type_start);
             bool found =
-                strcmp(name, wanted) == 0 &&
+                strcmp(name, base) == 0 &&
                 !record_declaration_at(source, type_start);
             free(name);
-            if (found) return type_start;
+            if (found) {
+                free(base);
+                return type_start;
+            }
         }
         int64_t end = top_level_end(source, cursor);
-        if (end <= cursor) return -1;
+        if (end <= cursor) {
+            free(base);
+            return -1;
+        }
         cursor = skip_trivia(source, end);
     }
+    free(base);
     return -1;
 }
 
@@ -3564,8 +3629,8 @@ static int64_t enum_constructor_count(
 ) {
     int64_t declaration = enum_declaration_start(source, enum_type);
     if (declaration < 0) return -1;
-    int64_t name = skip_trivia(source, token_end(source, declaration));
-    int64_t equals = skip_trivia(source, token_end(source, name));
+    int64_t equals = type_equals_token(source, declaration);
+    if (equals < 0) return -1;
     int64_t pipe = skip_trivia(source, token_end(source, equals));
     int64_t end = type_declaration_end(source, declaration);
     int64_t count = 0;
@@ -3585,6 +3650,8 @@ static int64_t enum_constructor_count(
  * `Int` field, `-1` when the constructor does not belong to the enum, and `-2`
  * when it declares a payload this slice cannot lower.
  */
+static char *adt_payload_c_text(const char *source, const char *enum_type, const char *constructor);
+
 static int64_t enum_constructor_payload_arity(
     const char *source,
     const char *enum_type,
@@ -3592,10 +3659,14 @@ static int64_t enum_constructor_payload_arity(
 ) {
     int64_t declaration = enum_declaration_start(source, enum_type);
     if (declaration < 0) return -1;
-    int64_t name = skip_trivia(source, token_end(source, declaration));
-    int64_t equals = skip_trivia(source, token_end(source, name));
+    int64_t equals = type_equals_token(source, declaration);
+    if (equals < 0) return -1;
     int64_t pipe = skip_trivia(source, token_end(source, equals));
     int64_t end = type_declaration_end(source, declaration);
+    /* #1270: an ADT instantiation evaluates its payloads through the
+     * substituted argument types, so Some(value: T) under Opt[Bool] is one
+     * Bool payload, and Left(left: L) under Either[Nine[Bool],Int] is one
+     * record payload. The substituted spelling decides. */
     while (pipe < end && token_equal(source, pipe, "|")) {
         int64_t constructor = skip_trivia(source, token_end(source, pipe));
         if (token_equal(source, constructor, wanted)) {
@@ -3604,7 +3675,14 @@ static int64_t enum_constructor_payload_arity(
                 token_end(source, constructor)
             );
             if (open >= end || !token_equal(source, open, "(")) return 0;
-            return enum_payload_field_supported(source, open) ? 1 : -2;
+            if (enum_payload_field_supported(source, open)) return 1;
+            if (adt_value_type(source, enum_type)) {
+                char *c_text = adt_payload_c_text(source, enum_type, wanted);
+                bool substituted = c_text[0] != '\0';
+                free(c_text);
+                return substituted ? 1 : -2;
+            }
+            return -2;
         }
         pipe = skip_trivia(
             source,
@@ -3626,8 +3704,8 @@ static char *enum_constructor_payload_record(
 ) {
     int64_t declaration = enum_declaration_start(source, enum_type);
     if (declaration < 0) return owned_text("");
-    int64_t name = skip_trivia(source, token_end(source, declaration));
-    int64_t equals = skip_trivia(source, token_end(source, name));
+    int64_t equals = type_equals_token(source, declaration);
+    if (equals < 0) return owned_text("");
     int64_t pipe = skip_trivia(source, token_end(source, equals));
     int64_t end = type_declaration_end(source, declaration);
     while (pipe < end && token_equal(source, pipe, "|")) {
@@ -3657,8 +3735,8 @@ static int64_t enum_constructor_index(
 ) {
     int64_t declaration = enum_declaration_start(source, enum_type);
     if (declaration < 0) return -1;
-    int64_t name = skip_trivia(source, token_end(source, declaration));
-    int64_t equals = skip_trivia(source, token_end(source, name));
+    int64_t equals = type_equals_token(source, declaration);
+    if (equals < 0) return -1;
     int64_t pipe = skip_trivia(source, token_end(source, equals));
     int64_t end = type_declaration_end(source, declaration);
     int64_t tag = 0;
@@ -3690,8 +3768,8 @@ static bool enum_constructors_covered(
 ) {
     int64_t declaration = enum_declaration_start(source, enum_type);
     if (declaration < 0) return false;
-    int64_t name = skip_trivia(source, token_end(source, declaration));
-    int64_t equals = skip_trivia(source, token_end(source, name));
+    int64_t equals = type_equals_token(source, declaration);
+    if (equals < 0) return false;
     int64_t pipe = skip_trivia(source, token_end(source, equals));
     int64_t end = type_declaration_end(source, declaration);
     while (pipe < end && token_equal(source, pipe, "|")) {
@@ -3714,8 +3792,9 @@ static char *enum_missing_constructors(
     const char *covered
 ) {
     int64_t declaration = enum_declaration_start(source, enum_type);
-    int64_t name = skip_trivia(source, token_end(source, declaration));
-    int64_t equals = skip_trivia(source, token_end(source, name));
+    if (declaration < 0) return owned_text("");
+    int64_t equals = type_equals_token(source, declaration);
+    if (equals < 0) return owned_text("");
     int64_t pipe = skip_trivia(source, token_end(source, equals));
     int64_t end = type_declaration_end(source, declaration);
     Buffer missing;
@@ -3759,6 +3838,19 @@ static char *type_parameter_list_error(const char *source, int64_t start) {
     int64_t keyword = skip_trivia(source, token_end(source, bracket));
     if (gr_executable_decl(source, start)) {
         char *names = gr_binder_names(source,start);
+        if (strncmp(names,"error[",6) == 0 || *names != 0) {
+            free(name); free(error.data);
+            if (strncmp(names,"error[",6) == 0) return names;
+            free(names);
+            return owned_text("");
+        }
+        free(names);
+    }
+    /* #1270: an executable generic ADT declaration (type binders on a sum
+     * type) is lowered by the ADT execution backend, not refused here. An
+     * error from the binder scan still propagates. */
+    if (ga_executable_decl(source, start)) {
+        char *names = ga_binder_names(source,start,"adt");
         if (strncmp(names,"error[",6) == 0 || *names != 0) {
             free(name); free(error.data);
             if (strncmp(names,"error[",6) == 0) return names;
@@ -4844,7 +4936,7 @@ static char *parse_program(const char *source) {
     /* Const generic surface (#916). Both checks run before any declaration is
      * recorded, so a refused source never reaches layout, IR, or an
      * artifact. */
-    if (gr_executable_enabled(source)) {
+    if (aggregate_layout_enabled(source, false)) {
         char *checked = gr_executable_layouts(source);
         if (strncmp(checked,"error[",6) == 0) return checked;
         free(checked);
@@ -5229,14 +5321,7 @@ static char *parse_program(const char *source) {
                 modifier_start,
                 modifier_end
             );
-            int64_t name_cursor = skip_trivia(
-                source,
-                token_end(source, type_start)
-            );
-            int64_t equals = skip_trivia(
-                source,
-                token_end(source, name_cursor)
-            );
+            int64_t equals = type_equals_token(source, type_start);
             int64_t pipe = skip_trivia(source, token_end(source, equals));
             int64_t tag = 0;
             while (pipe < end && token_equal(source, pipe, "|")) {
@@ -5349,7 +5434,8 @@ static char *parse_program(const char *source) {
                  * rather than by logic -- which is how the first version of
                  * this failed `task stage2-events`, at char 160 exactly.
                  */
-                if (payload_count != 0) {
+                /* Generic payloads are checked with their binders by ga_document. */
+                if (payload_count != 0 && !ga_executable_decl(source, type_start)) {
                     int64_t payload_close =
                         balanced_end(source, payload_open, "(", ")");
                     int64_t member = skip_trivia(
@@ -5438,7 +5524,10 @@ static char *parse_program(const char *source) {
                     );
                     if (payload_type_start < end) {
                         free(payload_type);
-                        payload_type = token_copy(source, payload_type_start);
+                        payload_type = ga_executable_decl(source, type_start)
+                            ? gr_substitute_tokens(source, payload_type_start,
+                                gr_type_end(source, payload_type_start, end), "", "")
+                            : token_copy(source, payload_type_start);
                     }
                 }
                 buffer_format(
@@ -5773,19 +5862,9 @@ static char *enum_declaration_names(
         int64_t type_start = type_declaration_start(source, cursor);
         if (type_start >= 0) {
             if (constructors) {
-                int64_t type_cursor = skip_trivia(
-                    source,
-                    token_end(source, type_start)
-                );
-                int64_t equals = skip_trivia(
-                    source,
-                    token_end(source, type_cursor)
-                );
-                int64_t pipe = skip_trivia(
-                    source,
-                    token_end(source, equals)
-                );
+                int64_t equals = type_equals_token(source, type_start);
                 int64_t end = type_declaration_end(source, type_start);
+                int64_t pipe = equals < 0 ? end : skip_trivia(source, token_end(source, equals));
                 while (pipe < end && token_equal(source, pipe, "|")) {
                     int64_t constructor = skip_trivia(
                         source,
@@ -6870,6 +6949,8 @@ static int64_t fixed_result_type_end(const char *source, int64_t type_start) {
 static char *annotation_type_text(const char *source, int64_t type_start) {
     int64_t generic_end = gr_application_end(source, type_start);
     if (generic_end >= 0) return gr_substitute_tokens(source,type_start,generic_end,"","");
+    int64_t adt_end = ga_application_end(source, type_start);
+    if (adt_end >= 0) return gr_substitute_tokens(source,type_start,adt_end,"","");
     char *specialization = fixed_result_type_text(source, type_start);
     if (specialization[0] != '\0') return specialization;
     free(specialization);
@@ -6901,21 +6982,21 @@ static char *annotation_type_text(const char *source, int64_t type_start) {
  * past only the head token here is what would leave `[2]` in the stream for
  * the next parser step to trip over. */
 static int64_t annotation_type_end(const char *source, int64_t type_start) {
+    int64_t head_end = token_end(source, type_start);
+    int64_t bracket = skip_trivia(source, head_end);
+    if (bracket >= source_length(source) || !token_equal(source, bracket, "[")) return head_end;
     int64_t generic_end = gr_application_end(source, type_start);
     if (generic_end >= 0) return generic_end;
+    int64_t adt_end = ga_application_end(source, type_start);
+    if (adt_end >= 0) return adt_end;
     int64_t specialization_end = fixed_result_type_end(source, type_start);
     if (specialization_end >= 0) return specialization_end;
-    int64_t length = source_length(source);
     char *head = token_copy(source, type_start);
     bool parameterized = type_takes_const_argument(source, head);
     free(head);
-    if (!parameterized) return token_end(source, type_start);
-    int64_t bracket = skip_trivia(source, token_end(source, type_start));
-    if (bracket >= length || !token_equal(source, bracket, "[")) {
-        return token_end(source, type_start);
-    }
+    if (!parameterized) return head_end;
     int64_t close = balanced_end(source, bracket, "[", "]");
-    if (close < 0) return token_end(source, type_start);
+    if (close < 0) return head_end;
     return close;
 }
 
@@ -8902,10 +8983,10 @@ static char *const_argument_of(const char *identity) {
  * `tests/conformance/capabilities.tsv` claimed the backend did not support the
  * construct at all. `validate_struct_identity` now refuses that collapse
  * instead of a comment asserting it is fine. */
-static char *record_c_type_name(const char *record_type) {
+static char *record_c_type_name(const char *source, const char *record_type) {
     const char *open = strchr(record_type,'[');
     if (open && open[1] && !(open[1] >= '0' && open[1] <= '9'))
-        return gr_record_symbol(record_type,"main.kofun");
+        return aggregate_symbol(source, record_type, "record");
     char *base = const_type_base(record_type);
     char *argument = const_argument_of(record_type);
     char *name = c_identifier_name(base);
@@ -9151,7 +9232,7 @@ static char *enum_record_payload_members(const char *source) {
                 ) {
                     char *record_type = enum_payload_field_record(source, open);
                     if (record_type[0] != '\0') {
-                        char *c_type = record_c_type_name(record_type);
+                        char *c_type = record_c_type_name(source, record_type);
                         char *constructor_text = token_copy(source, constructor);
                         char *member = c_identifier_name(constructor_text);
                         buffer_format(
@@ -9236,11 +9317,115 @@ static char *enum_record_value_braces(
     return output.data;
 }
 
-/*
- * The local a match arm declares for its constructor payload, declared before
- * the guard so the guard and the body read the same local. A flat record
- * payload is a copy of the matched record, so it duplicates no owned value.
- */
+
+/* The joint layout pass emits one type per ADT, including binder-free ones.
+ * Color must have the same C type inside Opt[Color] and in a parameter or
+ * match. Programs without generic ADTs retain the flat enum carrier. */
+static bool adt_value_type(const char *source, const char *enum_type) {
+    return (strchr(enum_type, '[') != NULL || aggregate_layout_enabled(source, true)) &&
+        adt_declaration_start(source, enum_type) >= 0;
+}
+
+/* A constructor belongs to the declaration. Bindings and calls still
+ * require the full argument tuple when emit_enum_value lowers the slot. */
+static bool same_enum_owner(const char *left, const char *right) {
+    size_t length = strcspn(left, "[");
+    return length == strcspn(right, "[") && strncmp(left, right, length) == 0;
+}
+
+static char *enum_c_type_name(const char *source, const char *enum_type) {
+    return adt_value_type(source, enum_type)
+        ? adt_c_type_name(source, enum_type) : owned_text("KofunEnumValue");
+}
+
+static char *enum_constructor_braces(
+    const char *source, const char *enum_type, const char *constructor,
+    int64_t tag, const char *payload, bool record
+) {
+    if (!adt_value_type(source, enum_type)) {
+        if (record) return enum_record_value_braces(constructor, tag, payload);
+        return enum_value_braces(source, tag, *payload ? payload : "INT64_C(0)");
+    }
+    Buffer output;
+    buffer_init(&output);
+    if (*payload) {
+        char *ident = c_identifier_name(constructor);
+        buffer_format(&output, "{.tag = %" PRId64 ", .payload_%s = %s}", tag, ident, payload);
+        free(ident);
+    } else {
+        buffer_format(&output, "{.tag = %" PRId64 "}", tag);
+    }
+    return output.data;
+}
+
+static char *enum_constructor_value(
+    const char *source, const char *enum_type, const char *constructor,
+    int64_t tag, const char *payload, bool record
+) {
+    char *type = enum_c_type_name(source, enum_type);
+    char *braces = enum_constructor_braces(source, enum_type, constructor, tag, payload, record);
+    Buffer output;
+    buffer_init(&output);
+    buffer_format(&output, "((%s)%s)", type, braces);
+    free(type);
+    free(braces);
+    return output.data;
+}
+
+/* Use the same substituted source type for pattern bindings and C emission. */
+static char *gr_executable_args(const char *identity);
+static char *adt_payload_type(
+    const char *source,
+    const char *enum_type,
+    const char *constructor
+) {
+    int64_t declaration = enum_declaration_start(source, enum_type);
+    if (declaration < 0) return owned_text("");
+    char *binders = ga_binder_names(source, declaration, "adt");
+    if (strncmp(binders, "error[", 6) == 0) { free(binders); return owned_text(""); }
+    char *args = gr_executable_args(enum_type);
+    int64_t equals = type_equals_token(source, declaration);
+    int64_t pipe = skip_trivia(source, token_end(source, equals));
+    int64_t end = type_declaration_end(source, declaration);
+    char *out = owned_text("");
+    while (pipe < end && token_equal(source, pipe, "|")) {
+        int64_t ctor = skip_trivia(source, token_end(source, pipe));
+        if (token_equal(source, ctor, constructor)) {
+            int64_t open = skip_trivia(source, token_end(source, ctor));
+            if (open < end && token_equal(source, open, "(")) {
+                int64_t colon = skip_trivia(source, token_end(source,
+                    skip_trivia(source, token_end(source, open))));
+                int64_t type_at = skip_trivia(source, token_end(source, colon));
+                int64_t type_end = gr_type_end(source, type_at, end);
+                if (type_end > type_at) {
+                    free(out);
+                    out = gr_substitute_tokens(source, type_at, type_end, binders, args);
+                }
+            }
+            break;
+        }
+        pipe = skip_trivia(source, enum_constructor_token_end(source, ctor));
+    }
+    free(args);
+    free(binders);
+    return out;
+}
+
+static char *adt_payload_c_text(
+    const char *source, const char *enum_type, const char *constructor
+) {
+    char *stored = adt_payload_type(source, enum_type, constructor);
+    char *out;
+    if (strcmp(stored, "Int") == 0) out = owned_text("int64_t");
+    else if (strcmp(stored, "Text") == 0) out = owned_text("const char *");
+    else if (strcmp(stored, "Bool") == 0) out = owned_text("bool");
+    else if (record_declaration_start(source, stored) >= 0) out = record_c_type_name(source, stored);
+    else if (adt_declaration_start(source, stored) >= 0) out = adt_c_type_name(source, stored);
+    else out = owned_text("");
+    free(stored);
+    return out;
+}
+
 static char *enum_payload_declaration(
     const char *source,
     const char *enum_type,
@@ -9254,8 +9439,31 @@ static char *enum_payload_declaration(
     );
     Buffer output;
     buffer_init(&output);
-    if (record_type[0] != '\0') {
-        char *c_type = record_c_type_name(record_type);
+    if (adt_value_type(source, enum_type)) {
+        /* spec/aggregate-layout-v1: the payload member is named after the
+         * constructor, not after the source field. */
+        char *ctor_ident = c_identifier_name(constructor);
+        char *c_type = adt_payload_c_text(source, enum_type, constructor);
+        if (c_type[0] != '\0') {
+            buffer_format(
+                &output,
+                "            %s k_b%s = kofun_match_value.payload_%s;\n"
+                "            (void)k_b%s;\n",
+                c_type,
+                payload_id,
+                ctor_ident,
+                payload_id
+            );
+        } else {
+            buffer_format(
+                &output,
+                "            (void)kofun_match_value.tag;\n"
+            );
+        }
+        free(ctor_ident);
+        free(c_type);
+    } else if (record_type[0] != '\0') {
+        char *c_type = record_c_type_name(source, record_type);
         char *member = c_identifier_name(constructor);
         buffer_format(
             &output,
@@ -9475,7 +9683,7 @@ static char *fixed_crossing(
         buffer_format(&value, "&k_b%s.%s", id, member);
     } else if (!fixed) {
         if (take) {
-            char *carrier = record_c_type_name(expected);
+            char *carrier = record_c_type_name(source, expected);
             buffer_format(&value, "%s_move(&k_b%s)", carrier, id);
             free(carrier);
         } else {
@@ -9682,6 +9890,85 @@ static char *enum_int_payload_value(
 }
 
 static char *emit_enum_value(
+    const char *source, const char *hir, int64_t start, int64_t end, const char *enum_type
+);
+
+/* Limit Bool literal spans to the ADT payload context. The general
+ * arithmetic grammar intentionally refuses Bool arguments and indices. */
+static int64_t enum_payload_end(
+    const char *source, const char *enum_type, const char *constructor, int64_t start
+) {
+    if (adt_value_type(source, enum_type) &&
+        (token_equal(source, start, "true") || token_equal(source, start, "false"))) {
+        char *expected = adt_payload_type(source, enum_type, constructor);
+        bool is_int = strcmp(expected, "Int") == 0;
+        free(expected);
+        /* Preserve the concrete Int constructor's E2S32 for Some(true). */
+        return is_int ? -1 : token_end(source, start);
+    }
+    return expression_end(source, start);
+}
+
+static char *enum_payload_spelling(
+    const char *source, const char *enum_type, const char *constructor
+) {
+    return adt_value_type(source, enum_type)
+        ? adt_payload_type(source, enum_type, constructor) : owned_text("Int");
+}
+
+static char *enum_payload_error(
+    const char *source, const char *enum_type, const char *constructor,
+    int64_t start, bool missing
+) {
+    char *type = enum_payload_spelling(source, enum_type, constructor);
+    Buffer message;
+    buffer_init(&message);
+    buffer_format(&message, missing ? "constructor takes one %s payload"
+        : "concrete enum payload must be one %s expression", type);
+    char *error = lower_error("E2S32", message.data, start);
+    free(message.data);
+    free(type);
+    return error;
+}
+
+/* Locals, arguments and returns all check the same substituted payload. */
+static char *enum_payload_value(
+    const char *source, const char *hir, const char *enum_type,
+    const char *constructor, int64_t start, int64_t end
+) {
+    if (!adt_value_type(source, enum_type))
+        return enum_int_payload_value(source, hir, start, end);
+    char *expected = adt_payload_type(source, enum_type, constructor);
+    char *value;
+    if (strcmp(expected, "Int") == 0) {
+        value = enum_int_payload_value(source, hir, start, end);
+    } else if (record_declaration_start(source, expected) >= 0) {
+        value = emit_record_value(source, hir, start, end, expected);
+    } else if (adt_value_type(source, expected)) {
+        value = emit_enum_value(source, hir, start, end, expected);
+    } else {
+        char *actual = initializer_type_bounded(
+            source, hir, enclosing_function_open(source, start), start, end
+        );
+        if (strcmp(expected, actual) != 0) {
+            value = lower_error("E2S32", "constructor payload type mismatch", start);
+        } else if (strcmp(expected, "Bool") == 0 && token_end(source, start) == end &&
+                   (token_equal(source, start, "true") || token_equal(source, start, "false"))) {
+            value = token_copy(source, start);
+        } else {
+            value = emit_expression(source, hir, start, end);
+            if (!*value) {
+                free(value);
+                value = lower_error("E2S32", "unsupported constructor payload", start);
+            }
+        }
+        free(actual);
+    }
+    free(expected);
+    return value;
+}
+
+static char *emit_enum_value(
     const char *source,
     const char *hir,
     int64_t start,
@@ -9712,27 +9999,37 @@ static char *emit_enum_value(
             cursor
         );
     }
+    /* The use row wins over constructor spelling. A parameter called
+     * None can carry Some, and its full argument tuple must still agree. */
+    char *binding_id = hir_use_binding_id(hir, cursor);
+    if (binding_id[0] != '\0') {
+        free(name);
+        if (open < end) {
+            free(binding_id);
+            return lower_error(
+                "E2S32", "concrete enum binding is not a constructor", cursor
+            );
+        }
+        char *binding_type = hir_binding_field(hir, binding_id, 5);
+        bool matches = strcmp(binding_type, enum_type) == 0;
+        free(binding_type);
+        if (!matches) {
+            free(binding_id);
+            return lower_error(
+                "E2S32", "concrete enum binding has the wrong type", cursor
+            );
+        }
+        Buffer output;
+        buffer_init(&output);
+        buffer_format(&output, "k_b%s", binding_id);
+        free(binding_id);
+        return output.data;
+    }
+    free(binding_id);
     if (open >= end) {
-        /*
-         * #1503. A payload-free constructor, before the binding lookup.
-         *
-         * This branch treated every bare identifier as a binding and
-         * returned, so it never reached the constructor handling below —
-         * which is guarded behind a following `(`. `Ok` was therefore a value
-         * only where some other caller compensated, and the annotated-`let`
-         * lowerer is the one that does: it carries its own copy of this
-         * emission rather than coming through here. Argument and return
-         * position had no such compensation, and reported a payload-free
-         * constructor as a *binding* with the wrong type — which reads as an
-         * error in the author's program rather than a shape the slice does
-         * not lower.
-         *
-         * The binding lookup stays as the fallback, so a bare binding of the
-         * wrong enum keeps its existing diagnostic and a constructor of
-         * another enum still reaches the owner check below.
-         */
+        /* #1503. An unbound name can be a payload-free constructor. */
         char *bare_owner = enum_constructor_owner(source, name);
-        if (strcmp(bare_owner, enum_type) == 0) {
+        if (same_enum_owner(bare_owner, enum_type)) {
             int64_t bare_tag = enum_constructor_index(source, enum_type, name);
             int64_t bare_arity = enum_constructor_payload_arity(
                 source,
@@ -9740,59 +10037,30 @@ static char *emit_enum_value(
                 name
             );
             if (bare_tag >= 0 && bare_arity == 0) {
-                Buffer bare;
-                buffer_init(&bare);
-                char *bare_braces = enum_value_braces(
-                    source,
-                    bare_tag,
-                    "INT64_C(0)"
-                );
-                buffer_format(&bare, "((KofunEnumValue)%s)", bare_braces);
-                free(bare_braces);
+                char *bare = enum_constructor_value(source, enum_type, name, bare_tag, "", false);
                 free(bare_owner);
                 free(name);
-                return bare.data;
+                return bare;
             }
             if (bare_tag >= 0) {
                 /* Named without its payload. The arity message below has
                  * always been the right one for this; it was unreachable. */
+                char *error = enum_payload_error(source, enum_type, name, cursor, true);
                 free(bare_owner);
                 free(name);
-                return lower_error(
-                    "E2S32",
-                    "constructor takes one Int payload",
-                    cursor
-                );
+                return error;
             }
         }
         free(bare_owner);
-        char *binding_id = hir_use_binding_id(hir, cursor);
-        char *binding_type = hir_binding_field(hir, binding_id, 5);
-        if (
-            binding_id[0] == '\0' ||
-            strcmp(binding_type, enum_type) != 0
-        ) {
-            free(binding_type);
-            free(binding_id);
-            free(name);
-            return lower_error(
-                "E2S32",
-                "concrete enum binding has the wrong type",
-                cursor
-            );
-        }
-        Buffer output;
-        buffer_init(&output);
-        buffer_format(&output, "k_b%s", binding_id);
-        free(binding_type);
-        free(binding_id);
         free(name);
-        return output.data;
+        return lower_error(
+            "E2S32", "concrete enum binding has the wrong type", cursor
+        );
     }
 
     char *constructor_owner = enum_constructor_owner(source, name);
     if (constructor_owner[0] != '\0') {
-        if (strcmp(constructor_owner, enum_type) != 0) {
+        if (!same_enum_owner(constructor_owner, enum_type)) {
             free(constructor_owner);
             free(name);
             return lower_error(
@@ -9844,23 +10112,18 @@ static char *emit_enum_value(
                 free(name);
                 return error;
             }
+            char *error = arity == 1
+                ? enum_payload_error(source, enum_type, name, cursor, true)
+                : lower_error("E2S32", "constructor takes no payload", cursor);
             free(payload_record);
             free(constructor_owner);
             free(name);
-            return lower_error(
-                "E2S32",
-                arity == 1 ?
-                    "constructor takes one Int payload" :
-                    "constructor takes no payload",
-                cursor
-            );
+            return error;
         }
-        char *payload = owned_text("INT64_C(0)");
+        char *payload = owned_text("");
         if (arity == 1) {
-            int64_t payload_end = expression_end(source, payload_start);
-            int64_t close = payload_end < 0 ?
-                -1 :
-                skip_trivia(source, payload_end);
+            int64_t payload_end = enum_payload_end(source, enum_type, name, payload_start);
+            int64_t close = payload_end < 0 ? -1 : skip_trivia(source, payload_end);
             if (payload_record[0] != '\0') {
                 if (
                     payload_end < 0 ||
@@ -9900,48 +10163,30 @@ static char *emit_enum_value(
                     free(name);
                     return record_value;
                 }
-                char *record_braces = enum_record_value_braces(
-                    name,
-                    tag,
-                    record_value
+                char *record_output = enum_constructor_value(
+                    source, enum_type, name, tag, record_value, true
                 );
-                Buffer record_output;
-                buffer_init(&record_output);
-                buffer_format(
-                    &record_output,
-                    "((KofunEnumValue)%s)",
-                    record_braces
-                );
-                free(record_braces);
                 free(record_value);
                 free(payload);
                 free(payload_record);
                 free(constructor_owner);
                 free(name);
-                return record_output.data;
+                return record_output;
             }
             if (
                 payload_end < 0 ||
                 close >= length ||
                 !token_equal(source, close, ")")
             ) {
+                char *error = enum_payload_error(source, enum_type, name, payload_start, false);
                 free(payload);
                 free(payload_record);
                 free(constructor_owner);
                 free(name);
-                return lower_error(
-                    "E2S32",
-                    "concrete enum payload must be one Int expression",
-                    payload_start
-                );
+                return error;
             }
             free(payload);
-            payload = enum_int_payload_value(
-                source,
-                hir,
-                payload_start,
-                payload_end
-            );
+            payload = enum_payload_value(source, hir, enum_type, name, payload_start, payload_end);
             if (strncmp(payload, "error[", 6) == 0) {
                 free(payload_record);
                 free(constructor_owner);
@@ -9949,16 +10194,12 @@ static char *emit_enum_value(
                 return payload;
             }
         }
-        char *braces = enum_value_braces(source, tag, payload);
-        Buffer output;
-        buffer_init(&output);
-        buffer_format(&output, "((KofunEnumValue)%s)", braces);
-        free(braces);
+        char *output = enum_constructor_value(source, enum_type, name, tag, payload, false);
         free(payload);
         free(payload_record);
         free(constructor_owner);
         free(name);
-        return output.data;
+        return output;
     }
     free(constructor_owner);
 
@@ -10326,11 +10567,9 @@ static char *call_slot_declaration_prefix(
     if (strcmp(carrier, "Int?") == 0) {
         return owned_text("KofunOptionalInt ");
     }
-    if (enum_constructor_count(source, carrier) >= 0) {
-        return owned_text("KofunEnumValue ");
-    }
-    if (record_declaration_start(source, carrier) >= 0) {
-        char *c_type = record_c_type_name(carrier);
+    bool is_enum = enum_constructor_count(source, carrier) >= 0;
+    if (is_enum || record_declaration_start(source, carrier) >= 0) {
+        char *c_type = is_enum ? enum_c_type_name(source, carrier) : record_c_type_name(source, carrier);
         Buffer prefix;
         buffer_init(&prefix);
         buffer_format(&prefix, "%s ", c_type);
@@ -10355,10 +10594,16 @@ static char *call_slot_zero(
         return owned_text("KOFUN_OPTIONAL_INT_NONE");
     }
     if (enum_constructor_count(source, carrier) >= 0) {
-        return owned_text("KOFUN_ENUM_ZERO");
+        if (!adt_value_type(source, carrier)) return owned_text("KOFUN_ENUM_ZERO");
+        char *symbol = adt_c_type_name(source, carrier);
+        Buffer zero;
+        buffer_init(&zero);
+        buffer_format(&zero, "((%s){0})", symbol);
+        free(symbol);
+        return zero.data;
     }
     if (record_declaration_start(source, carrier) >= 0) {
-        char *c_type = record_c_type_name(carrier);
+        char *c_type = record_c_type_name(source, carrier);
         Buffer zero;
         buffer_init(&zero);
         buffer_format(&zero, "((%s){0})", c_type);
@@ -13731,6 +13976,19 @@ static char *emit_unary(
         }
         free(value);
         return output.data;
+    }
+    /* A correctly typed aggregate call takes the emit_enum_value path.
+     * Refuse a call that instead reaches a scalar slot, e.g. print(make()). */
+    if (strcmp(token_kind(source, cursor), "identifier") == 0 &&
+        token_equal(source, skip_trivia(source, token_end(source, cursor)), "(") &&
+        strchr(source, '[') && strstr(source, "type")) {
+        char *name = token_copy(source, cursor);
+        char *type = function_return_type(source, name);
+        bool adt = *type && enum_constructor_count(source, type) >= 0 &&
+            adt_value_type(source, type);
+        free(type);
+        free(name);
+        if (adt) return lower_error("E2S32", "enum call requires an enum value position", cursor);
     }
     return emit_primary(source, hir, cursor, end);
 }
@@ -17167,45 +17425,19 @@ static const char *bytes_producer_refusal(
         return "managed-result call";
     }
 
-    /* A returned `read`/`edit` parameter is a borrow leaving the frame that
-     * owns it -- the caller's storage would gain a second owner without the
-     * caller ever transferring it. */
-    int64_t parameters = parameter_open(source, declaration);
-    int64_t parameters_end = parameters < 0
-        ? -1
-        : balanced_end(source, parameters, "(", ")");
-    if (parameters_end >= 0) {
-        int64_t parameter = skip_trivia(
-            source,
-            token_end(source, parameters)
-        );
-        while (
-            parameter < parameters_end &&
-            !token_equal(source, parameter, ")")
-        ) {
-            int64_t name_at = parameter_internal_start(
-                source,
-                parameter,
-                parameters_end
-            );
-            if (name_at < 0) break;
-            char *parameter_name = token_copy(source, name_at);
-            char *returned = token_copy(source, returned_name);
-            bool same = strcmp(parameter_name, returned) == 0;
-            free(returned);
-            free(parameter_name);
-            if (same) return "escaping return";
-            int64_t separator = skip_trivia(source, name_at);
-            while (
-                separator < parameters_end &&
-                !token_equal(source, separator, ",")
-            ) {
-                separator = skip_trivia(source, token_end(source, separator));
-            }
-            if (separator >= parameters_end) break;
-            parameter = skip_trivia(source, token_end(source, separator));
-        }
+    /* Resolve the returned value by binding ID. A comma in a constructed
+     * type cannot terminate this check or hide a later borrowed parameter. */
+    char *binding = hir_use_binding_id(hir, returned_name);
+    bool parameter = false;
+    if (*binding) {
+        char *scope = hir_binding_field(hir, binding, 2);
+        char *kind = hir_scope_field(hir, scope, 3);
+        parameter = strcmp(kind, "parameters") == 0;
+        free(kind);
+        free(scope);
     }
+    free(binding);
+    if (parameter) return "escaping return";
     return "";
 }
 
@@ -17427,14 +17659,15 @@ static char *core_parameters(
         ) {
             char *parameter_type = token_copy(source, type_cursor);
             if (enum_constructor_count(source, parameter_type) >= 0) {
-                type_end = token_end(source, type_cursor);
+                /* Consume the whole application, including nested arguments. */
+                type_end = annotation_type_end(source, type_cursor);
+                char *identity = annotation_type_text(source, type_cursor);
+                char *c_type = enum_c_type_name(source, identity);
+                free(identity);
                 Buffer aggregate;
                 buffer_init(&aggregate);
-                buffer_format(
-                    &aggregate,
-                    "KofunEnumValue k_b%s",
-                    binding_id
-                );
+                buffer_format(&aggregate, "%s k_b%s", c_type, binding_id);
+                free(c_type);
                 declarator = aggregate.data;
             } else if (
                 record_declaration_start(source, parameter_type) >= 0
@@ -17444,7 +17677,7 @@ static char *core_parameters(
                     source,
                     type_cursor
                 );
-                char *c_type = record_c_type_name(parameter_identity);
+                char *c_type = record_c_type_name(source, parameter_identity);
                 free(parameter_identity);
                 Buffer aggregate;
                 buffer_init(&aggregate);
@@ -20674,10 +20907,7 @@ static bool enum_declaration_syntax_token(
                     token_end(source, colon)
                 );
                 if (type_cursor == target) return true;
-                int64_t equals = skip_trivia(
-                    source,
-                    token_end(source, type_cursor)
-                );
+                int64_t equals = skip_trivia(source, annotation_type_end(source, type_cursor));
                 int64_t initializer = skip_trivia(
                     source,
                     token_end(source, equals)
@@ -20781,6 +21011,18 @@ static bool record_initializer_constructor_token(
     return false;
 }
 
+/* Keep bracketed constructor arguments out of lexical use resolution.
+ * The constructor lowerer owns the diagnostic for explicit arguments. */
+static int64_t after_constructor_arguments(const char *source, const char *name, int64_t after) {
+    if (token_equal(source, after, "[")) {
+        char *owner = enum_constructor_owner(source, name);
+        int64_t end = *owner ? balanced_end(source, after, "[", "]") : -1;
+        free(owner);
+        if (end >= 0) return skip_trivia(source, end);
+    }
+    return after;
+}
+
 static bool enum_initializer_constructor_token(
     const char *source,
     int64_t function_open,
@@ -20799,10 +21041,7 @@ static bool enum_initializer_constructor_token(
                     source,
                     token_end(source, colon)
                 );
-                int64_t equals = skip_trivia(
-                    source,
-                    token_end(source, type_cursor)
-                );
+                int64_t equals = skip_trivia(source, annotation_type_end(source, type_cursor));
                 int64_t initializer = skip_trivia(
                     source,
                     token_end(source, equals)
@@ -22217,6 +22456,27 @@ static char *fixed_clone_type(
     return result.data;
 }
 
+/* Match guards read the arm's payload before its body brace. Use the
+ * resolved binding, including its substituted type. During inference the
+ * scope pass is still building use rows, and annotated constructor heads
+ * have no such row. Fall back to the visible declarations in those cases. */
+static char *initializer_binding_id(
+    const char *source,
+    const char *hir,
+    int64_t function_open,
+    int64_t cursor,
+    const char *name
+) {
+    char *binding_id = hir_use_binding_id(hir, cursor);
+    if (binding_id[0] != '\0') return binding_id;
+    free(binding_id);
+    int64_t scope_open = parent_block_open(source, function_open, cursor);
+    char *scope_id = hir_scope_id_for_open(hir, scope_open);
+    binding_id = hir_resolve_binding(hir, scope_id, cursor, name);
+    free(scope_id);
+    return binding_id;
+}
+
 /* Bounded classification keeps operators after one subexpression from
  * changing that subexpression's type. */
 static char *initializer_type_bounded(
@@ -22456,14 +22716,9 @@ static char *initializer_type_bounded(
             if (builtin != NULL) return owned_text(builtin);
             return owned_text("Int");
         }
-        int64_t scope_open = parent_block_open(
-            source,
-            function_open,
-            cursor
+        char *binding_id = initializer_binding_id(
+            source, hir, function_open, cursor, name
         );
-        char *scope_id = hir_scope_id_for_open(hir, scope_open);
-        char *binding_id = hir_resolve_binding(hir, scope_id, cursor, name);
-        free(scope_id);
         if (binding_id[0] != '\0') {
             bool callable =
                 lambda_binding_open(source, hir, binding_id) >= 0 ||
@@ -23819,6 +24074,49 @@ static char *unknown_lexical_binding(const char *source, int64_t cursor) {
     return message.data;
 }
 
+static int64_t enum_match_end(const char *source, int64_t start);
+
+/* The Kofun half's value_match_end: the closing brace when `{` directly
+ * follows the scrutinee, and -1 for any other shape, such as `match take`. */
+static int64_t value_match_scope_end(const char *source, int64_t start) {
+    int64_t value_start = skip_trivia(source, token_end(source, start));
+    int64_t value_close = condition_end(source, value_start);
+    if (value_close < 0) return enum_match_end(source, start);
+    int64_t arms_open = skip_trivia(source, value_close);
+    if (arms_open >= (int64_t)strlen(source) ||
+        !token_equal(source, arms_open, "{")) {
+        return -1;
+    }
+    return balanced_end(source, arms_open, "{", "}");
+}
+
+/* A constructor slot gets its type from substitution, not a function parameter. */
+static bool adt_payload_position(const char *source, int64_t target) {
+    char *position = call_argument_parameter_property(source, target, "callee");
+    if (!*position) { free(position); return false; }
+    char *name = token_copy(source, decimal_value(position));
+    free(position);
+    char *owner = enum_constructor_owner(source, name);
+    bool payload = *owner && function_start_named(source, name) < 0 &&
+        adt_value_type(source, owner);
+    free(owner);
+    free(name);
+    return payload;
+}
+
+/* Only a typed enum slot can fall back to a constructor once a local
+ * with the same name goes out of scope. A scalar use keeps E2S35. */
+static bool enum_value_position(
+    const char *source, int64_t cursor, const char *owner, bool returning
+) {
+    if (!*owner) return false;
+    char *expected = returning ? function_return_type_containing(source, cursor)
+        : call_argument_expected_type(source, cursor);
+    bool same = same_enum_owner(expected, owner);
+    free(expected);
+    return same || adt_payload_position(source, cursor);
+}
+
 static char *build_scope_hir_analysis_mode(
     const char *source,
     bool preserve_pattern_candidates,
@@ -24476,7 +24774,19 @@ static char *build_scope_hir_analysis_mode(
                     token_end(source, after_name)
                 );
                 int64_t visible_start = -1;
-                if (value_control(source, initializer)) {
+                /* #1270: a value match initializes the binding at its closing
+                 * brace, exactly as the Kofun half's value_match_end does;
+                 * expression_end reads only the subject and would stop at the
+                 * arms' opening brace. Checked before value_control because
+                 * the analysis-mode walk precedes enum-type resolution, so
+                 * parse_value_control's non-enum path would set the end at
+                 * the arms' opening brace instead. */
+                if (token_equal(source, initializer, "match")) {
+                    visible_start = value_match_scope_end(source, initializer);
+                    if (visible_start < 0) {
+                        visible_start = token_end(source, initializer);
+                    }
+                } else if (value_control(source, initializer)) {
                     char *value_result = parse_value_control(
                         source,
                         hir.data,
@@ -24786,9 +25096,9 @@ static char *build_scope_hir_analysis_mode(
                          * rules and the alias refusal then see the payload's
                          * real type instead of an `Int`. */
                         if (
-                            pattern_owner[0] == '\0' &&
-                            (strcmp(pattern_constructor, "Ok") == 0 ||
-                             strcmp(pattern_constructor, "Err") == 0)
+                            pattern_owner[0] != '\0' ||
+                            strcmp(pattern_constructor, "Ok") == 0 ||
+                            strcmp(pattern_constructor, "Err") == 0
                         ) {
                             int64_t scrutinee = skip_trivia(
                                 source,
@@ -24835,7 +25145,19 @@ static char *build_scope_hir_analysis_mode(
                                     scrutinee_binding,
                                     5
                                 );
-                                if (
+                                if (adt_value_type(source, scrutinee_type)) {
+                                    free(pattern_binding_type);
+                                    pattern_binding_type = adt_payload_type(
+                                        source, scrutinee_type, pattern_constructor
+                                    );
+                                    /* A foreign or payload-free constructor has
+                                     * no field to substitute. Preserve the name
+                                     * for recovery without claiming a type. */
+                                    if (pattern_binding_type[0] == '\0') {
+                                        free(pattern_binding_type);
+                                        pattern_binding_type = owned_text("unavailable");
+                                    }
+                                } else if (pattern_owner[0] == '\0' &&
                                     strncmp(
                                         scrutinee_type,
                                         "Result[Fixed[",
@@ -25239,6 +25561,7 @@ static char *build_scope_hir_analysis_mode(
                         source,
                         annotation_type_end(source, cursor)
                     );
+                    after = after_constructor_arguments(source, name, after);
                     const char *role = token_equal(source, after, "=") ?
                         "assign" : "read";
                     if (binding_id[0] != '\0') {
@@ -25316,12 +25639,16 @@ static char *build_scope_hir_analysis_mode(
                         !unresolved_assignment
                     ) {
                         char *owner = enum_constructor_owner(source, name);
-                        char *pending = hir_pending_declaration(
-                            hir.data,
-                            scope_id,
-                            cursor,
-                            name
-                        );
+                        if (!enum_value_position(
+                            source, cursor, owner,
+                            preceding >= 0 && token_equal(source, preceding, "return")
+                        )) {
+                            char *pending = hir_pending_declaration(
+                                hir.data,
+                                scope_id,
+                                cursor,
+                                name
+                            );
                             if (pending[0] != '\0') {
                                 Buffer message;
                                 buffer_init(&message);
@@ -25404,6 +25731,7 @@ static char *build_scope_hir_analysis_mode(
                                 return message.data;
                             }
                             free(escaped);
+                        }
                         /* A declared Core function passed as an argument is
                          * that function used as a value. It is not a lexical
                          * binding, so nothing resolves it here, and reporting
@@ -25441,10 +25769,15 @@ static char *build_scope_hir_analysis_mode(
                     }
                     free(scope_id);
                     free(binding_id);
+                    cursor = after;
+                } else {
+                    cursor = skip_trivia(source, token_end(source, cursor));
+                    if (initializer_token) cursor = after_constructor_arguments(source, name, cursor);
                 }
                 free(name);
+            } else {
+                cursor = skip_trivia(source, token_end(source, cursor));
             }
-            cursor = skip_trivia(source, token_end(source, cursor));
         }
         /* #1662. The typed `?` nodes come last, once this function's
          * bindings and uses are recorded, so an operand's type resolves
@@ -25547,7 +25880,18 @@ static char *validate_enum_uses(const char *source, const char *hir) {
                     function_open,
                     cursor
                 );
-                char *binding_id = hir_use_binding_id(hir, cursor);
+                char *binding_id = initializer_token ?
+                    initializer_binding_id(source, hir, function_open, cursor, name) :
+                    hir_use_binding_id(hir, cursor);
+                if (initializer_token && binding_id[0] != '\0') {
+                    free(binding_id);
+                    free(name);
+                    free(previous);
+                    free(constructor_names);
+                    return lower_error(
+                        "E2S32", "concrete enum binding is not a constructor", cursor
+                    );
+                }
                 char *binding_type = hir_binding_field(
                     hir,
                     binding_id,
@@ -25603,27 +25947,12 @@ static char *validate_enum_uses(const char *source, const char *hir) {
                             bool match_scrutinee =
                                 strcmp(previous, "match") == 0 &&
                                 token_equal(source, after, "{");
-                            char *argument_type =
-                                call_argument_expected_type(source, cursor);
-                            char *return_type =
-                                function_return_type_containing(
-                                    source,
-                                    cursor
-                                );
-                            bool enum_argument =
-                                strcmp(argument_type, binding_type) == 0;
-                            bool enum_return =
-                                strcmp(previous, "return") == 0 &&
-                                strcmp(return_type, binding_type) == 0;
-                            bool bit_expression =
-                                int_bit_expression_contains(source, cursor);
-                            free(argument_type);
-                            free(return_type);
                             if (
                                 !match_scrutinee &&
-                                !enum_argument &&
-                                !enum_return &&
-                                !bit_expression
+                                !(strcmp(previous, "take") == 0 && strchr(binding_type, '[')) &&
+                                !int_bit_expression_contains(source, cursor) &&
+                                !enum_value_position(source, cursor, binding_type,
+                                    strcmp(previous, "return") == 0)
                             ) {
                                 Buffer error;
                                 buffer_init(&error);
@@ -25665,41 +25994,11 @@ static char *validate_enum_uses(const char *source, const char *hir) {
                                     source,
                                     name
                                 );
-                                char *argument_type =
-                                    call_argument_expected_type(
-                                        source,
-                                        cursor
-                                    );
-                                char *return_type =
-                                    function_return_type_containing(
-                                        source,
-                                        cursor
-                                    );
-                                bool enum_argument =
-                                    constructor_owner[0] != '\0' &&
-                                    strcmp(
-                                        argument_type,
-                                        constructor_owner
-                                    ) == 0;
-                                bool enum_return =
-                                    constructor_owner[0] != '\0' &&
-                                    strcmp(previous, "return") == 0 &&
-                                    strcmp(
-                                        return_type,
-                                        constructor_owner
-                                    ) == 0;
-                                bool bit_expression =
-                                    int_bit_expression_contains(
-                                        source,
-                                        cursor
-                                    );
-                                free(argument_type);
-                                free(return_type);
                                 if (
                                     constructor_owner[0] != '\0' &&
-                                    !enum_argument &&
-                                    !enum_return &&
-                                    !bit_expression
+                                    !int_bit_expression_contains(source, cursor) &&
+                                    !enum_value_position(source, cursor, constructor_owner,
+                                        strcmp(previous, "return") == 0)
                                 ) {
                                     Buffer error;
                                     buffer_init(&error);
@@ -25943,16 +26242,6 @@ static char *lower_enum_match(
     );
     bool seen_catchall = false;
     bool dense_eligible = true;
-    char *match_result_type = function_return_type_containing(
-        source,
-        function_open
-    );
-    bool match_returns_enum =
-        enum_constructor_count(source, match_result_type) >= 0;
-    free(match_result_type);
-    const char *failure_result =
-        is_main ? "1" :
-        (match_returns_enum ? "KOFUN_ENUM_ZERO" : "0");
     while (arm_cursor < length && !token_equal(source, arm_cursor, "}")) {
         int64_t pattern_start = arm_cursor;
         PatternSummary pattern_summary_value = pattern_summary(
@@ -26107,15 +26396,15 @@ static char *lower_enum_match(
                         pattern,
                         payload_record
                     );
-                } else {
+                } else if (arity == 1) {
+                    char *type = enum_payload_spelling(source, enum_type, pattern);
                     buffer_format(
-                        &message,
-                        arity == 1 ?
-                            "constructor pattern `%s` must bind its one `Int` "
-                            "payload or use `_`" :
-                            "constructor pattern `%s` takes no payload",
-                        pattern
+                        &message, "constructor pattern `%s` must bind its one `%s` payload or use `_`",
+                        pattern, type
                     );
+                    free(type);
+                } else {
+                    buffer_format(&message, "constructor pattern `%s` takes no payload", pattern);
                 }
                 free(payload_record);
                 free(pattern);
@@ -26320,26 +26609,34 @@ static char *lower_enum_match(
                     catchall_name_start
                 );
             }
+            char *prefix = call_slot_declaration_prefix(source, enum_type);
             buffer_format(
                 &payload_declaration,
-                "            KofunEnumValue k_b%s = "
+                "            %sk_b%s = "
                 "kofun_match_value;\n"
                 "            (void)k_b%s;\n",
+                prefix,
                 catchall_id,
                 catchall_id
             );
+            free(prefix);
             free(catchall_id);
         }
         if (guarded) {
+            char *match_result_type = function_return_type_containing(source, function_open);
+            char *zero = !is_main && enum_constructor_count(source, match_result_type) >= 0
+                ? call_slot_zero(source, match_result_type) : NULL;
+            free(match_result_type);
             char *guard = emit_condition_into(
                 source,
                 hir,
                 guard_start,
                 guard_end,
                 "kofun_match_guard",
-                failure_result,
+                is_main ? "1" : (zero ? zero : "0"),
                 "            "
             );
+            free(zero);
             /* A rejected guard is refused, not spliced into the dispatch
              * (#1658). */
             if (strncmp(guard, "error[", 6) == 0) {
@@ -26453,18 +26750,20 @@ static char *lower_enum_match(
     }
 
     char *binding_id = hir_use_binding_id(hir, value_start);
+    char *match_c_type = enum_c_type_name(source, enum_type);
     Buffer emitted;
     buffer_init(&emitted);
     if (dense_eligible && !seen_catchall) {
         buffer_format(
             &emitted,
             "    {\n"
-            "        KofunEnumValue kofun_match_value = k_b%s;\n"
+            "        %s kofun_match_value = k_b%s;\n"
             "        (void)kofun_match_value;\n"
             "        switch (kofun_match_value.tag) {\n"
             "%s"
             "        }\n"
             "    }\n",
+            match_c_type,
             binding_id,
             dense_dispatch.data
         );
@@ -26472,15 +26771,17 @@ static char *lower_enum_match(
         buffer_format(
             &emitted,
             "    {\n"
-            "        KofunEnumValue kofun_match_value = k_b%s;\n"
+            "        %s kofun_match_value = k_b%s;\n"
             "        (void)kofun_match_value;\n"
             "        bool kofun_match_selected = false;\n"
             "%s"
             "    }\n",
+            match_c_type,
             binding_id,
             dispatch.data
         );
     }
+    free(match_c_type);
     free(binding_id);
     free(covered.data);
     free(dispatch.data);
@@ -26762,15 +27063,15 @@ static char *parse_value_enum_match(
                         pattern,
                         payload_record
                     );
-                } else {
+                } else if (arity == 1) {
+                    char *type = enum_payload_spelling(source, enum_type, pattern);
                     buffer_format(
-                        &message,
-                        arity == 1 ?
-                            "constructor pattern `%s` must bind its one `Int` "
-                            "payload or use `_`" :
-                            "constructor pattern `%s` takes no payload",
-                        pattern
+                        &message, "constructor pattern `%s` must bind its one `%s` payload or use `_`",
+                        pattern, type
                     );
+                    free(type);
+                } else {
+                    buffer_format(&message, "constructor pattern `%s` takes no payload", pattern);
                 }
                 free(payload_record);
                 free(pattern);
@@ -27092,14 +27393,17 @@ static char *emit_value_enum_match_into(
                     catchall_name_start
                 );
             }
+            char *prefix = call_slot_declaration_prefix(source, enum_type);
             buffer_format(
                 &payload_declaration,
-                "            KofunEnumValue k_b%s = "
+                "            %sk_b%s = "
                 "kofun_match_value;\n"
                 "            (void)k_b%s;\n",
+                prefix,
                 catchall_id,
                 catchall_id
             );
+            free(prefix);
             free(catchall_id);
         }
         char *arm_body = emit_value_into(
@@ -27177,19 +27481,22 @@ static char *emit_value_enum_match_into(
         }
     }
     char *binding_id = hir_use_binding_id(hir, value_start);
+    char *match_c_type = enum_c_type_name(source, enum_type);
     Buffer emitted;
     buffer_init(&emitted);
     buffer_format(
         &emitted,
         "    {\n"
-        "        KofunEnumValue kofun_match_value = k_b%s;\n"
+        "        %s kofun_match_value = k_b%s;\n"
         "        (void)kofun_match_value;\n"
         "        bool kofun_match_selected = false;\n"
         "%s"
         "    }\n",
+        match_c_type,
         binding_id,
         dispatch.data
     );
+    free(match_c_type);
     free(binding_id);
     free(dispatch.data);
     return emitted.data;
@@ -27324,7 +27631,7 @@ static char *lower_record_binding(
             open
         );
     }
-    char *c_type = record_c_type_name(record_type);
+    char *c_type = record_c_type_name(source, record_type);
     Buffer emitted;
     Buffer covered;
     buffer_init(&emitted);
@@ -27944,7 +28251,7 @@ static char *unused_parameter_discards(
         buffer_format(&out, "%s", discard);
         free(discard);
         free(binding_id);
-        int64_t separator = skip_trivia(source, type_cursor);
+        int64_t separator = skip_trivia(source, annotation_type_end(source, type_cursor));
         while (
             separator < parameters_end &&
             !token_equal(source, separator, ",")
@@ -28014,14 +28321,14 @@ static char *bytes_parameter_releases(
             if (strncmp(type, "Fixed[", 6) == 0) {
                 buffer_format(&out, "kofun_fixed_drop(&k_b%s.value)%s", id, comma_form ? ", " : "; ");
             } else if (record_has_fixed_field(source, type)) {
-                char *carrier = record_c_type_name(type);
+                char *carrier = record_c_type_name(source, type);
                 buffer_format(&out, "%s_drop(&k_b%s)%s", carrier, id, comma_form ? ", " : "; ");
                 free(carrier);
             }
             free(id);
             free(type);
         }
-        int64_t separator = skip_trivia(source, type_cursor);
+        int64_t separator = skip_trivia(source, annotation_type_end(source, type_cursor));
         while (
             separator < parameters_end &&
             !token_equal(source, separator, ",")
@@ -29508,7 +29815,7 @@ static const char *inferred_local_c_type(
     } else if (strcmp(binding_type, "Bytes") == 0) {
         c_type = "KofunBytesValue";
     } else if (record_declaration_start(source, binding_type) >= 0) {
-        *owned_type = record_c_type_name(binding_type);
+        *owned_type = record_c_type_name(source, binding_type);
         c_type = *owned_type;
     }
     return c_type;
@@ -29635,7 +29942,7 @@ static char *lower_body_with_workspace(
         free(c_type);
     }
     if (returns_record) {
-        char *c_type = record_c_type_name(body_result_type);
+        char *c_type = record_c_type_name(source, body_result_type);
         buffer_format(&workspace->failure_record, "((%s){0})", c_type);
         free(c_type);
     }
@@ -29650,10 +29957,18 @@ static char *lower_body_with_workspace(
         free(scale);
         free(identity);
     }
+    bool returns_adt = returns_enum && adt_value_type(source, body_result_type);
+    if (returns_adt) {
+        char *c_type = adt_c_type_name(source, body_result_type);
+        buffer_format(&workspace->failure_record, "((%s){0})", c_type);
+        free(c_type);
+    }
     free(body_result_type);
     const char *failure_result = "0";
     if (is_main) {
         failure_result = "1";
+    } else if (returns_adt) {
+        failure_result = workspace->failure_record.data;
     } else if (returns_enum) {
         failure_result = "KOFUN_ENUM_ZERO";
     } else if (returns_record || returns_fixed_result || returns_fixed) {
@@ -30221,7 +30536,7 @@ static char *lower_body_with_workspace(
             }
             if (record_type != NULL) {
                 if (record_has_fixed_field(source, record_type)) {
-                    char *carrier = record_c_type_name(record_type);
+                    char *carrier = record_c_type_name(source, record_type);
                     buffer_format(&workspace->release_cleanup, "%s_drop(&k_b%s); ", carrier, binding_id);
                     buffer_format(&workspace->release_comma, "%s_drop(&k_b%s), ", carrier, binding_id);
                     Buffer release;
@@ -30279,7 +30594,7 @@ static char *lower_body_with_workspace(
                             free(emitted.data);
                             return value;
                         }
-                        char *c_type = record_c_type_name(record_type);
+                        char *c_type = record_c_type_name(source, record_type);
                         buffer_format(
                             &emitted,
                             "    %s k_b%s = %s;\n"
@@ -30379,14 +30694,17 @@ static char *lower_body_with_workspace(
                             free(emitted.data);
                             return value;
                         }
+                        char *declared_symbol = enum_c_type_name(source, enum_type);
                         buffer_format(
                             &emitted,
-                            "    KofunEnumValue k_b%s = %s;\n"
+                            "    %s k_b%s = %s;\n"
                             "    if (kofun_failed) return %s;\n",
-                            binding_id,
-                            value,
-                            failure_result
+                            declared_symbol, binding_id, value, failure_result
                         );
+                        free(declared_symbol);
+                        char *discard = unused_binding_discard(hir, binding_id);
+                        buffer_append(&emitted, discard);
+                        free(discard);
                         free(value);
                         free(enum_type);
                         free(binding_id);
@@ -30487,14 +30805,12 @@ static char *lower_body_with_workspace(
                             constructor,
                             payload_record
                         );
+                    } else if (arity == 1) {
+                        char *type = enum_payload_spelling(source, enum_type, constructor);
+                        buffer_format(&message, "constructor `%s` takes one `%s` payload", constructor, type);
+                        free(type);
                     } else {
-                        buffer_format(
-                            &message,
-                            arity == 1 ?
-                                "constructor `%s` takes one `Int` payload" :
-                                "constructor `%s` takes no payload",
-                            constructor
-                        );
+                        buffer_format(&message, "constructor `%s` takes no payload", constructor);
                     }
                     free(payload_record);
                     free(constructor);
@@ -30510,23 +30826,14 @@ static char *lower_body_with_workspace(
                     free(message.data);
                     return error;
                 }
-                /*
-                 * Every concrete enum binding holds a tag and one payload
-                 * slot, whether or not its constructor carries a field.  A
-                 * match arm can then read the payload without first proving
-                 * which constructor produced the value, and the two locals
-                 * stay in step through every later assignment.
-                 */
                 int64_t constructor_end = token_end(source, value_start);
+                char *payload = NULL;
                 if (arity == 1) {
                     int64_t payload_start = skip_trivia(
                         source,
                         token_end(source, after_constructor)
                     );
-                    int64_t payload_end = expression_end(
-                        source,
-                        payload_start
-                    );
+                    int64_t payload_end = enum_payload_end(source, enum_type, constructor, payload_start);
                     int64_t close = payload_end < 0 ?
                         -1 :
                         skip_trivia(source, payload_end);
@@ -30558,103 +30865,51 @@ static char *lower_body_with_workspace(
                             free(message.data);
                             return error;
                         }
-                        char *record_value = emit_record_value(
-                            source,
-                            hir,
-                            payload_start,
-                            payload_end,
-                            payload_record
+                        payload = emit_record_value(
+                            source, hir, payload_start, payload_end, payload_record
                         );
-                        if (strncmp(record_value, "error[", 6) == 0) {
-                            free(payload_record);
-                            free(constructor);
-                            free(enum_type);
-                            free(binding_id);
-                            free(name);
-                            free(emitted.data);
-                            return record_value;
-                        }
-                        char *record_braces = enum_record_value_braces(
-                            constructor,
-                            tag,
-                            record_value
-                        );
-                        buffer_format(
-                            &emitted,
-                            "    KofunEnumValue k_b%s = %s;\n"
-                            "    if (kofun_failed) return %s;\n",
-                            binding_id,
-                            record_braces,
-                            failure_result
-                        );
-                        free(record_braces);
-                        free(record_value);
-                        constructor_end = token_end(source, close);
                     } else {
                         if (
                             payload_end < 0 ||
                             close >= length ||
                             !token_equal(source, close, ")")
                         ) {
-                            free(payload_record);
-                            free(constructor);
-                            free(enum_type);
-                            free(binding_id);
-                            free(name);
-                            free(emitted.data);
-                            return lower_error(
-                                "E2S32",
-                                "concrete enum payload must be one Int "
-                                "expression",
-                                payload_start
+                            char *error = enum_payload_error(
+                                source, enum_type, constructor, payload_start, false
                             );
-                        }
-                        char *payload = enum_int_payload_value(
-                            source,
-                            hir,
-                            payload_start,
-                            payload_end
-                        );
-                        if (strncmp(payload, "error[", 6) == 0) {
                             free(payload_record);
                             free(constructor);
                             free(enum_type);
                             free(binding_id);
                             free(name);
                             free(emitted.data);
-                            return payload;
+                            return error;
                         }
-                        char *payload_braces = enum_value_braces(
-                            source,
-                            tag,
-                            payload
+                        payload = enum_payload_value(
+                            source, hir, enum_type, constructor, payload_start, payload_end
                         );
-                        buffer_format(
-                            &emitted,
-                            "    KofunEnumValue k_b%s = %s;\n"
-                            "    if (kofun_failed) return %s;\n",
-                            binding_id,
-                            payload_braces,
-                            failure_result
-                        );
-                        free(payload_braces);
-                        free(payload);
-                        constructor_end = token_end(source, close);
                     }
-                } else {
-                    char *zero_braces = enum_value_braces(
-                        source,
-                        tag,
-                        "INT64_C(0)"
-                    );
-                    buffer_format(
-                        &emitted,
-                        "    KofunEnumValue k_b%s = %s;\n",
-                        binding_id,
-                        zero_braces
-                    );
-                    free(zero_braces);
+                    if (strncmp(payload, "error[", 6) == 0) {
+                        free(payload_record);
+                        free(constructor);
+                        free(enum_type);
+                        free(binding_id);
+                        free(name);
+                        free(emitted.data);
+                        return payload;
+                    }
+                    constructor_end = token_end(source, close);
                 }
+                char *braces = enum_constructor_braces(
+                    source, enum_type, constructor, tag, payload ? payload : "", *payload_record != '\0'
+                );
+                char *declared_symbol = enum_c_type_name(source, enum_type);
+                buffer_format(&emitted, "    %s k_b%s = %s;\n", declared_symbol, binding_id, braces);
+                if (arity == 1)
+                    buffer_format(&emitted, "    if (kofun_failed) return %s;\n", failure_result);
+                free(declared_symbol);
+                free(braces);
+                free(payload);
                 free(payload_record);
                 char *discard = unused_binding_discard(hir, binding_id);
                 buffer_format(&emitted, "%s", discard);
@@ -32361,8 +32616,8 @@ static char *lower_body_with_workspace(
                     value_end,
                     result_type
                 );
-                free(result_type);
                 if (strncmp(value, "error[", 6) == 0) {
+                    free(result_type);
                     free(emitted.data);
                     return value;
                 }
@@ -32375,17 +32630,21 @@ static char *lower_body_with_workspace(
                  * record arms interpolate it and always did, which is what
                  * makes this a slip rather than a decision.
                  */
+                char *symbol = returns_adt ? adt_c_type_name(source, result_type) : NULL;
                 buffer_format(
                     &emitted,
                     "    {\n"
-                    "        KofunEnumValue kofun_result = %s;\n"
+                    "        %s kofun_result = %s;\n"
                     "        if (kofun_failed) return %s;\n"
                     "        %sreturn kofun_result;\n"
                     "    }\n",
+                    symbol ? symbol : "KofunEnumValue",
                     value,
                     failure_result,
                     bytes_cleanup
                 );
+                free(symbol);
+                free(result_type);
                 free(value);
                 cursor = skip_trivia(source, value_end);
             } else if (returns_record) {
@@ -32413,7 +32672,7 @@ static char *lower_body_with_workspace(
                     value_end,
                     result_type
                 );
-                char *c_type = record_c_type_name(result_type);
+                char *c_type = record_c_type_name(source, result_type);
                 free(result_type);
                 if (strncmp(value, "error[", 6) == 0) {
                     free(c_type);
@@ -35422,7 +35681,7 @@ static bool record_used_as_list_element(
 }
 
 static char *emit_record_c_declarations(const char *source) {
-    bool generic = gr_executable_enabled(source);
+    bool generic = aggregate_layout_enabled(source, false);
     int64_t length = (int64_t)strlen(source);
     int64_t cursor = after_optional_module_header(source, 0);
     Buffer declarations;
@@ -35448,7 +35707,7 @@ static char *emit_record_c_declarations(const char *source) {
                         record_type,
                         instance
                     );
-                    char *c_type = record_c_type_name(identity);
+                    char *c_type = record_c_type_name(source, identity);
                     char *emitted = emit_record_c_declaration(
                         source,
                         record_type,
@@ -35460,7 +35719,7 @@ static char *emit_record_c_declarations(const char *source) {
                     free(identity);
                 }
             } else {
-                char *c_type = record_c_type_name(record_type);
+                char *c_type = record_c_type_name(source, record_type);
                 if (!generic) {
                     char *emitted = emit_record_c_declaration(source,record_type,c_type);
                     buffer_append(&declarations,emitted);
@@ -37318,7 +37577,7 @@ static char *validate_struct_identity(const char *source) {
                 char *identity = parameterized
                     ? const_instantiation_at(source, record_type, instance)
                     : owned_text(record_type);
-                char *c_type = record_c_type_name(identity);
+                char *c_type = record_c_type_name(source, identity);
                 if (enum_name_covered(names.data, c_type)) {
                     Buffer error;
                     buffer_init(&error);
@@ -37981,7 +38240,20 @@ static char *lower_c_body(
         } else if (optional_int_result(source, name)) {
             c_result = OPTIONAL_INT_C_TYPE;
         } else if (function_result_is_enum(source, name)) {
-            c_result = "KofunEnumValue";
+            /* #1270: a function returning an ADT instantiation returns the
+             * substituted tagged-union backend type, not KofunEnumValue. */
+            char *adt_result = function_return_type(source, name);
+            if (adt_value_type(source, adt_result)) {
+                c_result_record = adt_c_type_name(source, adt_result);
+                workspace->record_result_types[
+                    workspace->record_result_count++
+                ] = c_result_record;
+                c_result = c_result_record;
+                free(adt_result);
+            } else {
+                free(adt_result);
+                c_result = "KofunEnumValue";
+            }
         } else if (function_result_is_text(source, name)) {
             c_result = "const char *";
         } else if (function_result_is_list_int(source, name)) {
@@ -37999,7 +38271,7 @@ static char *lower_c_body(
             c_result = c_result_record;
         } else if (function_result_is_record(source, name)) {
             char *result_type = function_return_type(source, name);
-            c_result_record = record_c_type_name(result_type);
+            c_result_record = record_c_type_name(source, result_type);
             free(result_type);
             /* validate_core_types caps declarations/functions at 128 before
              * lowering, so the workspace has one slot for every possible
@@ -53241,6 +53513,25 @@ static bool gr_executable_decl(const char *source, int64_t decl) {
     return !token_equal(source, first, "const") && record_declaration_at(source, decl);
 }
 
+/* `type Name[T] = | ... | ...` with type binders (not `[const NAME: Int]`). */
+static bool ga_executable_decl(const char *source, int64_t decl) {
+    if (decl < 0) return false;
+    int64_t open = type_parameter_open(source, decl);
+    if (open < 0) return false;
+    int64_t first = skip_trivia(source, token_end(source, open));
+    return !token_equal(source, first, "const") && adt_declaration_at(source, decl);
+}
+
+/* `type Name[T] = | ... | ...`: find the matching `]`. */
+static int64_t ga_application_end(const char *source, int64_t at) {
+    int64_t open = skip_trivia(source, token_end(source, at));
+    if (!token_equal(source, open, "[")) return -1;
+    char *name = token_copy(source, at);
+    int64_t decl = adt_declaration_start(source, name);
+    free(name);
+    return ga_executable_decl(source, decl) ? balanced_end(source, open, "[", "]") : -1;
+}
+
 static int64_t gr_application_end(const char *source, int64_t at) {
     int64_t open = skip_trivia(source, token_end(source, at));
     if (!token_equal(source, open, "[")) return -1;
@@ -53299,7 +53590,10 @@ static char *gr_field_substitution(const char *source, int64_t decl, int64_t at,
     return field;
 }
 
-static char *gr_argument_hexes(const char *identity, const char *path) {
+/* A nested TypeRef carries its own declaration kind, independently of
+ * the owner. Box[Opt[Int]] and Opt[Box[Int]] use the same HIR identities
+ * here as when each inner application appears on its own. */
+static char *aggregate_argument_hexes(const char *source, const char *identity, const char *path) {
     char *args = gr_executable_args(identity);
     Buffer hexes;
     buffer_init(&hexes);
@@ -53313,8 +53607,9 @@ static char *gr_argument_hexes(const char *identity, const char *path) {
             free(id);
         } else {
             char *base = const_type_base(arg);
-            char *id = gr_type_id(path, base);
-            char *children = gr_argument_hexes(arg, path);
+            const char *kind = adt_declaration_start(source, base) >= 0 ? "adt" : "record";
+            char *id = ga_type_id(path, base, kind);
+            char *children = aggregate_argument_hexes(source, arg, path);
             char *count_hex = scoped_hir_hex(gr_lines(children), 4);
             char *flat = gr_flatten(children);
             buffer_format(&hexes, "03%s%s%s", id, count_hex, flat);
@@ -53326,16 +53621,20 @@ static char *gr_argument_hexes(const char *identity, const char *path) {
     return hexes.data;
 }
 
-static char *gr_record_symbol(const char *identity, const char *path) {
+static char *aggregate_symbol(const char *source, const char *identity, const char *kind) {
+    const char *path = "main.kofun";
+    bool adt = strcmp(kind, "adt") == 0;
     char *base = const_type_base(identity);
-    char *owner = gr_type_id(path, base);
-    char *arguments = gr_argument_hexes(identity, path);
+    char *owner = ga_type_id(path, base, kind);
+    char *arguments = aggregate_argument_hexes(source, identity, path);
     char *id = gr_constructed_id(owner, arguments);
     char *hash = scoped_hir_hash_frame("kofun.id.backend-symbol/v1",
-        "7838365f36342d6c696e757800", id, "007265636f72642d6331312f763100",
+        "7838365f36342d6c696e757800", id,
+        adt ? "006164742d6331312f763100" : "007265636f72642d6331312f763100",
         "6167677265676174652d6c61796f75742d7631");
     static const char alphabet[] = "abcdefghijklmnopqrstuvwxyz234567";
-    char symbol[64] = "KofunGR_";
+    char symbol[64];
+    strcpy(symbol, adt ? "KofunADT_" : "KofunGR_");
     size_t used = strlen(symbol);
     unsigned value = 0, bits = 0;
     for (const char *p = hash; *p; ++p) {
@@ -53372,10 +53671,36 @@ typedef struct GrActiveLayout {
     const struct GrActiveLayout *parent;
 } GrActiveLayout;
 
+/* Generic-ADT layout (#1270): tagged-union C struct per constructor set,
+ * one layout per concrete instantiation. Mirrors gr_* for records. */
+static char *adt_build_layout(const char *source, const char *identity, int64_t at,
+                             const GrActiveLayout *parent, GrConcreteLayouts *layouts);
+
+
 static GrConcreteLayout *gr_find_layout(GrConcreteLayouts *layouts, const char *identity) {
     for (size_t i = 0; i < layouts->count; ++i)
         if (strcmp(layouts->rows[i].identity, identity) == 0) return &layouts->rows[i];
     return NULL;
+}
+
+/* Count dependencies too, including applications discovered only after
+ * substituting a field or payload. Repeated uses share the existing row. */
+static char *aggregate_instance_limit(const GrConcreteLayouts *layouts, const char *base,
+                                      int64_t decl, const char *code) {
+    size_t instances = 0;
+    size_t length = strlen(base);
+    for (size_t i = 0; i < layouts->count; ++i) {
+        const char *prior = layouts->rows[i].identity;
+        if (strncmp(prior, base, length) == 0 &&
+            (prior[length] == '[' || prior[length] == '\0')) ++instances;
+    }
+    if (instances < 8) return NULL;
+    Buffer detail;
+    buffer_init(&detail);
+    buffer_format(&detail, "`%s` has more than 8 instantiations", base);
+    char *error = gr_refusal(code, detail.data, decl);
+    free(detail.data);
+    return error;
 }
 
 static char *gr_build_layout(const char *source, const char *identity, int64_t at,
@@ -53409,7 +53734,7 @@ static char *gr_build_layout(const char *source, const char *identity, int64_t a
     Buffer definition, assertions;
     buffer_init(&definition); buffer_init(&assertions);
     buffer_append(&definition, "typedef struct {\n");
-    char *symbol = record_c_type_name(identity);
+    char *symbol = record_c_type_name(source, identity);
     int64_t size = 0, align = 1;
     char *error = NULL;
     for (int64_t i = 0; i < fields && error == NULL; ++i) {
@@ -53429,7 +53754,16 @@ static char *gr_build_layout(const char *source, const char *identity, int64_t a
             if (!error) {
                 GrConcreteLayout *layout = gr_find_layout(layouts, stored);
                 width = layout->size; boundary = layout->align;
-                c = nested = record_c_type_name(stored);
+                c = nested = record_c_type_name(source, stored);
+            }
+        }
+        /* #1270: a stored field may name an ADT; its layout builds first. */
+        else if (adt_declaration_start(source, stored) >= 0) {
+            error = adt_build_layout(source, stored, at, &active, layouts);
+            if (!error) {
+                GrConcreteLayout *layout = gr_find_layout(layouts, stored);
+                width = layout->size; boundary = layout->align;
+                c = nested = adt_c_type_name(source, stored);
             }
         } else {
             Buffer detail;
@@ -53448,21 +53782,7 @@ static char *gr_build_layout(const char *source, const char *identity, int64_t a
         }
         free(nested); free(stored); free(member); free(field);
     }
-    if (!error) {
-        size_t instances = 0;
-        size_t base_len = strlen(base);
-        for (size_t i = 0; i < layouts->count; ++i) {
-            const char *prior = layouts->rows[i].identity;
-            if (strncmp(prior,base,base_len) == 0 && (prior[base_len] == '[' || prior[base_len] == '\0')) ++instances;
-        }
-        if (instances >= 8) {
-            Buffer detail;
-            buffer_init(&detail);
-            buffer_format(&detail, "`%s` has more than 8 instantiations", base);
-            error = gr_refusal("E2S197", detail.data, decl);
-            free(detail.data);
-        }
-    }
+    if (!error) error = aggregate_instance_limit(layouts, base, decl, "E2S197");
     if (!error) {
         size = record_align_up(size, align);
         if (layouts->count == layouts->capacity) {
@@ -53482,11 +53802,14 @@ static char *gr_build_layout(const char *source, const char *identity, int64_t a
     return error;
 }
 
-static bool gr_executable_enabled(const char *source) {
+static bool aggregate_layout_enabled(const char *source, bool adt_only) {
     if (!strchr(source,'[') || !strstr(source,"type")) return false;
     int64_t length = source_length(source);
     for (int64_t at = after_optional_module_header(source,0); at < length;) {
-        if (gr_executable_decl(source, type_declaration_start(source,at))) return true;
+        int64_t decl = type_declaration_start(source,at);
+        if (!adt_only && gr_executable_decl(source, decl)) return true;
+        /* #1270: an executable generic ADT enables the layout pass too. */
+        if (ga_executable_decl(source, decl)) return true;
         int64_t end = top_level_end(source,at);
         if (end <= at) break;
         at = skip_trivia(source,end);
@@ -53499,16 +53822,31 @@ static char *gr_executable_layouts(const char *source) {
      * resolves a field that uses it, including a forward reference. */
     int64_t length = source_length(source);
     int64_t first = after_optional_module_header(source, 0);
+    bool has_adt = false;
     for (int64_t at = first; at < length;) {
         int64_t decl = type_declaration_start(source, at);
+        /* #1270: an executable generic ADT is lowered by the ADT backend, so
+         * it is not an unsupported parameterized declaration here. */
         if (decl >= 0 && type_parameter_open(source, decl) >= 0 &&
-            !record_declaration_at(source, decl)) {
+            !record_declaration_at(source, decl) &&
+            !adt_declaration_at(source, decl)) {
             return type_parameter_list_error(source, decl);
         }
+        if (ga_executable_decl(source, decl)) has_adt = true;
         int64_t end = top_level_end(source, at);
         if (end <= at) break;
         at = skip_trivia(source, end);
     }
+    /* The mixed profile validates record and ADT members together. Keep
+     * the separate record HIR entry closed over record declarations. */
+    char *table = NULL;
+    if (has_adt) {
+        char *checked = ga_document(source, "main.kofun");
+        if (strncmp(checked, "error[", 6) == 0) return checked;
+        free(checked);
+        table = ga_table(source, "main.kofun");
+    }
+    bool type_slot = false;
     GrConcreteLayouts layouts = {0};
     buffer_init(&layouts.definitions);
     char *error = NULL;
@@ -53517,7 +53855,7 @@ static char *gr_executable_layouts(const char *source) {
         if (decl >= 0) {
             int64_t end = type_declaration_end(source,decl);
             if (end <= at) { error = gr_refusal("E2S201","malformed record declaration",decl); break; }
-            if (gr_executable_decl(source,decl)) {
+            if (!has_adt && gr_executable_decl(source,decl)) {
                 char *fields = gr_fields_json(source,decl,"main.kofun","","");
                 if (strncmp(fields,"error[",6) == 0) error = fields;
                 else free(fields);
@@ -53527,14 +53865,45 @@ static char *gr_executable_layouts(const char *source) {
                 error = gr_build_layout(source,name,at,NULL,&layouts);
                 free(name);
             }
+            /* #1270: concrete (binder-free) ADT declarations build layouts here;
+             * generic ADTs arrive through their applications below. */
+            if (!error && has_adt && adt_declaration_at(source,decl) && type_parameter_open(source,decl) < 0) {
+                char *name = type_name(source,decl);
+                error = adt_build_layout(source,name,at,NULL,&layouts);
+                free(name);
+            }
+            type_slot = false;
             at = skip_trivia(source,end);
         } else {
             if (strcmp(token_kind(source,at),"identifier") == 0) {
-                int64_t end = gr_application_end(source,at);
+                int64_t end = ga_application_end(source,at);
                 if (end >= 0) {
-                    char *checked = gr_type(source,at,end,"","","main.kofun","","",0);
-                    if (strncmp(checked,"error[",6) == 0) error = checked;
-                    else {
+                    char *identity = gr_substitute_tokens(source,at,end,"","");
+                    error = adt_build_layout(source,identity,at,NULL,&layouts);
+                    free(identity);
+                    /* Check even phantom arguments, with the first argument at depth zero. */
+                    if (!error) {
+                        char *checked = ga_type(source, table, at, end, "", "", "", "", -1);
+                        if (strncmp(checked, "error[", 6) == 0) error = checked;
+                        else free(checked);
+                    }
+                } else {
+                    if (has_adt && type_slot) {
+                        char *name = token_copy(source, at);
+                        int64_t target = adt_declaration_start(source, name);
+                        free(name);
+                        if (ga_executable_decl(source, target)) {
+                            char *missing = ga_type(source, table, at, token_end(source, at), "", "", "", "", 0);
+                            if (strncmp(missing, "error[", 6) == 0) { error = missing; break; }
+                            free(missing);
+                        }
+                    }
+                    end = gr_application_end(source,at);
+                    if (end >= 0) {
+                        char *checked = has_adt
+                            ? ga_type(source, table, at, end, "", "", "", "", -1)
+                            : gr_type(source, at, end, "", "", "main.kofun", "", "", 0);
+                        if (strncmp(checked, "error[", 6) == 0) { error = checked; break; }
                         free(checked);
                         char *identity = gr_substitute_tokens(source,at,end,"","");
                         error = gr_build_layout(source,identity,at,NULL,&layouts);
@@ -53542,12 +53911,230 @@ static char *gr_executable_layouts(const char *source) {
                     }
                 }
             }
+            type_slot = token_equal(source, at, ":") || token_equal(source, at, "->");
             at = skip_trivia(source,token_end(source,at));
         }
     }
+    free(table);
     for (size_t i = 0; i < layouts.count; ++i) free(layouts.rows[i].identity);
     free(layouts.rows);
     if (!error) return layouts.definitions.data;
     free(layouts.definitions.data);
+    return error;
+}
+
+static char *adt_c_type_name(const char *source, const char *adt_type) {
+    return aggregate_symbol(source, adt_type, "adt");
+}
+
+/* C type, size, and alignment of one substituted payload type text. `stored`
+ * is the type as spelled after binder substitution. On success returns NULL,
+ * fills `*out_c` (static text or an owned string in `*out_owned`) and the
+ * size/alignment; on failure returns the refusal and frees its own state.
+ * A nominal payload builds the nested layout first, so its size is exact. */
+static char *adt_payload_c_type(
+    const char *source, const char *stored, int64_t at,
+    const GrActiveLayout *active_parent, GrConcreteLayouts *layouts,
+    const char **out_c, char **out_owned, int64_t *out_width, int64_t *out_align
+) {
+    *out_owned = NULL;
+    if (strcmp(stored, "Int") == 0) {
+        *out_c = "int64_t"; *out_width = 8; *out_align = 8;
+        return NULL;
+    }
+    if (strcmp(stored, "Text") == 0) {
+        *out_c = "const char *"; *out_width = 8; *out_align = 8;
+        return NULL;
+    }
+    if (strcmp(stored, "Bool") == 0) {
+        *out_c = "bool"; *out_width = 1; *out_align = 1;
+        return NULL;
+    }
+    /* Unit holds nothing: it contributes no union member and no width. */
+    if (strcmp(stored, "Unit") == 0) {
+        *out_c = NULL; *out_width = 0; *out_align = 1;
+        return NULL;
+    }
+    bool is_record = record_declaration_start(source, stored) >= 0;
+    bool is_adt = !is_record && adt_declaration_start(source, stored) >= 0;
+    if (is_record || is_adt) {
+        char *nested = is_record
+            ? gr_build_layout(source, stored, at, active_parent, layouts)
+            : adt_build_layout(source, stored, at, active_parent, layouts);
+        if (nested) return nested;
+        GrConcreteLayout *layout = gr_find_layout(layouts, stored);
+        *out_width = layout->size;
+        *out_align = layout->align;
+        *out_c = *out_owned = is_record
+            ? record_c_type_name(source, stored)
+            : adt_c_type_name(source, stored);
+        return NULL;
+    }
+    Buffer detail;
+    buffer_init(&detail);
+    buffer_format(&detail, "unsupported constructor payload type `%s`", stored);
+    char *error = gr_refusal("E2S201", detail.data, at);
+    free(detail.data);
+    return error;
+}
+
+/* Only constructors with stored payloads need space beyond the byte tag.
+ * Their members are named after the constructors, regardless of field names. */
+static char *adt_build_layout(
+    const char *source, const char *identity, int64_t at,
+    const GrActiveLayout *parent, GrConcreteLayouts *layouts
+) {
+    if (strlen(identity) > 128 && (parent != NULL || strchr(identity, '[') != NULL))
+        return gr_refusal("E2S198", "constructed TypeRef exceeds its display bound", at);
+    if (gr_find_layout(layouts, identity) != NULL) return NULL;
+    for (const GrActiveLayout *p = parent; p; p = p->parent) {
+        if (strcmp(p->identity, identity) != 0) continue;
+        return p == parent
+            ? gr_refusal("E2S210", "recursive by-value ADT layout", at)
+            : gr_refusal("E2S211", "mutually recursive by-value ADT layout", at);
+    }
+    GrActiveLayout active = {identity, parent};
+    char *base = const_type_base(identity);
+    int64_t decl = adt_declaration_start(source, base);
+    if (decl < 0) {
+        free(base);
+        return gr_refusal("E2S196", "unknown ADT declaration", at);
+    }
+    char *binders = ga_binder_names(source, decl, "adt");
+    if (strncmp(binders, "error[", 6) == 0) {
+        free(base);
+        return binders;
+    }
+    char *args = gr_executable_args(identity);
+    int64_t expected = gr_comma_count(binders), got = gr_lines(args);
+    free(args);
+    if (got != expected) {
+        Buffer detail;
+        buffer_init(&detail);
+        buffer_format(&detail, "`%s` expects %" PRId64 " arguments, got %" PRId64,
+            base, expected, got);
+        char *error = gr_refusal("E2S206", detail.data, at);
+        free(detail.data);
+        free(binders);
+        free(base);
+        return error;
+    }
+    args = gr_executable_args(identity);
+    int64_t equals = type_equals_token(source, decl);
+    int64_t pipe = skip_trivia(source, token_end(source, equals));
+    int64_t decl_end = type_declaration_end(source, decl);
+    char *symbol = adt_c_type_name(source, identity);
+    Buffer definition, assertions;
+    buffer_init(&definition);
+    buffer_init(&assertions);
+    buffer_append(&definition, "typedef struct {\n");
+    /* spec/aggregate-layout-v1: the tag is one byte through 256
+     * constructors, and every payload member is named after its
+     * constructor. One payload constructor is a direct member; two or
+     * more share an anonymous union. A payload-free ADT has no member
+     * besides the tag. */
+    buffer_format(&definition, "    uint8_t tag;\n");
+    char *member_name[64];
+    const char *member_c[64];
+    char *member_c_owned[64];
+    int64_t member_count = 0;
+    int64_t payload_width = 0, payload_align = 1;
+    bool has_payload = false;
+    char *error = NULL;
+    while (pipe < decl_end && token_equal(source, pipe, "|") && !error) {
+        int64_t constructor = skip_trivia(source, token_end(source, pipe));
+        int64_t open = skip_trivia(source, token_end(source, constructor));
+        if (open < decl_end && token_equal(source, open, "(")) {
+            int64_t field_name = skip_trivia(source, token_end(source, open));
+            int64_t colon = skip_trivia(source, token_end(source, field_name));
+            int64_t type_at = skip_trivia(source, token_end(source, colon));
+            int64_t type_end = (type_at < decl_end)
+                ? gr_type_end(source, type_at, decl_end) : -1;
+            if (type_end <= type_at) {
+                error = gr_refusal("E2S213", "malformed constructor payload type", type_at);
+            } else {
+                char *stored = gr_substitute_tokens(source, type_at, type_end,
+                    binders, args);
+                const char *c = NULL;
+                char *c_owned = NULL;
+                int64_t width = 0, boundary = 0;
+                error = adt_payload_c_type(source, stored, at, &active, layouts,
+                    &c, &c_owned, &width, &boundary);
+                free(stored);
+                if (!error) {
+                    if (width > payload_width) payload_width = width;
+                    if (boundary > payload_align) payload_align = boundary;
+                    if (c != NULL) {
+                        has_payload = 1;
+                        char *ctor_text = token_copy(source, constructor);
+                        char *ctor_ident = c_identifier_name(ctor_text);
+                        free(ctor_text);
+                        member_name[member_count] = ctor_ident;
+                        member_c[member_count] = c;
+                        member_c_owned[member_count] = c_owned;
+                        member_count += 1;
+                    }
+                }
+            }
+        }
+        pipe = skip_trivia(source, enum_constructor_token_end(source, constructor));
+    }
+    free(args);
+    if (!error) error = aggregate_instance_limit(layouts, base, decl, "E2S208");
+    if (!error && has_payload) {
+        if (member_count == 1) {
+            buffer_format(&definition, "    %s payload_%s;\n",
+                member_c[0], member_name[0]);
+        } else {
+            buffer_append(&definition, "    union {\n");
+            for (int64_t m = 0; m < member_count; ++m) {
+                buffer_format(&definition, "        %s payload_%s;\n",
+                    member_c[m], member_name[m]);
+            }
+            buffer_append(&definition, "    };\n");
+        }
+        int64_t offset = record_align_up(1, payload_align);
+        buffer_format(&assertions,
+            "_Static_assert(offsetof(%s, payload_%s) == %" PRId64
+            ", \"AggregateLayout field offset\");\n",
+            symbol, member_name[0], offset);
+    }
+    if (!error) {
+        int64_t payload_offset = record_align_up(1, payload_align);
+        int64_t size = payload_offset + payload_width;
+        int64_t align = payload_align > 1 ? payload_align : 1;
+        size = record_align_up(size, align);
+        if (size > INT64_C(140737488355328)) {
+            error = gr_refusal("E2S201", "ADT exceeds target object bound", at);
+        } else {
+            if (layouts->count == layouts->capacity) {
+                size_t capacity = layouts->capacity ? layouts->capacity * 2 : 8;
+                GrConcreteLayout *rows = allocate(capacity * sizeof(*rows));
+                if (layouts->count) memcpy(rows, layouts->rows, layouts->count * sizeof(*rows));
+                free(layouts->rows);
+                layouts->rows = rows;
+                layouts->capacity = capacity;
+            }
+            layouts->rows[layouts->count++] =
+                (GrConcreteLayout){owned_text(identity), size, align};
+            buffer_format(&layouts->definitions, "%s} %s;\n%s", definition.data, symbol,
+                assertions.data);
+            buffer_format(&layouts->definitions,
+                "_Static_assert(sizeof(%s) == %" PRId64 ", \"AggregateLayout ADT size\");\n",
+                symbol, size);
+            buffer_format(&layouts->definitions,
+                "_Static_assert(_Alignof(%s) == %" PRId64 ", \"AggregateLayout ADT alignment\");\n\n",
+                symbol, align);
+        }
+    }
+    for (int64_t m = 0; m < member_count; ++m) {
+        free(member_name[m]);
+        free(member_c_owned[m]);
+    }
+    free(definition.data);
+    free(assertions.data);
+    free(symbol);
+    free(binders);
+    free(base);
     return error;
 }

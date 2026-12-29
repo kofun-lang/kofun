@@ -28,10 +28,9 @@
 #      `List[Int]` field, a two-field payload, and an enum-typed record field;
 #   6. the checked-capture HIR emitters refuse a record payload on both sides
 #      rather than typing it as an `Int`;
-#   7. both halves of the pair agree on outcome, emitted C, and scope HIR for
-#      every source above, generated projection included. The value-position
-#      match is the exception, held on outcome, emitted C, and tokens only,
-#      because the halves already differ on value matches on origin/main.
+#   7. both halves of the pair agree on outcome, emitted C and scope HIR for
+#      every source above, including the generated projection. The value-match
+#      check also verifies when each result becomes visible.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)

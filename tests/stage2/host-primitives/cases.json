@@ -112,6 +112,15 @@
       ],
       "source": "type 詳細 = { 番号: Int, 有効: Bool, }\ntype 結果 =\n    | 待機\n    | 完了(詳細: 詳細)\nfn main() -> Int {\n let 中身: 詳細 = 詳細(番号: 42, 有効: true)\n let 値: 結果 = 完了(中身)\n match 値 {\n  待機 => { print(0) },\n  完了(内側) => { print(内側.番号) },\n }\n return 0\n}\n",
       "output": "42\n"
+    },
+    {
+      "name": "generic-adt-payload",
+      "covers": [
+        "generic-adt-payload",
+        "ascii-field-escape"
+      ],
+      "source": "type 値[T] = | 古(中身: T) | k_u0053E4(中身: T)\nfn 読む(項目: 値[Int]) -> Int {\n    match 項目 {\n        古(数) => { return 数 },\n        k_u0053E4(数) => { return 数 + 1 },\n    }\n    return 0\n}\nfn main() -> Int {\n    let 一: 値[Int] = 古(42)\n    print(読む(一))\n    print(読む(k_u0053E4(50)))\n    return 0\n}\n",
+      "output": "42\n51\n"
     }
   ]
 }

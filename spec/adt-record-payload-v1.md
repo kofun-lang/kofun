@@ -114,16 +114,22 @@ holds the edge with the exact diagnostic (`refusals.tsv`).
   sections 4-5; a flat record needs no move because it is copyable.
 - **Native and Wasm backends**: not touched. This is C11 Stage 2 only.
 
-## Found, not fixed here
+## Scope of a value match
 
-Both predate this slice and are measured on `origin/main@79df6079`:
+A binding initialized by a `match` becomes visible immediately after the
+closing `}` of that match. Before #1270 the C seed recorded the end of the
+`match` keyword as `visible_start` for an enum match. The Kofun compiler
+recorded the end of the initializer. Both now use the latter byte offset.
+`value_match_pair.mjs` compares the outcome, C, tokens and complete scope IR
+and checks that offset independently for all four results in the fixture.
 
-- The two halves disagree on value-position matches independently of any record
-  payload: the Kofun half refuses `return match ...` (`E2S03`, "missing function
-  close") and, for `let x: Int = match ...`, records the end of the whole match
-  as the binding's `visible_start` where the C half records an earlier byte. The
-  gate holds that fixture to outcome, emitted C, and tokens, and requires the IR
-  to differ only in `binding|` rows.
+## Earlier limitations
+
+Measured on `origin/main@79df6079`:
+
+- The Kofun half refused `return match ...` with `E2S03` ("missing function
+  close"). The concrete enum case in `tests/enum-match-value/positions.kofun`
+  now compiles in both halves.
 - A record binding in an `Int` position compiles to C that does not compile
   (`print(detail)`). The gate does not pin it, because pinning it would record
   a hole as behaviour. `Ready(detail)` for a one-`Int` payload was the same

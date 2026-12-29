@@ -42,7 +42,7 @@ KOFUN_GENERIC_ADT_STAGE2_O0="$WORK/kofun-stage2-o0" \
 KOFUN_GENERIC_ADT_WORK="$WORK" \
     node "$HERE/check.mjs"
 
-# Check substituted types against the independent layout oracle even on
-# revisions where executable generic ADTs still stop at E2S148.
+# Check the independent layout oracle against its reference and mutations.
+# The generic-adts-stage2 gate runs the same probe on emitted C.
 KOFUN_STAGE2_COMPILER="$WORK/kofun-stage2" \
     sh "$ROOT/tests/conformance/generic-adts-stage2/layout/check.sh" --self-test

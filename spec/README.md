@@ -143,9 +143,10 @@ executable bootstrap implementation.
   refusal (`E2S203`-`E2S217`), and drives both halves of the
   `--emit-generic-adt-hir` entry against the golden and the negative fixtures,
   requiring the halves to agree with each other, with the record entry on a
-  record-only file, and on ordinary compilation. Both halves execute the
-  concrete record example and refuse generic ADTs with `E2S148`. Generic
-  ADT layout, matching, and backend emission are tracked in #1270.
+  record-only file, and on ordinary compilation. Both halves diagnose
+  malformed declarations and run the record and generic ADT fixtures with
+  an entry point. `task generic-adts-stage2` checks concrete C11 layouts,
+  construction, matching, execution and refusal of incompatible instances.
 - `concurrency/schedule-trace-v1.md` is the accepted deterministic testing
   contract for issue #736: stable scope/task identities, the canonical
   `kofun.schedule-trace/v1` and `kofun.schedule-witness/v1` bytes, FIFO, seeded,

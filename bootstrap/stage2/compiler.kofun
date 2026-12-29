@@ -2177,11 +2177,27 @@ fn record_declaration_at(source: Text, start: Int) -> Bool {
     token_text(source, open) == "{"
 }
 
+# `type Name[T] = | ... | ...` with type binders (not `[const NAME: Int]`).
+fn adt_declaration_at(source: Text, start: Int) -> Bool {
+    if token_text(source, start) != "type" {
+        return false
+    }
+    let equals = type_equals_token(source, start)
+    if equals < 0 {
+        return false
+    }
+    let open = skip_trivia(source, token_end(source, equals))
+    return token_text(source, equals) == "=" &&
+    token_text(source, open) == "|"
+}
+
 # The declaration a record type identity names. A const argument selects no
 # separate declaration — it is part of the *type*, never of the *declaration* —
 # so it is dropped here, and this is the single lookup funnel that makes every
 # field, layout, and C-name consumer agree on that without knowing about it.
 fn record_declaration_start(source: Text, identity: Text) -> Int {
+    # List[Int] can occur in every function even in a file without a type declaration.
+    if !contains(source, "type") { return -1 }
     let wanted = const_type_base(identity)
     let mut cursor = after_optional_module_header(source, 0)
     while cursor < len(source) {
@@ -2215,6 +2231,8 @@ fn record_field_type_end(source: Text, field_type: Int, limit: Int) -> Int {
     }
     let generic_end = executable_record_application_end(source, field_type)
     if generic_end >= 0 { return generic_end }
+    let adt_end = executable_adt_application_end(source, field_type)
+    if adt_end >= 0 { return adt_end }
     let list_end = parameter_list_type_end(source, field_type, limit)
     if list_end >= 0 {
         return list_end
@@ -2347,7 +2365,8 @@ fn record_field_count(source: Text, record_type: Text) -> Int {
             }
         } else if !admissible_record_field_token(source, field_type) &&
                   !executable_record_generic(source, declaration) &&
-                  executable_record_application_end(source, field_type) < 0 {
+                  executable_record_application_end(source, field_type) < 0 &&
+                  executable_adt_application_end(source, field_type) < 0 {
             return -2
         }
         count = count + 1
@@ -2400,7 +2419,8 @@ fn record_field_text(
                     return annotation_type_text(source, field_type)
                 }
                 if executable_record_generic(source, declaration) ||
-                   executable_record_application_end(source, field_type) >= 0 {
+                   executable_record_application_end(source, field_type) >= 0 ||
+                   executable_adt_application_end(source, field_type) >= 0 {
                     let end = generic_record_type_end(source, field_type, close)
                     return executable_record_substitute(source, field_type, end, generic_record_binder_names(source, declaration),
                         executable_record_arguments(record_type))
@@ -2568,12 +2588,13 @@ fn next_function_start(source: Text, start: Int) -> Int {
 }
 
 fn enum_declaration_start(source: Text, wanted: Text) -> Int {
+    let base = const_type_base(wanted)
     let mut cursor = after_optional_module_header(source, 0)
     while cursor < len(source) {
         let type_start = type_declaration_start(source, cursor)
         if type_start >= 0 &&
            !record_declaration_at(source, type_start) &&
-           type_name(source, type_start) == wanted {
+           type_name(source, type_start) == base {
             return type_start
         }
         let end = top_level_end(source, cursor)
@@ -2687,8 +2708,10 @@ fn enum_constructor_count(source: Text, enum_type: Text) -> Int {
     if declaration < 0 {
         return -1
     }
-    let name = skip_trivia(source, token_end(source, declaration))
-    let equals = skip_trivia(source, token_end(source, name))
+    let equals = type_equals_token(source, declaration)
+    if equals < 0 {
+        return -1
+    }
     let mut pipe = skip_trivia(source, token_end(source, equals))
     let end = type_declaration_end(source, declaration)
     let mut count = 0
@@ -2715,8 +2738,10 @@ fn enum_constructor_payload_arity(
     if declaration < 0 {
         return -1
     }
-    let name = skip_trivia(source, token_end(source, declaration))
-    let equals = skip_trivia(source, token_end(source, name))
+    let equals = type_equals_token(source, declaration)
+    if equals < 0 {
+        return -1
+    }
     let mut pipe = skip_trivia(source, token_end(source, equals))
     let end = type_declaration_end(source, declaration)
     while pipe < end && token_text(source, pipe) == "|" {
@@ -2728,6 +2753,13 @@ fn enum_constructor_payload_arity(
             }
             if enum_payload_field_supported(source, open) {
                 return 1
+            }
+            # #1270: an ADT instantiation evaluates its payloads through the
+            # substituted argument types, so Some(value: T) under Opt[Bool]
+            # is one Bool payload. The substituted spelling decides.
+            if adt_value_type(source, enum_type) {
+                let c_text = adt_payload_c_text(source, enum_type, wanted)
+                if len(c_text) > 0 { return 1 }
             }
             return -2
         }
@@ -2751,8 +2783,10 @@ fn enum_constructor_payload_record(
     if declaration < 0 {
         return ""
     }
-    let name = skip_trivia(source, token_end(source, declaration))
-    let equals = skip_trivia(source, token_end(source, name))
+    let equals = type_equals_token(source, declaration)
+    if equals < 0 {
+        return ""
+    }
     let mut pipe = skip_trivia(source, token_end(source, equals))
     let end = type_declaration_end(source, declaration)
     while pipe < end && token_text(source, pipe) == "|" {
@@ -2793,7 +2827,7 @@ fn enum_record_payload_members(source: Text) -> Text {
                     let record_type = enum_payload_field_record(source, open)
                     if len(record_type) > 0 {
                         members = members + "        " +
-                        record_c_type_name(record_type) + " payload_" +
+                        record_c_type_name(source, record_type) + " payload_" +
                         c_identifier_name(token_text(source, constructor)) +
                         ";\n"
                     }
@@ -2841,9 +2875,91 @@ fn enum_record_value_braces(
     c_identifier_name(constructor) + " = " + record_value + "}"
 }
 
+# The joint layout pass also specializes binder-free ADTs. Color in
+# Opt[Color] has the same C type as a standalone Color in that program.
+# Programs without generic ADTs retain the shared enum carrier.
+fn adt_value_type(source: Text, enum_type: Text) -> Bool {
+    return (contains(enum_type, "[") || aggregate_layout_enabled(source, true)) &&
+        adt_declaration_start(source, enum_type) >= 0
+}
+
+# Constructor selection compares declarations. emit_enum_value checks
+# the complete application for bindings and calls.
+fn same_enum_owner(left: Text, right: Text) -> Bool {
+    return const_type_base(left) == const_type_base(right)
+}
+
+fn enum_c_type_name(source: Text, enum_type: Text) -> Text {
+    if adt_value_type(source, enum_type) { return adt_c_type_name(source, enum_type) }
+    return "KofunEnumValue"
+}
+
+fn enum_constructor_braces(
+    source: Text, enum_type: Text, constructor: Text, tag: Int, payload: Text, record: Bool
+) -> Text {
+    if adt_value_type(source, enum_type) {
+        if len(payload) == 0 { return "{.tag = " + to_text(tag) + "}" }
+        return "{.tag = " + to_text(tag) + ", .payload_" +
+        c_identifier_name(constructor) + " = " + payload + "}"
+    }
+    if record { return enum_record_value_braces(constructor, tag, payload) }
+    if len(payload) == 0 { return enum_value_braces(source, tag, "INT64_C(0)") }
+    return enum_value_braces(source, tag, payload)
+}
+
+fn enum_constructor_value(
+    source: Text, enum_type: Text, constructor: Text, tag: Int, payload: Text, record: Bool
+) -> Text {
+    return "((" + enum_c_type_name(source, enum_type) + ")" +
+    enum_constructor_braces(source, enum_type, constructor, tag, payload, record) + ")"
+}
+
+# The substituted source type drives both pattern binding and C emission.
+fn adt_payload_type(source: Text, enum_type: Text, constructor: Text) -> Text {
+    let declaration = enum_declaration_start(source, enum_type)
+    if declaration < 0 { return "" }
+    let binders = generic_adt_binder_names(source, declaration, "adt")
+    if starts_with(binders, "error[") { return "" }
+    let args = executable_record_arguments(enum_type)
+    let equals = type_equals_token(source, declaration)
+    let mut pipe = skip_trivia(source, token_end(source, equals))
+    let end = type_declaration_end(source, declaration)
+    let mut out = ""
+    while pipe < end && token_text(source, pipe) == "|" {
+        let ctor = skip_trivia(source, token_end(source, pipe))
+        if token_text(source, ctor) == constructor {
+            let open = skip_trivia(source, token_end(source, ctor))
+            if open < end && token_text(source, open) == "(" {
+                let field_name_at = skip_trivia(source, token_end(source, open))
+                let colon = skip_trivia(source, token_end(source, field_name_at))
+                let type_at = skip_trivia(source, token_end(source, colon))
+                let type_end = generic_record_type_end(source, type_at, end)
+                if type_end > type_at {
+                    out = executable_record_substitute(source, type_at, type_end, binders, args)
+                }
+            }
+            break
+        }
+        pipe = skip_trivia(source, enum_constructor_token_end(source, ctor))
+    }
+    return out
+}
+
+fn adt_payload_c_text(source: Text, enum_type: Text, constructor: Text) -> Text {
+    let stored = adt_payload_type(source, enum_type, constructor)
+    if stored == "Int" { return "int64_t" }
+    if stored == "Text" { return "const char *" }
+    if stored == "Bool" { return "bool" }
+    if record_declaration_start(source, stored) >= 0 { return record_c_type_name(source, stored) }
+    if adt_declaration_start(source, stored) >= 0 { return adt_c_type_name(source, stored) }
+    return ""
+}
+
 # The local a match arm declares for its constructor payload, declared before
 # the guard so the guard and the body read the same local. A flat record
 # payload is a copy of the matched record, so it duplicates no owned value.
+# #1270: an ADT instantiation's payload lives in the union member named after
+# the constructor's payload field, typed by the substituted type.
 fn enum_payload_declaration(
     source: Text,
     enum_type: Text,
@@ -2855,8 +2971,20 @@ fn enum_payload_declaration(
         enum_type,
         constructor
     )
+    if adt_value_type(source, enum_type) {
+        # spec/aggregate-layout-v1: the payload member is named after the
+        # constructor, not after the source field.
+        let ctor_ident = c_identifier_name(constructor)
+        let c_type = adt_payload_c_text(source, enum_type, constructor)
+        if len(c_type) > 0 {
+            return "            " + c_type + " k_b" + payload_id +
+            " = kofun_match_value.payload_" + ctor_ident + ";\n" +
+            "            (void)k_b" + payload_id + ";\n"
+        }
+        return "            (void)kofun_match_value.tag;\n"
+    }
     if len(record_type) > 0 {
-        return "            " + record_c_type_name(record_type) + " k_b" +
+        return "            " + record_c_type_name(source, record_type) + " k_b" +
         payload_id + " = kofun_match_value.payload_" +
         c_identifier_name(constructor) + ";\n" +
         "            (void)k_b" + payload_id + ";\n"
@@ -2905,8 +3033,10 @@ fn enum_constructor_index(
     if declaration < 0 {
         return -1
     }
-    let name = skip_trivia(source, token_end(source, declaration))
-    let equals = skip_trivia(source, token_end(source, name))
+    let equals = type_equals_token(source, declaration)
+    if equals < 0 {
+        return -1
+    }
     let mut pipe = skip_trivia(source, token_end(source, equals))
     let end = type_declaration_end(source, declaration)
     let mut tag = 0
@@ -2960,19 +3090,10 @@ fn enum_declaration_names(source: Text, constructors: Bool) -> Text {
         let type_start = type_declaration_start(source, cursor)
         if type_start >= 0 {
             if constructors {
-                let type_cursor = skip_trivia(
-                    source,
-                    token_end(source, type_start)
-                )
-                let equals = skip_trivia(
-                    source,
-                    token_end(source, type_cursor)
-                )
-                let mut pipe = skip_trivia(
-                    source,
-                    token_end(source, equals)
-                )
+                let equals = type_equals_token(source, type_start)
                 let end = type_declaration_end(source, type_start)
+                let mut pipe = end
+                if equals >= 0 { pipe = skip_trivia(source, token_end(source, equals)) }
                 while pipe < end && token_text(source, pipe) == "|" {
                     let constructor = skip_trivia(
                         source,
@@ -3006,8 +3127,8 @@ fn enum_constructors_covered(
     if declaration < 0 {
         return false
     }
-    let name = skip_trivia(source, token_end(source, declaration))
-    let equals = skip_trivia(source, token_end(source, name))
+    let equals = type_equals_token(source, declaration)
+    if equals < 0 { return false }
     let mut pipe = skip_trivia(source, token_end(source, equals))
     let end = type_declaration_end(source, declaration)
     while pipe < end && token_text(source, pipe) == "|" {
@@ -3030,8 +3151,9 @@ fn enum_missing_constructors(
     covered: Text
 ) -> Text {
     let declaration = enum_declaration_start(source, enum_type)
-    let name = skip_trivia(source, token_end(source, declaration))
-    let equals = skip_trivia(source, token_end(source, name))
+    if declaration < 0 { return "" }
+    let equals = type_equals_token(source, declaration)
+    if equals < 0 { return "" }
     let mut pipe = skip_trivia(source, token_end(source, equals))
     let end = type_declaration_end(source, declaration)
     let mut missing = ""
@@ -3068,6 +3190,14 @@ fn type_parameter_list_error(source: Text, start: Int) -> Text {
     let keyword = skip_trivia(source, token_end(source, bracket))
     if executable_record_generic(source, start) {
         let names = generic_record_binder_names(source, start)
+        if starts_with(names, "error[") { return names }
+        if len(names) > 0 { return "" }
+    }
+    # #1270: an executable generic ADT declaration (type binders on a sum
+    # type) is lowered by the ADT execution backend, not refused here. An
+    # error from the binder scan still propagates.
+    if executable_adt_generic(source, start) {
+        let names = generic_adt_binder_names(source, start, "adt")
         if starts_with(names, "error[") { return names }
         if len(names) > 0 { return "" }
     }
@@ -3800,7 +3930,7 @@ fn parse_program(source: Text) -> Text {
     if starts_with(pipeline_shape_check, "error[") {
         return pipeline_shape_check
     }
-    if executable_record_enabled(source) {
+    if aggregate_layout_enabled(source, false) {
         let checked = executable_record_instances(source)
         if starts_with(checked, "error[") { return checked }
     }
@@ -3962,8 +4092,7 @@ fn parse_program(source: Text) -> Text {
             to_text(type_start) + "|" + to_text(end) + "|" +
             visibility_level(source, declaration_start) + "|" + origin + "|" +
             to_text(modifier_start) + "|" + to_text(modifier_end) + "\n"
-            let name_cursor = skip_trivia(source, token_end(source, type_start))
-            let equals = skip_trivia(source, token_end(source, name_cursor))
+            let equals = type_equals_token(source, type_start)
             let mut pipe = skip_trivia(source, token_end(source, equals))
             let mut tag = 0
             while pipe < end && token_text(source, pipe) == "|" {
@@ -4016,7 +4145,8 @@ fn parse_program(source: Text) -> Text {
                         token_end(source, payload_open)
                     )
                     let mut ordinal = 0
-                    let mut scanning = payload_close > 0
+                    # The ADT HIR pass validates binder scope and nested payload references.
+                    let mut scanning = payload_close > 0 && !executable_adt_generic(source, type_start)
                     while scanning {
                         if member >= payload_close {
                             scanning = false
@@ -4087,6 +4217,10 @@ fn parse_program(source: Text) -> Text {
                     )
                     if payload_type_start < end {
                         payload_type = token_text(source, payload_type_start)
+                        if executable_adt_generic(source, type_start) {
+                            let payload_end = generic_record_type_end(source, payload_type_start, end)
+                            payload_type = executable_record_substitute(source, payload_type_start, payload_end, "", "")
+                        }
                     }
                 }
                 ir = ir + "constructor|" + constructor_name + "|" +
@@ -5324,6 +5458,48 @@ fn enum_int_payload_value(
     )
 }
 
+fn enum_payload_end(source: Text, enum_type: Text, constructor: Text, start: Int) -> Int {
+    if adt_value_type(source, enum_type) &&
+       (token_text(source, start) == "true" || token_text(source, start) == "false") {
+        if adt_payload_type(source, enum_type, constructor) == "Int" { return -1 }
+        return token_end(source, start)
+    }
+    return expression_end(source, start)
+}
+
+fn enum_payload_spelling(source: Text, enum_type: Text, constructor: Text) -> Text {
+    if adt_value_type(source, enum_type) { return adt_payload_type(source, enum_type, constructor) }
+    return "Int"
+}
+
+# Constructors in locals, calls and returns share the same argument check.
+fn enum_payload_value(
+    source: Text, hir: Text, enum_type: Text, constructor: Text, start: Int, end: Int
+) -> Text {
+    if !adt_value_type(source, enum_type) {
+        return enum_int_payload_value(source, hir, start, end)
+    }
+    let expected = adt_payload_type(source, enum_type, constructor)
+    if expected == "Int" { return enum_int_payload_value(source, hir, start, end) }
+    if record_declaration_start(source, expected) >= 0 {
+        return emit_record_value(source, hir, start, end, expected)
+    }
+    if adt_value_type(source, expected) {
+        return emit_enum_value(source, hir, start, end, expected)
+    }
+    let actual = initializer_type_bounded(source, hir, enclosing_function_open(source, start), start, end)
+    if actual != expected {
+        return lower_error("E2S32", "constructor payload type mismatch", start)
+    }
+    let token = token_text(source, start)
+    if expected == "Bool" && (token == "true" || token == "false") && token_end(source, start) == end {
+        return token
+    }
+    let value = emit_expression(source, hir, start, end)
+    if len(value) == 0 { return lower_error("E2S32", "unsupported constructor payload", start) }
+    return value
+}
+
 fn emit_enum_value(
     source: Text,
     hir: Text,
@@ -5344,24 +5520,23 @@ fn emit_enum_value(
         return "error[E2S32]: concrete enum value must be a whole binding, constructor, or call at byte " +
         to_text(cursor)
     }
+    # A parameter called None can carry Some. Its resolved binding and
+    # full argument tuple take precedence over the constructor spelling.
+    let binding_id = hir_use_binding_id(hir, cursor)
+    if len(binding_id) > 0 {
+        if open < end {
+            return "error[E2S32]: concrete enum binding is not a constructor at byte " +
+            to_text(cursor)
+        }
+        if hir_binding_field(hir, binding_id, 5) != enum_type {
+            return "error[E2S32]: concrete enum binding has the wrong type at byte " +
+            to_text(cursor)
+        }
+        return "k_b" + binding_id
+    }
     if open >= end {
-        # #1503. A payload-free constructor, before the binding lookup.
-        #
-        # This branch treated every bare identifier as a binding and returned,
-        # so it never reached the constructor handling below -- which is
-        # guarded behind a following `(`. `Ok` was therefore a value only
-        # where some other caller compensated, and the annotated-`let`
-        # lowerer is the one that does: it carries its own copy of this
-        # emission rather than coming through here. Argument and return
-        # position had no such compensation, and reported a payload-free
-        # constructor as a *binding* with the wrong type -- which reads as an
-        # error in the author's program rather than a shape the slice does
-        # not lower.
-        #
-        # The binding lookup stays as the fallback, so a bare binding of the
-        # wrong enum keeps its existing diagnostic and a constructor of
-        # another enum still reaches the owner check below.
-        if enum_constructor_owner(source, name) == enum_type {
+        # #1503. An unbound name can be a payload-free constructor.
+        if same_enum_owner(enum_constructor_owner(source, name), enum_type) {
             let bare_tag = enum_constructor_index(source, enum_type, name)
             let bare_arity = enum_constructor_payload_arity(
                 source,
@@ -5369,28 +5544,22 @@ fn emit_enum_value(
                 name
             )
             if bare_tag >= 0 && bare_arity == 0 {
-                return "((KofunEnumValue)" +
-                    enum_value_braces(source, bare_tag, "INT64_C(0)") + ")"
+                return enum_constructor_value(source, enum_type, name, bare_tag, "", false)
             }
             if bare_tag >= 0 {
                 # Named without its payload. The arity message below has
                 # always been the right one for this; it was unreachable.
-                return "error[E2S32]: constructor takes one Int payload at byte " +
-                to_text(cursor)
+                return "error[E2S32]: constructor takes one " +
+                enum_payload_spelling(source, enum_type, name) + " payload at byte " + to_text(cursor)
             }
         }
-        let binding_id = hir_use_binding_id(hir, cursor)
-        if len(binding_id) == 0 ||
-           hir_binding_field(hir, binding_id, 5) != enum_type {
-            return "error[E2S32]: concrete enum binding has the wrong type at byte " +
-            to_text(cursor)
-        }
-        return "k_b" + binding_id
+        return "error[E2S32]: concrete enum binding has the wrong type at byte " +
+        to_text(cursor)
     }
 
     let constructor_owner = enum_constructor_owner(source, name)
     if len(constructor_owner) > 0 {
-        if constructor_owner != enum_type {
+        if !same_enum_owner(constructor_owner, enum_type) {
             return "error[E2S32]: constructor belongs to a different concrete enum at byte " +
             to_text(cursor)
         }
@@ -5423,15 +5592,15 @@ fn emit_enum_value(
                 to_text(cursor)
             }
             if arity == 1 {
-                return "error[E2S32]: constructor takes one Int payload at byte " +
-                to_text(cursor)
+                return "error[E2S32]: constructor takes one " +
+                enum_payload_spelling(source, enum_type, name) + " payload at byte " + to_text(cursor)
             }
             return "error[E2S32]: constructor takes no payload at byte " +
             to_text(cursor)
         }
-        let mut payload = "INT64_C(0)"
+        let mut payload = ""
         if arity == 1 {
-            let payload_end = expression_end(source, payload_start)
+            let payload_end = enum_payload_end(source, enum_type, name, payload_start)
             let mut close = -1
             if payload_end >= 0 {
                 close = skip_trivia(source, payload_end)
@@ -5453,26 +5622,19 @@ fn emit_enum_value(
                 if starts_with(record_value, "error[") {
                     return record_value
                 }
-                return "((KofunEnumValue)" +
-                enum_record_value_braces(name, tag, record_value) + ")"
+                return enum_constructor_value(source, enum_type, name, tag, record_value, true)
             }
             if payload_end < 0 || close >= len(source) ||
                token_text(source, close) != ")" {
-                return "error[E2S32]: concrete enum payload must be one Int expression at byte " +
-                to_text(payload_start)
+                return "error[E2S32]: concrete enum payload must be one " +
+                enum_payload_spelling(source, enum_type, name) + " expression at byte " + to_text(payload_start)
             }
-            payload = enum_int_payload_value(
-                source,
-                hir,
-                payload_start,
-                payload_end
-            )
+            payload = enum_payload_value(source, hir, enum_type, name, payload_start, payload_end)
             if starts_with(payload, "error[") {
                 return payload
             }
         }
-        return "((KofunEnumValue)" +
-        enum_value_braces(source, tag, payload) + ")"
+        return enum_constructor_value(source, enum_type, name, tag, payload, false)
     }
     if function_return_type(source, name) == enum_type {
         return emit_primary(source, hir, cursor, end)
@@ -5502,10 +5664,10 @@ fn const_argument_of(identity: Text) -> Text {
 # `tests/conformance/capabilities.tsv` claimed the backend did not support the
 # construct at all. `validate_struct_identity` now refuses that collapse
 # instead of a comment asserting it is fine.
-fn record_c_type_name(record_type: Text) -> Text {
+fn record_c_type_name(source: Text, record_type: Text) -> Text {
     let args = const_argument_of(record_type)
     if len(args) > 0 && !is_digit(text_slice(args, 0, 1)) {
-        return executable_record_symbol(record_type, "main.kofun")
+        return aggregate_symbol(source, record_type, "record")
     }
     let argument = const_argument_of(record_type)
     if len(argument) == 0 {
@@ -5753,7 +5915,7 @@ fn fixed_crossing(
     }
     if field { return "&k_b" + id + "." + member }
     if !starts_with(expected, "Fixed[") {
-        if take_value { return record_c_type_name(expected) + "_move(&k_b" + id + ")" }
+        if take_value { return record_c_type_name(source, expected) + "_move(&k_b" + id + ")" }
         return "k_b" + id
     }
     if take_value { return "kofun_fixed_move__" + const_argument_of(expected) + "(&k_b" + id + ")" }
@@ -6039,10 +6201,10 @@ fn call_slot_declaration_prefix(source: Text, carrier: Text) -> Text {
         return "KofunOptionalInt "
     }
     if enum_constructor_count(source, carrier) >= 0 {
-        return "KofunEnumValue "
+        return enum_c_type_name(source, carrier) + " "
     }
     if record_declaration_start(source, carrier) >= 0 {
-        return record_c_type_name(carrier) + " "
+        return record_c_type_name(source, carrier) + " "
     }
     return "int64_t "
 }
@@ -6061,10 +6223,13 @@ fn call_slot_zero(source: Text, carrier: Text) -> Text {
         return "KOFUN_OPTIONAL_INT_NONE"
     }
     if enum_constructor_count(source, carrier) >= 0 {
+        if adt_value_type(source, carrier) {
+            return "((" + adt_c_type_name(source, carrier) + "){0})"
+        }
         return "KOFUN_ENUM_ZERO"
     }
     if record_declaration_start(source, carrier) >= 0 {
-        return "((" + record_c_type_name(carrier) + "){0})"
+        return "((" + record_c_type_name(source, carrier) + "){0})"
     }
     return "INT64_C(0)"
 }
@@ -6189,38 +6354,12 @@ fn bytes_producer_refusal(source: Text, hir: Text, callee: Text) -> Text {
     if token_kind(source, returned_name) != "identifier" {
         return "managed-result call"
     }
-    # A returned `read`/`edit` parameter is a borrow leaving the frame that
-    # owns it -- the caller storage would gain a second owner without the
-    # caller ever transferring it.
-    let parameters = parameter_open(source, declaration)
-    if parameters >= 0 {
-        let parameters_end = balanced_end(source, parameters, "(", ")")
-        if parameters_end >= 0 {
-            let mut parameter = skip_trivia(
-                source, token_end(source, parameters))
-            while parameter < parameters_end &&
-                  token_text(source, parameter) != ")" {
-                let name_at = parameter_internal_start(
-                    source, parameter, parameters_end)
-                if name_at < 0 {
-                    return ""
-                }
-                if token_text(source, name_at) ==
-                   token_text(source, returned_name) {
-                    return "escaping return"
-                }
-                let mut separator = skip_trivia(source, name_at)
-                while separator < parameters_end &&
-                      token_text(source, separator) != "," {
-                    separator = skip_trivia(
-                        source, token_end(source, separator))
-                }
-                if separator >= parameters_end {
-                    return ""
-                }
-                parameter = skip_trivia(source, token_end(source, separator))
-            }
-        }
+    # Resolve the returned value by binding ID. A comma in a constructed
+    # type cannot terminate this check or hide a later borrowed parameter.
+    let binding = hir_use_binding_id(hir, returned_name)
+    if binding != "" {
+        let scope = hir_binding_field(hir, binding, 2)
+        if hir_scope_field(hir, scope, 3) == "parameters" { return "escaping return" }
     }
     return ""
 }
@@ -6272,10 +6411,10 @@ fn bytes_parameter_releases(
             if starts_with(ty, "Fixed[") {
                 out = out + "kofun_fixed_drop(&k_b" + id + ".value)" + suffix
             } else if record_has_fixed_field(source, ty) {
-                out = out + record_c_type_name(ty) + "_drop(&k_b" + id + ")" + suffix
+                out = out + record_c_type_name(source, ty) + "_drop(&k_b" + id + ")" + suffix
             }
         }
-        let mut separator = skip_trivia(source, type_cursor)
+        let mut separator = skip_trivia(source, annotation_type_end(source, type_cursor))
         while separator < parameters_end &&
               token_text(source, separator) != "," {
             separator = skip_trivia(source, token_end(source, separator))
@@ -6373,7 +6512,7 @@ fn unused_parameter_discards(
         }
         let binding_id = hir_definition_id_at(hir, name_at)
         out = out + unused_binding_discard(hir, binding_id)
-        let mut separator = skip_trivia(source, type_cursor)
+        let mut separator = skip_trivia(source, annotation_type_end(source, type_cursor))
         while separator < parameters_end &&
               token_text(source, separator) != "," {
             separator = skip_trivia(source, token_end(source, separator))
@@ -9319,6 +9458,16 @@ fn emit_unary(source: Text, hir: Text, start: Int, end: Int) -> Text {
         }
         return "kofun_neg(" + value + ")"
     }
+    # Correctly typed ADT calls take the emit_enum_value path. An aggregate
+    # returned here would initialize a scalar slot, e.g. print(make()).
+    if token_kind(source, cursor) == "identifier" &&
+       token_text(source, skip_trivia(source, token_end(source, cursor))) == "(" &&
+       contains(source, "[") && contains(source, "type") {
+        let result = function_return_type(source, token)
+        if len(result) > 0 && enum_constructor_count(source, result) >= 0 && adt_value_type(source, result) {
+            return lower_error("E2S32", "enum call requires an enum value position", cursor)
+        }
+    }
     return emit_primary(source, hir, cursor, end)
 }
 
@@ -11279,15 +11428,16 @@ fn core_parameters(
             source,
             token_text(source, type_cursor)
         ) >= 0 {
-            type_end = token_end(source, type_cursor)
-            declarator =
-                "KofunEnumValue k_b" + hir_definition_id_at(hir, name_at)
+            # Consume the whole application, including nested arguments.
+            type_end = annotation_type_end(source, type_cursor)
+            declarator = enum_c_type_name(source, annotation_type_text(source, type_cursor)) +
+                " k_b" + hir_definition_id_at(hir, name_at)
         } else if record_declaration_start(
             source,
             token_text(source, type_cursor)
         ) >= 0 {
             type_end = annotation_type_end(source, type_cursor)
-            declarator = record_c_type_name(
+            declarator = record_c_type_name(source,
                 annotation_type_text(source, type_cursor)
             ) + " k_b" + hir_definition_id_at(hir, name_at)
         }
@@ -11739,6 +11889,8 @@ fn fixed_result_type_end(source: Text, type_start: Int) -> Int {
 fn annotation_type_text(source: Text, type_start: Int) -> Text {
     let generic_end = executable_record_application_end(source, type_start)
     if generic_end >= 0 { return executable_record_substitute(source, type_start, generic_end, "", "") }
+    let adt_end = executable_adt_application_end(source, type_start)
+    if adt_end >= 0 { return executable_record_substitute(source, type_start, adt_end, "", "") }
     let specialization = fixed_result_type_text(source, type_start)
     if len(specialization) > 0 {
         return specialization
@@ -11764,24 +11916,20 @@ fn annotation_type_text(source: Text, type_start: Int) -> Text {
 # past only the head token here is what would leave `[2]` in the stream for
 # the next parser step to trip over.
 fn annotation_type_end(source: Text, type_start: Int) -> Int {
+    let head_end = token_end(source, type_start)
+    let bracket = skip_trivia(source, head_end)
+    if bracket >= len(source) || token_text(source, bracket) != "[" { return head_end }
     let generic_end = executable_record_application_end(source, type_start)
     if generic_end >= 0 { return generic_end }
+    let adt_end = executable_adt_application_end(source, type_start)
+    if adt_end >= 0 { return adt_end }
     let specialization_end = fixed_result_type_end(source, type_start)
     if specialization_end >= 0 {
         return specialization_end
     }
-    let head = token_text(source, type_start)
-    if !type_takes_const_argument(source, head) {
-        return token_end(source, type_start)
-    }
-    let bracket = skip_trivia(source, token_end(source, type_start))
-    if bracket >= len(source) || token_text(source, bracket) != "[" {
-        return token_end(source, type_start)
-    }
+    if !type_takes_const_argument(source, token_text(source, type_start)) { return head_end }
     let close = balanced_end(source, bracket, "[", "]")
-    if close < 0 {
-        return token_end(source, type_start)
-    }
+    if close < 0 { return head_end }
     return close
 }
 
@@ -14244,7 +14392,8 @@ fn validate_value_enum_match(
                     "` record payload or use `_`"
                 } else if arity == 1 {
                     arity_message = "constructor pattern `" + pattern +
-                    "` must bind its one `Int` payload or use `_`"
+                    "` must bind its one `" + enum_payload_spelling(source, enum_type, pattern) +
+                    "` payload or use `_`"
                 }
                 return "error[E2S32]: " + arity_message + " at byte " +
                 to_text(pattern_start)
@@ -14655,7 +14804,7 @@ fn emit_value_enum_match_into(
                 to_text(catchall_name_start)
             }
             payload_declaration =
-            "            KofunEnumValue k_b" + catchall_id +
+            "            " + call_slot_declaration_prefix(source, enum_type) + "k_b" + catchall_id +
             " = kofun_match_value;\n" +
             "            (void)k_b" + catchall_id + ";\n"
         }
@@ -14707,8 +14856,9 @@ fn emit_value_enum_match_into(
         }
     }
     let scrutinee_id = hir_use_binding_id(hir, value_start)
+    let match_c_type = enum_c_type_name(source, enum_type)
     return "    {\n" +
-    "        KofunEnumValue kofun_match_value = k_b" + scrutinee_id +
+    "        " + match_c_type + " kofun_match_value = k_b" + scrutinee_id +
     ";\n" +
     "        (void)kofun_match_value;\n" +
     "        bool kofun_match_selected = false;\n" +
@@ -15503,10 +15653,7 @@ fn enum_declaration_syntax_token(
                 if type_cursor == target {
                     return true
                 }
-                let equals = skip_trivia(
-                    source,
-                    token_end(source, type_cursor)
-                )
+                let equals = skip_trivia(source, annotation_type_end(source, type_cursor))
                 let initializer = skip_trivia(
                     source,
                     token_end(source, equals)
@@ -15602,6 +15749,16 @@ fn record_initializer_constructor_token(
     return false
 }
 
+# Leave explicit type arguments to the constructor lowerer.
+fn after_constructor_arguments(source: Text, name: Text, after: Int) -> Int {
+    if after < len(source) && token_text(source, after) == "[" &&
+       len(enum_constructor_owner(source, name)) > 0 {
+        let end = balanced_end(source, after, "[", "]")
+        if end >= 0 { return skip_trivia(source, end) }
+    }
+    return after
+}
+
 fn enum_initializer_constructor_token(
     source: Text,
     function_open: Int,
@@ -15620,10 +15777,7 @@ fn enum_initializer_constructor_token(
                     source,
                     token_end(source, colon)
                 )
-                let equals = skip_trivia(
-                    source,
-                    token_end(source, type_cursor)
-                )
+                let equals = skip_trivia(source, annotation_type_end(source, type_cursor))
                 let initializer = skip_trivia(
                     source,
                     token_end(source, equals)
@@ -16494,9 +16648,6 @@ fn initializer_type(
     )
 }
 
-# The same initializer classification with an explicit token bound. This is
-# what keeps a comparison after `Optional(Int) ?? Int` from being mistaken for
-# part of the fallback's type.
 # Clone takes its scale from the resolved source even in an inferred let.
 fn fixed_clone_type(
     source: Text, hir: Text, function_open: Int, at: Int, propagate: Bool
@@ -16520,6 +16671,27 @@ fn fixed_clone_type(
     return "Result[" + ty + ", DecimalError]"
 }
 
+# Match guards read the arm's payload before its body brace. Use the
+# resolved binding, including its substituted type. During inference the
+# scope pass is still building use rows, and annotated constructor heads
+# have no such row. Fall back to the visible declarations in those cases.
+fn initializer_binding_id(
+    source: Text,
+    hir: Text,
+    function_open: Int,
+    cursor: Int,
+    name: Text
+) -> Text {
+    let binding_id = hir_use_binding_id(hir, cursor)
+    if len(binding_id) > 0 { return binding_id }
+    let scope_open = parent_block_open(source, function_open, cursor)
+    let scope_id = hir_scope_id_for_open(hir, scope_open)
+    return hir_resolve_binding(hir, scope_id, cursor, name)
+}
+
+# The same initializer classification with an explicit token bound. This is
+# what keeps a comparison after `Optional(Int) ?? Int` from being mistaken for
+# part of the fallback's type.
 fn initializer_type_bounded(
     source: Text,
     hir: Text,
@@ -16743,13 +16915,8 @@ fn initializer_type_bounded(
             }
             return "Int"
         }
-        let scope_open = parent_block_open(source, function_open, cursor)
-        let scope_id = hir_scope_id_for_open(hir, scope_open)
-        let binding_id = hir_resolve_binding(
-            hir,
-            scope_id,
-            cursor,
-            cursor_text
+        let binding_id = initializer_binding_id(
+            source, hir, function_open, cursor, cursor_text
         )
         if len(binding_id) > 0 {
             let callable = lambda_binding_open(source, hir, binding_id) >= 0 ||
@@ -17619,6 +17786,28 @@ fn unknown_lexical_binding(source: Text, cursor: Int) -> Text {
         "` at byte " + to_text(cursor)
 }
 
+# A constructor slot gets its type from substitution, not a function parameter.
+fn adt_payload_position(source: Text, target: Int) -> Bool {
+    let position = call_argument_parameter_property(source, target, "callee")
+    if len(position) == 0 { return false }
+    let name = token_text(source, decimal_value(position))
+    let owner = enum_constructor_owner(source, name)
+    return len(owner) > 0 && function_start_named(source, name) < 0 && adt_value_type(source, owner)
+}
+
+# Only a typed enum slot can fall back to a constructor once a local
+# with the same name goes out of scope. A scalar use keeps E2S35.
+fn enum_value_position(source: Text, cursor: Int, owner: Text, returning: Bool) -> Bool {
+    if len(owner) == 0 { return false }
+    let mut expected = ""
+    if returning {
+        expected = function_return_type_containing(source, cursor)
+    } else {
+        expected = call_argument_expected_type(source, cursor)
+    }
+    return same_enum_owner(expected, owner) || adt_payload_position(source, cursor)
+}
+
 fn build_scope_hir_analysis_mode(
     source: Text,
     preserve_pattern_candidates: Bool,
@@ -18247,9 +18436,8 @@ fn build_scope_hir_analysis_mode(
                                     source,
                                     arm_cursor
                                 )
-                                if len(pattern_owner) == 0 &&
-                                   (pattern_constructor == "Ok" ||
-                                    pattern_constructor == "Err") {
+                                if len(pattern_owner) > 0 || pattern_constructor == "Ok" ||
+                                   pattern_constructor == "Err" {
                                     let mut scrutinee = skip_trivia(
                                         source,
                                         token_end(source, cursor)
@@ -18289,7 +18477,17 @@ fn build_scope_hir_analysis_mode(
                                             scrutinee_binding,
                                             5
                                         )
-                                        if starts_with(
+                                        if adt_value_type(source, scrutinee_type) {
+                                            pattern_binding_type = adt_payload_type(
+                                                source, scrutinee_type, pattern_constructor
+                                            )
+                                            # A foreign or payload-free constructor has
+                                            # no field to substitute. Preserve the name
+                                            # for recovery without claiming a type.
+                                            if len(pattern_binding_type) == 0 {
+                                                pattern_binding_type = "unavailable"
+                                            }
+                                        } else if len(pattern_owner) == 0 && starts_with(
                                             scrutinee_type,
                                             "Result[Fixed["
                                         ) {
@@ -18604,10 +18802,8 @@ fn build_scope_hir_analysis_mode(
                     # the token that decides call-versus-use is the one after
                     # the argument list. Stopping at `Name` would resolve the
                     # type as a lexical binding and report it unknown.
-                    let after = skip_trivia(
-                        source,
-                        annotation_type_end(source, cursor)
-                    )
+                    let after = after_constructor_arguments(source, name,
+                        skip_trivia(source, annotation_type_end(source, cursor)))
                     let mut role = "read"
                     if token_text(source, after) == "=" {
                         role = "assign"
@@ -18643,13 +18839,18 @@ fn build_scope_hir_analysis_mode(
                         scope_id + "|" + name + "|" + role + "\n"
                     } else if token_text(source, after) != "(" &&
                               !unresolved_assignment {
+                        let owner = enum_constructor_owner(source, name)
+                        let typed_slot = enum_value_position(
+                            source, cursor, owner,
+                            preceding >= 0 && token_text(source, preceding) == "return"
+                        )
                         let pending = hir_pending_declaration(
                             declaration_hir,
                             scope_id,
                             cursor,
                             name
                         )
-                        if len(pending) > 0 {
+                        if len(pending) > 0 && !typed_slot {
                             return "error[E2S35]: binding `" + name +
                             "` is not initialized at byte " + to_text(cursor) +
                             "; declaration at byte " + pending
@@ -18660,7 +18861,7 @@ fn build_scope_hir_analysis_mode(
                             cursor,
                             name
                         )
-                        if len(escaped) > 0 {
+                        if len(escaped) > 0 && !typed_slot {
                             return "error[E2S35]: binding `" + name +
                             "` is outside its lexical scope at byte " +
                             to_text(cursor) + "; declaration at byte " + escaped
@@ -18675,7 +18876,7 @@ fn build_scope_hir_analysis_mode(
                         # A module constant is not a lexical binding either: it
                         # is declared once at top level and is visible to every
                         # function, so no scope entry resolves it here.
-                        if len(enum_constructor_owner(source, name)) == 0 &&
+                        if len(owner) == 0 &&
                            !constant_is_declared(source, name) &&
                            !(function_arity(source, name) >= 0 &&
                              call_argument_position(source, cursor)) {
@@ -18694,9 +18895,14 @@ fn build_scope_hir_analysis_mode(
                             if unbound_print < 0 { unbound_print = cursor }
                         }
                     }
+                    cursor = after
+                } else {
+                    cursor = skip_trivia(source, token_end(source, cursor))
+                    if initializer_token { cursor = after_constructor_arguments(source, name, cursor) }
                 }
+            } else {
+                cursor = skip_trivia(source, token_end(source, cursor))
             }
-            cursor = skip_trivia(source, token_end(source, cursor))
         }
         # #1662. The typed `?` nodes come last, once this function's bindings
         # and uses are recorded, so an operand's type resolves against them.
@@ -18772,7 +18978,18 @@ fn validate_enum_uses(source: Text, hir: Text) -> Text {
                     function_open,
                     cursor
                 )
-                let binding_id = hir_use_binding_id(hir, cursor)
+                let mut binding_id = ""
+                if initializer_token {
+                    binding_id = initializer_binding_id(
+                        source, hir, function_open, cursor, name
+                    )
+                    if len(binding_id) > 0 {
+                        return "error[E2S32]: concrete enum binding is not a constructor at byte " +
+                        to_text(cursor)
+                    }
+                } else {
+                    binding_id = hir_use_binding_id(hir, cursor)
+                }
                 let binding_type = hir_binding_field(hir, binding_id, 5)
                 let binding_enum = len(binding_type) > 0 &&
                 enum_constructor_count(source, binding_type) >= 0
@@ -18799,21 +19016,10 @@ fn validate_enum_uses(source: Text, hir: Text) -> Text {
                             )
                             let match_scrutinee = previous == "match" &&
                             token_text(source, after) == "{"
-                            let enum_argument =
-                                call_argument_expected_type(
-                                    source,
-                                    cursor
-                                ) == binding_type
-                            let enum_return =
-                                previous == "return" &&
-                                function_return_type_containing(
-                                    source,
-                                    cursor
-                                ) == binding_type
-                            let bit_expression =
-                                int_bit_expression_contains(source, cursor)
-                            if !match_scrutinee && !enum_argument &&
-                               !enum_return && !bit_expression {
+                            if !match_scrutinee &&
+                               !(previous == "take" && contains(binding_type, "[")) &&
+                               !int_bit_expression_contains(source, cursor) &&
+                               !enum_value_position(source, cursor, binding_type, previous == "return") {
                                 return "error[E2S32]: concrete enum binding `" +
                                 name +
                                 "` is match-only in this Core slice at byte " +
@@ -18833,27 +19039,9 @@ fn validate_enum_uses(source: Text, hir: Text) -> Text {
                                     source,
                                     name
                                 )
-                                let enum_argument =
-                                    len(constructor_owner) > 0 &&
-                                    call_argument_expected_type(
-                                        source,
-                                        cursor
-                                    ) == constructor_owner
-                                let enum_return =
-                                    len(constructor_owner) > 0 &&
-                                    previous == "return" &&
-                                    function_return_type_containing(
-                                        source,
-                                        cursor
-                                    ) == constructor_owner
-                                let bit_expression =
-                                    int_bit_expression_contains(
-                                        source,
-                                        cursor
-                                    )
                                 if len(constructor_owner) > 0 &&
-                                   !enum_argument && !enum_return &&
-                                   !bit_expression {
+                                   !int_bit_expression_contains(source, cursor) &&
+                                   !enum_value_position(source, cursor, constructor_owner, previous == "return") {
                                     return "error[E2S32]: concrete enum constructor `" +
                                     name +
                                     "` is only valid in an explicitly typed enum initializer or match pattern at byte " +
@@ -18911,7 +19099,7 @@ fn lower_enum_match(
         source,
         function_return_type_containing(source, function_open)
     ) >= 0 {
-        failure_result = "KOFUN_ENUM_ZERO"
+        failure_result = call_slot_zero(source, function_return_type_containing(source, function_open))
     }
     while arm_cursor < len(source) && token_text(source, arm_cursor) != "}" {
         let pattern_start = arm_cursor
@@ -18991,7 +19179,8 @@ fn lower_enum_match(
                     "` record payload or use `_`"
                 } else if arity == 1 {
                     arity_message = "constructor pattern `" + pattern +
-                    "` must bind its one `Int` payload or use `_`"
+                    "` must bind its one `" + enum_payload_spelling(source, enum_type, pattern) +
+                    "` payload or use `_`"
                 }
                 return "error[E2S32]: " + arity_message + " at byte " +
                 to_text(pattern_start)
@@ -19104,7 +19293,7 @@ fn lower_enum_match(
                 to_text(catchall_name_start)
             }
             payload_declaration =
-            "            KofunEnumValue k_b" + catchall_id +
+            "            " + call_slot_declaration_prefix(source, enum_type) + "k_b" + catchall_id +
             " = kofun_match_value;\n" +
             "            (void)k_b" + catchall_id + ";\n"
         }
@@ -19167,9 +19356,10 @@ fn lower_enum_match(
         " at byte " + to_text(match_start)
     }
     let scrutinee_id = hir_use_binding_id(hir, value_start)
+    let match_c_type = enum_c_type_name(source, enum_type)
     if dense_eligible && !seen_catchall {
         return "    {\n" +
-        "        KofunEnumValue kofun_match_value = k_b" + scrutinee_id +
+        "        " + match_c_type + " kofun_match_value = k_b" + scrutinee_id +
         ";\n" +
         "        (void)kofun_match_value;\n" +
         "        switch (kofun_match_value.tag) {\n" +
@@ -19178,7 +19368,7 @@ fn lower_enum_match(
         "    }\n"
     }
     return "    {\n" +
-    "        KofunEnumValue kofun_match_value = k_b" + scrutinee_id +
+    "        " + match_c_type + " kofun_match_value = k_b" + scrutinee_id +
     ";\n" +
     "        (void)kofun_match_value;\n" +
     "        bool kofun_match_selected = false;\n" +
@@ -19248,7 +19438,7 @@ fn lower_record_binding(
         return "error[E2S32]: unterminated nominal record construction at byte " +
         to_text(open)
     }
-    let mut emitted = "    " + record_c_type_name(record_type) +
+    let mut emitted = "    " + record_c_type_name(source, record_type) +
     " k_b" + binding_id + " = {0};\n"
     let mut covered = "|"
     let mut cursor = skip_trivia(source, token_end(source, open))
@@ -20387,7 +20577,7 @@ fn inferred_local_c_type(source: Text, inferred_type: Text) -> Text {
     } else if inferred_type == "Bytes" {
         c_type = "KofunBytesValue"
     } else if record_declaration_start(source, inferred_type) >= 0 {
-        c_type = record_c_type_name(inferred_type)
+        c_type = record_c_type_name(source, inferred_type)
     }
     return c_type
 }
@@ -20748,9 +20938,9 @@ fn lower_body(
     if is_main {
         failure_result = "1"
     } else if returns_enum {
-        failure_result = "KOFUN_ENUM_ZERO"
+        failure_result = call_slot_zero(source, result_type)
     } else if returns_record {
-        failure_result = "((" + record_c_type_name(result_type) + "){0})"
+        failure_result = "((" + record_c_type_name(source, result_type) + "){0})"
     } else if starts_with(result_type, "Fixed[") {
         failure_result = "((" + fixed_c_type_name(result_type) + "){0})"
     } else if returns_fixed_result {
@@ -21154,7 +21344,7 @@ fn lower_body(
                         to_text(value_start)
                     }
                     if record_has_fixed_field(source, binding_type) {
-                        let drop = record_c_type_name(binding_type) + "_drop(&k_b" + binding_id + ")"
+                        let drop = record_c_type_name(source, binding_type) + "_drop(&k_b" + binding_id + ")"
                         bytes_cleanup = bytes_cleanup + drop + "; "
                         bytes_comma = bytes_comma + drop + ", "
                         fixed_release = "    " + drop + ";\n" + fixed_release
@@ -21174,7 +21364,7 @@ fn lower_body(
                             return value
                         }
                         emitted = emitted + "    " +
-                        record_c_type_name(binding_type) + " " + storage +
+                        record_c_type_name(source, binding_type) + " " + storage +
                         " = " + value + ";\n" +
                         "    if (kofun_failed) return " + failure_result + ";\n"
                         cursor = skip_trivia(source, value_end)
@@ -21210,13 +21400,10 @@ fn lower_body(
                     to_text(value_start)
                 }
                 let constructor = token_text(source, value_start)
-                let initializer_open = skip_trivia(
-                    source,
-                    token_end(source, value_start)
-                )
+                let ctor_open = skip_trivia(source, token_end(source, value_start))
                 let enum_call =
-                    initializer_open < len(source) &&
-                    token_text(source, initializer_open) == "(" &&
+                    ctor_open < len(source) &&
+                    token_text(source, ctor_open) == "(" &&
                     function_return_type(source, constructor) == binding_type
                 if enum_call {
                     let value_end = expression_end(source, value_start)
@@ -21230,9 +21417,10 @@ fn lower_body(
                     if starts_with(value, "error[") {
                         return value
                     }
-                    emitted = emitted + "    KofunEnumValue " + storage +
-                    " = " + value + ";\n" +
-                    "    if (kofun_failed) return " + failure_result + ";\n"
+                    emitted = emitted + "    " + enum_c_type_name(source, binding_type) +
+                    " " + storage + " = " + value + ";\n" +
+                    "    if (kofun_failed) return " + failure_result + ";\n" +
+                    unused_binding_discard(hir, binding_id)
                     cursor = skip_trivia(source, value_end)
                 } else {
                 let tag = enum_constructor_index(
@@ -21250,12 +21438,8 @@ fn lower_body(
                     binding_type,
                     constructor
                 )
-                let after_constructor = skip_trivia(
-                    source,
-                    token_end(source, value_start)
-                )
-                let applied = after_constructor < len(source) &&
-                token_text(source, after_constructor) == "("
+                let applied = ctor_open < len(source) &&
+                token_text(source, ctor_open) == "("
                 if arity < 0 {
                     return "error[E2S32]: constructor `" + constructor +
                     "` of enum `" + binding_type +
@@ -21276,25 +21460,21 @@ fn lower_body(
                         "` takes one `" + payload_record + "` record payload"
                     } else if arity == 1 {
                         arity_message = "constructor `" + constructor +
-                        "` takes one `Int` payload"
+                        "` takes one `" + enum_payload_spelling(source, binding_type, constructor) + "` payload"
                     } else {
-                        arity_byte = after_constructor
+                        arity_byte = ctor_open
                     }
                     return "error[E2S32]: " + arity_message + " at byte " +
                     to_text(arity_byte)
                 }
-                # Every concrete enum binding holds a tag and one payload slot,
-                # whether or not its constructor carries a field.  A match arm
-                # can then read the payload without first proving which
-                # constructor produced the value, and the two locals stay in
-                # step through every later assignment.
                 let mut constructor_end = token_end(source, value_start)
+                let mut payload = ""
                 if arity == 1 {
                     let payload_start = skip_trivia(
                         source,
-                        token_end(source, after_constructor)
+                        token_end(source, ctor_open)
                     )
-                    let payload_end = expression_end(source, payload_start)
+                    let payload_end = enum_payload_end(source, binding_type, constructor, payload_start)
                     let mut close = -1
                     if payload_end >= 0 {
                         close = skip_trivia(source, payload_end)
@@ -21306,50 +21486,28 @@ fn lower_body(
                             payload_record + "` record value at byte " +
                             to_text(payload_start)
                         }
-                        let record_value = emit_record_value(
-                            source,
-                            hir,
-                            payload_start,
-                            payload_end,
-                            payload_record
-                        )
-                        if starts_with(record_value, "error[") {
-                            return record_value
-                        }
-                        emitted = emitted + "    KofunEnumValue " + storage +
-                        " = " +
-                        enum_record_value_braces(constructor, tag, record_value) +
-                        ";\n" +
-                        "    if (kofun_failed) return " + failure_result + ";\n"
-                        constructor_end = token_end(source, close)
+                        payload = emit_record_value(source, hir, payload_start, payload_end, payload_record)
                     } else {
                         if payload_end < 0 || close >= len(source) ||
                            token_text(source, close) != ")" {
-                            return "error[E2S32]: concrete enum payload must be one Int expression at byte " +
-                            to_text(payload_start)
+                            return "error[E2S32]: concrete enum payload must be one " +
+                            enum_payload_spelling(source, binding_type, constructor) +
+                            " expression at byte " + to_text(payload_start)
                         }
-                        let payload = enum_int_payload_value(
-                            source,
-                            hir,
-                            payload_start,
-                            payload_end
+                        payload = enum_payload_value(
+                            source, hir, binding_type, constructor, payload_start, payload_end
                         )
-                        if starts_with(payload, "error[") {
-                            return payload
-                        }
-                        emitted = emitted + "    KofunEnumValue " + storage +
-                        " = " + enum_value_braces(
-                            source,
-                            tag,
-                            payload
-                        ) + ";\n" +
-                        "    if (kofun_failed) return " + failure_result + ";\n"
-                        constructor_end = token_end(source, close)
                     }
-                } else {
-                    emitted = emitted + "    KofunEnumValue " + storage +
-                    " = " + enum_value_braces(source, tag, "INT64_C(0)") +
-                    ";\n"
+                    if starts_with(payload, "error[") { return payload }
+                    constructor_end = token_end(source, close)
+                }
+                let braces = enum_constructor_braces(
+                    source, binding_type, constructor, tag, payload, len(payload_record) > 0
+                )
+                emitted = emitted + "    " + enum_c_type_name(source, binding_type) +
+                " " + storage + " = " + braces + ";\n"
+                if arity == 1 {
+                    emitted = emitted + "    if (kofun_failed) return " + failure_result + ";\n"
                 }
                 emitted = emitted + unused_binding_discard(hir, binding_id)
                 cursor = skip_trivia(source, constructor_end)
@@ -22168,19 +22326,21 @@ fn lower_body(
                     return "error[E2S12]: concrete enum return requires one value at byte " +
                     to_text(value_start)
                 }
+                let return_type = function_return_type_containing(source, function_open)
                 let value = emit_enum_value(
                     source,
                     hir,
                     value_start,
                     value_end,
-                    function_return_type_containing(source, function_open)
+                    return_type
                 )
                 if starts_with(value, "error[") {
                     return value
                 }
+                let return_symbol = enum_c_type_name(source, return_type)
                 emitted = emitted +
                 "    {\n" +
-                "        KofunEnumValue kofun_result = " + value + ";\n" +
+                "        " + return_symbol + " kofun_result = " + value + ";\n" +
                 "        if (kofun_failed) return " + failure_result + ";\n" +
                 "        " + bytes_cleanup + "return kofun_result;\n" +
                 "    }\n"
@@ -22204,7 +22364,7 @@ fn lower_body(
                 }
                 emitted = emitted +
                 "    {\n" +
-                "        " + record_c_type_name(result_type) +
+                "        " + record_c_type_name(source, result_type) +
                 " kofun_result = " + value + ";\n" +
                 "        if (kofun_failed) return " + failure_result + ";\n" +
                 "        " + bytes_cleanup + "return kofun_result;\n" +
@@ -24425,7 +24585,7 @@ fn record_used_as_list_element(source: Text, record_type: Text) -> Bool {
 }
 
 fn emit_record_c_declarations(source: Text) -> Text {
-    let generic = executable_record_enabled(source)
+    let generic = aggregate_layout_enabled(source, false)
     let mut declarations = ""
     if generic {
         declarations = executable_record_layouts(source, executable_record_instances(source))
@@ -24442,7 +24602,7 @@ fn emit_record_c_declarations(source: Text) -> Text {
                     declarations = declarations + emit_record_c_declaration(
                         source,
                         record_type,
-                        record_c_type_name(
+                        record_c_type_name(source,
                             const_instantiation_at(
                                 source,
                                 record_type,
@@ -24453,7 +24613,7 @@ fn emit_record_c_declarations(source: Text) -> Text {
                     instance = instance + 1
                 }
             } else {
-                let c_type = record_c_type_name(record_type)
+                let c_type = record_c_type_name(source, record_type)
                 if !generic {
                     declarations = declarations + emit_record_c_declaration(source, record_type, c_type)
                 }
@@ -24655,7 +24815,7 @@ fn validate_struct_identity(source: Text) -> Text {
                         instance
                     )
                 }
-                let c_type = record_c_type_name(identity)
+                let c_type = record_c_type_name(source, identity)
                 if contains(names, "|" + c_type + "|") {
                     return "error[E2S153]: `" + identity +
                     "` lowers to `" + c_type +
@@ -26201,9 +26361,15 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
         } else if optional_int_result(source, name) {
             c_result = "KofunOptionalInt"
         } else if function_result_is_enum(source, name) {
-            c_result = "KofunEnumValue"
+            # #1270: a function returning an ADT instantiation returns the
+            # substituted tagged-union backend type, not KofunEnumValue.
+            if adt_value_type(source, function_return_type(source, name)) {
+                c_result = adt_c_type_name(source, function_return_type(source, name))
+            } else {
+                c_result = "KofunEnumValue"
+            }
         } else if function_result_is_record(source, name) {
-            c_result = record_c_type_name(
+            c_result = record_c_type_name(source,
                 function_return_type(source, name)
             )
         } else if function_result_is_text(source, name) {
@@ -41009,6 +41175,15 @@ fn executable_record_generic(source: Text, declaration: Int) -> Bool {
     return token_text(source, first) != "const" && record_declaration_at(source, declaration)
 }
 
+# `type Name[T] = | ... | ...` with type binders (not `[const NAME: Int]`).
+fn executable_adt_generic(source: Text, declaration: Int) -> Bool {
+    if declaration < 0 { return false }
+    let bracket = type_parameter_open(source, declaration)
+    if bracket < 0 { return false }
+    let first = skip_trivia(source, token_end(source, bracket))
+    return token_text(source, first) != "const" && adt_declaration_at(source, declaration)
+}
+
 fn executable_record_application_end(source: Text, at: Int) -> Int {
     let bracket = skip_trivia(source, token_end(source, at))
     if bracket >= len(source) || token_text(source, bracket) != "[" { return -1 }
@@ -41033,6 +41208,36 @@ fn executable_record_substitute(source: Text, at: Int, end: Int, names: Text, ar
     return out
 }
 
+# The declaration an ADT type identity names, with any type argument removed.
+fn adt_declaration_start(source: Text, identity: Text) -> Int {
+    if !contains(source, "type") { return -1 }
+    let wanted = const_type_base(identity)
+    let mut cursor = after_optional_module_header(source, 0)
+    while cursor < len(source) {
+        let type_start = type_declaration_start(source, cursor)
+        if type_start >= 0 &&
+           adt_declaration_at(source, type_start) &&
+           type_name(source, type_start) == wanted {
+            return type_start
+        }
+        let end = top_level_end(source, cursor)
+        if end <= cursor {
+            return -1
+        }
+        cursor = skip_trivia(source, end)
+    }
+    return -1
+}
+
+# The byte after `Name[T...]` when `Name` is a generic ADT declaration, or -1.
+fn executable_adt_application_end(source: Text, at: Int) -> Int {
+    let bracket = skip_trivia(source, token_end(source, at))
+    if bracket >= len(source) || token_text(source, bracket) != "[" { return -1 }
+    let decl = adt_declaration_start(source, token_text(source, at))
+    if !executable_adt_generic(source, decl) { return -1 }
+    return balanced_end(source, bracket, "[", "]")
+}
+
 fn executable_record_arguments(identity: Text) -> Text {
     let open = find(identity, "[")
     if open < 0 { return "" }
@@ -41049,7 +41254,8 @@ fn executable_record_arguments(identity: Text) -> Text {
     return rows
 }
 
-fn executable_record_argument_hexes(identity: Text, path: Text) -> Text {
+# Resolve the declaration kind of each nested argument independently.
+fn aggregate_argument_hexes(source: Text, identity: Text, path: Text) -> Text {
     let arguments = executable_record_arguments(identity)
     let total = generic_record_lines(arguments)
     let mut rows = ""
@@ -41060,8 +41266,11 @@ fn executable_record_argument_hexes(identity: Text, path: Text) -> Text {
         if generic_record_primitive(item) {
             hex = "01" + generic_record_primitive_id(item)
         } else {
-            let children = executable_record_argument_hexes(item, path)
-            hex = "03" + generic_record_type_id(path, const_type_base(item)) +
+            let children = aggregate_argument_hexes(source, item, path)
+            let base = const_type_base(item)
+            let mut kind = "record"
+            if adt_declaration_start(source, base) >= 0 { kind = "adt" }
+            hex = "03" + generic_adt_type_id(path, base, kind) +
                 scoped_hir_hex(generic_record_lines(children), 4) + generic_record_flatten(children)
         }
         if index > 0 { rows = rows + "\n" }
@@ -41071,11 +41280,12 @@ fn executable_record_argument_hexes(identity: Text, path: Text) -> Text {
     return rows
 }
 
-fn executable_record_symbol(identity: Text, path: Text) -> Text {
-    let id = generic_record_constructed_id(generic_record_type_id(path, const_type_base(identity)),
-        executable_record_argument_hexes(identity, path))
+fn aggregate_symbol(source: Text, identity: Text, kind: Text) -> Text {
+    let path = "main.kofun"
+    let id = generic_record_constructed_id(generic_adt_type_id(path, const_type_base(identity), kind),
+        aggregate_argument_hexes(source, identity, path))
     let target = "x86_64-linux"
-    let backend = "record-c11/v1"
+    let backend = kind + "-c11/v1"
     let layout = "aggregate-layout-v1"
     let hash = scoped_hir_hash_frame("kofun.id.backend-symbol/v1",
         scoped_hir_text_hex(target) + "00", id,
@@ -41083,6 +41293,7 @@ fn executable_record_symbol(identity: Text, path: Text) -> Text {
     let alphabet = "abcdefghijklmnopqrstuvwxyz234567"
     let one = 1
     let mut out = "KofunGR_"
+    if kind == "adt" { out = "KofunADT_" }
     let mut bits = 0
     let mut value = 0
     let mut index = 0
@@ -41103,6 +41314,24 @@ fn executable_record_symbol(identity: Text, path: Text) -> Text {
         out = out + text_slice(alphabet, digit, digit + 1)
     }
     return out
+}
+
+fn adt_c_type_name(source: Text, adt_type: Text) -> Text {
+    return aggregate_symbol(source, adt_type, "adt")
+}
+
+# Count rows after resolving dependencies introduced by substitution.
+fn aggregate_append_instance(rows: Text, identity: Text, decl: Int, code: Text) -> Text {
+    let base = const_type_base(identity)
+    let mut found = 0
+    let mut index = 0
+    while index < generic_record_lines(rows) {
+        if const_type_base(generic_record_line(rows, index)) == base { found = found + 1 }
+        index = index + 1
+    }
+    if found >= 8 { return generic_record_refusal(code, "`" + base + "` has more than 8 instantiations", decl) }
+    if len(rows) == 0 { return identity }
+    return rows + "\n" + identity
 }
 
 # Order dependencies by substituted stored fields. An argument ignored by
@@ -41138,44 +41367,112 @@ fn executable_record_visit(source: Text, identity: Text, rows: Text, stack: Text
         if record_declaration_start(source, const_type_base(field)) >= 0 {
             result = executable_record_visit(source, field, result, stack + identity + "|", at)
             if starts_with(result, "error[") { return result }
+        } else if adt_declaration_start(source, const_type_base(field)) >= 0 {
+            # #1270: a stored field may name an ADT; its layout builds first.
+            result = executable_adt_visit(source, field, result, stack + identity + "|", at)
+            if starts_with(result, "error[") { return result }
         } else if field != "Int" && field != "Text" && field != "Bool" && field != "Bytes" && field != "List[Int]" {
             return generic_record_refusal("E2S201", "unsupported stored field type `" + field + "`", at)
         }
         index = index + 1
     }
-    let mut found = 0
-    index = 0
-    while index < generic_record_lines(result) {
-        if const_type_base(generic_record_line(result, index)) == base { found = found + 1 }
-        index = index + 1
+    return aggregate_append_instance(result, identity, decl, "E2S197")
+}
+
+# Generic-ADT layout row validation (#1270). Mirrors executable_record_visit
+# for ADTs: one row per concrete instantiation, tag + union payload layout,
+# payload types read with every binder replaced by its argument spelling.
+fn executable_adt_visit(source: Text, identity: Text, rows: Text, stack: Text, at: Int) -> Text {
+    if len(identity) > 128 && (stack != "|" || contains(identity, "[")) {
+        return generic_record_refusal("E2S198", "constructed TypeRef exceeds its display bound", at)
     }
-    if found >= 8 { return generic_record_refusal("E2S197", "`" + base + "` has more than 8 instantiations", decl) }
-    if len(result) > 0 { result = result + "\n" }
-    return result + identity
+    if contains("\n" + rows + "\n", "\n" + identity + "\n") { return rows }
+    let base = const_type_base(identity)
+    let decl = adt_declaration_start(source, base)
+    if decl < 0 { return generic_record_refusal("E2S196", "unknown ADT declaration `" + base + "`", at) }
+    if contains(stack, "|" + identity + "|") {
+        if ends_with(stack, "|" + identity + "|") {
+            return generic_record_refusal("E2S210", "recursive by-value ADT layout", at)
+        }
+        return generic_record_refusal("E2S211", "mutually recursive by-value ADT layout", at)
+    }
+    let names = generic_adt_binder_names(source, decl, "adt")
+    if starts_with(names, "error[") { return names }
+    let args = executable_record_arguments(identity)
+    let count = generic_record_lines(args)
+    if count != generic_record_comma_count(names) {
+        return generic_record_refusal("E2S206", "`" + base + "` expects " +
+            to_text(generic_record_comma_count(names)) + " arguments, got " + to_text(count), at)
+    }
+    let mut result = rows
+    let equals = type_equals_token(source, decl)
+    let mut pipe = skip_trivia(source, token_end(source, equals))
+    let decl_end = type_declaration_end(source, decl)
+    while pipe < decl_end && token_text(source, pipe) == "|" {
+        let constructor = skip_trivia(source, token_end(source, pipe))
+        let open = skip_trivia(source, token_end(source, constructor))
+        if open < decl_end && token_text(source, open) == "(" {
+            let field_name = skip_trivia(source, token_end(source, open))
+            let colon = skip_trivia(source, token_end(source, field_name))
+            let type_at = skip_trivia(source, token_end(source, colon))
+            if type_at < decl_end {
+                let type_end = generic_record_type_end(source, type_at, decl_end)
+                if type_end <= type_at {
+                    return generic_record_refusal("E2S213", "malformed constructor payload type", type_at)
+                }
+                let stored = executable_record_substitute(source, type_at, type_end, names, args)
+                if record_declaration_start(source, stored) >= 0 {
+                    result = executable_record_visit(source, stored, result, stack + identity + "|", at)
+                    if starts_with(result, "error[") { return result }
+                } else if adt_declaration_start(source, const_type_base(stored)) >= 0 {
+                    result = executable_adt_visit(source, stored, result, stack + identity + "|", at)
+                    if starts_with(result, "error[") { return result }
+                } else if stored != "Int" && stored != "Text" && stored != "Bool" && stored != "Unit" {
+                    return generic_record_refusal("E2S201", "unsupported constructor payload type `" + stored + "`", at)
+                }
+            }
+        }
+        pipe = skip_trivia(source, enum_constructor_token_end(source, constructor))
+    }
+    return aggregate_append_instance(result, identity, decl, "E2S208")
 }
 
 fn executable_record_instances(source: Text) -> Text {
-    # Diagnose an unsupported generic ADT before the record-only layout pass
-    # resolves a field that uses it, including a forward reference.
+    # Diagnose an unsupported parameterized declaration before the layout pass
+    # resolves a field that uses it, including a forward reference. An
+    # executable generic ADT (#1270) is lowered by the ADT backend, so it is
+    # not unsupported here -- but it must validate exactly as the
+    # --emit-generic-adt-hir entry does (scan, cycle classes, members, and
+    # applications) before any layout is built, so an unused invalid
+    # declaration cannot compile just because nothing built its layout.
     let first = after_optional_module_header(source, 0)
     let mut declaration = first
+    let mut has_adt = false
     while declaration < len(source) {
         let start = type_declaration_start(source, declaration)
-        if start >= 0 && type_parameter_open(source, start) >= 0 && !record_declaration_at(source, start) {
+        if start >= 0 && type_parameter_open(source, start) >= 0 && !record_declaration_at(source, start) && !adt_declaration_at(source, start) {
             return type_parameter_list_error(source, start)
         }
+        if start >= 0 && executable_adt_generic(source, start) { has_adt = true }
         let end = top_level_end(source, declaration)
         if end <= declaration { break }
         declaration = skip_trivia(source, end)
     }
+    let mut table = ""
+    if has_adt {
+        let checked = generic_adt_document(source, "main.kofun")
+        if starts_with(checked, "error[") { return checked }
+        table = generic_adt_table(source, "main.kofun")
+    }
     let mut rows = ""
+    let mut previous = ""
     let mut cursor = first
     while cursor < len(source) {
         let start = type_declaration_start(source, cursor)
         if start >= 0 {
             let end = type_declaration_end(source, start)
             if end < 0 { return generic_record_refusal("E2S201", "malformed record declaration", start) }
-            if executable_record_generic(source, start) {
+            if !has_adt && executable_record_generic(source, start) {
                 let fields = generic_record_fields_json(source, start, "main.kofun", "", "")
                 if starts_with(fields, "error[") { return fields }
             }
@@ -41183,30 +41480,60 @@ fn executable_record_instances(source: Text) -> Text {
                 rows = executable_record_visit(source, type_name(source, start), rows, "|", start)
                 if starts_with(rows, "error[") { return rows }
             }
+            # #1270: binder-free ADT declarations build layouts too; generic
+            # ADTs arrive through their applications below.
+            if has_adt && adt_declaration_at(source, start) && type_parameter_open(source, start) < 0 {
+                rows = executable_adt_visit(source, type_name(source, start), rows, "|", start)
+                if starts_with(rows, "error[") { return rows }
+            }
+            previous = ""
             cursor = skip_trivia(source, end)
         } else {
             if token_kind(source, cursor) == "identifier" {
-                let end = executable_record_application_end(source, cursor)
-                if end >= 0 {
-                    let checked = generic_record_type(source, cursor, end, "", "", "main.kofun", "", "", 0)
-                    if starts_with(checked, "error[") { return checked }
-                    let identity = executable_record_substitute(source, cursor, end, "", "")
-                    rows = executable_record_visit(source, identity, rows, "|", cursor)
+                let adt_end = executable_adt_application_end(source, cursor)
+                if adt_end >= 0 {
+                    let identity = executable_record_substitute(source, cursor, adt_end, "", "")
+                    rows = executable_adt_visit(source, identity, rows, "|", cursor)
                     if starts_with(rows, "error[") { return rows }
+                    # A phantom argument still has to be a closed type.
+                    let checked = generic_adt_type(source, table, cursor, adt_end, "", "", "", "", -1)
+                    if starts_with(checked, "error[") { return checked }
+                } else {
+                    if has_adt && (previous == ":" || previous == "->") &&
+                       executable_adt_generic(source, adt_declaration_start(source, token_text(source, cursor))) {
+                        let missing = generic_adt_type(source, table, cursor, token_end(source, cursor), "", "", "", "", 0)
+                        if starts_with(missing, "error[") { return missing }
+                    }
+                    let end = executable_record_application_end(source, cursor)
+                    if end >= 0 {
+                        let mut checked = ""
+                        if has_adt {
+                            checked = generic_adt_type(source, table, cursor, end, "", "", "", "", -1)
+                        } else {
+                            checked = generic_record_type(source, cursor, end, "", "", "main.kofun", "", "", 0)
+                        }
+                        if starts_with(checked, "error[") { return checked }
+                        let identity = executable_record_substitute(source, cursor, end, "", "")
+                        rows = executable_record_visit(source, identity, rows, "|", cursor)
+                        if starts_with(rows, "error[") { return rows }
+                    }
                 }
             }
+            previous = token_text(source, cursor)
             cursor = skip_trivia(source, token_end(source, cursor))
         }
     }
     return rows
 }
 
-fn executable_record_enabled(source: Text) -> Bool {
+fn aggregate_layout_enabled(source: Text, adt_only: Bool) -> Bool {
     if !contains(source, "[") || !contains(source, "type") { return false }
     let mut cursor = after_optional_module_header(source, 0)
     while cursor < len(source) {
         let start = type_declaration_start(source, cursor)
-        if executable_record_generic(source, start) { return true }
+        if !adt_only && executable_record_generic(source, start) { return true }
+        # #1270: an executable generic ADT enables the layout pass too.
+        if executable_adt_generic(source, start) { return true }
         let end = top_level_end(source, cursor)
         if end <= cursor { return false }
         cursor = skip_trivia(source, end)
@@ -41216,13 +41543,124 @@ fn executable_record_enabled(source: Text) -> Bool {
 
 # Each row records an already classified complete C type. Nested record size
 # and alignment are read from the completed row, never guessed from a name.
+# Each ADT instance has a one-byte tag. Only variants with stored
+# payloads need additional space, shared by all branches.
 fn executable_record_layouts(source: Text, rows: Text) -> Text {
     let mut output = ""
     let mut facts = ""
     let mut index = 0
     while index < generic_record_lines(rows) {
         let identity = generic_record_line(rows, index)
-        let type = record_c_type_name(identity)
+        let adt_decl = adt_declaration_start(source, const_type_base(identity))
+        if adt_decl >= 0 && adt_declaration_at(source, adt_decl) {
+            let type = adt_c_type_name(source, identity)
+            # spec/aggregate-layout-v1: the tag is one byte through 256
+            # constructors, and every payload member is named after its
+            # constructor. One payload constructor is a direct member; two or
+            # more share an anonymous union. A payload-free ADT has no member
+            # besides the tag.
+            let mut declarations = "typedef struct {\n    uint8_t tag;\n"
+            let mut assertions = ""
+            let mut size = 1
+            let mut align = 1
+            let mut has_payload = false
+            let mut members = ""
+            let mut payload_width = 0
+            let mut payload_align = 1
+            let names = generic_adt_binder_names(source, adt_decl, "adt")
+            let args = executable_record_arguments(identity)
+            let equals = type_equals_token(source, adt_decl)
+            let mut pipe = skip_trivia(source, token_end(source, equals))
+            let decl_end = type_declaration_end(source, adt_decl)
+            while pipe < decl_end && token_text(source, pipe) == "|" {
+                let constructor = skip_trivia(source, token_end(source, pipe))
+                let open = skip_trivia(source, token_end(source, constructor))
+                if open < decl_end && token_text(source, open) == "(" {
+                    let field_name_at = skip_trivia(source, token_end(source, open))
+                    let field_name = token_text(source, field_name_at)
+                    let colon = skip_trivia(source, token_end(source, field_name_at))
+                    let type_at = skip_trivia(source, token_end(source, colon))
+                    let type_end = generic_record_type_end(source, type_at, decl_end)
+                    let stored = executable_record_substitute(source, type_at, type_end, names, args)
+                    let mut c = ""
+                    let mut width = 8
+                    let mut boundary = 8
+                    if stored == "Int" { c = "int64_t" }
+                    else if stored == "Text" { c = "const char *" }
+                    else if stored == "Bool" { c = "bool" width = 1 boundary = 1 }
+                    else if stored == "Unit" { c = "" width = 0 boundary = 1 }
+                    else {
+                        let found = find(facts, "|" + stored + "|")
+                        if found < 0 { return generic_record_refusal("E2S201", "missing payload layout", 0) }
+                        let tail = text_slice(facts, found + len(stored) + 2, len(facts))
+                        let split = find(tail, "|")
+                        width = decimal_value(text_slice(tail, 0, split))
+                        boundary = decimal_value(text_slice(tail, split + 1, find(tail, "\n")))
+                        if record_declaration_start(source, stored) >= 0 {
+                            c = record_c_type_name(source, stored)
+                        } else {
+                            c = adt_c_type_name(source, stored)
+                        }
+                    }
+                    if width > payload_width { payload_width = width }
+                    if boundary > payload_align { payload_align = boundary }
+                    # A Unit payload holds nothing, so it adds no member.
+                    if len(c) > 0 {
+                        has_payload = true
+                        let ctor_ident = c_identifier_name(token_text(source, constructor))
+                        # No trailing newline: generic_record_lines counts one
+                        # row per newline plus one, so a trailing one would add
+                        # an empty member row and emit a bare `;` in the union.
+                        if len(members) > 0 { members = members + "\n" }
+                        members = members + ctor_ident + "|" + c + "|" +
+                            to_text(width) + "|" + to_text(boundary)
+                    }
+                }
+                pipe = skip_trivia(source, enum_constructor_token_end(source, constructor))
+            }
+            if has_payload {
+                let payload_offset = record_align_up(1, payload_align)
+                size = record_align_up(size, payload_align)
+                let member_count = generic_record_lines(members)
+                if member_count == 1 {
+                    let row = generic_record_line(members, 0)
+                    let pipe_at = find(row, "|")
+                    let mname = text_slice(row, 0, pipe_at)
+                    let rest = text_slice(row, pipe_at + 1, len(row))
+                    let second_pipe = find(rest, "|")
+                    let mtype = text_slice(rest, 0, second_pipe)
+                    declarations = declarations + "    " + mtype + " payload_" + mname + ";\n"
+                } else {
+                    declarations = declarations + "    union {\n"
+                    let mut m = 0
+                    while m < member_count {
+                        let row = generic_record_line(members, m)
+                        let pipe_at = find(row, "|")
+                        let mname = text_slice(row, 0, pipe_at)
+                        let rest = text_slice(row, pipe_at + 1, len(row))
+                        let second_pipe = find(rest, "|")
+                        let mtype = text_slice(rest, 0, second_pipe)
+                        declarations = declarations + "        " + mtype + " payload_" + mname + ";\n"
+                        m = m + 1
+                    }
+                    declarations = declarations + "    };\n"
+                }
+                let first_member = generic_record_line(members, 0)
+                let first_pipe = find(first_member, "|")
+                assertions = assertions + "_Static_assert(offsetof(" + type + ", payload_" +
+                    text_slice(first_member, 0, first_pipe) + ") == " +
+                    to_text(payload_offset) + ", \"AggregateLayout field offset\");\n"
+                size = payload_offset + payload_width
+                if payload_align > align { align = payload_align }
+            }
+            size = record_align_up(size, align)
+            if size > 140737488355328 { return generic_record_refusal("E2S201", "ADT exceeds target object bound", 0) }
+            facts = facts + "|" + identity + "|" + to_text(size) + "|" + to_text(align) + "\n"
+            output = output + declarations + "} " + type + ";\n" + assertions +
+                "_Static_assert(sizeof(" + type + ") == " + to_text(size) + ", \"AggregateLayout ADT size\");\n" +
+                "_Static_assert(_Alignof(" + type + ") == " + to_text(align) + ", \"AggregateLayout ADT alignment\");\n\n"
+        } else {
+        let type = record_c_type_name(source, identity)
         let fields = record_field_count(source, identity)
         let mut declarations = "typedef struct {\n"
         let mut assertions = ""
@@ -41247,7 +41685,11 @@ fn executable_record_layouts(source: Text, rows: Text) -> Text {
                 let split = find(tail, "|")
                 width = decimal_value(text_slice(tail, 0, split))
                 boundary = decimal_value(text_slice(tail, split + 1, find(tail, "\n")))
-                c = record_c_type_name(stored)
+                if adt_declaration_start(source, stored) >= 0 {
+                    c = adt_c_type_name(source, stored)
+                } else {
+                    c = record_c_type_name(source, stored)
+                }
             }
             size = record_align_up(size, boundary)
             declarations = declarations + "    " + c + " " + name + ";\n"
@@ -41263,6 +41705,7 @@ fn executable_record_layouts(source: Text, rows: Text) -> Text {
         output = output + declarations + "} " + type + ";\n" + assertions +
             "_Static_assert(sizeof(" + type + ") == " + to_text(size) + ", \"AggregateLayout record size\");\n" +
             "_Static_assert(_Alignof(" + type + ") == " + to_text(align) + ", \"AggregateLayout record alignment\");\n\n"
+        }
         index = index + 1
     }
     return output

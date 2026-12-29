@@ -1,0 +1,106 @@
+type Opt[T] =
+    | None
+    | Some(value: T)
+
+type Event[L, R] =
+    | Pending
+    | Ready(left: L)
+    | Failed(right: R)
+
+type Box[T] = { value: T }
+
+fn number(value: Int) -> Opt[Int] { return Some(value) }
+fn missing() -> Opt[Int] { return None }
+
+fn show(item: Opt[Int]) -> Int {
+    match item {
+        None => { return 17 },
+        Some(value) => { return value + 1 },
+    }
+    return 0
+}
+
+fn flag(item: Opt[Bool]) -> Int {
+    match item {
+        None => { return 19 },
+        Some(value) => { if value { return 23 } },
+    }
+    return 29
+}
+
+fn wrap(value: Int) -> Opt[Box[Int]] {
+    let box: Box[Int] = Box[Int](value: value)
+    return Some(box)
+}
+
+fn unwrap(item: Opt[Box[Int]]) -> Int {
+    match item {
+        None => { return 0 },
+        Some(box) => { return box.value },
+    }
+    return 1
+}
+
+fn ready(value: Int) -> Event[Int, Text] { return Ready(value) }
+fn fail(message: Text) -> Event[Int, Text] { return Failed(message) }
+fn recover(message: Text) -> Event[Text, Int] { return Ready(message) }
+fn problem(code: Int) -> Event[Text, Int] { return Failed(code) }
+
+fn take_number(take item: Event[Int, Text]) -> Int {
+    match item {
+        Pending => { return 1 },
+        Ready(value) => { return value },
+        Failed(message) => { print(message) },
+    }
+    return 2
+}
+
+fn take_text(item: Event[Text, Int]) -> Int {
+    match item {
+        Pending => { return 3 },
+        Ready(message) => { print(message) },
+        Failed(code) => { return code },
+    }
+    return 4
+}
+
+fn main() -> Int {
+    let one: Opt[Int] = Some(41)
+    let local: Int = match one {
+        Some(value) => { value + 1 },
+        None => { 5 },
+    }
+    print(local)
+    print(show(number(8)))
+    print(show(missing()))
+    print(show(None))
+    let yes: Opt[Bool] = Some(true)
+    print(flag(yes))
+    print(flag(Some(false)))
+    print(flag(None))
+    let rec: Box[Int] = Box[Int](value: 52)
+    let held: Opt[Box[Int]] = Some(rec)
+    print(unwrap(held))
+    let nested: Opt[Box[Int]] = wrap(49)
+    print(unwrap(nested))
+    print(unwrap(None))
+    let n: Event[Int, Text] = ready(13)
+    let t: Event[Text, Int] = recover("ready")
+    print(take_number(n))
+    print(take_text(t))
+    print(take_number(fail("failed")))
+    print(take_text(problem(7)))
+    print(take_number(Pending))
+    print(take_text(Pending))
+    let greeting: Opt[Text] = Some("hello")
+    match greeting {
+        None => { print("empty") },
+        other => {
+            match other {
+                Some(message) => { print(message) },
+                _ => { print("missing") },
+            }
+        },
+    }
+    return 0
+}

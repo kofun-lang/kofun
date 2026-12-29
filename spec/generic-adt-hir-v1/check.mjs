@@ -14,8 +14,8 @@
  * the golden byte for byte, refuse every negative fixture with its registered
  * code and no artifact, agree with each other on every byte they print, agree
  * with the record entry on a record-only file (the executable form of "the
- * identity core is reused unchanged"). Ordinary compilation must refuse generic
- * ADTs with `E2S148` and run a concrete generic record on both halves.
+ * identity core is reused unchanged"). Ordinary compilation must diagnose
+ * malformed declarations before lowering and execute valid ADTs and records.
  */
 
 import fs from "node:fs";
@@ -753,70 +753,168 @@ if (refused === negatives.length) {
     }
 }
 
-/* Ordinary compilation refuses generic ADTs, including mixed record/ADT files. */
-{
-    const forward = `${WORK}/record-before-adt.kofun`;
-    fs.writeFileSync(forward, "type Wrapper[T] = { inner: Opt[T] }\ntype Opt[T] = | None | Some(value: T)\n");
-    const sources = [
-        [`${FIX}positive.kofun`, "Opt", 9],
-        [forward, "Opt", 45],
-        [`${ROOT}tests/conformance/adt/generic_unsupported.kofun`, "Box", 9],
-    ];
-    let ordinary = 0;
-    for (const [source, name, offset] of sources) {
-        const expected = "error[E2S148]: type parameters on a nominal type are unsupported; " +
-            "`" + name + "` may declare `[const NAME: Int]` only at byte " + offset + "\n";
-        const base = `${WORK}/ordinary-${counter += 1}`;
-        const outputs = [`${base}.c`, `${base}.ir`, `${base}.tokens`];
-        const c = spawnSync(stage2, ["--compile-outcome", source, ...outputs], { encoding: "latin1" });
-        const cLeft = outputs.filter((output) => fs.existsSync(output));
-        printed = "";
-        const status = kofun.compile_file(bytes(source), bytes(outputs[0]), bytes(outputs[1]), bytes(outputs[2]));
-        const kLeft = outputs.filter((output) => fs.existsSync(output));
-        outputs.forEach((output) => fs.rmSync(output, { force: true }));
-        if (c.status !== 1 || c.stderr !== "" || c.stdout !== expected) {
-            fail("ordinary C", `${source.split("/").pop()}: expected E2S148 exit 1, got ${c.status} ${c.stdout.trim()}`);
-        } else if (Number(status) !== 1 || printed !== expected) {
-            fail("ordinary Kofun", `${source.split("/").pop()}: expected E2S148 exit 1, got ${status} ${printed.trim()}`);
-        } else if (cLeft.length > 0 || kLeft.length > 0) {
-            fail("ordinary artifacts", `${source.split("/").pop()}: a refused compilation left ${[...cLeft, ...kLeft].join(", ")}`);
-        } else {
-            ordinary += 1;
+// Recompute C identifiers from the HIR application IDs, independently of
+// the backend's recursive walk over nominal arguments. An Opt[Int] nested
+// in another ADT or record must retain the ADT declaration kind.
+function checkBackendSymbols(source, c) {
+    const hir = both("adt", source, "main.kofun");
+    if (!check(hir.agree && hir.k.ok && hir.k.artifact, source, "missing joint HIR")) return;
+    for (const decl of JSON.parse(hir.k.artifact).declarations) {
+        for (const app of decl.applications) {
+            const bytes = Buffer.concat([
+                Buffer.from("x86_64-linux\0", "ascii"), Buffer.from(app.id, "hex"),
+                Buffer.from(`\0${decl.kind}-c11/v1\0aggregate-layout-v1`, "ascii"),
+            ]);
+            const hash = recordModel.framedHash("kofun.id.backend-symbol/v1", bytes);
+            const bits = [...Buffer.from(hash, "hex")].map(b => b.toString(2).padStart(8, "0")).join("");
+            const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
+            const prefix = decl.kind === "adt" ? "KofunADT_" : "KofunGR_";
+            const symbol = prefix + bits.padEnd(260, "0").match(/.{5}/g)
+                .map(word => alphabet[Number.parseInt(word, 2)]).join("");
+            check(c.split(`} ${symbol};`).length === 2, decl.name + " backend symbol",
+                "expected one C definition for " + app.id);
         }
-    }
-    if (ordinary === sources.length) {
-        pass("ordinary compilation refuses generic ADTs with E2S148 and no artifact on both halves, regardless of record declaration order");
     }
 }
 
-/* Give the record-only HIR fixture an executable entry point. */
+/* Exercise the ordinary compiler independently of the analysis entry.
+ * Fresh paths per half keep one run from masking missing or stale outputs. */
+function ordinary(name, input, diagnostic = null) {
+    const source = `${WORK}/ordinary-${name}.kofun`;
+    fs.writeFileSync(source, input);
+    let first;
+    for (const half of ["C", "Kofun"]) {
+        const label = `ordinary ${name} ${half}`;
+        const base = `${WORK}/ordinary-${name}-${half}`;
+        const outputs = [".c", ".ir", ".tokens"].map(ext => base + ext);
+        const args = [source, ...outputs];
+        printed = "";
+        const result = half === "C"
+            ? spawnSync(stage2, ["--compile-outcome", ...args], { encoding: "utf8" })
+            : { status: Number(kofun.compile_file(...args.map(bytes))), stdout: printed, stderr: "" };
+        const expected = diagnostic ?? outputs[0] + "\n";
+        if (!check(!result.error && result.status === (diagnostic ? 1 : 0) && result.stderr === "" && result.stdout === expected,
+            label, result.error?.message ?? `expected ${expected.trim()}, got ${result.status} ${result.stdout} ${result.stderr}`)) continue;
+        const artifacts = outputs.map(file => fs.existsSync(file) ? fs.readFileSync(file, "latin1") : null);
+        if (first) check(artifacts.every((data, i) => data === first[i]), label, "C, IR or token tape differs between halves");
+        first = artifacts;
+        if (diagnostic) {
+            // Missing main is diagnosed after producing IR and tokens. A
+            // declaration error precedes all three publications.
+            check(artifacts[0] === null, label, "a refusal wrote C");
+            if (codeOf(diagnostic) !== "E2S15") {
+                check(artifacts.slice(1).every(data => data === null), label, "a refusal left IR or tokens");
+            }
+            continue;
+        }
+        if (!check(artifacts.every(data => data?.length), label, "missing or empty artifact")) continue;
+        if (half === "C" && (name === "mixed-main" || name === "mixed-application")) {
+            checkBackendSymbols(source, artifacts[0]);
+        }
+        const flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic"];
+        const build = spawnSync(process.env.CC || "cc", [...flags, outputs[0], "-o", base], { encoding: "utf8" });
+        if (!check(!build.error && build.status === 0, label + " link", build.error?.message ?? build.stderr)) continue;
+        const run = spawnSync(base, [], { encoding: "utf8" });
+        check(!run.error && run.status === 0 && run.stdout === "42\n" && run.stderr === "",
+            label + " execution", run.error?.message ?? `${run.status} ${run.stdout} ${run.stderr}`);
+    }
+}
+
 {
-    const source = `${WORK}/ordinary-record.kofun`;
-    fs.writeFileSync(source, fs.readFileSync(`${RECORD_FIX}positive.kofun`, "utf8") + `
+    const before = failures;
+    // A usable entry point prevents a missing main from hiding a broken
+    // declaration. Appending it preserves every byte offset in the golden.
+    for (const [fixture] of negatives) {
+        ordinary(fixture, fs.readFileSync(`${FIX}${fixture}.kofun`, "utf8") + "\nfn main() -> Int { return 0 }\n",
+            fs.readFileSync(`${FIX}${fixture}.stderr`, "utf8"));
+    }
+    if (failures === before) pass(`ordinary compilation rejects all ${negatives.length} malformed declarations with their exact diagnostics before emitting artifacts`);
+}
+
+{
+    const before = failures;
+    const mixed = fs.readFileSync(`${FIX}positive.kofun`, "utf8");
+    const forward = "type Wrapper[T] = { inner: Opt[T] }\ntype Opt[T] = | None | Some(value: T)\n";
+    const box = fs.readFileSync(`${ROOT}tests/conformance/adt/generic_unsupported.kofun`, "utf8");
+    const noFunctions = "error[E2S04]: compilation unit has no functions\n";
+    ordinary("mixed", mixed, "error[E2S15]: C11 Core requires exactly one `fn main()`\n");
+    ordinary("forward", forward, noFunctions);
+    ordinary("box", box, noFunctions);
+
+    // Only the joint entry accepts a record field naming an ADT.
+    for (const [name, input, diagnostic] of [
+        ["applied", forward, "error[E2S196]: unknown nominal type `Opt` at byte 27\n"],
+        ["bare", "type Wrapper[T] = { inner: Color }\ntype Color = | Red | Blue\n",
+            "error[E2S194]: unbound type parameter `Color` at byte 27\n"],
+    ]) {
+        const file = `${WORK}/record-with-${name}-adt.kofun`;
+        fs.writeFileSync(file, input);
+        const records = both("record", file);
+        check(records.agree && !records.k.ok && records.k.printed === diagnostic && records.k.artifact === null,
+            `record-only entry with ${name} ADT`, "expected " + diagnostic + "got " + records.c.stdout + records.k.printed);
+        const joint = both("adt", file);
+        check(joint.agree && joint.k.ok && joint.k.artifact !== null,
+            `joint entry with ${name} ADT`, joint.c.stdout + joint.k.printed);
+    }
+
+    const opt = "type Opt[T] = | None | Some(value: T)\n";
+    const main = "fn main() -> Int { return 0 }\n";
+    ordinary("missing-arguments", opt + "fn f() -> Opt { return None }\n" + main,
+        "error[E2S206]: `Opt` expects 1 arguments, got 0 at byte 48\n");
+    ordinary("unknown-phantom", opt + "type Flag[T] = | On | Off\nfn f() -> Flag[Foo] { return On }\n" + main,
+        "error[E2S205]: unbound type parameter `Foo` at byte 79\n");
+    ordinary("unsupported-nested", opt + "type Box[T] = { value: T }\n" +
+        "fn f(v: Box[Bytes]) -> Opt[Box[Bytes]] { return Some(v) }\n" + main,
+        "error[E2S205]: unbound type parameter `Bytes` at byte 77\n");
+
+    // Eight Opt applications are written explicitly. The ninth is reached
+    // only by substituting T into the payload of Wrapped[T].
+    const viaPayload = fs.readFileSync(`${FIX}instantiation_limit.kofun`, "utf8")
+        .replace("fn consume(", "type Wrapped[T] = | Empty | Held(value: Opt[T])\nfn consume(")
+        .replace("i: Opt[Opt[Opt[Int]]]", "i: Wrapped[Opt[Opt[Int]]]");
+    ordinary("transitive-limit", viaPayload + main,
+        "error[E2S208]: `Opt` has more than 8 instantiations at byte 0\n");
+
+    const useOpt = `
+fn main() -> Int {
+    let item: Opt[Int] = Some(42)
+    match item {
+        None => { print(0) },
+        Some(value) => { print(value) },
+    }
+    return 0
+}
+`;
+    ordinary("mixed-main", mixed + useOpt);
+    ordinary("forward-main", forward + useOpt);
+    ordinary("mixed-application", opt + `
+type Box[T] = { value: T }
+fn inspect(b: Box[Opt[Int]]) -> Int { return 7 }
+fn produce() -> Opt[Int] { return Some(1) }
+fn main() -> Int {
+    let unused: Opt[Int] = produce()
+    print(42)
+    return 0
+}
+`);
+    ordinary("box-main", box + `
+fn main() -> Int {
+    let item: Box[Int] = Full(42)
+    match item {
+        Empty => { print(0) },
+        Full(value) => { print(value) },
+    }
+    return 0
+}
+`);
+    ordinary("record", fs.readFileSync(`${RECORD_FIX}positive.kofun`, "utf8") + `
 fn main() -> Int {
     let box: Box[Int] = Box[Int](value: 42)
     print(box.value)
     return 0
 }
 `);
-    let executed = 0;
-    for (const half of ["C", "Kofun"]) {
-        const base = `${WORK}/ordinary-record-${half}`;
-        const cFile = base + ".c";
-        const args = [source, cFile, base + ".ir", base + ".tokens"];
-        printed = "";
-        const result = half === "C"
-            ? spawnSync(stage2, ["--compile-outcome", ...args], { encoding: "utf8" })
-            : { status: Number(kofun.compile_file(...args.map(bytes))), stdout: printed, stderr: "" };
-        if (!check(result.status === 0 && result.stderr === "" && result.stdout === cFile + "\n",
-            `ordinary record ${half}`, result.error?.message ?? `${result.status} ${result.stdout} ${result.stderr}`)) continue;
-        const build = spawnSync(process.env.CC || "cc", ["-std=c11", cFile, "-o", base], { encoding: "utf8" });
-        if (!check(build.status === 0, `ordinary record ${half} link`, build.error?.message ?? build.stderr)) continue;
-        const run = spawnSync(base, [], { encoding: "utf8" });
-        if (check(run.status === 0 && run.stdout === "42\n" && run.stderr === "",
-            `ordinary record ${half} execution`, run.error?.message ?? `${run.status} ${run.stdout} ${run.stderr}`)) executed++;
-    }
-    if (executed === 2) pass("both compiler halves execute the record-only fixture and print its constructed Box[Int] field");
+    if (failures === before) pass("both halves diagnose missing entry points and execute generic ADTs in either declaration order and a record-only program");
 }
 
 /* A lexical error is reported as such by both entries in both halves. */
