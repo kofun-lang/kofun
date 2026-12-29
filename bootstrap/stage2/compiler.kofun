@@ -5518,23 +5518,22 @@ fn emit_enum_value(
         return "error[E2S32]: concrete enum value must be a whole binding, constructor, or call at byte " +
         to_text(cursor)
     }
+    # A parameter called None can carry Some. Its resolved binding and
+    # full argument tuple take precedence over the constructor spelling.
+    let binding_id = hir_use_binding_id(hir, cursor)
+    if len(binding_id) > 0 {
+        if open < end {
+            return "error[E2S32]: concrete enum binding is not a constructor at byte " +
+            to_text(cursor)
+        }
+        if hir_binding_field(hir, binding_id, 5) != enum_type {
+            return "error[E2S32]: concrete enum binding has the wrong type at byte " +
+            to_text(cursor)
+        }
+        return "k_b" + binding_id
+    }
     if open >= end {
-        # #1503. A payload-free constructor, before the binding lookup.
-        #
-        # This branch treated every bare identifier as a binding and returned,
-        # so it never reached the constructor handling below -- which is
-        # guarded behind a following `(`. `Ok` was therefore a value only
-        # where some other caller compensated, and the annotated-`let`
-        # lowerer is the one that does: it carries its own copy of this
-        # emission rather than coming through here. Argument and return
-        # position had no such compensation, and reported a payload-free
-        # constructor as a *binding* with the wrong type -- which reads as an
-        # error in the author's program rather than a shape the slice does
-        # not lower.
-        #
-        # The binding lookup stays as the fallback, so a bare binding of the
-        # wrong enum keeps its existing diagnostic and a constructor of
-        # another enum still reaches the owner check below.
+        # #1503. An unbound name can be a payload-free constructor.
         if same_enum_owner(enum_constructor_owner(source, name), enum_type) {
             let bare_tag = enum_constructor_index(source, enum_type, name)
             let bare_arity = enum_constructor_payload_arity(
@@ -5552,13 +5551,8 @@ fn emit_enum_value(
                 enum_payload_spelling(source, enum_type, name) + " payload at byte " + to_text(cursor)
             }
         }
-        let binding_id = hir_use_binding_id(hir, cursor)
-        if len(binding_id) == 0 ||
-           hir_binding_field(hir, binding_id, 5) != enum_type {
-            return "error[E2S32]: concrete enum binding has the wrong type at byte " +
-            to_text(cursor)
-        }
-        return "k_b" + binding_id
+        return "error[E2S32]: concrete enum binding has the wrong type at byte " +
+        to_text(cursor)
     }
 
     let constructor_owner = enum_constructor_owner(source, name)
@@ -16678,9 +16672,6 @@ fn initializer_type(
     )
 }
 
-# The same initializer classification with an explicit token bound. This is
-# what keeps a comparison after `Optional(Int) ?? Int` from being mistaken for
-# part of the fallback's type.
 # Clone takes its scale from the resolved source even in an inferred let.
 fn fixed_clone_type(
     source: Text, hir: Text, function_open: Int, at: Int, propagate: Bool
@@ -16704,6 +16695,27 @@ fn fixed_clone_type(
     return "Result[" + ty + ", DecimalError]"
 }
 
+# Match guards read the arm's payload before its body brace. Use the
+# resolved binding, including its substituted type. During inference the
+# scope pass is still building use rows, and annotated constructor heads
+# have no such row. Fall back to the visible declarations in those cases.
+fn initializer_binding_id(
+    source: Text,
+    hir: Text,
+    function_open: Int,
+    cursor: Int,
+    name: Text
+) -> Text {
+    let binding_id = hir_use_binding_id(hir, cursor)
+    if len(binding_id) > 0 { return binding_id }
+    let scope_open = parent_block_open(source, function_open, cursor)
+    let scope_id = hir_scope_id_for_open(hir, scope_open)
+    return hir_resolve_binding(hir, scope_id, cursor, name)
+}
+
+# The same initializer classification with an explicit token bound. This is
+# what keeps a comparison after `Optional(Int) ?? Int` from being mistaken for
+# part of the fallback's type.
 fn initializer_type_bounded(
     source: Text,
     hir: Text,
@@ -16927,13 +16939,8 @@ fn initializer_type_bounded(
             }
             return "Int"
         }
-        let scope_open = parent_block_open(source, function_open, cursor)
-        let scope_id = hir_scope_id_for_open(hir, scope_open)
-        let binding_id = hir_resolve_binding(
-            hir,
-            scope_id,
-            cursor,
-            cursor_text
+        let binding_id = initializer_binding_id(
+            source, hir, function_open, cursor, cursor_text
         )
         if len(binding_id) > 0 {
             let callable = lambda_binding_open(source, hir, binding_id) >= 0 ||
@@ -18827,7 +18834,10 @@ fn build_scope_hir_analysis_mode(
                         to_text(token_end(source, cursor)) + "|" +
                         scope_id + "|" + name + "|" + role + "\n"
                     } else if token_text(source, after) != "(" &&
-                              !unresolved_assignment {
+                              !unresolved_assignment &&
+                              len(enum_constructor_owner(source, name)) == 0 {
+                        # An invisible binding cannot hide a constructor before
+                        # its initializer ends or in a sibling arm.
                         let pending = hir_pending_declaration(
                             declaration_hir,
                             scope_id,
@@ -18860,8 +18870,7 @@ fn build_scope_hir_analysis_mode(
                         # A module constant is not a lexical binding either: it
                         # is declared once at top level and is visible to every
                         # function, so no scope entry resolves it here.
-                        if len(enum_constructor_owner(source, name)) == 0 &&
-                           !constant_is_declared(source, name) &&
+                        if !constant_is_declared(source, name) &&
                            !(function_arity(source, name) >= 0 &&
                              call_argument_position(source, cursor)) {
                             let bit_error = int_bit_error_before_unresolved(
@@ -18971,7 +18980,18 @@ fn validate_enum_uses(source: Text, hir: Text) -> Text {
                     function_open,
                     cursor
                 )
-                let binding_id = hir_use_binding_id(hir, cursor)
+                let mut binding_id = ""
+                if initializer_token {
+                    binding_id = initializer_binding_id(
+                        source, hir, function_open, cursor, name
+                    )
+                    if len(binding_id) > 0 {
+                        return "error[E2S32]: concrete enum binding is not a constructor at byte " +
+                        to_text(cursor)
+                    }
+                } else {
+                    binding_id = hir_use_binding_id(hir, cursor)
+                }
                 let binding_type = hir_binding_field(hir, binding_id, 5)
                 let binding_enum = len(binding_type) > 0 &&
                 enum_constructor_count(source, binding_type) >= 0

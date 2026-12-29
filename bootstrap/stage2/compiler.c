@@ -9996,25 +9996,35 @@ static char *emit_enum_value(
             cursor
         );
     }
+    /* The use row wins over constructor spelling. A parameter called
+     * None can carry Some, and its full argument tuple must still agree. */
+    char *binding_id = hir_use_binding_id(hir, cursor);
+    if (binding_id[0] != '\0') {
+        free(name);
+        if (open < end) {
+            free(binding_id);
+            return lower_error(
+                "E2S32", "concrete enum binding is not a constructor", cursor
+            );
+        }
+        char *binding_type = hir_binding_field(hir, binding_id, 5);
+        bool matches = strcmp(binding_type, enum_type) == 0;
+        free(binding_type);
+        if (!matches) {
+            free(binding_id);
+            return lower_error(
+                "E2S32", "concrete enum binding has the wrong type", cursor
+            );
+        }
+        Buffer output;
+        buffer_init(&output);
+        buffer_format(&output, "k_b%s", binding_id);
+        free(binding_id);
+        return output.data;
+    }
+    free(binding_id);
     if (open >= end) {
-        /*
-         * #1503. A payload-free constructor, before the binding lookup.
-         *
-         * This branch treated every bare identifier as a binding and
-         * returned, so it never reached the constructor handling below —
-         * which is guarded behind a following `(`. `Ok` was therefore a value
-         * only where some other caller compensated, and the annotated-`let`
-         * lowerer is the one that does: it carries its own copy of this
-         * emission rather than coming through here. Argument and return
-         * position had no such compensation, and reported a payload-free
-         * constructor as a *binding* with the wrong type — which reads as an
-         * error in the author's program rather than a shape the slice does
-         * not lower.
-         *
-         * The binding lookup stays as the fallback, so a bare binding of the
-         * wrong enum keeps its existing diagnostic and a constructor of
-         * another enum still reaches the owner check below.
-         */
+        /* #1503. An unbound name can be a payload-free constructor. */
         char *bare_owner = enum_constructor_owner(source, name);
         if (same_enum_owner(bare_owner, enum_type)) {
             int64_t bare_tag = enum_constructor_index(source, enum_type, name);
@@ -10039,28 +10049,10 @@ static char *emit_enum_value(
             }
         }
         free(bare_owner);
-        char *binding_id = hir_use_binding_id(hir, cursor);
-        char *binding_type = hir_binding_field(hir, binding_id, 5);
-        if (
-            binding_id[0] == '\0' ||
-            strcmp(binding_type, enum_type) != 0
-        ) {
-            free(binding_type);
-            free(binding_id);
-            free(name);
-            return lower_error(
-                "E2S32",
-                "concrete enum binding has the wrong type",
-                cursor
-            );
-        }
-        Buffer output;
-        buffer_init(&output);
-        buffer_format(&output, "k_b%s", binding_id);
-        free(binding_type);
-        free(binding_id);
         free(name);
-        return output.data;
+        return lower_error(
+            "E2S32", "concrete enum binding has the wrong type", cursor
+        );
     }
 
     char *constructor_owner = enum_constructor_owner(source, name);
@@ -22487,6 +22479,27 @@ static char *fixed_clone_type(
     return result.data;
 }
 
+/* Match guards read the arm's payload before its body brace. Use the
+ * resolved binding, including its substituted type. During inference the
+ * scope pass is still building use rows, and annotated constructor heads
+ * have no such row. Fall back to the visible declarations in those cases. */
+static char *initializer_binding_id(
+    const char *source,
+    const char *hir,
+    int64_t function_open,
+    int64_t cursor,
+    const char *name
+) {
+    char *binding_id = hir_use_binding_id(hir, cursor);
+    if (binding_id[0] != '\0') return binding_id;
+    free(binding_id);
+    int64_t scope_open = parent_block_open(source, function_open, cursor);
+    char *scope_id = hir_scope_id_for_open(hir, scope_open);
+    binding_id = hir_resolve_binding(hir, scope_id, cursor, name);
+    free(scope_id);
+    return binding_id;
+}
+
 /* Bounded classification keeps operators after one subexpression from
  * changing that subexpression's type. */
 static char *initializer_type_bounded(
@@ -22726,14 +22739,9 @@ static char *initializer_type_bounded(
             if (builtin != NULL) return owned_text(builtin);
             return owned_text("Int");
         }
-        int64_t scope_open = parent_block_open(
-            source,
-            function_open,
-            cursor
+        char *binding_id = initializer_binding_id(
+            source, hir, function_open, cursor, name
         );
-        char *scope_id = hir_scope_id_for_open(hir, scope_open);
-        char *binding_id = hir_resolve_binding(hir, scope_id, cursor, name);
-        free(scope_id);
         if (binding_id[0] != '\0') {
             bool callable =
                 lambda_binding_open(source, hir, binding_id) >= 0 ||
@@ -25620,12 +25628,15 @@ static char *build_scope_hir_analysis_mode(
                         !unresolved_assignment
                     ) {
                         char *owner = enum_constructor_owner(source, name);
-                        char *pending = hir_pending_declaration(
-                            hir.data,
-                            scope_id,
-                            cursor,
-                            name
-                        );
+                        /* An invisible binding cannot hide a constructor
+                         * before its initializer ends or in a sibling arm. */
+                        if (owner[0] == '\0') {
+                            char *pending = hir_pending_declaration(
+                                hir.data,
+                                scope_id,
+                                cursor,
+                                name
+                            );
                             if (pending[0] != '\0') {
                                 Buffer message;
                                 buffer_init(&message);
@@ -25708,6 +25719,7 @@ static char *build_scope_hir_analysis_mode(
                                 return message.data;
                             }
                             free(escaped);
+                        }
                         /* A declared Core function passed as an argument is
                          * that function used as a value. It is not a lexical
                          * binding, so nothing resolves it here, and reporting
@@ -25870,7 +25882,18 @@ static char *validate_enum_uses(const char *source, const char *hir) {
                     function_open,
                     cursor
                 );
-                char *binding_id = hir_use_binding_id(hir, cursor);
+                char *binding_id = initializer_token ?
+                    initializer_binding_id(source, hir, function_open, cursor, name) :
+                    hir_use_binding_id(hir, cursor);
+                if (initializer_token && binding_id[0] != '\0') {
+                    free(binding_id);
+                    free(name);
+                    free(previous);
+                    free(constructor_names);
+                    return lower_error(
+                        "E2S32", "concrete enum binding is not a constructor", cursor
+                    );
+                }
                 char *binding_type = hir_binding_field(
                     hir,
                     binding_id,

@@ -158,6 +158,73 @@ reject(textOpt, "bare-statement-pattern", "Some(_) => { return 1 }", "Some => { 
 reject(textOpt, "bare-value-pattern", "Some(_) => { 3 }", "Some => { 3 }",
     missingBinding + " at byte 304");
 
+// A guard precedes the arm brace but sees its payload, including a
+// substituted field type and a payload that shadows an outer Int.
+const guardedText = `type Opt[T] = | None | Some(value: T)
+type Box[T] = { value: T }
+fn width(text: Int, item: Opt[Text]) -> Int {
+    match item {
+        Some(text) if len(text) > 0 => { return len(text) },
+        _ => { return text },
+    }
+    return 0
+}
+fn count(item: Opt[Box[Text]]) -> Int {
+    let n: Int = match item {
+        Some(box) if len(box.value) > 0 => { len(box.value) },
+        _ => { 0 },
+    }
+    return n
+}
+fn main() -> Int {
+    print(width(7, Some("abc")))
+    print(width(8, Some("")))
+    print(width(9, None))
+    let box: Box[Text] = Box[Text](value: "test")
+    print(count(Some(box)))
+    print(count(None))
+    return 0
+}
+`;
+execute("guarded-text", "3\n8\n9\n4\n0\n", guardedText);
+reject(guardedText, "guard-text-as-int", "len(text) > 0", "len(to_text(text)) > 0",
+    "error[E2S15]: builtin `to_text` expects Int for argument 1, got Text at byte 162");
+
+// Constructor spellings can also be lexical names. Use each binding only
+// where visible and keep the exact application through a call or return.
+const shadowedValues = `type Opt[T] = | None | Some(value: T)
+fn keep(None: Opt[Int]) -> Opt[Int] { return None }
+fn forward(Some: Opt[Int]) -> Opt[Int] { return Some }
+fn inner(item: Opt[Opt[Int]]) -> Opt[Int] {
+    match item {
+        Some(None) => { return None },
+        _ => { return None },
+    }
+    return None
+}
+fn read(item: Opt[Int]) -> Int {
+    match item { None => { return 0 }, Some(v) => { return v }, }
+    return 9
+}
+fn main() -> Int {
+    print(read(inner(None)))
+    print(read(inner(Some(Some(49)))))
+    let None: Opt[Int] = Some(51)
+    print(read(None))
+    print(read(keep(None)))
+    print(read(forward(None)))
+    return 0
+}
+`;
+execute("shadowed-values", "0\n49\n51\n51\n51\n", shadowedValues);
+reject(shadowedValues, "shadow-return", "keep(None: Opt[Int])", "keep(None: Opt[Bool])",
+    "error[E2S32]: concrete enum binding has the wrong type at byte 84");
+reject(shadowedValues, "shadow-call", "return Some }", "return Some(9) }",
+    "error[E2S32]: concrete enum binding is not a constructor at byte 138");
+reject(shadowedValues, "shadow-initializer", "    print(read(None))",
+    "    let copy: Opt[Int] = None\n    print(read(copy))",
+    "error[E2S32]: concrete enum binding is not a constructor at byte 559");
+
 // Pass the bound inner application through a function before inspecting
 // its tag. Both inner None and outer None must reach distinct arms.
 const nestedOpt = opt.slice(0, event) + `fn make() -> Opt[Opt[Int]] { return Some(Some(51)) }
