@@ -11,35 +11,55 @@ function applications(ir) {
         const [kind, ...fields] = line.split("|");
         return { kind, ...Object.fromEntries(fields.map(item => item.split("="))) };
     });
-    const names = new Set(rows.filter(r => r.kind === "function").map(r => r.name));
+    const byKind = kind => rows.filter(r => r.kind === kind);
+    const functions = new Map(byKind("function").map(r => [r["function-id"], r]));
+    const names = new Set([...functions.values()].map(f => f.name));
     const signatures = new Map();
+    const defined = new Set();
     const calls = [];
-    for (const call of rows.filter(r => r.kind === "call")) {
-        let name = call.callee.slice("function:".length);
-        const types = new Map();
-        if (call["type-arguments"] !== "-") {
-            const tuple = call["type-arguments"].split(",").map(t => t.slice("builtin:".length));
-            name = "gf_" + Buffer.byteLength(name) + "_" + name + "_" + tuple.join("_");
-            while (names.has(name)) name += "x";
-            for (const pair of call.substitution.split(",")) {
-                const [id, type] = pair.split("->");
-                types.set(id, type);
+
+    // Start at each ordinary function. Follow the oracle's scoped binder
+    // substitutions through the caller environment, independently of the
+    // compiler's source rewrite. Each body contributes edges exactly once.
+    function visit(owner, bindings, caller) {
+        const concrete = type => bindings.get(type) ?? type;
+        for (const call of byKind("call").filter(r => r.caller === owner)) {
+            const target = functions.get(call.callee);
+            const types = new Map();
+            let name = target.name;
+            if (call["type-arguments"] !== "-") {
+                const tuple = call["type-arguments"].split(",").map(concrete);
+                for (const type of tuple) assert.ok(carriers[type], "unresolved type " + type);
+                name = "gf_" + Buffer.byteLength(name) + "_" + name + "_" +
+                    tuple.map(t => t.slice("builtin:".length)).join("_");
+                while (names.has(name)) name += "x";
+                for (const pair of call.substitution.split(",")) {
+                    const [id, type] = pair.split("->");
+                    types.set(id, concrete(type));
+                }
+            }
+            const symbol = "kofun_fn_" + name;
+            const parameters = byKind("parameter").filter(p => p.owner === call.callee);
+            const args = parameters.map(p => carriers[types.get(p.type) ?? p.type]);
+            const result = concrete(call.result);
+            assert.equal(result, types.get(target.result) ?? target.result, "callee result " + name);
+            assert.ok(carriers[result] && args.every(Boolean), "unsupported oracle signature for " + name);
+            const signature = carriers[result] + " (*)(" + (args.join(", ") || "void") + ")";
+            if (signatures.has(symbol)) assert.equal(signatures.get(symbol), signature, symbol);
+            signatures.set(symbol, signature);
+            calls.push(caller + " -> " + symbol);
+            if (target["type-parameters"] !== "0" && !defined.has(symbol)) {
+                defined.add(symbol);
+                visit(call.callee, types, symbol);
             }
         }
-        const symbol = "kofun_fn_" + name;
-        const parameters = rows.filter(r => r.kind === "parameter" && r.owner === call.callee);
-        const args = parameters.map(p => carriers[types.get(p.type) ?? p.type]);
-        assert.ok(carriers[call.result] && args.every(Boolean), "unsupported oracle signature for " + name);
-        const signature = carriers[call.result] + " (*)(" + (args.join(", ") || "void") + ")";
-        if (signatures.has(symbol)) assert.equal(signatures.get(symbol), signature, symbol);
-        signatures.set(symbol, signature);
-        calls.push(symbol);
+    }
+    for (const [owner, fn] of functions) {
+        if (fn["type-parameters"] !== "0") continue;
+        if (fn.name !== "main") defined.add("kofun_fn_" + fn.name);
+        visit(owner, new Map(), fn.name === "main" ? "main" : "kofun_fn_" + fn.name);
     }
     assert.ok(calls.length > 0, "oracle has no applications");
-    const defined = new Set(signatures.keys());
-    for (const fn of rows.filter(r => r.kind === "function" && r["type-parameters"] === "0")) {
-        if (fn.name !== "main") defined.add("kofun_fn_" + fn.name);
-    }
     return { signatures, calls, defined };
 }
 
@@ -51,16 +71,22 @@ export function verifyInstances(emitted, ir) {
     const definitions = [];
     const uses = [];
     let depth = 0;
-    for (const hit of code.matchAll(/[{}]|\b(kofun_fn_\w+)\s*\(/g)) {
+    let caller;
+    for (const hit of code.matchAll(/[{}]|\b(kofun_fn_\w+|main)\s*\(/g)) {
         if (hit[0] === "{") ++depth;
-        else if (hit[0] === "}") --depth;
-        else if (depth > 0) uses.push(hit[1]);
-        else if (/^[^()]*\)\s*\{/.test(code.slice(hit.index + hit[0].length))) definitions.push(hit[1]);
+        else if (hit[0] === "}") {
+            if (--depth === 0) caller = undefined;
+        } else if (depth > 0) {
+            uses.push(caller + " -> " + hit[1]);
+        } else if (/^[^()]*\)\s*\{/.test(code.slice(hit.index + hit[0].length))) {
+            caller = hit[1];
+            if (caller !== "main") definitions.push(caller);
+        }
     }
     assert.equal(depth, 0, "unbalanced C bodies");
     assert.deepEqual(definitions.sort(), [...defined].sort(), "one definition per declaration and concrete tuple");
     assert.deepEqual(uses.sort(), calls.sort(), "every explicit call uses its concrete function");
-    return [...signatures].map(([symbol, type]) =>
+    return [...signatures].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([symbol, type]) =>
         '_Static_assert(_Generic(&' + symbol + ', ' + type + ': 1, default: 0), "' + symbol + ' ABI");\n'
     ).join("");
 }

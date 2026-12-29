@@ -1,1 +1,1 @@
-error[E2S175]: generic parameters do not support ownership mode `read` at byte 87
+error[E2S175]: generic parameters do not support ownership mode `edit` at byte 87

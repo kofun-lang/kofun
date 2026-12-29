@@ -1,7 +1,7 @@
 # Which ledger functions does the Kofun half mirror? (#1514, parent #1401)
 #
 # This map describes every row of undefended.tsv at its recorded measurement:
-# 372 functions; 283 same-name, 66 other-name, 23 c-only.
+# 372 functions; 284 same-name, 65 other-name, 23 c-only.
 # It answers whether the Kofun half does the work, and under what name.
 # It does NOT prove semantic agreement. A name match cannot prove behavior.
 #
@@ -265,7 +265,7 @@ pattern_stop_token	same-name	pattern_stop_token	-
 payload_member_type_token	same-name	payload_member_type_token	-
 pipeline_call_end	same-name	pipeline_call_end	-
 pipeline_last_pipe	same-name	pipeline_last_pipe	-
-pipeline_pipe_for_call	other-name	(inlined in pipeline_subject_for_call)	same body; C keeps it factored because emit_argument needs the offset separately
+pipeline_pipe_for_call	same-name	pipeline_pipe_for_call	-
 pipeline_subject_end	same-name	pipeline_subject_end	-
 pipeline_subject_for_call	same-name	pipeline_subject_for_call	-
 pipeline_subject_start	same-name	pipeline_subject_start	-

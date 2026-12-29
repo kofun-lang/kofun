@@ -1,4 +1,6 @@
 // #1878. Prepare the same oracle inputs for a checkout or a target machine.
+import { closureCases } from "./closure.mjs";
+import { modeCases } from "./modes.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -117,11 +119,16 @@ const invalid = oracle(unused, true);
 assert.match(invalid, /^error\[E2S82\]: returned expression /);
 refused(unused, invalid);
 
-// Acyclic calls in generic bodies type check in the oracle, but require
-// instantiation closure discovery and are outside this production slice.
 const nested = path.join(here, "nested.kofun");
 assert.match(oracle(nested), /^call\|caller=function:outer\|callee=function:inner\|/m);
-refused(nested, read(path.join(here, "nested.stderr")));
+accepted(nested, "42\n");
+closureCases({ accepted, refused, variant, oracle });
+modeCases({ corpus, variant, oracle });
+const moved = corpus.find(row => row.name === "mode-reuse");
+assert.equal(moved.source, read(path.join(here, "moved.kofun")));
+assert.equal(moved.diagnostic, read(path.join(here, "moved.stderr")));
+const edit = path.resolve(here, "../../diagnostics/stage2/e2s175_generic_function_binder");
+corpus.push({ name: "mode-edit", source: read(edit + ".kofun"), diagnostic: read(edit + ".stderr") });
 
 // Statement calls resolve in the original lexical scope. A previous
 // specialization changes the length of the generated program, while an

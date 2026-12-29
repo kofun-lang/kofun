@@ -988,10 +988,10 @@
     {
       "id": "generic-functions-stage2",
       "public_wording": "explicit generic function calls",
-      "public_status": "Stage 2 C11 checkpoint for explicit Int, Bool and Text tuples in non-generic callers",
+      "public_status": "Stage 2 C11 checkpoint for explicit Int, Bool and Text tuples, including calls between generic functions",
       "state": "checkpoint",
       "area": "c-backend",
-      "bounded_capability": "The Stage 2 pair checks the original signatures and bodies before creating one C11 function for each declaration and concrete tuple. Calls from non-generic functions can name a later definition. Repeated calls share an instance.",
+      "bounded_capability": "The Stage 2 pair checks the original signatures and bodies before creating one C11 function for each declaration and concrete tuple. Calls can name later definitions and substitute the enclosing parameters. Repeated paths share an instance. The concrete signatures preserve read and take modes.",
       "targets": [
         "c11",
         "stage2"
@@ -1000,15 +1000,15 @@
         "docs/COMPILER_ARCHITECTURE.md",
         "tests/conformance/generic-functions-stage2/README.md"
       ],
-      "compatibility": "The single-file checkpoint covers up to eight parameters, typed locals, print and terminal returns. It excludes inference, ownership modes, bounds, calls from one generic function to another, cross-unit use, and native and Wasm lowering.",
+      "compatibility": "The checkpoint accepts one file of function declarations with up to eight parameters, eight concrete tuples per declaration and eight nested specializations. It excludes recursion through a generic function, edit parameters on generic functions, inference, bounds, cross-unit use, and native and Wasm lowering.",
       "positive_gate": {
         "command": "task generic-functions-stage2",
         "observation": "The pair agrees on C, IR and tokens. Each emitted function has the concrete C signature derived from the independent typed oracle. Strict C11 executables agree at O0, O2 and under ASan and UBSan."
       },
       "negative_boundary": {
         "kind": "rejection",
-        "evidence": "tests/conformance/generic-functions-stage2/nested.kofun",
-        "observation": "A call from a generic function to another generic function reports E2S83 at the call and produces no C file."
+        "evidence": "tests/conformance/generic-functions-stage2/moved.kofun",
+        "observation": "Reusing the Text binding after passing it to a generic take parameter reports E2S123 at the second use with the original transfer span and produces no C file."
       },
       "safety": {
         "classification": "none"

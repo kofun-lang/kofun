@@ -80,8 +80,13 @@ byte coordinates. This includes bodies with no call sites.
 Only after the complete check does each used declaration and tuple produce
 a concrete Core function. The current adapter re-lexes that concrete source
 so the IR and token tape agree. The regular Core checks and C11 emitter
-then run. The adapter is scoped to this checkpoint. Source-free template
-instantiation and calls from one generic body to another remain open.
+then run. The adapter follows calls from ordinary functions through the
+checked generic bodies. Each step substitutes the enclosing tuple into the
+next declaration's argument list. The work is bounded to eight tuples per
+declaration and eight generic calls on a path. A duplicate instance emits
+one body, and its outgoing calls still count on every path. Concrete
+parameters keep their `read` and `take` modes. Source-free template
+instantiation remains open.
 `task generic-functions-stage2` checks the generated C, diagnostics and
 outputs against the independent oracle and runtime expectations.
 

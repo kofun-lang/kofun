@@ -16,12 +16,12 @@ process.env.TMPDIR = work;
 const local = name => path.join(work, name);
 const stem = file => path.basename(file, ".kofun");
 
-function run(command, args, status = 0) {
+function run(command, args, status = 0, stderr = "") {
     const result = spawnSync(command, args, { encoding: "utf8" });
     if (result.error) throw result.error;
     const label = [command, ...args].join(" ");
     assert.equal(result.status, status, label + "\n" + result.stdout + result.stderr);
-    assert.equal(result.stderr, "", label + " stderr");
+    assert.equal(result.stderr, stderr, label + " stderr");
     return result.stdout;
 }
 
@@ -71,23 +71,66 @@ function compare(file, diagnostic) {
     return outputs[0];
 }
 
-function execute(file, expected) {
-    const cc = process.env.CC || "cc";
+const cc = process.env.CC || "cc";
+const analyzer = spawnSync(cc, ["-std=c11", "-fanalyzer", "-x", "c", "-c", "-",
+    "-o", local("probe.o")], { input: "int probe;\n" }).status === 0;
+function execute(file, expected, failure = "") {
     const flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic"];
     const exe = file + ".exe";
+    if (analyzer) run(cc, [...flags, "-O0", "-fanalyzer", "-c", file, "-o", file + ".o"]);
     for (const mode of [["-O0"], ["-O2"], ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]]) {
         run(cc, [...flags, ...mode, file, "-o", exe]);
-        assert.equal(run(exe, []), expected, path.basename(file) + " " + mode.join(" "));
+        assert.equal(run(exe, [], failure ? 1 : 0, failure), expected, path.basename(file) + " " + mode.join(" "));
     }
 }
 
-function accepted(file, expected, ir) {
+const paths = new Map();
+// A Text parameter shares the ordinary const char * ABI. The runtime
+// owns its storage. Use fresh backing allocations and reclaim each exactly
+// once after both success and failure, so ASan can observe lifetime errors.
+function checkTextLifetime(output, emitted, ordinary) {
+    const symbol = ordinary ? "pick" : "gf_4_pick_Int_Text";
+    const probe = output + ".lifetime.c";
+    fs.writeFileSync(probe, `#define main kofun_example_main
+${emitted}
+#undef main
+#include <stdlib.h>
+int main(void) {
+    for (int i = 0; i < 4096; ++i) {
+        char *buffer = malloc(32);
+        if (!buffer) return 1;
+        snprintf(buffer, 32, "text %d", i);
+        const int failed = i % 2;
+        kofun_failed = failed;
+        const char *result = kofun_fn_${symbol}(1, buffer);
+        int mismatch = strcmp(result, failed ? "" : buffer);
+        free(buffer);
+        if (mismatch || kofun_failed != failed) return 2;
+    }
+    return 0;
+}
+`);
+    execute(probe, "");
+}
+
+function accepted(file, expected, ir, modes) {
     const output = compare(file);
     const emitted = read(output);
     const signatures = verifyInstances(emitted, ir);
+    if (stem(file).startsWith("paths")) paths.set(stem(file), signatures);
+    if (modes) {
+        const bindings = read(local(stem(file) + ".ir")).trimEnd().split("\n")
+            .map(line => line.split("|"))
+            .filter(row => row[0] === "binding" && ["read", "take"].includes(row[6]))
+            .map(row => [row[3], row[5], row[6]].join(":"));
+        assert.deepEqual(bindings.sort(), [...modes].sort(), stem(file) + " parameter modes");
+    }
     // Build the actual product first. Add independent C11 type checks in
     // a separate translation unit so they cannot hide an unused definition.
     execute(output, expected);
+    if (stem(file) === "mode-order" || stem(file) === "mode-order-ordinary") {
+        checkTextLifetime(output, emitted, stem(file).endsWith("-ordinary"));
+    }
     const typed = output + ".signatures.c";
     fs.writeFileSync(typed, emitted + "\n" + signatures);
     run(process.env.CC || "cc", ["-std=c11", "-pedantic-errors", "-fsyntax-only", typed]);
@@ -96,9 +139,60 @@ function accepted(file, expected, ir) {
 
 process.env.ASAN_OPTIONS = "detect_leaks=1:halt_on_error=1";
 process.env.UBSAN_OPTIONS = "halt_on_error=1";
+// Ordinary comparisons use a separate emitter. If the first argument
+// fails, neither the second argument nor the branch may run.
+for (const input of [1, 0]) {
+    const file = local("condition-" + input + ".kofun");
+    fs.writeFileSync(file, `fn mark(x: Int) -> Int {
+    print(x)
+    return 10 // x
+}
+fn add(read a: Int, take b: Int) -> Int { return a + b }
+fn main() -> Int {
+    if add(mark(${input}), mark(2)) == 15 { print(15) }
+    return 0
+}
+`);
+    execute(compare(file), input ? "1\n2\n15\n" : "0\n",
+        input ? "" : "error[R010]: operator `//` failed: division by zero\n");
+}
+// Grouping and arithmetic can hide a call below the argument's first
+// token. All three print the first marker before the second marker.
+const order = local("order-compound.kofun");
+fs.writeFileSync(order, `fn mark(x: Int) -> Int { print(x)
+    return x }
+fn pick(read a: Int, take b: Int) -> Int { return b }
+fn main() {
+    print(pick((mark(1)), mark(2)))
+    print(pick(0 + mark(3), mark(4)))
+    print(pick(-mark(5), mark(6) + 1))
+}
+`);
+execute(compare(order), "1\n2\n2\n3\n4\n4\n5\n6\n7\n");
+
+// A pipeline takes its first parameter from the subject. Its explicit
+// argument remains readable when only that first parameter transfers.
+// A concatenation computes a fresh subject even if it ends in a binding.
+// A second stage consumes the entire preceding call, including its effect.
+const pipe = local("order-pipeline.kofun");
+fs.writeFileSync(pipe, `fn pick(take first: Text, read second: Text) -> Text { return second }
+fn echo(read item: Text) -> Text {
+    print("echo")
+    return item
+}
+fn pass(take item: Text) -> Text { return item }
+fn repeat(read item: Text) -> Text {
+    let head: Text = "head"
+    print(head |> pick(item))
+    print((item + item) |> pick(item))
+    return item |> echo() |> pass()
+}
+fn main() { print(repeat("tail")) }
+`);
+execute(compare(pipe), "tail\ntail\necho\ntail\n");
 const names = new Set();
 let executed = 0;
-for (const { name, source, diagnostic, ir, expected } of corpus) {
+for (const { name, source, diagnostic, ir, expected, modes } of corpus) {
     assert.match(name, /^[\w-]+$/);
     assert.ok(!names.has(name), "duplicate case " + name);
     names.add(name);
@@ -108,7 +202,7 @@ for (const { name, source, diagnostic, ir, expected } of corpus) {
         compare(file, diagnostic);
         continue;
     }
-    const emitted = accepted(file, expected, ir);
+    const emitted = accepted(file, expected, ir, modes);
     ++executed;
     if (name === "positive") {
         // Keep the structural checks sensitive to duplicate definitions and
@@ -118,12 +212,22 @@ for (const { name, source, diagnostic, ir, expected } of corpus) {
         verifyInstances(emitted + "\n/* " + duplicate + unused + " */\n", ir);
         assert.throws(() => verifyInstances(emitted + "\n" + duplicate, ir), /one definition/);
         assert.throws(() => verifyInstances(emitted + "\n" + unused, ir), /every explicit call/);
+    }
+    if (name === "paths" || name === "positive") {
         const repeat = local("repeat.kofun");
         fs.copyFileSync(file, repeat);
         assert.equal(read(compare(repeat)), emitted, "same input at another path changed emitted C");
     }
 }
-assert.ok(names.has("positive") && names.has("bound_print") && executed >= 5 && names.size - executed >= 33,
+assert.ok(paths.get("paths"), "missing transitive program");
+assert.equal(paths.get("paths-reverse"), paths.get("paths"), "traversal order changed instance identities");
+assert.ok(names.has("positive") && names.has("bound_print") && names.has("nested") &&
+    names.has("mode-order") && names.has("nine-deep") && names.has("nine-tuples") &&
+    names.has("expression-64") && names.has("expression-65") && names.has("mode-substituted") &&
+    names.has("mode-template-order") && names.has("mode-long-local") && names.has("mode-borrow-label") &&
+    names.has("mode-pipe-tail") && names.has("mode-borrow-group-pipeline") &&
+    executed >= 23 && names.size - executed >= 65,
     "incomplete generic function corpus");
 console.log("PASS: " + executed + " generic programs under strict C11 O0/O2 and ASan/UBSan, " +
-    (names.size - executed) + " exact refusals without C, " + tools.length + " compiler runs per case");
+    (names.size - executed) + " exact refusals without C, " + tools.length + " compiler runs per case" +
+    (analyzer ? ", GCC analyzer clean" : ""));

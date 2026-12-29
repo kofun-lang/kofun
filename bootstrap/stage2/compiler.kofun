@@ -6194,6 +6194,7 @@ fn call_slot_declaration_prefix(source: Text, carrier: Text) -> Text {
     if carrier == "Text" {
         return "const char *"
     }
+    if carrier == "Bool" { return "bool " }
     if carrier == "List[Int]" {
         return "KofunIntListValue "
     }
@@ -6248,6 +6249,37 @@ fn fixed_slot_parameter_limit() -> Int {
     return 8
 }
 
+# C leaves sibling arguments unsequenced. Reuse the labelled call's
+# source-order assignments when two scalar arguments contain calls.
+# Bare bindings and literals cannot change the order of observable calls.
+fn scalar_call_needs_slots(source: Text, open: Int) -> Bool {
+    let mut evaluated = 0
+    let mut count = 0
+    let mut at = skip_trivia(source, token_end(source, open))
+    while at < len(source) && token_text(source, at) != ")" {
+        count = count + 1
+        if count > fixed_slot_parameter_limit() { return false }
+        let end = argument_end(source, at)
+        if end <= at || lambda_parameters_end(source, -1, at) >= 0 { return false }
+        let mut part = at
+        while part < end {
+            let next = skip_trivia(source, token_end(source, part))
+            if next <= part { return false }
+            if next < end && token_text(source, next) == "(" &&
+               token_kind(source, part) == "identifier" {
+                evaluated = evaluated + 1
+                break
+            }
+            part = next
+        }
+        at = skip_trivia(source, end)
+        if token_text(source, at) == ")" { break }
+        if token_text(source, at) != "," { return false }
+        at = skip_trivia(source, token_end(source, at))
+    }
+    return evaluated > 1
+}
+
 fn fixed_slot_call_shape(
     source: Text,
     hir: Text,
@@ -6284,9 +6316,13 @@ fn fixed_slot_call_shape(
         return false
     }
     let mut has_list = false
+    let mut scalar = !labelled && !piped && count > 1
+    let mut carried_all = true
     let mut index = 0
     while index < count {
         let parameter_type = function_parameter_type(source, callee, index)
+        if parameter_type != "Int" && parameter_type != "Text" &&
+           !(parameter_type == "Bool" && gf_checked(hir)) { scalar = false }
         let mut carried = parameter_type == "Int" ||
             parameter_type == "List[Int]"
         if labelled || piped {
@@ -6295,11 +6331,11 @@ fn fixed_slot_call_shape(
         if parameter_type == "List[Int]" {
             has_list = true
         }
-        if !carried {
-            return false
-        }
+        if !carried { carried_all = false }
+        if !carried_all && !scalar { return false }
         index = index + 1
     }
+    if scalar && scalar_call_needs_slots(source, open) { return true }
     return labelled || piped || has_list
 }
 
@@ -7411,7 +7447,11 @@ fn emit_fixed_slot_call(
             source,
             hir,
             pipeline_subject,
-            coalescing_expression_end(source, pipeline_subject),
+            pipeline_subject_end(
+                source,
+                pipeline_subject,
+                pipeline_pipe_for_call(source, call_start)
+            ),
             callee,
             0
         )
@@ -10442,31 +10482,8 @@ fn call_binding_failure(
     to_text(primary)
 }
 
-# Bind one selected named call to fixed declaration-order slots. The C seed
-# publishes the corresponding source-order observations for semantic tooling;
-# this canonical implementation enforces the same slot and diagnostic rules.
-# Whether the call whose callee token is at `call_start` is a pipeline target.
-#
-# Binding needs the reverse of what recognition needed. `validate_pipeline_calls`
-# walks forward from a `|>` to its call; here the call is what we hold and the
-# `|>` is what we must find. Scanning left token by token is not available, so
-# this re-walks the enclosing body and matches on the callee offset, which is
-# exactly the identity the recognizer used.
-#
-# The C authority resolves the subject's start as well, because it publishes
-# spans. This checkpoint records slots as markers rather than offsets, so
-# whether a subject exists is all it needs.
-# The start of the expression whose coalescing end is exactly `pipe`.
-#
-# The subject's extent cannot be found by scanning left: `|>` binds looser than
-# everything, so the subject may be an arithmetic or coalescing expression, and
-# the token before `|>` is only its last token. This asks the grammar the same
-# question the parser asks — which start position produces a coalescing
-# expression ending exactly here — and takes the earliest, outermost answer.
-#
-# #1190 left this out of the checkpoint because nothing there published spans.
-# #1228 needs it for a different reason: lowering has to emit the subject's
-# value, so the checkpoint now resolves it too.
+# A later stage takes the entire earlier chain as its subject. Ask the
+# grammar for the first candidate whose chain reaches this pipe.
 fn pipeline_subject_start(source: Text, body_open: Int, pipe: Int) -> Int {
     let mut candidate = skip_trivia(source, token_end(source, body_open))
     while candidate < pipe {
@@ -10478,9 +10495,9 @@ fn pipeline_subject_start(source: Text, body_open: Int, pipe: Int) -> Int {
     return -1
 }
 
-# The subject of the pipeline whose callee token is at `call_start`, or -1 when
-# that call is not a pipeline target.
-fn pipeline_subject_for_call(source: Text, call_start: Int) -> Int {
+# Find the exact pipe before a callee. The emitter needs this boundary
+# even when two stages in a chain share the same subject start.
+fn pipeline_pipe_for_call(source: Text, call_start: Int) -> Int {
     if !contains(source, "|>") {
         return -1
     }
@@ -10491,9 +10508,9 @@ fn pipeline_subject_for_call(source: Text, call_start: Int) -> Int {
     let mut cursor = skip_trivia(source, token_end(source, body_open))
     while cursor < call_start {
         if token_text(source, cursor) == "|>" {
-            let callee_at = skip_trivia(source, token_end(source, cursor))
-            if callee_at == call_start {
-                return pipeline_subject_start(source, body_open, cursor)
+            let callee = skip_trivia(source, token_end(source, cursor))
+            if callee == call_start {
+                return cursor
             }
         }
         cursor = skip_trivia(source, token_end(source, cursor))
@@ -10501,27 +10518,23 @@ fn pipeline_subject_for_call(source: Text, call_start: Int) -> Int {
     return -1
 }
 
-fn call_is_pipeline_target(source: Text, call_start: Int) -> Bool {
-    if !contains(source, "|>") {
-        return false
+fn pipeline_subject_for_call(source: Text, call_start: Int) -> Int {
+    let pipe = pipeline_pipe_for_call(source, call_start)
+    if pipe < 0 {
+        return -1
     }
     let body_open = enclosing_function_open(source, call_start)
     if body_open < 0 {
-        return false
+        return -1
     }
-    let mut cursor = skip_trivia(source, token_end(source, body_open))
-    while cursor < call_start {
-        if token_text(source, cursor) == "|>" {
-            let callee_at = skip_trivia(source, token_end(source, cursor))
-            if callee_at == call_start {
-                return true
-            }
-        }
-        cursor = skip_trivia(source, token_end(source, cursor))
-    }
-    return false
+    return pipeline_subject_start(source, body_open, pipe)
 }
 
+fn call_is_pipeline_target(source: Text, call_start: Int) -> Bool {
+    return pipeline_pipe_for_call(source, call_start) >= 0
+}
+
+# Check fixed declaration-order slots for one named call.
 fn validate_declared_call_arguments(
     source: Text,
     callee: Text,
@@ -12388,7 +12401,9 @@ fn call_argument_parameter_property(
                         source,
                         token_end(source, open)
                     )
+                    # A pipeline subject already occupies the first parameter.
                     let mut positional_index = 0
+                    if previous >= 0 && token_text(source, previous) == "|>" { positional_index = 1 }
                     let mut scanning = true
                     while scanning && argument < close &&
                           token_text(source, argument) != ")" {
@@ -12408,18 +12423,18 @@ fn call_argument_parameter_property(
                                 )
                             }
                         }
-                        # Bytes emission moves the same owner through any
-                        # whole-argument grouping. Keep the name's own span.
+                        # Whole-argument grouping preserves the owner. Resolve
+                        # the parameter at the value start so labels and
+                        # positional calls use the same mode and name span.
                         let mut grouped = false
-                        if label < 0 && value < target && token_text(source, value) == "(" &&
+                        if value < target && token_text(source, value) == "(" &&
                            property != "type" && token_kind(source, target) == "identifier" {
                             let bound = argument_end(source, value)
                             if bound > target &&
                                optional_int_coalescing_transparent_bound(source, value, bound, true) == target &&
                                optional_int_coalescing_transparent_bound(source, value, bound, false) == token_end(source, target) {
-                                grouped = function_parameter_type(
-                                    source, token_text(source, cursor), positional_index
-                                ) == "Bytes"
+                                let ty = call_argument_parameter_property(source, value, "type")
+                                grouped = ty == "Text" || (label < 0 && ty == "Bytes")
                             }
                         }
                         if argument == target || value == target || grouped {
@@ -13729,7 +13744,13 @@ fn emit_condition_int_steps(
         if starts_with(value, "error[") || first == "+" { return value }
         return value + indent + target + " = kofun_neg(" + target + ");\n" + guard
     }
+    # Keep the per-operand failure guards. Write directly into any slots
+    # already declared in the function prologue for an all-Int call.
+    let mut declaration = "int64_t "
+    if starts_with(target, "kofun_call_arg_") { declaration = "" }
     if condition_int_call(source, hir, start, end) {
+        let slots = scalar_call_needs_slots(source, next)
+        let mut index = 0
         let mut argument = skip_trivia(source, token_end(source, next))
         let mut arguments = ""
         let mut prefix = ""
@@ -13738,7 +13759,9 @@ fn emit_condition_int_steps(
             if bound <= argument || bound >= end {
                 return lower_error("E2S12", "invalid Int expression", argument)
             }
-            let local = "kofun_argument_" + to_text(argument)
+            let mut local = "kofun_argument_" + to_text(argument)
+            if slots { local = "kofun_call_arg_" + to_text(start) + "_" + to_text(index) }
+            index = index + 1
             let steps = emit_condition_int_steps(source, hir, argument, bound, local, indent, guard, 0)
             if starts_with(steps, "error[") { return steps }
             prefix = prefix + steps
@@ -13749,7 +13772,7 @@ fn emit_condition_int_steps(
                 argument = skip_trivia(source, token_end(source, argument))
             }
         }
-        return prefix + indent + "int64_t " + target + " = kofun_fn_" +
+        return prefix + indent + declaration + target + " = kofun_fn_" +
             c_identifier_name(first) + "(" + arguments + ");\n" + guard
     }
     # The expression reader scans a whole product. A factor has already
@@ -13761,7 +13784,7 @@ fn emit_condition_int_steps(
         leaf = emit_expression(source, hir, start, end)
     }
     if starts_with(leaf, "error[") { return leaf }
-    return indent + "int64_t " + target + " = " + leaf + ";\n" + guard
+    return indent + declaration + target + " = " + leaf + ";\n" + guard
 }
 
 fn emit_condition_int_operand(
@@ -24982,15 +25005,7 @@ fn move_use_position(source: Text, previous: Int, cursor: Int) -> Bool {
 # would never equal the subject's single token. Measuring the subject's own
 # extent is what keeps a compound subject out — `a + b |> consume()` transfers
 # nothing, because there is no binding for the move to invalidate.
-fn pipeline_subject_take(source: Text, cursor: Int) -> Bool {
-    if coalescing_expression_end(source, cursor) !=
-       token_end(source, cursor) {
-        return false
-    }
-    let pipe = skip_trivia(source, token_end(source, cursor))
-    if pipe >= len(source) || token_text(source, pipe) != "|>" {
-        return false
-    }
+fn pipeline_takes_first(source: Text, pipe: Int) -> Bool {
     if pipeline_call_end(source, pipe) < 0 {
         return false
     }
@@ -25006,6 +25021,32 @@ fn pipeline_subject_take(source: Text, cursor: Int) -> Bool {
         return false
     }
     return token_text(source, skip_trivia(source, token_end(source, parameters))) == "take"
+}
+
+fn pipeline_subject_take(source: Text, cursor: Int) -> Bool {
+    if coalescing_expression_end(source, cursor) !=
+       token_end(source, cursor) {
+        return false
+    }
+    let pipe = skip_trivia(source, token_end(source, cursor))
+    if pipe >= len(source) || token_text(source, pipe) != "|>" {
+        return false
+    }
+    return pipeline_takes_first(source, pipe)
+}
+
+# For Text, grouping preserves a binding and a compound subject computes
+# a new value. Inspect the whole subject even if a name ends the expression.
+fn move_pipeline_binding(source: Text, hir: Text, cursor: Int, after: Int) -> Bool {
+    if token_text(source, after) != "|>" { return false }
+    let binding = hir_use_binding_id(hir, cursor)
+    if hir_binding_field(hir, binding, 5) != "Text" {
+        return pipeline_subject_take(source, cursor)
+    }
+    let callee = fixed_match_next(source, after)
+    let subject = pipeline_subject_for_call(source, callee)
+    return subject >= 0 && fixed_grouped_operand(source, subject) == cursor &&
+        pipeline_takes_first(source, after)
 }
 
 # #1540. This is a type bound, not a cleanup or authority proof.
@@ -25089,6 +25130,34 @@ fn move_straight_line_from(source: Text, body: Int, target: Int) -> Bool {
     return !conditional
 }
 
+fn diagnostic_span(start: Int, end: Int) -> Text {
+    return to_text(start) + ".." + to_text(end)
+}
+
+# Preserve both original spans in the 160-byte semantic-event fallback,
+# even for a long binding name. Use the same wording before specialization.
+fn move_reuse_message(name: Text, how: Text, again: Text, site: Text, first: Text) -> Text {
+    let mut reason = "`" + name + "` was moved " + how + " and cannot be used again"
+    let mut brief = "use after move"
+    let mut related = "moved " + how
+    if again != "" {
+        reason = "`" + name + "` was already moved " + again
+        brief = "second move"
+        related = "first moved " + how
+    }
+    let spans = " at bytes " + site + "; " + related + " at bytes " + first
+    let full = "error[E2S123]: " + reason + spans
+    if len(full) < 160 { return full }
+    return "error[E2S123]: " + brief + spans
+}
+
+fn borrowed_text_transfer(hir: Text, target: Int) -> Bool {
+    let binding = hir_use_binding_id(hir, target)
+    if hir_binding_field(hir, binding, 5) != "Text" { return false }
+    let mode = hir_binding_field(hir, binding, 6)
+    return mode == "read" || mode == "edit"
+}
+
 fn move_positional_binding(source: Text, hir: Text, cursor: Int) -> Bool {
     let position = call_argument_parameter_property(source, cursor, "callee")
     if len(position) == 0 {
@@ -25109,7 +25178,7 @@ fn move_positional_binding(source: Text, hir: Text, cursor: Int) -> Bool {
         return false
     }
     let binding = hir_use_binding_id(hir, cursor)
-    return move_positional_owner(source, hir, binding)
+    return hir_binding_field(hir, binding, 5) == "Text" || move_positional_owner(source, hir, binding)
 }
 
 # #1737. `stage2_list_append(list, element)` moves the element record into the
@@ -25543,7 +25612,7 @@ fn move_call_binding(
        starts_with(hir_binding_field(hir, hir_use_binding_id(hir, cursor), 5), "Result[Fixed[") {
         return 1
     }
-    if pipeline_subject_take(source, cursor) {
+    if move_pipeline_binding(source, hir, cursor, after) {
         return 1
     }
     if !move_append_element(source, hir, cursor) {
@@ -25664,9 +25733,8 @@ fn moved_authority_parameter(hir: Text, target: Int) -> Bool {
 #
 # Three of the standalone record frontend's four ownership refusals are
 # reproduced, with its exact wording: partial move, second move, and
-# use-after-move. E2S122 for moving a `read` binding remains outside this
-# bounded source-order validator; ownership-mode parameters themselves now
-# bind through the production HIR and lowering path (#881).
+# use-after-move. For Text, taking a borrowed binding is also E2S122
+# (#1271). The parameter mode comes from the resolved binding.
 #
 # The walk visits each `take` and then scans forward for the mention that move
 # invalidates, so its findings do not arrive in source order. Keeping the one
@@ -25698,7 +25766,15 @@ fn validate_move_uses(source: Text, hir: Text) -> Text {
             # #1755. An `Ok(owner)` transfer spans `Ok(...)`, as a `take`
             # statement spans the statement, and is named for what it is.
             let ok_move = move_fixed_ok_payload(source, hir, scan)
-            if call_move < 0 {
+            let mut argument = scan
+            if explicit_move { argument = skip_trivia(source, token_end(source, scan)) }
+            if (explicit_move || call_move != 0) && borrowed_text_transfer(hir, argument) {
+                if len(best_message) == 0 || argument < best_start {
+                    best_message = lower_error("E2S122", "cannot pass a borrowed Text binding to `take`", argument)
+                    best_start = argument
+                }
+                scan = skip_trivia(source, token_end(source, argument))
+            } else if call_move < 0 {
                 let binding = hir_use_binding_id(hir, scan)
                 let after = token_end(source, scan)
                 if len(best_message) == 0 || scan < best_start {
@@ -25806,12 +25882,8 @@ fn validate_move_uses(source: Text, hir: Text) -> Text {
                                     to_text(move_start) + ".." +
                                     to_text(move_end)
                                 } else {
-                                    second = "error[E2S123]: `" + moved +
-                                    "` was already moved " + again_how +
-                                    " at bytes " +
-                                    to_text(use_at) + ".." + to_text(again_end) +
-                                    "; first moved " + moved_how + " at bytes " +
-                                    to_text(move_start) + ".." + to_text(move_end)
+                                    second = move_reuse_message(moved, moved_how, again_how,
+                                        diagnostic_span(use_at, again_end), diagnostic_span(move_start, move_end))
                                 }
                                 if len(best_message) == 0 ||
                                    use_at < best_start {
@@ -25842,13 +25914,8 @@ fn validate_move_uses(source: Text, hir: Text) -> Text {
                                 to_text(use_at) + ".." + to_text(use_end) +
                                 " has no authority left"
                             } else {
-                                after_move = "error[E2S123]: `" + moved +
-                                "` was moved " + moved_how +
-                                " and cannot be used again " +
-                                "at bytes " + to_text(use_at) + ".." +
-                                to_text(use_end) + "; moved " + moved_how +
-                                " at bytes " +
-                                to_text(move_start) + ".." + to_text(move_end)
+                                after_move = move_reuse_message(moved, moved_how, "",
+                                    diagnostic_span(use_at, use_end), diagnostic_span(move_start, move_end))
                             }
                             if len(best_message) == 0 || use_at < best_start {
                                 best_message = after_move
@@ -29106,10 +29173,10 @@ fn lower_scoped_program(source: Text) -> Text {
     return output + "}\n"
 }
 
-# #1878. Check the bounded explicit-function language in original byte
+# #1878, #1271. Check the bounded explicit-function language in original byte
 # coordinates. A signature row holds the name, declaration span, binders,
-# parameter names and types, result, body open and parameter open. A binder
-# is identified by its owning declaration and ordinal, including in locals.
+# parameter names and types, result, body open, parameter open and modes.
+# A binder is identified by its owning declaration and ordinal, including in locals.
 fn gf_checked(hir: Text) -> Bool {
     return ends_with(hir, "\ngeneric-functions|checked\n")
 }
@@ -29118,12 +29185,8 @@ fn gf_next(source: Text, at: Int) -> Int {
     return skip_lexical_trivia(source, token_end(source, at))
 }
 
-fn gf_span(start: Int, end: Int) -> Text {
-    return to_text(start) + ".." + to_text(end)
-}
-
 fn gf_error(code: Text, reason: Text, start: Int, end: Int) -> Text {
-    let message = "error[" + code + "]: " + reason + " at bytes " + gf_span(start, end)
+    let message = "error[" + code + "]: " + reason + " at bytes " + diagnostic_span(start, end)
     if len(message) < 160 { return message }
     let mut brief = "error[" + code + "]: invalid generic function"
     let related = find(reason, " at bytes ")
@@ -29134,7 +29197,7 @@ fn gf_error(code: Text, reason: Text, start: Int, end: Int) -> Text {
         }
         brief = brief + "; declaration at bytes " + text_slice(reason, related + 10, at)
     }
-    return brief + " at bytes " + gf_span(start, end)
+    return brief + " at bytes " + diagnostic_span(start, end)
 }
 
 fn gf_syntax(source: Text, at: Int, reason: Text) -> Text {
@@ -29214,7 +29277,7 @@ fn gf_binders(source: Text, open: Int, owner: Text, total: Int) -> Text {
         if previous >= 0 {
             let first = decimal_value(gf_item(positions, previous))
             return gf_error("E2S80", "duplicate type parameter `" + name + "` in `" + owner +
-                "`; first declared at bytes " + gf_span(first, token_end(source, first)) +
+                "`; first declared at bytes " + diagnostic_span(first, token_end(source, first)) +
                 "; rename or remove the second parameter", at, token_end(source, at))
         }
         names = gf_add(names, name)
@@ -29236,21 +29299,26 @@ fn gf_parameters(source: Text, open: Int, owner: Text, binders: Text, total: Int
     if token_text(source, open) != "(" { return gf_syntax(source, open, "expected `(`") }
     let mut names = ""
     let mut types = ""
+    let mut modes = ""
     let mut count = 0
     let mut at = gf_next(source, open)
     while token_text(source, at) != ")" {
+        let mut mode = "copy"
+        if token_text(source, gf_next(source, at)) != ":" {
+            let prefix = token_text(source, at)
+            if prefix == "read" || prefix == "take" {
+                mode = prefix
+                at = gf_next(source, at)
+            } else if prefix == "edit" && binders != "" {
+                return "error[E2S175]: generic parameters do not support ownership mode `edit` at byte " + to_text(at)
+            }
+        }
         if token_kind(source, at) != "identifier" {
             return gf_syntax(source, at, "expected an identifier")
         }
         let name = token_text(source, at)
         let colon = gf_next(source, at)
-        if token_text(source, colon) != ":" {
-            if binders != "" && ownership_mode_token(source, at) {
-                return "error[E2S175]: generic parameters do not support ownership mode `" +
-                    name + "` at byte " + to_text(at)
-            }
-            return gf_syntax(source, colon, "expected `:`")
-        }
+        if token_text(source, colon) != ":" { return gf_syntax(source, colon, "expected `:`") }
         let typed = gf_next(source, colon)
         let ty = gf_type(source, typed, owner, binders, false)
         if starts_with(ty, "error[") { return ty }
@@ -29262,6 +29330,7 @@ fn gf_parameters(source: Text, open: Int, owner: Text, binders: Text, total: Int
         }
         names = gf_add(names, name)
         types = gf_add(types, ty)
+        modes = gf_add(modes, mode)
         count = count + 1
         at = gf_next(source, typed)
         if token_text(source, at) == ")" { break }
@@ -29271,7 +29340,7 @@ fn gf_parameters(source: Text, open: Int, owner: Text, binders: Text, total: Int
             return gf_syntax(source, at, "trailing comma is unsupported in value parameter lists")
         }
     }
-    return names + "|" + types + "|" + to_text(gf_next(source, at))
+    return names + "|" + types + "|" + to_text(gf_next(source, at)) + "|" + modes
 }
 
 fn gf_header(source: Text, start: Int, table: Text, count: Int, parameters: Int) -> Text {
@@ -29316,7 +29385,8 @@ fn gf_header(source: Text, start: Int, table: Text, count: Int, parameters: Int)
         i = i + 1
     }
     return name + "|" + to_text(start) + "|" + to_text(close) + "|" + binders + "|" +
-        hir_field(params, 0, 0) + "|" + types + "|" + result + "|" + to_text(at) + "|" + to_text(open)
+        hir_field(params, 0, 0) + "|" + types + "|" + result + "|" + to_text(at) + "|" + to_text(open) + "|" +
+        hir_field(params, 0, 3)
 }
 
 fn gf_headers(source: Text) -> Text {
@@ -29426,7 +29496,8 @@ fn gf_call(source: Text, start: Int, table: Text, caller: Text, locals: Text, de
     let mut rows = ""
     while token_text(source, at) != ")" {
         if found >= 8 { return gf_syntax(source, at, "value argument count exceeds 8") }
-        let value = gf_expression(source, at, table, caller, locals, depth + 1, total)
+        let mode = gf_item(hir_field(callee, 0, 9), found)
+        let value = gf_expression(source, at, table, caller, locals, depth + 1, total, mode)
         if starts_with(value, "error[") { return value }
         let actual = hir_field(value, 0, 0)
         let end = decimal_value(hir_field(value, 0, 1))
@@ -29465,7 +29536,9 @@ fn gf_call(source: Text, start: Int, table: Text, caller: Text, locals: Text, de
         "|" + hir_field(application, 0, 1) + "|" + arguments + "\n"
 }
 
-fn gf_expression(source: Text, at: Int, table: Text, caller: Text, locals: Text, depth: Int, calls: Int) -> Text {
+fn gf_expression(
+    source: Text, at: Int, table: Text, caller: Text, locals: Text, depth: Int, calls: Int, mode: Text
+) -> Text {
     if depth > 64 { return gf_syntax(source, at, "expression depth exceeds 64") }
     if at >= decimal_value(hir_field(caller, 0, 2)) - 1 {
         return gf_syntax(source, at, "expected a bounded generic expression")
@@ -29481,11 +29554,15 @@ fn gf_expression(source: Text, at: Int, table: Text, caller: Text, locals: Text,
     }
     let next = token_text(source, gf_next(source, at))
     if next == "[" || next == "(" { return gf_call(source, at, table, caller, locals, depth, calls) }
-    let local = gf_signature(locals, token)
-    if local != "" { return hir_field(local, 0, 1) + end }
-    let parameter = generic_record_binder_ordinal(hir_field(caller, 0, 4), token)
-    if parameter >= 0 { return gf_item(hir_field(caller, 0, 5), parameter) + end }
     let owner = hir_field(caller, 0, 0)
+    let local = gf_signature(locals, token)
+    let parameter = generic_record_binder_ordinal(hir_field(caller, 0, 4), token)
+    if local != "" || parameter >= 0 {
+        let mut ty = hir_field(local, 0, 1)
+        if parameter >= 0 { ty = gf_item(hir_field(caller, 0, 5), parameter) }
+        if !contains(source, "take") { return ty + end }
+        return ty + end + "use|" + owner + "||" + to_text(at) + "|" + ty + "|" + mode + "\n"
+    }
     if generic_record_has_binder(hir_field(caller, 0, 3), token) {
         return gf_error("E2S80", "type parameter `" + token + "` in `" + owner +
             "` cannot be used as a runtime value; use a value parameter or local binding instead", at, token_end(source, at))
@@ -29539,7 +29616,7 @@ fn gf_body(source: Text, table: Text, caller: Text, previous_locals: Int, previo
         } else {
             return gf_syntax(source, blame, "unsupported statement `" + op + "` in function `" + name + "`")
         }
-        let value = gf_expression(source, at, table, caller, locals, 0, total)
+        let value = gf_expression(source, at, table, caller, locals, 0, total, "")
         if starts_with(value, "error[") { return value }
         let actual = hir_field(value, 0, 0)
         let end = decimal_value(hir_field(value, 0, 1))
@@ -29607,7 +29684,7 @@ fn gf_visit(calls: Text, edges: Text, origin: Text, current: Text, visited: Text
                 "` through `" + current + "` -> `" + callee + "`", decimal_value(hir_field(calls, row, 0)),
                 decimal_value(hir_field(calls, row, 3)))
         }
-        if !contains(seen, "|" + callee + "|") {
+        if callee != "" && !contains(seen, "|" + callee + "|") {
             seen = gf_visit(calls, edges, origin, callee, seen + callee + "|")
             if starts_with(seen, "error[") { return seen }
         }
@@ -29667,34 +29744,116 @@ fn gf_symbol(callee: Text, arguments: Text, names: Text) -> Text {
     return symbol
 }
 
-# Collect each (declaration, ordered argument types) once, in source order.
-# The type checker records child calls first, so the order of its rows is
-# deliberately not used to decide where the instances appear.
-fn gf_instances(source: Text, table: Text, calls: Text, names: Text) -> Text {
+# A type parameter in a checked edge is local to its caller. Resolve the
+# whole tuple before looking up either a body or the symbol at a call site.
+fn gf_concrete(types: Text, enclosing: Text) -> Text {
+    if !contains(types, "@") { return types }
+    let mut tuple = ""
+    let mut i = 0
+    while i < generic_record_comma_count(types) {
+        tuple = gf_add(tuple, gf_substitute(gf_item(types, i), enclosing))
+        i = i + 1
+    }
+    return tuple
+}
+
+fn gf_instance_count(instances: Text, callee: Text) -> Int {
+    let mut row = 1
+    let mut count = 0
+    while row < len(instances) {
+        if hir_field(instances, row, 1) == callee { count = count + 1 }
+        row = capture_line_end(instances, row) + 1
+    }
+    return count
+}
+
+# The frontier is deduplicated per depth. An instance reached by a longer
+# path must still count on that path, but never gets a second definition.
+fn gf_closure(source: Text, table: Text, calls: Text, names: Text) -> Text {
     let mut instances = "\n"
-    let mut at = skip_lexical_trivia(source, 0)
-    while at < len(source) {
-        let next = gf_next(source, at)
-        if token_text(source, next) == "[" {
-            let call = gf_signature(calls, to_text(at))
-            let arguments = hir_field(call, 0, 5)
-            if arguments != "" {
-                let caller = gf_signature(table, hir_field(call, 0, 1))
-                if hir_field(caller, 0, 3) != "" {
-                    return gf_error("E2S83", "nested generic calls are unsupported",
-                        at, decimal_value(hir_field(call, 0, 3)))
-                }
-                let callee = hir_field(call, 0, 2)
-                let key = callee + "[" + arguments + "]"
-                if gf_signature(instances, key) == "" {
-                    instances = instances + key + "|" + callee + "|" + arguments + "|" +
-                        gf_symbol(callee, arguments, names) + "\n"
-                }
-            }
+    let mut frontier = "\n"
+    let mut row = 1
+    while row < len(table) {
+        if hir_field(table, row, 3) == "" {
+            let name = hir_field(table, row, 0)
+            frontier = frontier + name + "[]|" + name + "|\n"
         }
-        at = next
+        row = capture_line_end(table, row) + 1
+    }
+    let mut depth = 0
+    while len(frontier) > 1 {
+        depth = depth + 1
+        let mut pending = "\n"
+        row = 1
+        while row < len(frontier) {
+            let caller = gf_signature(table, hir_field(frontier, row, 1))
+            let enclosing = hir_field(frontier, row, 2)
+            let mut at = gf_next(source, decimal_value(hir_field(caller, 0, 7)))
+            let end = decimal_value(hir_field(caller, 0, 2))
+            while at < end {
+                let next = gf_next(source, at)
+                if token_text(source, next) == "[" {
+                    let call = gf_signature(calls, to_text(at))
+                    let callee = hir_field(call, 0, 2)
+                    let last = decimal_value(hir_field(call, 0, 3))
+                    if depth > 8 {
+                        return gf_error("E2S84", "generic instantiation depth exceeds 8", at, last)
+                    }
+                    let tuple = gf_concrete(hir_field(call, 0, 5), enclosing)
+                    let key = callee + "[" + tuple + "]"
+                    let target = key + "|" + callee + "|" + tuple
+                    if gf_signature(instances, key) == "" {
+                        if gf_instance_count(instances, callee) >= 8 {
+                            return gf_error("E2S84", "generic instantiation count exceeds 8 for `" +
+                                callee + "`", at, last)
+                        }
+                        instances = instances + target + "|" + gf_symbol(callee, tuple, names) + "\n"
+                    }
+                    if gf_signature(pending, key) == "" { pending = pending + target + "\n" }
+                }
+                at = next
+            }
+            row = capture_line_end(frontier, row) + 1
+        }
+        frontier = pending
     }
     return instances
+}
+
+# The expression checker records only resolved bare bindings. Calls and
+# literals are not moves of a binding. A template can be used with either
+# a Copy scalar or Text, so decide the transfer with the concrete tuple.
+fn gf_transfers(source: Text, header: Text, calls: Text, enclosing: Text) -> Text {
+    if !contains(source, "take") { return "" }
+    let owner = hir_field(header, 0, 0)
+    let mut moved = "\n"
+    let mut row = 1
+    while row < len(calls) {
+        if hir_field(calls, row, 0) == "use" &&
+           hir_field(calls, row, 1) == owner &&
+           gf_substitute(hir_field(calls, row, 4), enclosing) == "Text" {
+            let at = decimal_value(hir_field(calls, row, 3))
+            let name = token_text(source, at)
+            let take_slot = hir_field(calls, row, 5) == "take"
+            let previous = gf_signature(moved, name)
+            if previous != "" {
+                let site = diagnostic_span(at, token_end(source, at))
+                let first = hir_field(previous, 0, 1)
+                let mut again = ""
+                if take_slot { again = "by `take`" }
+                return move_reuse_message(name, "by `take`", again, site, first)
+            }
+            if take_slot {
+                let ordinal = generic_record_binder_ordinal(hir_field(header, 0, 4), name)
+                if ordinal >= 0 && gf_item(hir_field(header, 0, 9), ordinal) == "read" {
+                    return lower_error("E2S122", "cannot pass a borrowed Text binding to `take`", at)
+                }
+                moved = moved + name + "|" + diagnostic_span(at, token_end(source, at)) + "\n"
+            }
+        }
+        row = capture_line_end(calls, row) + 1
+    }
+    return ""
 }
 
 # Copy the original text between checked spans. The only type references
@@ -29738,7 +29897,7 @@ fn gf_render(
         } else if identifier_start_at(source, at) &&
                   token_text(source, skip_lexical_trivia(source, cut)) == "[" {
             let call = gf_signature(calls, to_text(at))
-            let types = hir_field(call, 0, 5)
+            let types = gf_concrete(hir_field(call, 0, 5), arguments)
             if types != "" {
                 let key = hir_field(call, 0, 2) + "[" + types + "]"
                 replacement = hir_field(gf_signature(instances, key), 0, 3)
@@ -29764,7 +29923,7 @@ fn gf_specialize(source: Text) -> Text {
     if starts_with(calls, "error[") { return calls }
     let checked = gf_check_cycles(table, calls)
     if starts_with(checked, "error[") { return checked }
-    let instances = gf_instances(source, table, calls, names)
+    let instances = gf_closure(source, table, calls, names)
     if starts_with(instances, "error[") { return instances }
     let mut row = 1
     let mut keep = 0
@@ -29774,6 +29933,8 @@ fn gf_specialize(source: Text) -> Text {
         let header = text_slice(table, row, end)
         output = output + text_slice(source, keep, decimal_value(hir_field(header, 0, 1)))
         if hir_field(header, 0, 3) == "" {
+            let error = gf_transfers(source, header, calls, "")
+            if error != "" { return error }
             output = output + gf_render(source, header, calls, instances, "", "")
         } else {
             let mut instance = 1
@@ -29781,8 +29942,11 @@ fn gf_specialize(source: Text) -> Text {
             while instance < len(instances) {
                 if hir_field(instances, instance, 1) == hir_field(header, 0, 0) {
                     if !first { output = output + "\n" }
+                    let tuple = hir_field(instances, instance, 2)
+                    let error = gf_transfers(source, header, calls, tuple)
+                    if error != "" { return error }
                     output = output + gf_render(source, header, calls, instances,
-                        hir_field(instances, instance, 2), hir_field(instances, instance, 3))
+                        tuple, hir_field(instances, instance, 3))
                     first = false
                 }
                 instance = capture_line_end(instances, instance) + 1

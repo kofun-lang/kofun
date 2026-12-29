@@ -541,7 +541,9 @@ node	source	1	required-today	required	tests/conformance/generic-adts-stage2/layo
 node	source	1	required-today	required	tests/conformance/generic-adts-stage2/refusals/check.mjs
 node	source	1	required-today	required	tests/conformance/generic-functions-stage2/cases.mjs
 node	source	1	required-today	required	tests/conformance/generic-functions-stage2/check.mjs
+node	source	1	required-today	required	tests/conformance/generic-functions-stage2/closure.mjs
 node	source	1	required-today	required	tests/conformance/generic-functions-stage2/instances.mjs
+node	source	1	required-today	required	tests/conformance/generic-functions-stage2/modes.mjs
 node	source	1	required-today	required	tests/conformance/generic-records-stage2/check-layout.mjs
 node	source	1	required-today	required	tests/conformance/generic-records-stage2/check.mjs
 node	source	1	required-today	required	tests/conformance/http-client-errors/capture.mjs
