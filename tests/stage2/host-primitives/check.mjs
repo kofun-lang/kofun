@@ -37,7 +37,16 @@ const native = buildNative('native');
 // Exercise its public entry points too; private fault probes still belong to
 // the isolated fixture and must never require a production fault switch.
 const production = process.env.KOFUN_STAGE2_COMPILER || native;
-const compiler = loadCompiler();
+// Generic ADT lowering lexes its declaration document. Give the normal
+// and mutated compilers the same Unicode validator as the CLI tests.
+function validateSource(value) {
+  const input = path.join(work, 'validate.kofun');
+  fs.writeFileSync(input, Buffer.from(value, 'latin1'));
+  const result = run(native, ['--pair-validate', input]);
+  assert.equal(result.status, 0, result.stderr);
+  return bytes(result.stdout.trimEnd());
+}
+const compiler = loadCompiler({validate:validateSource});
 const textFixture = loadCompiler({source:
   'fn substitute(value: Text, old: Text, replacement: Text) -> Text { return replace(value, old, replacement) }'});
 assert.equal(textFixture.substitute('a_a', '', 'x'), 'a_a');
@@ -97,12 +106,16 @@ for (const [input, name] of spellings) {
   assert.equal(actual.stdout, name + '\n', `C spelling of ${input}`);
   assert.equal(text(compiler.c_identifier_name(bytes(input))), name, `Kofun spelling of ${input}`);
 }
-for (const funnel of ['ascii-escape', 'ascii-field-escape']) assert(covered.has(funnel), funnel);
+for (const funnel of ['ascii-escape', 'ascii-field-escape', 'generic-adt-payload']) assert(covered.has(funnel), funnel);
 const expected = new Map();
 for(const test of fixture.cases) {
   const output=nativeLower(native,test);
   assert(!output.startsWith('error['),`${test.name}: ${output}`);
   assert.equal(kofunLower(compiler,test),output,`complete C output: ${test.name}`);
+  if (test.name === 'generic-adt-payload') {
+    assert.match(output, /int64_t payload_k_u0053E4;/);
+    assert.match(output, /int64_t payload_k_ux0053E4;/);
+  }
   expected.set(test.name,output);
   const input=path.join(work,`${test.name}.kofun`);
   const validation=run(native,['--pair-validate',input]);
@@ -513,10 +526,7 @@ console.log('PASS: Core file identity in both halves, alias and lookup precedenc
 function invokeKofun(pair,mode,left,right,{fault,invalidDigest=false,writeProbe,extra=[]}={}) {
   let printed='';
   const stat=p=> { if(text(p)===fault) { const error=new Error('injected lookup');error.code='EACCES';throw error; } return fs.statSync(text(p),{bigint:true}); };
-  const side=loadCompiler({source:pair,stat,print:value=>{printed+=text(value)+'\n';}, validate(value){
-    const p=path.join(work,'validate.kofun');fs.writeFileSync(p,Buffer.from(value,'latin1'));
-    const result=run(native,['--pair-validate',p]);assert.equal(result.status,0);return bytes(result.stdout.trimEnd());
-  },...(writeProbe ? {write:writeProbe}: {})});
+  const side=loadCompiler({source:pair,stat,print:value=>{printed+=text(value)+'\n';}, validate:validateSource,...(writeProbe ? {write:writeProbe}: {})});
   try {
     const args=[bytes(left),bytes(right),...extra.map(bytes)];args.push(...mode.slice(4).map(bytes));if(mode[3])args.push(invalidDigest?'bad':digest);
     const result=side[mode[1]](...args);
@@ -622,7 +632,7 @@ function changeOnce(source,needle,replacement) {
 // checks. A syntax error or failed mutant build does not count as detection.
 const badScalarC=buildNative('no-c-scalar',changeOnce(cSource,'Stage2Scalar scalar = stage2_unicode_scalar_at(identifier, length, (int64_t)cursor);','Stage2Scalar scalar = {STAGE2_SCALAR_OK, 65, 1};'));
 assert.notEqual(nativeLower(badScalarC,fixture.cases[0]),expected.get(fixture.cases[0].name));
-const badScalarK=loadCompiler({source:pairSource.replaceAll('stage2_unicode_scalar_at(identifier, cursor)','65')});
+const badScalarK=loadCompiler({validate:validateSource,source:pairSource.replaceAll('stage2_unicode_scalar_at(identifier, cursor)','65')});
 assert.notEqual(kofunLower(badScalarK,fixture.cases[0]),expected.get(fixture.cases[0].name));
 const badIdentityC=buildNative('no-c-identity',cSource.replaceAll('if (identity == STAGE2_FILE_SAME) {','if (false && identity == STAGE2_FILE_SAME) {'));
 const badIdentityK=pairSource.replaceAll('if stage2_same_file(input_path, output_path) == 1 {','if false && stage2_same_file(input_path, output_path) == 1 {');
@@ -637,7 +647,7 @@ for(const [side,pair] of [['C',badIdentityC],['Kofun',badIdentityK]]) {
 const calls=[...pairSource.matchAll(/\bc_identifier_name\(/g)].filter(m=>!pairSource.slice(Math.max(0,m.index-3),m.index).endsWith('fn '));
 for(const call of calls) {
   const mutated=pairSource.slice(0,call.index)+'pair_unescaped('+pairSource.slice(call.index+'c_identifier_name('.length)+'\nfn pair_unescaped(value: Text) -> Text { return value }\n';
-  const side=loadCompiler({source:mutated});
+  const side=loadCompiler({source:mutated,validate:validateSource});
   assert(fixture.cases.some(test=>kofunLower(side,test)!==expected.get(test.name)),`unexercised escape funnel at byte ${call.index}`);
 }
 console.log(`PASS: removing either scalar path or identity guard fails; all ${calls.length} Kofun escape dispatch mutations detected`);
