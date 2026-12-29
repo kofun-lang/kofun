@@ -2881,17 +2881,31 @@ fn adt_value_type(source: Text, enum_type: Text) -> Bool {
         adt_declaration_start(source, const_type_base(enum_type)) >= 0
 }
 
-# The brace initializer for one ADT instantiation value. The union member is
-# the constructor's payload field name; a payload-free constructor omits it.
-fn adt_value_braces(source: Text, enum_type: Text, constructor: Text, tag: Int, payload: Text) -> Text {
-    # spec/aggregate-layout-v1: the payload member is named after the
-    # constructor, and the tag byte holds a plain value.
-    let ctor_ident = c_identifier_name(constructor)
-    if len(payload) > 0 {
-        return "{.tag = " + to_text(tag) + ", .payload_" + ctor_ident +
-        " = " + payload + "}"
+# Every value in the same instantiation uses the same C type. Flat enums
+# retain the shared carrier and their original positional/designated braces.
+fn enum_c_type_name(source: Text, enum_type: Text) -> Text {
+    if adt_value_type(source, enum_type) { return adt_c_type_name(enum_type) }
+    return "KofunEnumValue"
+}
+
+fn enum_constructor_braces(
+    source: Text, enum_type: Text, constructor: Text, tag: Int, payload: Text, record: Bool
+) -> Text {
+    if adt_value_type(source, enum_type) {
+        if len(payload) == 0 { return "{.tag = " + to_text(tag) + "}" }
+        return "{.tag = " + to_text(tag) + ", .payload_" +
+        c_identifier_name(constructor) + " = " + payload + "}"
     }
-    return "{.tag = " + to_text(tag) + "}"
+    if record { return enum_record_value_braces(constructor, tag, payload) }
+    if len(payload) == 0 { return enum_value_braces(source, tag, "INT64_C(0)") }
+    return enum_value_braces(source, tag, payload)
+}
+
+fn enum_constructor_value(
+    source: Text, enum_type: Text, constructor: Text, tag: Int, payload: Text, record: Bool
+) -> Text {
+    return "((" + enum_c_type_name(source, enum_type) + ")" +
+    enum_constructor_braces(source, enum_type, constructor, tag, payload, record) + ")"
 }
 
 # The substituted source type drives both pattern binding and C emission.
@@ -5527,12 +5541,7 @@ fn emit_enum_value(
                 name
             )
             if bare_tag >= 0 && bare_arity == 0 {
-                if adt_value_type(source, enum_type) {
-                    return "((" + adt_c_type_name(enum_type) + ")" +
-                        adt_value_braces(source, enum_type, name, bare_tag, "") + ")"
-                }
-                return "((KofunEnumValue)" +
-                    enum_value_braces(source, bare_tag, "INT64_C(0)") + ")"
+                return enum_constructor_value(source, enum_type, name, bare_tag, "", false)
             }
             if bare_tag >= 0 {
                 # Named without its payload. The arity message below has
@@ -5595,8 +5604,7 @@ fn emit_enum_value(
             return "error[E2S32]: constructor takes no payload at byte " +
             to_text(cursor)
         }
-        let mut payload = "INT64_C(0)"
-        if adt_value_type(source, enum_type) { payload = "" }
+        let mut payload = ""
         if arity == 1 {
             let payload_end = expression_end(source, payload_start)
             let mut close = -1
@@ -5620,12 +5628,7 @@ fn emit_enum_value(
                 if starts_with(record_value, "error[") {
                     return record_value
                 }
-                if adt_value_type(source, enum_type) {
-                    return "((" + adt_c_type_name(enum_type) + ")" +
-                        adt_value_braces(source, enum_type, name, tag, record_value) + ")"
-                }
-                return "((KofunEnumValue)" +
-                enum_record_value_braces(name, tag, record_value) + ")"
+                return enum_constructor_value(source, enum_type, name, tag, record_value, true)
             }
             if payload_end < 0 || close >= len(source) ||
                token_text(source, close) != ")" {
@@ -5637,12 +5640,7 @@ fn emit_enum_value(
                 return payload
             }
         }
-        if adt_value_type(source, enum_type) {
-            return "((" + adt_c_type_name(enum_type) + ")" +
-                adt_value_braces(source, enum_type, name, tag, payload) + ")"
-        }
-        return "((KofunEnumValue)" +
-        enum_value_braces(source, tag, payload) + ")"
+        return enum_constructor_value(source, enum_type, name, tag, payload, false)
     }
     if function_return_type(source, name) == enum_type {
         return emit_primary(source, hir, cursor, end)
@@ -6209,8 +6207,7 @@ fn call_slot_declaration_prefix(source: Text, carrier: Text) -> Text {
         return "KofunOptionalInt "
     }
     if enum_constructor_count(source, carrier) >= 0 {
-        if adt_value_type(source, carrier) { return adt_c_type_name(carrier) + " " }
-        return "KofunEnumValue "
+        return enum_c_type_name(source, carrier) + " "
     }
     if record_declaration_start(source, carrier) >= 0 {
         return record_c_type_name(carrier) + " "
@@ -21438,26 +21435,7 @@ fn lower_body(
                     to_text(value_start)
                 }
                 let constructor = token_text(source, value_start)
-                let after_name = skip_trivia(
-                    source,
-                    token_end(source, value_start)
-                )
-                # Skip an optional type-argument list: `Some[Int](value: 42)`.
-                let mut ctor_open = after_name
-                if ctor_open < len(source) &&
-                   token_text(source, ctor_open) == "[" {
-                    let ctor_close = balanced_end(
-                        source,
-                        ctor_open,
-                        "[",
-                        "]"
-                    )
-                    if ctor_close < 0 {
-                        return "error[E2S32]: unterminated constructor type arguments at byte " +
-                        to_text(ctor_open)
-                    }
-                    ctor_open = skip_trivia(source, ctor_close)
-                }
+                let ctor_open = skip_trivia(source, token_end(source, value_start))
                 let enum_call =
                     ctor_open < len(source) &&
                     token_text(source, ctor_open) == "(" &&
@@ -21474,18 +21452,9 @@ fn lower_body(
                     if starts_with(value, "error[") {
                         return value
                     }
-                    # #1270: an ADT instantiation binds the substituted
-                    # tagged-union backend type, not KofunEnumValue.
-                    if adt_value_type(source, binding_type) {
-                        emitted = emitted + "    " + adt_c_type_name(binding_type) +
-                        " " + storage +
-                        " = " + value + ";\n" +
-                        "    if (kofun_failed) return " + failure_result + ";\n"
-                    } else {
-                        emitted = emitted + "    KofunEnumValue " + storage +
-                        " = " + value + ";\n" +
-                        "    if (kofun_failed) return " + failure_result + ";\n"
-                    }
+                    emitted = emitted + "    " + enum_c_type_name(source, binding_type) +
+                    " " + storage + " = " + value + ";\n" +
+                    "    if (kofun_failed) return " + failure_result + ";\n"
                     cursor = skip_trivia(source, value_end)
                 } else {
                 let tag = enum_constructor_index(
@@ -21532,12 +21501,8 @@ fn lower_body(
                     return "error[E2S32]: " + arity_message + " at byte " +
                     to_text(arity_byte)
                 }
-                # Every concrete enum binding holds a tag and one payload slot,
-                # whether or not its constructor carries a field.  A match arm
-                # can then read the payload without first proving which
-                # constructor produced the value, and the two locals stay in
-                # step through every later assignment.
                 let mut constructor_end = token_end(source, value_start)
+                let mut payload = ""
                 if arity == 1 {
                     let payload_start = skip_trivia(
                         source,
@@ -21555,79 +21520,27 @@ fn lower_body(
                             payload_record + "` record value at byte " +
                             to_text(payload_start)
                         }
-                        let record_value = emit_record_value(
-                            source,
-                            hir,
-                            payload_start,
-                            payload_end,
-                            payload_record
-                        )
-                        if starts_with(record_value, "error[") {
-                            return record_value
-                        }
-                        if adt_value_type(source, binding_type) {
-                            emitted = emitted + "    " + adt_c_type_name(binding_type) +
-                            " " + storage + " = " +
-                            adt_value_braces(source, binding_type, constructor, tag, record_value) +
-                            ";\n" +
-                            "    if (kofun_failed) return " + failure_result + ";\n"
-                        } else {
-                            emitted = emitted + "    KofunEnumValue " + storage +
-                            " = " +
-                            enum_record_value_braces(constructor, tag, record_value) +
-                            ";\n" +
-                            "    if (kofun_failed) return " + failure_result + ";\n"
-                        }
-                        constructor_end = token_end(source, close)
+                        payload = emit_record_value(source, hir, payload_start, payload_end, payload_record)
                     } else {
                         if payload_end < 0 || close >= len(source) ||
                            token_text(source, close) != ")" {
                             return "error[E2S32]: concrete enum payload must be one Int expression at byte " +
                             to_text(payload_start)
                         }
-                        let payload = enum_payload_value(
-                            source,
-                            hir,
-                            binding_type,
-                            constructor,
-                            payload_start,
-                            payload_end
+                        payload = enum_payload_value(
+                            source, hir, binding_type, constructor, payload_start, payload_end
                         )
-                        if starts_with(payload, "error[") {
-                            return payload
-                        }
-                        if adt_value_type(source, binding_type) {
-                            emitted = emitted + "    " + adt_c_type_name(binding_type) +
-                            " " + storage + " = " + adt_value_braces(
-                                source,
-                                binding_type,
-                                constructor,
-                                tag,
-                                payload
-                            ) + ";\n" +
-                            "    if (kofun_failed) return " + failure_result + ";\n"
-                        } else {
-                            emitted = emitted + "    KofunEnumValue " + storage +
-                            " = " + enum_value_braces(
-                                source,
-                                tag,
-                                payload
-                            ) + ";\n" +
-                            "    if (kofun_failed) return " + failure_result + ";\n"
-                        }
-                        constructor_end = token_end(source, close)
                     }
-                } else {
-                    if adt_value_type(source, binding_type) {
-                        emitted = emitted + "    " + adt_c_type_name(binding_type) +
-                        " " + storage + " = " +
-                        adt_value_braces(source, binding_type, constructor, tag, "") +
-                        ";\n"
-                    } else {
-                        emitted = emitted + "    KofunEnumValue " + storage +
-                        " = " + enum_value_braces(source, tag, "INT64_C(0)") +
-                        ";\n"
-                    }
+                    if starts_with(payload, "error[") { return payload }
+                    constructor_end = token_end(source, close)
+                }
+                let braces = enum_constructor_braces(
+                    source, binding_type, constructor, tag, payload, len(payload_record) > 0
+                )
+                emitted = emitted + "    " + enum_c_type_name(source, binding_type) +
+                " " + storage + " = " + braces + ";\n"
+                if arity == 1 {
+                    emitted = emitted + "    if (kofun_failed) return " + failure_result + ";\n"
                 }
                 emitted = emitted + unused_binding_discard(hir, binding_id)
                 cursor = skip_trivia(source, constructor_end)
@@ -22457,10 +22370,7 @@ fn lower_body(
                 if starts_with(value, "error[") {
                     return value
                 }
-                let mut return_symbol = "KofunEnumValue"
-                if adt_value_type(source, return_type) {
-                    return_symbol = adt_c_type_name(return_type)
-                }
+                let return_symbol = enum_c_type_name(source, return_type)
                 emitted = emitted +
                 "    {\n" +
                 "        " + return_symbol + " kofun_result = " + value + ";\n" +

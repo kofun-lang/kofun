@@ -9340,38 +9340,43 @@ static bool adt_value_type(const char *source, const char *enum_type) {
         adt_declaration_start(source, enum_type) >= 0;
 }
 
-/* The brace initializer for one ADT instantiation value. The union member is
- * the constructor's payload field name; a payload-free constructor omits it. */
-static char *adt_value_braces(
-    const char *source,
-    const char *enum_type,
-    const char *constructor,
-    int64_t tag,
-    const char *payload
+/* Keep the legacy carrier and braces byte-stable for flat enums. */
+static char *enum_c_type_name(const char *source, const char *enum_type) {
+    return adt_value_type(source, enum_type)
+        ? adt_c_type_name(enum_type) : owned_text("KofunEnumValue");
+}
+
+static char *enum_constructor_braces(
+    const char *source, const char *enum_type, const char *constructor,
+    int64_t tag, const char *payload, bool record
 ) {
-    (void)source;
-    (void)enum_type;
-    /* spec/aggregate-layout-v1: the payload member is named after the
-     * constructor, and the tag byte holds a plain value. */
-    char *ctor_ident = c_identifier_name(constructor);
+    if (!adt_value_type(source, enum_type)) {
+        if (record) return enum_record_value_braces(constructor, tag, payload);
+        return enum_value_braces(source, tag, *payload ? payload : "INT64_C(0)");
+    }
     Buffer output;
     buffer_init(&output);
-    if (payload[0] != '\0') {
-        buffer_format(
-            &output,
-            "{.tag = %" PRId64 ", .payload_%s = %s}",
-            tag,
-            ctor_ident,
-            payload
-        );
+    if (*payload) {
+        char *ident = c_identifier_name(constructor);
+        buffer_format(&output, "{.tag = %" PRId64 ", .payload_%s = %s}", tag, ident, payload);
+        free(ident);
     } else {
-        buffer_format(
-            &output,
-            "{.tag = %" PRId64 "}",
-            tag
-        );
+        buffer_format(&output, "{.tag = %" PRId64 "}", tag);
     }
-    free(ctor_ident);
+    return output.data;
+}
+
+static char *enum_constructor_value(
+    const char *source, const char *enum_type, const char *constructor,
+    int64_t tag, const char *payload, bool record
+) {
+    char *type = enum_c_type_name(source, enum_type);
+    char *braces = enum_constructor_braces(source, enum_type, constructor, tag, payload, record);
+    Buffer output;
+    buffer_init(&output);
+    buffer_format(&output, "((%s)%s)", type, braces);
+    free(type);
+    free(braces);
     return output.data;
 }
 
@@ -10004,32 +10009,10 @@ static char *emit_enum_value(
                 name
             );
             if (bare_tag >= 0 && bare_arity == 0) {
-                Buffer bare;
-                buffer_init(&bare);
-                if (adt_value_type(source, enum_type)) {
-                    char *bare_braces = adt_value_braces(
-                        source,
-                        enum_type,
-                        name,
-                        bare_tag,
-                        ""
-                    );
-                    char *bare_symbol = adt_c_type_name(enum_type);
-                    buffer_format(&bare, "((%s)%s)", bare_symbol, bare_braces);
-                    free(bare_symbol);
-                    free(bare_braces);
-                } else {
-                    char *bare_braces = enum_value_braces(
-                        source,
-                        bare_tag,
-                        "INT64_C(0)"
-                    );
-                    buffer_format(&bare, "((KofunEnumValue)%s)", bare_braces);
-                    free(bare_braces);
-                }
+                char *bare = enum_constructor_value(source, enum_type, name, bare_tag, "", false);
                 free(bare_owner);
                 free(name);
-                return bare.data;
+                return bare;
             }
             if (bare_tag >= 0) {
                 /* Named without its payload. The arity message below has
@@ -10142,7 +10125,7 @@ static char *emit_enum_value(
                 cursor
             );
         }
-        char *payload = owned_text(adt_value_type(source, enum_type) ? "" : "INT64_C(0)");
+        char *payload = owned_text("");
         if (arity == 1) {
             int64_t payload_end = expression_end(source, payload_start);
             int64_t close = payload_end < 0 ? -1 : skip_trivia(source, payload_end);
@@ -10185,44 +10168,15 @@ static char *emit_enum_value(
                     free(name);
                     return record_value;
                 }
-                Buffer record_output;
-                buffer_init(&record_output);
-                if (adt_value_type(source, enum_type)) {
-                    char *record_braces = adt_value_braces(
-                        source,
-                        enum_type,
-                        name,
-                        tag,
-                        record_value
-                    );
-                    char *record_symbol = adt_c_type_name(enum_type);
-                    buffer_format(
-                        &record_output,
-                        "((%s)%s)",
-                        record_symbol,
-                        record_braces
-                    );
-                    free(record_symbol);
-                    free(record_braces);
-                } else {
-                    char *record_braces = enum_record_value_braces(
-                        name,
-                        tag,
-                        record_value
-                    );
-                    buffer_format(
-                        &record_output,
-                        "((KofunEnumValue)%s)",
-                        record_braces
-                    );
-                    free(record_braces);
-                }
+                char *record_output = enum_constructor_value(
+                    source, enum_type, name, tag, record_value, true
+                );
                 free(record_value);
                 free(payload);
                 free(payload_record);
                 free(constructor_owner);
                 free(name);
-                return record_output.data;
+                return record_output;
             }
             if (
                 payload_end < 0 ||
@@ -10248,30 +10202,12 @@ static char *emit_enum_value(
                 return payload;
             }
         }
-        Buffer output;
-        buffer_init(&output);
-        if (adt_value_type(source, enum_type)) {
-            char *braces = adt_value_braces(
-                source,
-                enum_type,
-                name,
-                tag,
-                payload
-            );
-            char *value_symbol = adt_c_type_name(enum_type);
-            buffer_format(&output, "((%s)%s)", value_symbol, braces);
-            free(value_symbol);
-            free(braces);
-        } else {
-            char *braces = enum_value_braces(source, tag, payload);
-            buffer_format(&output, "((KofunEnumValue)%s)", braces);
-            free(braces);
-        }
+        char *output = enum_constructor_value(source, enum_type, name, tag, payload, false);
         free(payload);
         free(payload_record);
         free(constructor_owner);
         free(name);
-        return output.data;
+        return output;
     }
     free(constructor_owner);
 
@@ -10639,12 +10575,9 @@ static char *call_slot_declaration_prefix(
     if (strcmp(carrier, "Int?") == 0) {
         return owned_text("KofunOptionalInt ");
     }
-    bool is_adt = adt_value_type(source, carrier);
-    if (!is_adt && enum_constructor_count(source, carrier) >= 0) {
-        return owned_text("KofunEnumValue ");
-    }
-    if (is_adt || record_declaration_start(source, carrier) >= 0) {
-        char *c_type = is_adt ? adt_c_type_name(carrier) : record_c_type_name(carrier);
+    bool is_enum = enum_constructor_count(source, carrier) >= 0;
+    if (is_enum || record_declaration_start(source, carrier) >= 0) {
+        char *c_type = is_enum ? enum_c_type_name(source, carrier) : record_c_type_name(carrier);
         Buffer prefix;
         buffer_init(&prefix);
         buffer_format(&prefix, "%s ", c_type);
@@ -30824,28 +30757,14 @@ static char *lower_body_with_workspace(
                             free(emitted.data);
                             return value;
                         }
-                        if (adt_value_type(source, enum_type)) {
-                            char *declared_symbol = adt_c_type_name(enum_type);
-                            buffer_format(
-                                &emitted,
-                                "    %s k_b%s = %s;\n"
-                                "    if (kofun_failed) return %s;\n",
-                                declared_symbol,
-                                binding_id,
-                                value,
-                                failure_result
-                            );
-                            free(declared_symbol);
-                        } else {
-                            buffer_format(
-                                &emitted,
-                                "    KofunEnumValue k_b%s = %s;\n"
-                                "    if (kofun_failed) return %s;\n",
-                                binding_id,
-                                value,
-                                failure_result
-                            );
-                        }
+                        char *declared_symbol = enum_c_type_name(source, enum_type);
+                        buffer_format(
+                            &emitted,
+                            "    %s k_b%s = %s;\n"
+                            "    if (kofun_failed) return %s;\n",
+                            declared_symbol, binding_id, value, failure_result
+                        );
+                        free(declared_symbol);
                         free(value);
                         free(enum_type);
                         free(binding_id);
@@ -30969,14 +30888,8 @@ static char *lower_body_with_workspace(
                     free(message.data);
                     return error;
                 }
-                /*
-                 * Every concrete enum binding holds a tag and one payload
-                 * slot, whether or not its constructor carries a field.  A
-                 * match arm can then read the payload without first proving
-                 * which constructor produced the value, and the two locals
-                 * stay in step through every later assignment.
-                 */
                 int64_t constructor_end = token_end(source, value_start);
+                char *payload = NULL;
                 if (arity == 1) {
                     int64_t payload_start = skip_trivia(
                         source,
@@ -31017,60 +30930,9 @@ static char *lower_body_with_workspace(
                             free(message.data);
                             return error;
                         }
-                        char *record_value = emit_record_value(
-                            source,
-                            hir,
-                            payload_start,
-                            payload_end,
-                            payload_record
+                        payload = emit_record_value(
+                            source, hir, payload_start, payload_end, payload_record
                         );
-                        if (strncmp(record_value, "error[", 6) == 0) {
-                            free(payload_record);
-                            free(constructor);
-                            free(enum_type);
-                            free(binding_id);
-                            free(name);
-                            free(emitted.data);
-                            return record_value;
-                        }
-                        if (adt_value_type(source, enum_type)) {
-                            char *payload_braces = adt_value_braces(
-                                source,
-                                enum_type,
-                                constructor,
-                                tag,
-                                record_value
-                            );
-                            char *declared_symbol = adt_c_type_name(enum_type);
-                            buffer_format(
-                                &emitted,
-                                "    %s k_b%s = %s;\n"
-                                "    if (kofun_failed) return %s;\n",
-                                declared_symbol,
-                                binding_id,
-                                payload_braces,
-                                failure_result
-                            );
-                            free(declared_symbol);
-                            free(payload_braces);
-                        } else {
-                            char *record_braces = enum_record_value_braces(
-                                constructor,
-                                tag,
-                                record_value
-                            );
-                            buffer_format(
-                                &emitted,
-                                "    KofunEnumValue k_b%s = %s;\n"
-                                "    if (kofun_failed) return %s;\n",
-                                binding_id,
-                                record_braces,
-                                failure_result
-                            );
-                            free(record_braces);
-                        }
-                        free(record_value);
-                        constructor_end = token_end(source, close);
                     } else {
                         if (
                             payload_end < 0 ||
@@ -31090,96 +30952,31 @@ static char *lower_body_with_workspace(
                                 payload_start
                             );
                         }
-                        char *payload = enum_payload_value(
-                            source,
-                            hir,
-                            enum_type,
-                            constructor,
-                            payload_start,
-                            payload_end
+                        payload = enum_payload_value(
+                            source, hir, enum_type, constructor, payload_start, payload_end
                         );
-                        if (strncmp(payload, "error[", 6) == 0) {
-                            free(payload_record);
-                            free(constructor);
-                            free(enum_type);
-                            free(binding_id);
-                            free(name);
-                            free(emitted.data);
-                            return payload;
-                        }
-                        if (adt_value_type(source, enum_type)) {
-                            char *adt_braces = adt_value_braces(
-                                source,
-                                enum_type,
-                                constructor,
-                                tag,
-                                payload
-                            );
-                            char *declared_symbol = adt_c_type_name(enum_type);
-                            buffer_format(
-                                &emitted,
-                                "    %s k_b%s = %s;\n"
-                                "    if (kofun_failed) return %s;\n",
-                                declared_symbol,
-                                binding_id,
-                                adt_braces,
-                                failure_result
-                            );
-                            free(declared_symbol);
-                            free(adt_braces);
-                        } else {
-                            char *payload_braces = enum_value_braces(
-                                source,
-                                tag,
-                                payload
-                            );
-                            buffer_format(
-                                &emitted,
-                                "    KofunEnumValue k_b%s = %s;\n"
-                                "    if (kofun_failed) return %s;\n",
-                                binding_id,
-                                payload_braces,
-                                failure_result
-                            );
-                            free(payload_braces);
-                        }
-                        free(payload);
-                        constructor_end = token_end(source, close);
                     }
-                } else {
-                    if (adt_value_type(source, enum_type)) {
-                        char *zero_braces = adt_value_braces(
-                            source,
-                            enum_type,
-                            constructor,
-                            tag,
-                            ""
-                        );
-                        char *declared_symbol = adt_c_type_name(enum_type);
-                        buffer_format(
-                            &emitted,
-                            "    %s k_b%s = %s;\n",
-                            declared_symbol,
-                            binding_id,
-                            zero_braces
-                        );
-                        free(declared_symbol);
-                        free(zero_braces);
-                    } else {
-                        char *zero_braces = enum_value_braces(
-                            source,
-                            tag,
-                            "INT64_C(0)"
-                        );
-                        buffer_format(
-                            &emitted,
-                            "    KofunEnumValue k_b%s = %s;\n",
-                            binding_id,
-                            zero_braces
-                        );
-                        free(zero_braces);
+                    if (strncmp(payload, "error[", 6) == 0) {
+                        free(payload_record);
+                        free(constructor);
+                        free(enum_type);
+                        free(binding_id);
+                        free(name);
+                        free(emitted.data);
+                        return payload;
                     }
+                    constructor_end = token_end(source, close);
                 }
+                char *braces = enum_constructor_braces(
+                    source, enum_type, constructor, tag, payload ? payload : "", *payload_record != '\0'
+                );
+                char *declared_symbol = enum_c_type_name(source, enum_type);
+                buffer_format(&emitted, "    %s k_b%s = %s;\n", declared_symbol, binding_id, braces);
+                if (arity == 1)
+                    buffer_format(&emitted, "    if (kofun_failed) return %s;\n", failure_result);
+                free(declared_symbol);
+                free(braces);
+                free(payload);
                 free(payload_record);
                 char *discard = unused_binding_discard(hir, binding_id);
                 buffer_format(&emitted, "%s", discard);
