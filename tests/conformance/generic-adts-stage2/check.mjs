@@ -12,12 +12,12 @@ const [native, compilerSource, work] = process.argv.slice(2);
 const cc = process.env.CC || "cc";
 const read = file => fs.readFileSync(file, "utf8");
 
-function run(command, args, status = 0) {
+function run(command, args, status = 0, stderr = "") {
     const result = spawnSync(command, args, { encoding: "utf8" });
     if (result.error) throw result.error;
     const label = [command, ...args].join(" ");
     assert.equal(result.status, status, label + "\n" + result.stdout + result.stderr);
-    assert.equal(result.stderr, "", label + " stderr");
+    assert.equal(result.stderr, stderr, label + " stderr");
     return result.stdout;
 }
 
@@ -62,7 +62,7 @@ function fixture(name, source) {
     return input;
 }
 
-function execute(name, expected, input) {
+function execute(name, expected, input, stderr = "") {
     const source = input === undefined ? path.join(directory, name + ".kofun") : fixture(name, input);
     const artifacts = compare(source);
     const program = path.join(work, name);
@@ -71,7 +71,7 @@ function execute(name, expected, input) {
     const flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic"];
     for (const mode of [["-O0"], ["-O2"], ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]]) {
         run(cc, [...flags, ...mode, program + ".c", "-o", program]);
-        assert.equal(run(program, []), expected, name + " " + mode.join(" "));
+        assert.equal(run(program, [], stderr ? 1 : 0, stderr), expected, name + " " + mode.join(" "));
     }
     assert.deepEqual(compare(source), artifacts, name + " repeat");
     const copy = path.join(work, name + "-relocated.kofun");
@@ -189,6 +189,35 @@ fn main() -> Int {
 execute("guarded-text", "3\n8\n9\n4\n0\n", guardedText);
 reject(guardedText, "guard-text-as-int", "len(text) > 0", "len(to_text(text)) > 0",
     "error[E2S15]: builtin `to_text` expects Int for argument 1, got Text at byte 162");
+
+// Exercise dynamically allocated Text through a nested record, a return
+// and a labelled take. Check cleanup on both normal and failing exits.
+const ownedText = `type Opt[T] = | None | Some(value: T)
+type Box[T] = { value: T }
+fn pack(s: Text) -> Box[Text] {
+    let box: Box[Text] = Box[Text](value: s)
+    return box
+}
+fn make(n: Int) -> Opt[Box[Text]] {
+    let s: Text = "id-" + text_slice(to_text(n), 0, 2)
+    return Some(pack(s))
+}
+fn consume(take into item: Opt[Box[Text]]) -> Int {
+    match item { Some(s) => { print(s.value) }, None => { return 0 }, }
+    return 1
+}
+fn main() -> Int {
+    let item: Opt[Box[Text]] = make(57)
+    print(consume(into: item))
+    return 0
+}
+`;
+execute("owned-text", "id-57\n1\n", ownedText);
+execute("owned-fail", "", ownedText.replace("print(s.value)", "print(text_slice(s.value, 0, 6))"),
+    "error[R020]: bounded Text slice out of range\n");
+const consume = "    print(consume(into: item))";
+reject(ownedText, "owned-twice", consume, consume + "\n" + consume,
+    "error[E2S123]: `item` was already moved by `take` at bytes 530..534; first moved by `take` at bytes 499..503");
 
 // Constructor spellings can also be lexical names. Use each binding only
 // where visible and keep the exact application through a call or return.
