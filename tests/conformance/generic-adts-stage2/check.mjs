@@ -85,6 +85,40 @@ function reject(source, name, before, after, diagnostic) {
     compare(fixture(name, source.replace(before, after)), diagnostic);
 }
 
+// A comma in the first parameter's type must not hide the next owner.
+// Exercise the release of a real allocation and the refusal of a borrow
+// escaping from a Bytes producer through the same signature.
+const carrier = `type Either[L, R] =
+    | Left(value: L)
+    | Right(value: R)
+
+fn consume(flag: Either[Int, Text], take b: Bytes) -> Int {
+    return 7
+}
+
+fn main() -> Int {
+    let flag: Either[Int, Text] = Left(1)
+    let owned = stage2_bytes_empty()
+    stage2_bytes_assign_zeroed(owned, 4096)
+    print(consume(flag, owned))
+    return 0
+}
+`;
+execute("bytes-after-tuple", "7\n", carrier);
+for (const [name, type, initializer] of [
+    ["scalar", "Int", "1"],
+    ["tuple", "Either[Int, Text]", "Left(1)"],
+    ["nested", "Either[Int, Either[Text, Int]]", "Left(1)"],
+]) {
+    const escaped = carrier.replaceAll("Either[Int, Text]", type).replace("Left(1)", initializer)
+        .replace("take b: Bytes) -> Int", "read b: Bytes) -> Bytes")
+        .replace("return 7", "return b")
+        .replace("print(consume(flag, owned))", "let escaped = consume(flag, owned)");
+    compare(fixture("escaping-" + name, escaped),
+        "error[E2S170]: Stage 2 Bytes[65536] cannot lower possible managed Bytes alias for `escaped` " +
+        "(escaping return) at byte " + escaped.indexOf("consume(flag, owned)"));
+}
+
 // Phantom arguments make the layouts identical. Even here, forwarding a
 // Color[Int, Bool] must preserve its nominal type and tag.
 execute("color", "1\n42\n");

@@ -17425,45 +17425,19 @@ static const char *bytes_producer_refusal(
         return "managed-result call";
     }
 
-    /* A returned `read`/`edit` parameter is a borrow leaving the frame that
-     * owns it -- the caller's storage would gain a second owner without the
-     * caller ever transferring it. */
-    int64_t parameters = parameter_open(source, declaration);
-    int64_t parameters_end = parameters < 0
-        ? -1
-        : balanced_end(source, parameters, "(", ")");
-    if (parameters_end >= 0) {
-        int64_t parameter = skip_trivia(
-            source,
-            token_end(source, parameters)
-        );
-        while (
-            parameter < parameters_end &&
-            !token_equal(source, parameter, ")")
-        ) {
-            int64_t name_at = parameter_internal_start(
-                source,
-                parameter,
-                parameters_end
-            );
-            if (name_at < 0) break;
-            char *parameter_name = token_copy(source, name_at);
-            char *returned = token_copy(source, returned_name);
-            bool same = strcmp(parameter_name, returned) == 0;
-            free(returned);
-            free(parameter_name);
-            if (same) return "escaping return";
-            int64_t separator = skip_trivia(source, name_at);
-            while (
-                separator < parameters_end &&
-                !token_equal(source, separator, ",")
-            ) {
-                separator = skip_trivia(source, token_end(source, separator));
-            }
-            if (separator >= parameters_end) break;
-            parameter = skip_trivia(source, token_end(source, separator));
-        }
+    /* Resolve the returned value by binding ID. A comma in a constructed
+     * type cannot terminate this check or hide a later borrowed parameter. */
+    char *binding = hir_use_binding_id(hir, returned_name);
+    bool parameter = false;
+    if (*binding) {
+        char *scope = hir_binding_field(hir, binding, 2);
+        char *kind = hir_scope_field(hir, scope, 3);
+        parameter = strcmp(kind, "parameters") == 0;
+        free(kind);
+        free(scope);
     }
+    free(binding);
+    if (parameter) return "escaping return";
     return "";
 }
 

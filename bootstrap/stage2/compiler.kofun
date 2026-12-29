@@ -6354,38 +6354,12 @@ fn bytes_producer_refusal(source: Text, hir: Text, callee: Text) -> Text {
     if token_kind(source, returned_name) != "identifier" {
         return "managed-result call"
     }
-    # A returned `read`/`edit` parameter is a borrow leaving the frame that
-    # owns it -- the caller storage would gain a second owner without the
-    # caller ever transferring it.
-    let parameters = parameter_open(source, declaration)
-    if parameters >= 0 {
-        let parameters_end = balanced_end(source, parameters, "(", ")")
-        if parameters_end >= 0 {
-            let mut parameter = skip_trivia(
-                source, token_end(source, parameters))
-            while parameter < parameters_end &&
-                  token_text(source, parameter) != ")" {
-                let name_at = parameter_internal_start(
-                    source, parameter, parameters_end)
-                if name_at < 0 {
-                    return ""
-                }
-                if token_text(source, name_at) ==
-                   token_text(source, returned_name) {
-                    return "escaping return"
-                }
-                let mut separator = skip_trivia(source, name_at)
-                while separator < parameters_end &&
-                      token_text(source, separator) != "," {
-                    separator = skip_trivia(
-                        source, token_end(source, separator))
-                }
-                if separator >= parameters_end {
-                    return ""
-                }
-                parameter = skip_trivia(source, token_end(source, separator))
-            }
-        }
+    # Resolve the returned value by binding ID. A comma in a constructed
+    # type cannot terminate this check or hide a later borrowed parameter.
+    let binding = hir_use_binding_id(hir, returned_name)
+    if binding != "" {
+        let scope = hir_binding_field(hir, binding, 2)
+        if hir_scope_field(hir, scope, 3) == "parameters" { return "escaping return" }
     }
     return ""
 }
