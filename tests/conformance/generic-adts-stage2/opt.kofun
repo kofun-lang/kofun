@@ -20,6 +20,14 @@ fn show(item: Opt[Int]) -> Int {
     return 0
 }
 
+fn flag(item: Opt[Bool]) -> Int {
+    match item {
+        None => { return 19 },
+        Some(value) => { if value { return 23 } },
+    }
+    return 29
+}
+
 fn wrap(value: Int) -> Opt[Box[Int]] {
     let box: Box[Int] = Box[Int](value: value)
     return Some(box)
@@ -66,6 +74,13 @@ fn main() -> Int {
     print(show(number(8)))
     print(show(missing()))
     print(show(None))
+    let yes: Opt[Bool] = Some(true)
+    print(flag(yes))
+    print(flag(Some(false)))
+    print(flag(None))
+    let rec: Box[Int] = Box[Int](value: 52)
+    let held: Opt[Box[Int]] = Some(rec)
+    print(unwrap(held))
     let nested: Opt[Box[Int]] = wrap(49)
     print(unwrap(nested))
     print(unwrap(None))

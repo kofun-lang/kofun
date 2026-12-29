@@ -94,8 +94,17 @@ reject(color, "swapped-binding", "picked: Color[Int, Bool]", "picked: Color[Bool
 reject(color, "after-move", "    match item {", "    take item\n    match item {",
     "error[E2S123]: `item` was moved by `take` and cannot be used again at bytes 180..184; moved by `take` at bytes 160..169");
 
-const emitted = execute("opt", "42\n9\n17\n17\n49\n0\n13\nready\n4\nfailed\n2\n7\n1\n3\n");
+const emitted = execute("opt", [
+    "42", "9", "17", "17", // Int, including the two ways to pass None
+    "23", "29", "19", // Some(true), Some(false), None
+    "52", "49", "0", // locally boxed, returned box, empty
+    "13", "ready", "4", "failed", "2", "7", "1", "3", // both Event tuples
+].join("\n") + "\n");
 const opt = read(path.join(directory, "opt.kofun"));
+reject(opt, "text-for-bool", "Some(true)", 'Some("wrong")',
+    "error[E2S32]: constructor payload type mismatch at byte 1786");
+reject(opt, "bool-for-text", "return Failed(message)", "return Failed(true)",
+    "error[E2S32]: constructor payload type mismatch at byte 942");
 reject(opt, "unsupported-carrier", "number(value: Int) -> Opt[Int]", "number(value: Bytes) -> Opt[Bytes]",
     "error[E2S201]: unsupported constructor payload type `Bytes` at byte 180");
 const event = opt.indexOf("type Event[");
