@@ -106,6 +106,9 @@ mkdir -p build
 ./build/answer
 ```
 
+When the C compiler targets Windows, `kofun build` appends `.exe` to the output
+name unless it already ends in it, and prints the path it wrote.
+
 The checked arithmetic Core accepts integer expressions and `print`:
 
 ```kofun

@@ -76,7 +76,62 @@ assert_grep "default profile checks c11-control completion" \
     -Fq 'test -z "$phase" || test "$phase" = c11-control' \
     "$ROOT/bootstrap/selfhost/check-profile.sh"
 
+# #1899. check captures emit_c's status with errexit off, and test calls it
+# in a conditional. Neither may execute a cached compiler after refresh fails.
+(
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' 0
+    unset KOFUN_STAGE2_COMPILER
+    export KOFUN_BUILD_DIR="$work" KOFUN_STAGE2_BUILD_DIR="$work" CC="$work/fail-cc"
+    # test ensures Stage 1 first. Keep its build out of the failure probe.
+    printf '%s\n' '#!/bin/sh' 'exit 17' >"$work/kofun-stage1"
+    cat >"$CC" <<'FAIL_CC'
+#!/bin/sh
+while test "$#" -gt 1; do
+    if test "$1" = -o; then
+        printf 'partial' >"$2"
+        : >"$0.called"
+        exit 17
+    fi
+    shift
+done
+exit 2
+FAIL_CC
+    printf '%s\n' '#!/bin/sh' ': >"$0.ran"' 'exit 17' >"$work/kofun-stage2"
+    chmod +x "$work/kofun-stage1" "$work/kofun-stage2" "$CC"
+    touch -t 200001010000 "$work/kofun-stage2"
+    cp "$work/kofun-stage2" "$work/before"
+    printf '%s\n' '# include in a comment triggers the token probe' 'fn main() {}' \
+        >"$work/probe.kofun"
+    for command in check test; do
+        for source in "$ROOT/bootstrap/fixtures/answer.kofun" "$work/probe.kofun"; do
+            label="$command ${source##*/}"
+            rm -f "$CC.called"
+            if "$ROOT/bin/kofun" "$command" "$source" >"$work/out" 2>"$work/err"; then
+                assert_fail "$label succeeded despite the failed Stage 2 build"
+            fi
+            assert_present "$label tried to refresh Stage 2" "$CC.called"
+            assert_absent "$label ran a stale compiler" "$work/kofun-stage2.ran"
+            cmp -s "$work/before" "$work/kofun-stage2" ||
+                assert_fail "$label replaced the last complete compiler"
+        done
+    done
+
+    # A supplied replacement must still be usable without calling CC.
+    rm -f "$CC.called"
+    printf '%s\n' '#!/bin/sh' 'test "$1" = --compile-outcome || exit 2' \
+        'echo "int main(void) { return 0; }" >"$3"' >"$work/replacement"
+    chmod +x "$work/replacement"
+    KOFUN_STAGE2_COMPILER="$work/replacement" \
+        "$ROOT/bin/kofun" check "$ROOT/bootstrap/fixtures/answer.kofun" >/dev/null ||
+        assert_fail 'check rejected a supplied replacement compiler'
+    assert_absent 'supplied replacement rebuilt from source' "$CC.called"
+    cmp -s "$work/replacement" "$work/kofun-stage2" ||
+        assert_fail 'check did not publish the supplied replacement'
+)
+
 printf '%s\n' \
+    'PASS: failed Stage 2 refresh never runs the stale compiler' \
     'PASS: eight ordinary Stage 2 consumers reuse the shared compiler' \
     'PASS: specialized compiler builds remain explicit and independent' \
     'PASS: aggregate verify scans the self-host profile once'

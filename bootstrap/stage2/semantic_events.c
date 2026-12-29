@@ -2,6 +2,10 @@
 
 #include "semantic_events_v3.h"
 #include "sha256.h"
+/* utf8proc is linked statically, never imported from a Windows DLL. */
+#ifndef UTF8PROC_STATIC
+#define UTF8PROC_STATIC
+#endif
 #include "../../vendor/utf8proc/utf8proc.h"
 
 #include <errno.h>
