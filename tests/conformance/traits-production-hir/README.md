@@ -33,10 +33,10 @@ A function can have one direct bound such as `[T: Equal[T]]`. Its dictionary
 parameter supplies the slots used by `Equal.equal(x, y)`. A concrete call
 such as `same[Int](x, y)` must select an implementation matching both the
 argument and the receiver. Rejected candidates appear in ImplementationId
-order with a reason for each. Function bodies have a single return expression
-over parameters, Int, Bool or Text literals and nested bounded calls.
-Implementation methods return a literal or parameter. Primitive signature
-types are Int, Bool, Unit and Text.
+order with a reason for each. Functions can return parameters, Int, Bool or Text
+literals and nested bounded calls. Primitive signature types are Int,
+Bool, Unit and Text. An explicit `read` on a value parameter keeps its
+borrowed mode. A colon immediately after `read` makes it a parameter name.
 
 The limits are 1 MiB of source, 8,192 tokens, 127 bytes per token, 64 traits,
 64 nominal type declarations, 128 function declarations, 128 implementations,
@@ -44,6 +44,40 @@ The limits are 1 MiB of source, 8,192 tokens, 127 bytes per token, 64 traits,
 source. Each invocation has at most four arguments. Nesting admits 16 calls.
 The scanner counts trailing commas. More restrictive syntax can reject a
 source before a declaration count is reached.
+
+## Method purity
+
+[RFC-0020](../../../rfcs/0020-callable-purity-requirements.md) permits
+a requirement on a single method.
+
+```kofun
+trait Same[T] {
+    pure fn same(read left: T, read right: T) -> Int
+}
+
+impl Same[Int] for Int {
+    fn same(read left: Int, read right: Int) -> Int { return right }
+}
+```
+
+The checker matches each implementation method to the declaration in its
+own trait, even when another trait uses the same name. A method with no
+`pure` requirement can perform I/O. To check the requirement, method
+bodies can also call concrete helpers and use `print` on Int, Bool or
+Text. Direct calls may precede a return, and a Unit body may end after
+a call. These bodies pass through the frontend and stop before C with
+E2S244. A method returning a parameter or literal can execute through
+the ordinary dictionary backend.
+
+The checker resolves calls before computing the same least fixed point
+as the function boundary. A source function named `print` shadows the
+host operation. A bounded call charges only its selected dictionary at
+the creation site. The first violating method in implementation order
+gets E2S220. Its diagnostic identifies the entire method, the related
+`pure` token and either the direct I/O operation or the first call that
+reaches it. The [examples](purity.mjs) include cycles, argument order
+and two implementations of the same trait. The effect check is internal
+to this compilation and leaves the public trait projection at v1.
 
 ## Reading the document
 

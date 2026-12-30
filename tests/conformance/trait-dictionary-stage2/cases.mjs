@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { positiveCases } from "../traits-production-hir/oracle.mjs";
 import { malformed } from "../traits-production-hir/malformed.mjs";
+import { pureExecution } from "../traits-production-hir/purity.mjs";
 
 const fixture = name => fs.readFileSync(new URL(name + ".kofun", import.meta.url), "utf8");
 const example = name => positiveCases().find(sample => sample.name === name).source;
@@ -58,6 +59,7 @@ export function positives() {
     const distinct = [calls[0], { ...calls[1], result: "false" }];
     return [
         { name: "choose", source: fixture("choose"), exit: 37 },
+        { name: "pure-read", source: pureExecution(), exit: 9 },
         { name: "ordered_slots", source: fixture("ordered_slots"), exit: 23 },
         { name: "equal", source: example("equal_int") + main(0), exit: 0,
             calls: [test("use_int", "7, 9", "true")], oracle: "equal_int" },

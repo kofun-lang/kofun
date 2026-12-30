@@ -587,6 +587,7 @@ node	source	1	required-today	required	tests/conformance/traits-production-hir/id
 node	source	1	required-today	required	tests/conformance/traits-production-hir/malformed.mjs
 node	source	1	required-today	required	tests/conformance/traits-production-hir/oracle.mjs
 node	source	1	required-today	required	tests/conformance/traits-production-hir/projection.mjs
+node	source	1	required-today	required	tests/conformance/traits-production-hir/purity.mjs
 node	source	1	required-today	required	tests/digest/no-host-digest-tools.mjs
 node	source	1	required-today	required	tests/docs/audited-claim-metadata.mjs
 node	source	1	required-today	required	tests/docs/documentation_index_test.mjs

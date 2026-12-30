@@ -7,6 +7,7 @@ import * as ids from "./ids.mjs";
 import { legacyProjection, positiveCases } from "./oracle.mjs";
 import { productionProjection } from "./projection.mjs";
 import { malformed, malformedLimits } from "./malformed.mjs";
+import { purityCases } from "./purity.mjs";
 
 const local = name => path.join(process.argv[2], name);
 const read = file => fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
@@ -62,7 +63,8 @@ function compile(input, sample, failure) {
     const end = kind === "escape" ? span[0] : span[1];
     let structured = [code, span[0], end].join("|") + "\n";
     if (related) {
-        const label = kind === "unsatisfied" ? "required bound" : "declaration";
+        const label = kind === "unsatisfied" ? "required bound" :
+            kind === "impure-method" ? "pure requirement declared here" : "declaration";
         structured += ["related", ...related, label].join("|") + "\n";
     }
     assert.equal(api.stderr, structured, input + " diagnostic spans");
@@ -155,6 +157,10 @@ function candidate(file, trait, label, request) {
 function checkDiagnostic(sample, diagnostic, file) {
     const { name, kind, rfc, primary, related, requested, source, candidates } = sample;
     const range = primary.join("..");
+    if (kind === "impure-method") {
+        assert.equal(diagnostic, sample.expected, name);
+        return;
+    }
     if (kind === "escape") {
         const bad = source.slice(...primary);
         assert.ok(diagnostic.startsWith("error[E2S12]: `" + bad + "` is not a Kofun Text escape"), name);
@@ -199,6 +205,8 @@ function checkDiagnostic(sample, diagnostic, file) {
             ". Candidates " + list + " at bytes " + range + "\n", name);
     }
 }
+
+for (const sample of purityCases()) compare(sample);
 
 const failures = new Map();
 for (const sample of [...malformed(), ...malformedLimits()]) failures.set(sample.name, compare(sample));

@@ -1,0 +1,19 @@
+# diagnostic-mode: compile
+# expect-code: E2S220
+# expect-span: bytes 180..261
+trait Same[T] {
+    pure fn same(read left: T, read right: T) -> Int
+}
+
+impl Same[Int] for Int {
+    fn same(read left: Int, read right: Int) -> Int {
+        return log(right)
+    }
+}
+
+fn log(read value: Int) -> Int {
+    print(value)
+    return value
+}
+
+fn main() -> Int { return 0 }

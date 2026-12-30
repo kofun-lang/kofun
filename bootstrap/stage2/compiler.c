@@ -40349,18 +40349,27 @@ static char *io_functions_round(
     return found.data;
 }
 
-/* Keep argument refusals and the declaration boundary on the same summary. */
-static char *inferred_io_functions(const char *source, const char *roots) {
-    int64_t bound = source_function_count(source);
-    char *known = owned_text("|");
+typedef struct ThTable ThTable;
+static char *th_io_round(const ThTable *edges, const char *known);
+
+/* #1757. Share the least fixed point. Ordinary units resolve their calls
+ * while scanning the source. A trait unit supplies already checked edges
+ * keyed by declaration, since two implementations can share a method name. */
+static char *inferred_io_summary(const char *source, const char *roots,
+                                 int64_t bound, const ThTable *edges) {
+    char *known = owned_text(edges ? roots : "|");
     for (int64_t round = 0; round <= bound; ++round) {
-        char *next = io_functions_round(source, known, roots);
+        char *next = edges ? th_io_round(edges, known) : io_functions_round(source, known, roots);
         bool settled = strcmp(known, next) == 0;
         free(known);
         known = next;
         if (settled) break;
     }
     return known;
+}
+
+static char *inferred_io_functions(const char *source, const char *roots) {
+    return inferred_io_summary(source, roots, source_function_count(source), NULL);
 }
 
 /*
@@ -53684,10 +53693,20 @@ static void th_put_token(Buffer *out, const char *source, int64_t at) {
     gf_copy(out, source, at, token_end(source, at));
 }
 
+/* An explicit read is the existing borrowed parameter mode. */
+static int64_t th_parameter_name(const char *source, int64_t at) {
+    if (token_equal(source, at, "read")) {
+        int64_t next = th_next(source, at);
+        if (!token_equal(source, next, ":")) return next;
+    }
+    return at;
+}
+
 static char *th_collect_parameters(const char *source, int64_t open, Buffer *names,
                                    Buffer *types, int64_t *result, int64_t remaining) {
     int64_t at = th_next(source, open);
     while (!token_equal(source, at, ")")) {
+        at = th_parameter_name(source, at);
         if (strcmp(token_kind(source, at), "identifier") != 0)
             return th_syntax(source, at, "parameter name");
         int64_t name_start = at;
@@ -53886,7 +53905,16 @@ static char *th_collect_owner(const char *source, int64_t start, const char *ori
     Buffer members;
     buffer_init(&members);
     char *error = NULL;
-    while (token_equal(source, at, "fn")) {
+    while (token_equal(source, at, "fn") || (requirement && token_equal(source, at, "pure"))) {
+        int64_t pure = 0;
+        if (token_equal(source, at, "pure")) {
+            pure = at;
+            at = th_next(source, at);
+            if (!token_equal(source, at, "fn")) {
+                error = th_syntax(source, at, "fn after pure");
+                goto done;
+            }
+        }
         buffer_format(&members, "member|%" PRId64 "|%" PRId64 "|", start, count);
         error = th_signature(source, at, name, requirement, &members, &end, &arity, 512 - counts->parameters);
         if (error) goto done;
@@ -53901,7 +53929,7 @@ static char *th_collect_owner(const char *source, int64_t start, const char *ori
         }
         if (error) goto done;
         counts->parameters += arity;
-        buffer_append(&members, "\n");
+        buffer_format(&members, "|%" PRId64 "\n", pure);
         ++count;
         at = skip_trivia(source, end);
     }
@@ -54003,11 +54031,11 @@ typedef struct {
     const char *f[16];
 } ThRow;
 
-typedef struct {
+struct ThTable {
     ThRow *rows;
     size_t count;
     char *storage;
-} ThTable;
+};
 
 static ThTable th_table(const char *raw) {
     size_t capacity = 1;
@@ -54115,9 +54143,10 @@ static char *th_trait_id(const char *path, const ThRow *decl) {
 static int64_t th_parameter_at(const char *source, int64_t open, int64_t index) {
     int64_t name = th_next(source, open);
     for (int64_t slot = 0; slot < index; slot++) {
+        name = th_parameter_name(source, name);
         name = th_next(source, th_next(source, th_next(source, th_next(source, name))));
     }
-    return th_next(source, th_next(source, name));
+    return th_next(source, th_next(source, th_parameter_name(source, name)));
 }
 
 static char *th_name_error(const char *source, int64_t at, const char *code,
@@ -54637,13 +54666,25 @@ static char *th_unsatisfied(const ThBody *body, const ThRow *callee, const char 
 
 static char *th_expression(const ThBody *body, int64_t at, int64_t depth, int64_t *end, char **result);
 
+static bool th_is_primitive(const ThBody *body, const char *actual, const char *name) {
+    char *expected = th_ref(body->raw, body->path, name, "", "");
+    bool match = !strcmp(actual, expected);
+    free(expected);
+    return match;
+}
+
+static bool th_printable(const ThBody *body, const char *actual) {
+    return th_is_primitive(body, actual, "Int") || th_is_primitive(body, actual, "Bool") ||
+        th_is_primitive(body, actual, "Text");
+}
+
 static char *th_arguments(const ThBody *body, int64_t at, int64_t open, int64_t depth,
                           const char *expected, int64_t *end, int64_t *count) {
     const char *source = body->source;
     int64_t cursor = th_next(source, open);
     int64_t fault = delimiter_fault(source, open, ")");
     if (fault >= 0) return delimiter_refusal(source, "argument list has an empty argument at this comma", fault);
-    const int64_t arity = gr_comma_count(expected);
+    const int64_t arity = expected ? gr_comma_count(expected) : 1;
     *count = 0;
     while (!token_equal(source, cursor, ")")) {
         if (*count >= 4) return th_limit(source, cursor, "value arguments");
@@ -54652,8 +54693,8 @@ static char *th_arguments(const ThBody *body, int64_t at, int64_t open, int64_t 
         char *error = th_expression(body, cursor, depth + 1, &stop, &actual);
         if (error) return error;
         if (*count < arity) {
-            char *want = th_argument_ref(expected, *count);
-            if (strcmp(want, actual)) {
+            char *want = expected ? th_argument_ref(expected, *count) : NULL;
+            if (want ? strcmp(want, actual) != 0 : !th_printable(body, actual)) {
                 char reason[80];
                 snprintf(reason, sizeof(reason), "wrong argument type at slot %" PRId64, *count);
                 error = th_error("E2S238", reason, cursor, stop);
@@ -54670,6 +54711,33 @@ static char *th_arguments(const ThBody *body, int64_t at, int64_t open, int64_t 
     *end = token_end(source, cursor);
     if (*count != arity) return th_error("E2S238", "wrong argument count", at, *end);
     return NULL;
+}
+
+/* A direct helper and the host print are checked here even when this
+ * body cannot yet cross the C11 dictionary boundary. A source declaration
+ * named print takes precedence over the host operation. */
+static char *th_plain_call(const ThBody *body, int64_t at, const char *word, int64_t open,
+                           int64_t depth, int64_t *end, char **result) {
+    const ThRow *fn = th_get(body->raw, "function", word);
+    if (!fn && strcmp(word, "print"))
+        return th_name_error(body->source, at, "E2S239", "unknown function", word);
+    if (fn && *fn->f[10])
+        return th_fail(body->source, at, "E2S242", "expected a bounded function with one explicit type argument");
+    char *refs = NULL, *type = NULL;
+    if (fn) {
+        refs = th_signature_refs(body->source, body->raw, body->path, fn, "", "");
+        if (cp_error_p(refs)) return refs;
+        type = strchr(refs, '|');
+        *type++ = '\0';
+    }
+    int64_t count;
+    char *error = th_arguments(body, at, open, depth, refs, end, &count);
+    if (!error) {
+        *result = fn ? owned_text(type) : th_ref(body->raw, body->path, "Unit", "", "");
+        buffer_format(body->output, "tc-use|%s|%s|%" PRId64 "\n", fn ? fn->f[2] : "print", word, at);
+    }
+    free(refs);
+    return error;
 }
 
 static char *th_invocation(const ThBody *body, int64_t at, const char *word, int64_t next,
@@ -54820,8 +54888,10 @@ static char *th_expression(const ThBody *body, int64_t at, int64_t depth, int64_
         error = th_name_error(source, at, "E2S238", "unknown value", word);
     } else if (depth >= 16) {
         error = th_limit(source, at, "nested calls");
+    } else if (token_equal(source, next, "(")) {
+        error = th_plain_call(body, at, word, next, depth, end, result);
     } else if (!*body->owner) {
-        error = th_fail(source, at, "E2S242", "implementation bodies require a literal or parameter");
+        error = th_fail(source, at, "E2S242", "expected a literal, parameter or direct helper call");
     } else {
         error = th_invocation(body, at, word, next, depth, end, result);
     }
@@ -54858,13 +54928,22 @@ static char *th_bodies(const char *source, const char *path, const ThTable *raw)
         char *type = strchr(refs, '|');
         *type++ = '\0';
         int64_t head = th_next(source, th_int(decl, 7 + offset));
-        if (!token_equal(source, head, "return")) {
-            error = th_syntax(source, head, "one return expression");
-        } else {
-            buffer_format(&out, "tc-body|%s|%s|%s|%s|%s|%s|%s\n", decl->f[2 + offset],
-                          decl->f[3 + offset], decl->f[1 + offset], owner, refs, type,
-                          member ? decl->f[1] : "");
-            const ThBody body = {source, path, raw, &facts, decl, owner, refs, &out};
+        buffer_format(&out, "tc-body|%s|%s|%s|%s|%s|%s|%s\n", decl->f[2 + offset],
+                      decl->f[3 + offset], decl->f[1 + offset], owner, refs, type,
+                      member ? decl->f[1] : "");
+        const ThBody body = {source, path, raw, &facts, decl, owner, refs, &out};
+        bool statements = false;
+        while (!token_equal(source, head, "return") && !strcmp(token_kind(source, head), "identifier") &&
+               token_equal(source, th_next(source, head), "(")) {
+            char *discarded = NULL;
+            int64_t end = head;
+            error = th_expression(&body, head, 0, &end, &discarded);
+            free(discarded);
+            if (error) break;
+            statements = true;
+            head = skip_trivia(source, end);
+        }
+        if (!error && token_equal(source, head, "return")) {
             int64_t value = th_next(source, head), end = value;
             char *actual = NULL;
             error = th_expression(&body, value, 0, &end, &actual);
@@ -54876,6 +54955,9 @@ static char *th_bodies(const char *source, const char *path, const ThTable *raw)
                     error = th_error("E2S238", "wrong return type", value, end);
             }
             free(actual);
+        } else if (!error && !(statements && head == th_int(decl, 3 + offset) - 1 &&
+                               th_is_primitive(&body, type, "Unit"))) {
+            error = th_syntax(source, head, "one return expression");
         }
         free(refs);
         free(owner);
@@ -54923,6 +55005,111 @@ static int64_t th_start(const char *source) {
     return -1;
 }
 
+static const ThRow *tc_entry(const ThTable *rows, const char *dict, int64_t slot);
+
+/* #1757. An edge is caller declaration, target declaration (or host
+ * operation), spelling and byte position. The scanner has already resolved
+ * every identifier. Values, comments and strings do not add call edges. */
+static bool th_reaches(const char *io, const char *decl) {
+    char key[32];
+    int n = snprintf(key, sizeof(key), "|%s|", decl);
+    return n > 0 && (size_t)n < sizeof(key) && strstr(io, key) != NULL;
+}
+
+static char *th_io_round(const ThTable *edges, const char *known) {
+    Buffer found;
+    buffer_init(&found);
+    buffer_append(&found, known);
+    for (size_t i = 0; i < edges->count; ++i) {
+        const ThRow *edge = &edges->rows[i];
+        if (th_reaches(found.data, edge->f[2]) && !th_reaches(found.data, edge->f[1]))
+            buffer_format(&found, "%s|", edge->f[1]);
+    }
+    return found.data;
+}
+
+static ThTable th_effect_edges(const ThTable *hir, int64_t *count) {
+    Buffer out;
+    buffer_init(&out);
+    const char *caller = "";
+    *count = 0;
+    for (size_t i = 0; i < hir->count; ++i) {
+        const ThRow *r = &hir->rows[i];
+        if (!strcmp(r->f[0], "tc-body")) {
+            caller = r->f[1];
+            ++*count;
+        } else if (!strcmp(r->f[0], "tc-use")) {
+            buffer_format(&out, "edge|%s|%s|%s|%s\n", caller, r->f[1], r->f[2], r->f[3]);
+        } else if (!strcmp(r->f[0], "call")) {
+            /* RFC-0017 charges the selected methods at dictionary creation.
+             * An unrelated implementation or a slot use adds no such edge. */
+            const ThRow *fn = th_get(hir, "function", r->f[2]);
+            buffer_format(&out, "edge|%s|%s|%s|%s\n", caller, fn->f[6], fn->f[2], r->f[9]);
+            for (int64_t slot = 0; slot < 2; ++slot) {
+                const ThRow *entry = tc_entry(hir, r->f[7], slot);
+                if (entry) buffer_format(&out, "edge|%s|%s|%s|%s\n", caller, entry->f[7], fn->f[2], r->f[9]);
+            }
+        }
+    }
+    ThTable edges = th_table(out.data);
+    free(out.data);
+    return edges;
+}
+
+/* Only print is a host operation in this body grammar. Prefer a direct
+ * root, then the first call carrying it in source order, as in E2S176.
+ * Arguments are recorded before their caller in the checked body. */
+static const ThRow *th_first_effect(const ThTable *edges, const char *io, const char *id) {
+    const ThRow *first = NULL;
+    for (size_t i = 0; i < edges->count; ++i) {
+        const ThRow *edge = &edges->rows[i];
+        if (strcmp(edge->f[1], id) || !th_reaches(io, edge->f[2])) continue;
+        if (!strcmp(edge->f[2], "print")) return edge;
+        if (!first || th_int(edge, 4) < th_int(first, 4)) first = edge;
+    }
+    return first;
+}
+
+static char *th_requirements(const char *source, const ThTable *raw, const char *program) {
+    if (!strstr(program, "\ntc-use|print|")) return NULL;
+    ThTable hir = th_table(program);
+    int64_t count;
+    ThTable edges = th_effect_edges(&hir, &count);
+    char *io = inferred_io_summary(source, "|print|", count, &edges);
+    char *error = NULL;
+    const ThRow *impl = NULL;
+    /* Visit implementation bodies in written order, even when that order
+     * differs from the trait's slot numbers. */
+    for (size_t i = 0; i < raw->count; ++i) {
+        const ThRow *member = &raw->rows[i];
+        if (!strcmp(member->f[0], "impl")) impl = member;
+        if (strcmp(member->f[0], "member") || !th_int(member, 9) || !th_reaches(io, member->f[4]))
+            continue;
+        const ThRow *trait = th_get(raw, "trait", impl->f[1]);
+        const ThRow *required = th_find_member(raw, trait->f[3], member->f[3], th_int(trait, 6));
+        int64_t at = th_int(required, 12);
+        if (!at) continue;
+        int64_t stop = token_end(source, at);
+        const ThRow *edge = th_first_effect(&edges, io, member->f[4]);
+        Buffer why;
+        buffer_init(&why);
+        buffer_format(&why, "method `%s` of `impl %s[%s]` reaches `print` ",
+                      member->f[3], trait->f[1], impl->f[4]);
+        if (!strcmp(edge->f[2], "print")) buffer_append(&why, "directly");
+        else buffer_format(&why, "through `%s`", edge->f[3]);
+        buffer_format(&why, ", trait `%s` declares it `pure` (bytes %" PRId64 "..%" PRId64 ")",
+                      trait->f[1], at, stop);
+        error = th_error("E2S220", why.data, th_int(member, 4), th_int(member, 5));
+        stage2_diagnostic_related(at, stop, "pure requirement declared here");
+        free(why.data);
+        break;
+    }
+    free(io);
+    th_table_free(&edges);
+    th_table_free(&hir);
+    return error;
+}
+
 static char *th_program(const char *source, const char *path) {
     int64_t length = source_length(source);
     if (length > 1048576)
@@ -54943,6 +55130,10 @@ static char *th_program(const char *source, const char *path) {
     ThTable table = th_table(rows);
     free(rows);
     char *result = th_bodies(source, path, &table);
+    if (!cp_error_p(result)) {
+        char *fault = th_requirements(source, &table, result);
+        if (fault) { free(result); result = fault; }
+    }
     th_table_free(&table);
     return result;
 }
@@ -55487,6 +55678,7 @@ static char *tc_lower(const char *hir, int64_t start, int64_t end, bool emit) {
     /* At most a function and a dictionary per source call. */
     p.items = allocate((2 * p.rows.count + 1) * sizeof(*p.items));
     char *result = tc_plan(&p);
+    if (!result && strstr(hir, "\ntc-use|")) result = tc_unsupported(&p);
     if (!result) result = emit ? tc_emit(&p) : tc_unsupported(&p);
     free(p.items);
     capture_release(&p.arena, NULL);
