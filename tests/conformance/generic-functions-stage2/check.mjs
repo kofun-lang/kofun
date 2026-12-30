@@ -308,3 +308,8 @@ assert.ok(names.has("positive") && names.has("bound_print") && names.has("nested
 console.log("PASS: " + executed + " generic programs under strict C11 O0/O2 and ASan/UBSan, " +
     (names.size - executed) + " exact refusals without C, " + tools.length + " compiler runs per case" +
     (analyzer ? ", GCC analyzer clean" : ""));
+
+if (tools.includes("--hosted")) {
+    const { checkMixed } = await import("./mixed.mjs");
+    checkMixed({ corpus, local, run, execute, tools, compileHosted, scopeHosted });
+}

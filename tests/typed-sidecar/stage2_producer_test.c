@@ -454,10 +454,14 @@ static bool audit_diagnostic(
         CHECK(text_is(diagnostic->code, expected->code));
         CHECK(diagnostic->primary_span.start == expected->primary.start);
         CHECK(diagnostic->primary_span.end == expected->primary.end);
-        CHECK(diagnostic->related_count == 1u);
-        CHECK(diagnostic->related[0].span.start == expected->related.start);
-        CHECK(diagnostic->related[0].span.end == expected->related.end);
-        CHECK(text_is(diagnostic->related[0].label, expected->label));
+        if (expected->label == NULL) {
+            CHECK(diagnostic->related_count == 0u);
+        } else {
+            CHECK(diagnostic->related_count == 1u);
+            CHECK(diagnostic->related[0].span.start == expected->related.start);
+            CHECK(diagnostic->related[0].span.end == expected->related.end);
+            CHECK(text_is(diagnostic->related[0].label, expected->label));
+        }
     }
     if (audit->downstream != NULL &&
         !kofun_semantic_diagnostic(audit->downstream, diagnostic)) {
@@ -860,6 +864,32 @@ static void test_trait_purity_diagnostic(void) {
         "E2S220", {method, end}, {pure, pure + 4u}, "pure requirement declared here"
     };
     test_dual_sink(source, sizeof(source) - 1u, "src/method.kofun", &expected);
+}
+
+/* #1931. Both sinks must describe the original unit. Substitution shifts
+ * the offsets of the record and helper following the generic function. */
+static void test_mixed_generic_diagnostics(void) {
+    static const uint8_t valid[] =
+        "type Opt[T] = | Some(v: T) | Empty\n"
+        "fn pass[T](take item: T) -> T { return item }\n"
+        "fn number() -> Int { let x: Opt[Int] = Some(42) match x { "
+        "Some(v) => { return v }, Empty => { return 0 }, } return 0 }\n"
+        "fn main() { print(pass[Int](number())) }\n";
+    static const uint8_t invalid[] =
+        "fn pass[T](take item: T) -> T { return item }\n"
+        "type Box[T] = { value: T }\n"
+        "fn number() -> Int { let x: Box[Int] = Box[Int](value: 42) return x }\n"
+        "fn main() { print(pass[Int](number())) }\n";
+    uint32_t binder = source_offset(valid, "pass[T]") + 4u;
+    uint32_t value = source_offset(invalid, "return x") + 7u;
+    const ExpectedDiagnostic projection = {
+        "E2S175", {binder, binder + 3u}, {0u, 0u}, NULL
+    };
+    const ExpectedDiagnostic mismatch = {
+        "E2S82", {value, value + 1u}, {0u, 0u}, NULL
+    };
+    test_dual_sink(valid, sizeof(valid) - 1u, "src/valid.kofun", &projection);
+    test_dual_sink(invalid, sizeof(invalid) - 1u, "src/invalid.kofun", &mismatch);
 }
 
 /* #1244. Both the live sink and the replayed stream must point at the
@@ -1274,6 +1304,7 @@ int main(int argc, char **argv) {
     );
     test_authority_diagnostics();
     test_trait_purity_diagnostic();
+    test_mixed_generic_diagnostics();
     for (phase = AUDIT_BEGIN; phase <= AUDIT_END; phase += 1u) {
         if (phase == AUDIT_DIAGNOSTIC) continue;
         reject_phase_preserves_language(

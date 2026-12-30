@@ -4003,6 +4003,32 @@ fn parse_program(source: Text) -> Text {
     return parse_program_for(source, false)
 }
 
+fn function_binder_error(name: Text, binder: Int) -> Text {
+    return "error[E2S175]: type parameters on a function are unsupported; `" +
+        name + "` opens a type parameter list at byte " + to_text(binder)
+}
+
+# A forward reference can cross a template. Resolve fields and layouts in
+# the complete concrete unit after specialization (#1931).
+fn mixed_function_boundary(source: Text) -> Text {
+    if !contains(source, "[") || !contains(source, "type") { return "" }
+    let mut nominal = false
+    let mut at = after_optional_module_header(source, 0)
+    while at < len(source) {
+        if type_declaration_start(source, at) >= 0 { nominal = true }
+        let end = top_level_end(source, at)
+        if end <= at {
+            let function = function_declaration_start(source, at)
+            if !nominal || function < 0 { break }
+            let binder = generic_binder_open(source, function)
+            if binder < 0 { break }
+            return function_binder_error(function_name(source, function), binder)
+        }
+        at = skip_trivia(source, end)
+    }
+    return ""
+}
+
 fn parse_program_for(source: Text, executable: Bool) -> Text {
     let trait_at = th_start(source)
     if trait_at >= 0 {
@@ -4026,6 +4052,8 @@ fn parse_program_for(source: Text, executable: Bool) -> Text {
     if starts_with(pipeline_shape_check, "error[") {
         return pipeline_shape_check
     }
+    let boundary = mixed_function_boundary(source)
+    if boundary != "" { return boundary }
     if aggregate_layout_enabled(source, false) {
         let checked = executable_record_instances(source)
         if starts_with(checked, "error[") { return checked }
@@ -4343,9 +4371,7 @@ fn parse_program_for(source: Text, executable: Bool) -> Text {
             if len(name) == 0 || arity < 0 || end < 0 {
                 let binder = generic_binder_open(source, function_start)
                 if binder >= 0 {
-                    return "error[E2S175]: type parameters on a function " +
-                    "are unsupported; `" + name +
-                    "` opens a type parameter list at byte " + to_text(binder)
+                    return function_binder_error(name, binder)
                 }
                 return "error[E2S03]: malformed function at byte " +
                 to_text(function_start)
@@ -26663,9 +26689,14 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
         # seeded with its release before any statement runs; and a borrowed
         # one is discarded explicitly because this slice ships no operation
         # that reads it yet.
+        # A Core leaf has no generic Bool permission.
+        let mut function_hir = body_hir
+        if gf_checked(body_hir) && gf_nominal_local(source, open) {
+            function_hir = text_slice(body_hir, 0, len(body_hir) - len("generic-functions|checked\n"))
+        }
         let mut body = lower_body(
             body_source,
-            body_hir,
+            function_hir,
             open,
             is_main,
             true,
@@ -30027,6 +30058,22 @@ fn lower_scoped_program(source: Text) -> Text {
 # coordinates. A signature row holds the name, declaration span, binders,
 # parameter names and types, result, body open, parameter open and modes.
 # A binder is identified by its owning declaration and ordinal, including in locals.
+# #1931. The Core leaf keeps its signature in the call graph but cannot
+# hide an edge to another function. Core checks the complete ordinary body.
+fn gf_nominal_local(source: Text, open: Int) -> Bool {
+    let binding = gf_next(source, open)
+    if token_text(source, binding) != "let" { return false }
+    let name = gf_next(source, binding)
+    if token_kind(source, name) != "identifier" { return false }
+    let colon = gf_next(source, name)
+    if token_text(source, colon) != ":" { return false }
+    let nominal = gf_next(source, colon)
+    if token_kind(source, nominal) != "identifier" { return false }
+    let ty = token_text(source, nominal)
+    # The complete header table resolves the name across templates.
+    return ty != "Int" && ty != "Bool" && ty != "Text"
+}
+
 fn gf_checked(hir: Text) -> Bool {
     return ends_with(hir, "\ngeneric-functions|checked\n")
 }
@@ -30242,10 +30289,20 @@ fn gf_header(source: Text, start: Int, table: Text, count: Int, parameters: Int)
 fn gf_headers(source: Text) -> Text {
     let mut at = skip_lexical_trivia(source, 0)
     let mut table = "\n"
+    let mut types = ""
     let mut functions = 0
     let mut binders = 0
     let mut parameters = 0
     while at < len(source) {
+        let declaration = type_declaration_start(source, at)
+        if declaration >= 0 {
+            # Retain the full range between functions for the concrete parser.
+            let end = type_declaration_end(source, declaration)
+            if end <= declaration { return gf_syntax(source, at, "malformed type declaration") }
+            at = skip_lexical_trivia(source, end)
+            types = gf_add(types, type_name(source, declaration))
+            continue
+        }
         if functions >= 128 { return gf_syntax(source, at, "function count exceeds 128") }
         if token_text(source, at) != "fn" { return gf_syntax(source, at, "expected `fn`") }
         let header = gf_header(source, at, table, binders, parameters)
@@ -30256,7 +30313,7 @@ fn gf_headers(source: Text) -> Text {
         parameters = parameters + generic_record_comma_count(hir_field(header, 0, 4))
         functions = functions + 1
     }
-    return table
+    return types + table
 }
 
 fn gf_plural(count: Int) -> Text {
@@ -30505,14 +30562,44 @@ fn gf_body(source: Text, table: Text, caller: Text, previous_locals: Int, previo
     return to_text(count) + "|" + to_text(total) + "\n" + rows
 }
 
-fn gf_calls(source: Text, table: Text) -> Text {
+fn gf_leaf(source: Text, types: Text, header: Text) -> Bool {
+    if types == "" || hir_field(header, 0, 3) != "" ||
+        hir_field(header, 0, 6) == "Void" || hir_field(header, 0, 0) == "main" { return false }
+    let open = decimal_value(hir_field(header, 0, 7))
+    if !gf_nominal_local(source, open) { return false }
+    let name = gf_next(source, gf_next(source, gf_next(source, gf_next(source, open))))
+    return generic_record_has_binder(types, token_text(source, name))
+}
+
+fn gf_calls(source: Text, table: Text, types: Text) -> Text {
     let mut row = 1
     let mut calls = "\n"
     let mut count = 0
     let mut locals = 0
     while row < len(table) {
         let end = capture_line_end(table, row)
-        let body = gf_body(source, table, text_slice(table, row, end), locals, count)
+        let header = text_slice(table, row, end)
+        let open = decimal_value(hir_field(header, 0, 7))
+        if gf_leaf(source, types, header) {
+            # Resolve calls in value positions. A type application such
+            # as Box[Int] cannot call an ordinary, non-generic fn Box.
+            let mut at = gf_next(source, open)
+            let close = decimal_value(hir_field(header, 0, 2))
+            while at < close - 1 && token_text(source, at) != "=" { at = gf_next(source, at) }
+            while at < close - 1 {
+                let next = token_text(source, gf_next(source, at))
+                if next == "(" || next == "[" {
+                    let callee = gf_signature(table, token_text(source, at))
+                    if callee != "" && (next == "(" || hir_field(callee, 0, 3) != "") {
+                        return gf_syntax(source, at, "a nominal helper cannot call another function")
+                    }
+                }
+                at = gf_next(source, at)
+            }
+            row = end + 1
+            continue
+        }
+        let body = gf_body(source, table, header, locals, count)
         if starts_with(body, "error[") { return body }
         locals = decimal_value(hir_field(body, 0, 0))
         count = decimal_value(hir_field(body, 0, 1))
@@ -30764,15 +30851,113 @@ fn gf_render(
     return output + text_slice(source, keep, end)
 }
 
+# A closed helper can expose a checked scalar field or match result.
+# Keep the original offsets until the ordinary body has passed Core.
+fn gf_leaf_results(source: Text, hir: Text, header: Text) -> Text {
+    let open = decimal_value(hir_field(header, 0, 7))
+    let limit = decimal_value(hir_field(header, 0, 2)) - 1
+    let binding = gf_next(source, gf_next(source, open))
+    let local = token_text(source, binding)
+    let mut used = false
+    let mut at = binding
+    while at < limit {
+        let token = token_text(source, at)
+        let value = gf_next(source, at)
+        if token == "let" || (token == "print" && token_text(source, value) == "(") {
+            return gf_syntax(source, at, "expected a single nominal local and its result")
+        }
+        if token == "match" && token_text(source, value) == local { used = true }
+        if token == "return" {
+            # Keep signs, grouping and field arithmetic within one
+            # Core expression and stop before an adjacent statement.
+            let mut end = bool_result_end(source, hir, open, value)
+            if end < 0 { end = arithmetic_expression_end(source, value) }
+            let mut cursor = value
+            let mut call = false
+            while cursor < end {
+                let next = gf_next(source, cursor)
+                if token_text(source, cursor) == local && token_text(source, next) == "." { used = true }
+                if token_text(source, cursor) == "print" && token_text(source, next) == "(" { call = true }
+                cursor = next
+            }
+            if call || end <= value || end > limit ||
+               (token_text(source, cursor) != "}" && token_text(source, cursor) != ";") {
+                return gf_syntax(source, value, "expected a scalar, payload or field in a nominal helper")
+            }
+            let ty = initializer_type_bounded(source, hir, open, value, end)
+            if ty != hir_field(header, 0, 6) {
+                return gf_error("E2S82", "nominal helper result does not match its signature", value, end)
+            }
+        }
+        at = value
+    }
+    if !used { return gf_syntax(source, binding, "expected a field read or match on the nominal local") }
+    return ""
+}
+
+fn gf_blanks(length: Int) -> Text {
+    let mut spaces = " "
+    while len(spaces) < length { spaces = spaces + spaces }
+    return text_slice(spaces, 0, length)
+}
+
+fn gf_check_leaves(source: Text, table: Text, types: Text) -> Text {
+    if types == "" { return "" }
+    let mut core = ""
+    let mut keep = 0
+    let mut row = 1
+    let mut leaves = ""
+    while row < len(table) {
+        let end = capture_line_end(table, row)
+        let header = text_slice(table, row, end)
+        if gf_leaf(source, types, header) {
+            leaves = leaves + header + "\n"
+        } else {
+            let start = decimal_value(hir_field(header, 0, 1))
+            let last = decimal_value(hir_field(header, 0, 2))
+            core = core + text_slice(source, keep, start) + gf_blanks(last - start)
+            keep = last
+        }
+        row = end + 1
+    }
+    core = core + text_slice(source, keep, len(source)) + "\nfn main() -> Int { return 0 }\n"
+    let checked = parse_program_for(core, true)
+    if starts_with(checked, "error[") { return checked }
+    # The ordinary record layout pass only walks concrete applications.
+    if !aggregate_layout_enabled(core, true) {
+        let cycle = generic_record_cycle(core)
+        if cycle != "" { return cycle }
+    }
+    let patterns = validate_executable_patterns(core)
+    if starts_with(patterns, "error[") { return patterns }
+    let hir = build_scope_hir(core)
+    if starts_with(hir, "error[") { return hir }
+    row = 0
+    while row < len(leaves) {
+        let end = capture_line_end(leaves, row)
+        let error = gf_leaf_results(core, hir, text_slice(leaves, row, end))
+        if error != "" { return error }
+        row = end + 1
+    }
+    let output = lower_c(core, hir)
+    if starts_with(output, "error[") { return output }
+    return ""
+}
+
 fn gf_specialize(source: Text) -> Text {
     let names = gf_identifiers(source)
     if starts_with(names, "error[") { return names }
-    let table = gf_headers(source)
-    if starts_with(table, "error[") { return table }
-    let calls = gf_calls(source, table)
+    let headers = gf_headers(source)
+    if starts_with(headers, "error[") { return headers }
+    let split = capture_line_end(headers, 0)
+    let types = text_slice(headers, 0, split)
+    let table = text_slice(headers, split, len(headers))
+    let calls = gf_calls(source, table, types)
     if starts_with(calls, "error[") { return calls }
     let checked = gf_check_cycles(table, calls)
     if starts_with(checked, "error[") { return checked }
+    let leaves = gf_check_leaves(source, table, types)
+    if leaves != "" { return leaves }
     let instances = gf_closure(source, table, calls, names)
     if starts_with(instances, "error[") { return instances }
     let mut row = 1
@@ -40355,7 +40540,7 @@ fn generic_adt_type_for(
     }
     let token = token_text(source, at)
     let after = skip_trivia(source, token_end(source, at))
-    if len(view) > 0 && after < limit && token_text(source, after) == "[" &&
+    if (len(view) > 0 || len(owner) > 0) && after < limit && token_text(source, after) == "[" &&
        (generic_record_primitive(token) || generic_record_has_binder(names, token)) {
         return generic_record_refusal("E2S213", "type does not take arguments", at)
     }
