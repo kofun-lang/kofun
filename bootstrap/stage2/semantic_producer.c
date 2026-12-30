@@ -3955,6 +3955,15 @@ static bool producer_build_interface_snapshot(
             );
             return false;
         }
+        /* An unused binder leaves no trace in the constructor payloads.
+         * Inspect the checked declaration itself before writing a flat ADT. */
+        if (type_parameter_open(producer->source, type->start) >= 0) {
+            producer_set_tooling_error(
+                result, "EKI02", 0u, PRODUCER_EVENT_NONE,
+                "KIF v2 does not support generic components in published signatures"
+            );
+            return false;
+        }
         if (!producer_snapshot_add(
                 snapshot, type->kind, type->visibility,
                 &producer->type_namespace_id, &type->symbol, NULL,

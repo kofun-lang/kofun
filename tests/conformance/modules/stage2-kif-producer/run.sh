@@ -192,9 +192,65 @@ KOFUN_STAGE2_KIF_BUILD_DIR="$WORK/cli-build" \
 grep -F '"name": "exported", "visibility": "pub"' "$WORK/cli.json" \
     >/dev/null || fail 'normal kofun check path did not emit compiler KIF'
 
+# A generic ADT whose payloads are flat can otherwise be published as if it
+# had no binders. Check the complete declaration head through both callers.
+echo 'EKI02: KIF v2 does not support generic components in published signatures' \
+    >"$WORK/generic.expected"
+expect_generic_refusal() {
+    for destination in "$WORK/interface.kif" "$WORK/cold-generic.kif"; do
+        status=0
+        if test "$1" = cli; then
+            KOFUN_STAGE2_KIF_BUILD_DIR="$WORK/cli-build" \
+                "$ROOT/bin/kofun" check "$WORK/generic.kofun" \
+                --emit-kif "$destination" \
+                >"$WORK/generic.stdout" 2>"$WORK/generic.stderr" || status=$?
+        else
+            "$PRODUCER" "$WORK/generic.kofun" "$LOGICAL_PATH" "$destination" 2026 \
+                >"$WORK/generic.stdout" 2>"$WORK/generic.stderr" || status=$?
+        fi
+        test "$status" -eq 3 || fail "$1 returned $status for $declaration"
+        if test -s "$WORK/generic.stdout"; then
+            fail "$1 wrote stdout for $declaration"
+        fi
+        cmp "$WORK/generic.expected" "$WORK/generic.stderr" ||
+            fail "$1 reported the wrong diagnostic for $declaration"
+        cmp "$WORK/prior.kif" "$WORK/interface.kif" ||
+            fail "$1 replaced prior KIF for $declaration"
+        if test -e "$WORK/cold-generic.kif"; then
+            fail "$1 created KIF for $declaration"
+        fi
+    done
+}
+
+for declaration in \
+    'pub type Pick[T] = | Empty | Full' \
+    'internal type Pick # binders
+        [A, B] = | Empty | Full(value: Int)' \
+    'pub type Pick[T] = | Empty | Full(value: T)' \
+    'pub fn identity[T](x: T) -> T { return x }'
+do
+    printf '%s\n' "$declaration" 'fn main() { print(0) }' >"$WORK/generic.kofun"
+    expect_generic_refusal direct
+    expect_generic_refusal cli
+done
+
+# A constructor named pub or internal does not qualify the next declaration.
+{
+    echo 'private type Local[T] = | Empty | Full'
+    echo 'type Color = | Red | pub'
+    echo 'type Boxed[T] = | Wrapped | Unwrapped'
+    echo 'type Mode = | Other | internal'
+    echo 'type Choice[T] = | First | Second'
+    cat "$CASES/fixtures/interface.kofun"
+} >"$WORK/private.kofun"
+"$PRODUCER" "$WORK/private.kofun" "$LOGICAL_PATH" "$WORK/private.kif" 2026
+cmp "$WORK/prior.kif" "$WORK/private.kif" ||
+    fail 'private generic ADT changed published KIF'
+
 printf '%s\n' \
     'PASS: committed Stage 2 facts publish canonical KIF without an adapter inventory' \
     'PASS: public/internal function and flat-ADT identities are exact and private facts are absent' \
+    'PASS: generic publication refuses before writing through producer and CLI' \
     'PASS: failures, unsupported signatures, and cancellation preserve prior or cold no KIF' \
     'PASS: source order/path remap bytes and source-free resolution are deterministic' \
     'PASS: external labels survive source-free KIF readback and invalidate only their semantic digest views'
