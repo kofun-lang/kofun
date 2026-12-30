@@ -239,10 +239,51 @@ const asFields = (line) => {
  * instead of the rule they were written for — and they went on passing,
  * because a skip returns no problems either.
  */
-const launcherRow = {
-    ...asFields(row(['cc', '-O2', 'bootstrap/stage2/imports_qualified.c'])),
-    output: 'kofun-module-resolver',
-}
+const stagedResolver = (dir) => ({
+    ...asFields(row([
+        'cc', '-O2', 'bootstrap/stage2/imports_qualified.c',
+        '-o', `${dir}/.publish.aB3dE4/binary`,
+    ])),
+    output: 'binary',
+})
+
+check('local and prepare-stage resolver builds both enforce the ledger', () => {
+    for (const dir of ['build/module-resolver', '/tmp/CI archive/module-resolver']) {
+        const cold = summarize([stagedResolver(dir), stagedResolver('build/interrupted-resolver')])
+        assert.equal(cold.warmLauncherCache, false)
+        const problems = evaluate(cold, [], 0)
+        assert.ok(problems.some((p) => /over the recorded ceiling/.test(p)))
+        assert.ok(problems.some((p) => /ledger does not record/.test(p)))
+    }
+})
+
+check('a private resolver and other staged binaries leave the launcher warm', () => {
+    const warm = summarize([
+        stagedResolver('build/cli-stage2-outcomes/interrupted-resolver'),
+        stagedResolver('build/other-module-resolver'),
+        stagedResolver('build/cli'),
+        {
+            ...asFields(row([
+                'cc', '-I', 'build/module-resolver/.publish.aB3dE4/binary',
+                'x.c', '-o', 'build/binary',
+            ])),
+            output: 'binary',
+        },
+    ])
+    assert.equal(warm.warmLauncherCache, true)
+    assert.match(evaluate(warm, [], 0)[0], /^SKIP: /)
+})
+
+check('the aggregate requires a launcher build even if a private build ran', () => {
+    const privateOnly = summarize([stagedResolver('build/interrupted-resolver')])
+    assert.deepEqual(evaluate(privateOnly, [], 0, true), [
+        'the aggregate is missing the prepare job’s module-resolver compile',
+    ])
+    const prepared = summarize([stagedResolver('/tmp/prepare/module-resolver')])
+    assert.deepEqual(evaluate(prepared, [], 0, true), [])
+})
+
+const launcherRow = stagedResolver('build/module-resolver')
 
 const cleanCensus = (...lines) => summarize([...lines.map(asFields), launcherRow])
 

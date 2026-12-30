@@ -81,7 +81,7 @@ export function ledgerKey(row) {
         .join('|')
 }
 
-export function evaluate(summary, ledger, ceiling) {
+export function evaluate(summary, ledger, ceiling, aggregate = false) {
     const problems = []
     const repeated = summary.codegen.repeatedCount
     /*
@@ -93,6 +93,11 @@ export function evaluate(summary, ledger, ceiling) {
      * assertion still has somewhere it always runs.
      */
     if (summary.warmLauncherCache) {
+        // The prepare job always builds a fresh launcher resolver. A missing
+        // row in the shard union means the measurement is incomplete.
+        if (aggregate) {
+            return ['the aggregate is missing the prepare job’s module-resolver compile']
+        }
         return [
             'SKIP: this census was taken with a warm `build/` — no compile of ' +
             '`kofun-module-resolver` is in it, so `bin/kofun` reused the one ' +
@@ -243,7 +248,12 @@ export function candidateLedger(summary, ownersOf) {
 
 function main() {
     const censusPath = process.env.KOFUN_COMPILE_CENSUS_LOG
+    const aggregate = Boolean(process.env.KOFUN_VERIFY_AGGREGATE_DIR)
     if (!censusPath) {
+        if (aggregate) {
+            process.stderr.write('FAIL: compile census: the aggregate has no census log\n')
+            process.exit(1)
+        }
         process.stdout.write(
             'SKIP: compile census: KOFUN_COMPILE_CENSUS_LOG is unset; this ' +
             'gate reads the completed census a full verify run produces\n',
@@ -300,7 +310,7 @@ function main() {
     const problems = []
     const ceiling = readCeiling(ledgerText, (message) => problems.push(message))
     const ledger = parseLedger(ledgerText, (message) => problems.push(message))
-    problems.push(...evaluate(summary, ledger, ceiling))
+    problems.push(...evaluate(summary, ledger, ceiling, aggregate))
 
     const suiteWallNs = Number.parseInt(
         process.env.KOFUN_COMPILE_CENSUS_SUITE_WALL_NS ?? '',
