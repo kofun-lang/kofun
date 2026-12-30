@@ -1563,6 +1563,11 @@ tasks:
     cmds:
       - "sh tests/conformance/authority-structural-kind/run.sh"
 
+  environment-authority-compiler:
+    desc: "Check environment read effects, pure boundaries and E350 through E356 precedence"
+    cmds:
+      - "sh tests/conformance/environment-authority-operations/run.sh --compiler"
+
   environment-authority-operations:
     desc: "Check nominal environment operations, affine transfers, key membership and E350/E351"
     cmds:
@@ -1816,6 +1821,7 @@ tasks:
             records \
             move-call-crossings \
             authority-structural-kind \
+            environment-authority-compiler \
             environment-authority-operations \
             authority-entrypoint \
             authority-affine-state \

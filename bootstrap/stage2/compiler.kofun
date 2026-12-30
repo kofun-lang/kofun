@@ -28003,13 +28003,19 @@ fn has_pure_callable_requirement(source: Text) -> Bool {
 # of the fixed point over there is exactly the duplicated inference the
 # criterion forbids.
 fn pure_boundary_violation(source: Text, roots: Text, code: Text) -> Text {
+    return pure_boundary_checked(source, roots, code, "")
+}
+
+fn pure_boundary_checked(source: Text, roots: Text, code: Text, effects: Text) -> Text {
     let annotated = annotated_pure_declarations(source)
     # Cheap exit: no annotation, no work. Keeps the fixed point off every
     # program that does not use the feature.
     if annotated == "|" {
         return "ok"
     }
-    let io_set = inferred_io_functions(source, roots)
+    let mut io_set = ""
+    if effects == "" { io_set = inferred_io_functions(source, roots) }
+    else { io_set = text_slice(effects, 0, capture_line_end(effects, 0)) }
     let mut function_start = next_function_start(source, 0)
     while function_start < len(source) {
         let function_close = function_end(source, function_start)
@@ -28024,6 +28030,7 @@ fn pure_boundary_violation(source: Text, roots: Text, code: Text) -> Text {
         let name = function_name(source, function_start)
         if contains(annotated, "|" + to_text(function_start) + "|") &&
            contains(io_set, "|" + name + "|") {
+            if effects != "" { return environment_effect_error(effects, name, function_start) }
             # Name the first forcing thing, not merely that it is io: the root
             # when the body reaches it directly, otherwise a root the body
             # reaches and the first call in the body that carries it.
@@ -28165,7 +28172,14 @@ fn discarded_pure_call_error(
         index = index + 1
     }
     let roots = effect_roots_resolved(source, hir, effect_host_roots(source))
-    let io_set = inferred_io_functions(source, roots)
+    let mut io_set = inferred_io_functions(source, roots)
+    if authority_entry_checking(hir) {
+        let environment = hir_record_start(hir, "environment-io", 0)
+        if environment >= 0 {
+            let start = environment + len("environment-io")
+            io_set = io_set + text_slice(hir, start, capture_line_end(hir, start))
+        }
+    }
     if contains(io_set, "|" + name + "|") {
         return ""
     }
@@ -29582,12 +29596,16 @@ fn environment_residual(source: Text, hir: Text, rows: Text, at: Int, previous: 
     return authority_flow_unsupported(at)
 }
 
+fn environment_owner(name: Text) -> Text {
+    return scoped_hir_hash_frame("kofun.stage2.authority-owner/v1", scoped_hir_text_hex(name), "", "", "")
+}
+
 fn environment_rows(source: Text, hir: Text) -> Text {
     let mut rows = "\nprofile|" + environment_profile() + "\n"
     let mut function = hir_record_start(hir, "hir-function", 0)
     while function >= 0 {
         let name = function_name(source, environment_number(hir, function, 1))
-        let owner = scoped_hir_hash_frame("kofun.stage2.authority-owner/v1", scoped_hir_text_hex(name), "", "", "")
+        let owner = environment_owner(name)
         let body = hir_field(hir, function, 3)
         let close = decimal_value(hir_scope_field(hir, body, 5)) - 1
         let mut cursor = fixed_match_next(source, decimal_value(hir_scope_field(hir, body, 4)))
@@ -29697,6 +29715,107 @@ fn environment_query(source: Text) -> Text {
     return environment_check(source, rows, view, checked)
 }
 
+# #1246. Only checked io rows can introduce a root. Map their owner IDs
+# to the declarations in the byte-preserving Core view. A lexical shadow
+# or a field label must not inherit the effect of a top-level function.
+fn environment_call_edges(source: Text, hir: Text, entry: Int) -> Text {
+    let caller = hir_field(hir, entry, 1)
+    let body = hir_field(hir, entry, 3)
+    let open = decimal_value(hir_scope_field(hir, body, 4))
+    let end = decimal_value(hir_scope_field(hir, body, 5)) - 1
+    let mut cursor = fixed_match_next(source, open)
+    let mut previous = ""
+    let mut edges = ""
+    while cursor < end {
+        let name = token_text(source, cursor)
+        let next = fixed_match_next(source, cursor)
+        if previous != "fn" && previous != "." && token_kind(source, cursor) == "identifier" {
+            let target = function_start_named(source, name)
+            if target >= 0 && hir_use_binding_id(hir, cursor) == "" &&
+               (token_text(source, next) == "(" || names_function_value(source, cursor)) &&
+               !enum_match_pattern_token(source, open, cursor) &&
+               !enum_initializer_constructor_token(source, open, cursor) &&
+               !record_initializer_constructor_token(source, open, cursor) {
+                edges = edges + "edge|" + caller + "|" + to_text(target) + "|" + name +
+                    "|" + to_text(cursor) + "\n"
+            }
+        }
+        previous = name
+        cursor = next
+    }
+    return edges
+}
+
+fn environment_effects(source: Text, hir: Text, rows: Text) -> Text {
+    let first = hir_record_start(rows, "io", 0)
+    if first < 0 { return "" }
+    let mut roots = "|"
+    let mut sites = ""
+    let mut edges = "\n"
+    let mut count = 0
+    let mut entry = hir_record_start(hir, "hir-function", 0)
+    while entry >= 0 {
+        let at = hir_field(hir, entry, 1)
+        let name = function_name(source, decimal_value(at))
+        let owner = environment_owner(name)
+        let mut read_at = first
+        while read_at >= 0 {
+            if hir_field(rows, read_at, 2) == owner {
+                roots = roots + at + "|"
+                sites = sites + "site|" + at + "|" + name + "|" + hir_field(rows, read_at, 3) +
+                    "|" + hir_field(rows, read_at, 4) + "\n"
+                break
+            }
+            read_at = hir_record_start(rows, "io", read_at + 1)
+        }
+        edges = edges + environment_call_edges(source, hir, entry)
+        count = count + 1
+        entry = hir_record_start(hir, "hir-function", entry + 1)
+    }
+    # The checked fixed point uses declaration positions. Only its first
+    # line, the resolved callee set, goes to the discarded-result check.
+    let known = inferred_io_summary(source, roots, count, edges)
+    let mut names = "|"
+    entry = hir_record_start(hir, "hir-function", 0)
+    while entry >= 0 {
+        let at = hir_field(hir, entry, 1)
+        if contains(known, "|" + at + "|") {
+            names = names + function_name(source, decimal_value(at)) + "|"
+        }
+        entry = hir_record_start(hir, "hir-function", entry + 1)
+    }
+    return effect_roots_resolved(source, hir, names) + "\n" + sites + edges
+}
+
+# Prefer the first direct read. Otherwise visit callees in source order
+# until the first forcing read is found. Each declaration expands once,
+# even in a recursive component. The fixed point already gave the verdict.
+fn environment_effect_error(effects: Text, name: Text, start: Int) -> Text {
+    let mut pending = to_text(start) + "\n"
+    let mut seen = "|"
+    while pending != "" {
+        let caller = text_slice(pending, 0, capture_line_end(pending, 0))
+        pending = capture_tail(pending)
+        if contains(seen, "|" + caller + "|") { continue }
+        seen = seen + caller + "|"
+        let site = hir_record_start(effects, "site|" + caller, 0)
+        if site >= 0 {
+            return "error[E356]: environment read is impure; this boundary does not admit io; " +
+                "`pure fn " + name + "` at bytes " + diagnostic_span(start, start + 2) +
+                "; `Environment.get` in `" + hir_field(effects, site, 2) + "` at bytes " +
+                hir_field(effects, site, 3) + ".." + hir_field(effects, site, 4)
+        }
+        let mut children = ""
+        let mut edge = hir_record_start(effects, "edge|" + caller, 0)
+        while edge >= 0 {
+            children = children + hir_field(effects, edge, 2) + "\n"
+            edge = hir_record_start(effects, "edge|" + caller, edge + 1)
+        }
+        pending = children + pending
+    }
+    return authority_flow_unsupported(start)
+}
+
 # Keep ordinary type and ownership failures ahead of the membership and
 # missing-argument diagnostics. The Core check sees both arms. The private
 # rows retain the actual operation, binding and effect site.
@@ -29708,12 +29827,22 @@ fn environment_check(source: Text, rows: Text, view: Text, checked: Text) -> Tex
     if starts_with(flow, "error[") { return flow }
     let payloads = environment_payload_flow(source, view, rows)
     if starts_with(payloads, "error[") { return payloads }
-    let carrier = lower_c_body(view, facts, -1)
+    let effects = environment_effects(view, checked, rows)
+    let mut private_hir = facts
+    if effects != "" {
+        private_hir = private_hir + "environment-io" +
+            text_slice(effects, 0, capture_line_end(effects, 0) + 1)
+    }
+    let carrier = lower_c_body(view, private_hir, -1)
     if starts_with(carrier, "error[") { return carrier }
     let problem = environment_problem(rows)
     if problem != "" { return problem }
     let pure_check = validate_pure_annotations(view)
     if starts_with(pure_check, "error[") { return pure_check }
+    if effects != "" {
+        let boundary = pure_boundary_checked(view, "", "E356", effects)
+        if starts_with(boundary, "error[") { return boundary }
+    }
     let entry = hir_record_start(flow, "entry-candidate", 0)
     let mut transfer = ""
     if entry >= 0 {

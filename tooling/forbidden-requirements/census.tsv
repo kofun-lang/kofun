@@ -573,6 +573,7 @@ node	source	1	required-today	required	tests/conformance/effects/host-roots/check
 node	source	1	required-today	required	tests/conformance/effects/pure-boundary/kofun-outcome.mjs
 node	source	1	required-today	required	tests/conformance/effects/pure-boundary/report.mjs
 node	source	1	required-today	required	tests/conformance/effects/pure-io/report.mjs
+node	source	1	required-today	required	tests/conformance/environment-authority-compiler/cases.mjs
 node	source	1	required-today	required	tests/conformance/environment-authority-operations/cases.mjs
 node	source	1	required-today	required	tests/conformance/environment-authority-operations/check.mjs
 node	source	1	required-today	required	tests/conformance/environment-authority-operations/facts.mjs

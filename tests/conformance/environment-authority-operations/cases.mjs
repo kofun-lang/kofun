@@ -29,6 +29,24 @@ function denied(name, source, call, origin, detail, eligible = null) {
     sample(name, source, "E351", { primary, message, eligible, related: [...related, "authority derived here"] });
 }
 
+// #1246. The first forcing call is selected independently of declaration
+// order. Specify its owner and the owners of all authorized reads.
+export function impure(name, source, boundary, owner, owners) {
+    const start = span(source, "fn " + boundary + "(")[0];
+    const primary = [start, start + 2];
+    const reads = [...bytes(source).matchAll(/Environment\.get\([^()]*\)/g)];
+    assert.equal(owners.length, reads.length, name);
+    const origins = reads.map(({ index, 0: call }, i) =>
+        ({ owner: owners[i], span: [index, index + call.length] }));
+    const selected = origins.find(row => row.owner === owner);
+    assert.ok(selected, name);
+    const message = "environment read is impure; this boundary does not admit io; " +
+        "`pure fn " + boundary + "` at bytes " + primary.join("..") +
+        "; `Environment.get` in `" + owner + "` at bytes " + selected.span.join("..");
+    return { name, source, code: "E356", message, primary, origins,
+        related: [...selected.span, "environment read here"] };
+}
+
 const root = "fn main(take root: RootAuthority) -> Int";
 const two = "API_HOST,DB_URL";
 const parse = key => "parse|-|" + key + "|ok|" + key + "|-|-";
@@ -83,7 +101,8 @@ const bothFacts = [...authorized, partition("API_HOST", "DB_URL"),
 accepted("two-reads", both, bothFacts);
 accepted("before", ordinary + both, bothFacts);
 accepted("after", both + ordinary, bothFacts);
-accepted("pure-read", "pure " + both.slice(both.indexOf("fn main")), bothFacts);
+cases.push(impure("pure-read", "pure " + both.slice(both.indexOf("fn main")),
+    "main", "main", ["main", "main"]));
 accepted("stored-read", main("let r = Environment.partition(take all, [a]) " +
     match("r", "p", get("p.delegated"), "failed")), bothFacts.slice(0, -1));
 accepted("duplicate", main("return 0", "a, a"), [...pair, "authorize|-|-|DuplicateEnvironmentKey|-|-|-"]);
@@ -99,8 +118,8 @@ for (const key of [validKey, validKey + "B", "x", "", "9", "API-HOST", "名前"]
 const unknownSignature = "fn fetch(read a: EnvironmentAuthority, read k: EnvironmentKey) -> Int";
 const dynamicRead = program(get("a", "k"), unknownSignature);
 accepted("read-unknown", dynamicRead, [read("?", "?", "dynamic")], "fetch");
-accepted("pure-unknown", dynamicRead.replace("fn fetch", "pure fn fetch"),
-    [read("?", "?", "dynamic")], "fetch");
+cases.push(impure("pure-unknown", dynamicRead.replace("fn fetch", "pure fn fetch"),
+    "fetch", "fetch", ["fetch"]));
 const textInput = "fn fetch(edit root: RootAuthority, read name: Text) -> Int";
 const dynamicGrant = main(get("all", "b"), "a", textInput).replace('"API_HOST"', "name");
 accepted("dynamic-grant", dynamicGrant, [dynamic, pair[1], "authorize|-|?|dynamic|?|-|-",

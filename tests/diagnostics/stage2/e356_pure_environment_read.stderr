@@ -1,0 +1,1 @@
+error[E356]: environment read is impure; this boundary does not admit io; `pure fn guard` at bytes 214..216; `Environment.get` in `fetch` at bytes 172..193

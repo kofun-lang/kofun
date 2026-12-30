@@ -946,6 +946,20 @@ static void test_environment_diagnostics(void) {
     };
     test_dual_sink(missing, sizeof(missing) - 1u, "src/missing.kofun", &required);
     test_dual_sink(outside, sizeof(outside) - 1u, "src/outside.kofun", &denied);
+
+    static const uint8_t boundary[] =
+        "fn fetch(read of a: EnvironmentAuthority, read key k: EnvironmentKey) -> Int {\n"
+        "    let value = Environment.get(a, k)\n"
+        "    return 1\n}\n"
+        "pure fn guard(read of a: EnvironmentAuthority, read key k: EnvironmentKey) -> Int {\n"
+        "    return fetch(of: a, key: k)\n}\n"
+        "fn main() -> Int { return 0 }\n";
+    uint32_t guard = source_offset(boundary, "fn guard(");
+    uint32_t read_at = source_offset(boundary, "Environment.get(a, k)");
+    const ExpectedDiagnostic impure = {
+        "E356", {guard, guard + 2u}, {read_at, read_at + 21u}, "environment read here"
+    };
+    test_dual_sink(boundary, sizeof(boundary) - 1u, "src/pure.kofun", &impure);
 }
 
 static void reject_phase_preserves_language(

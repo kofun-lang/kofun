@@ -74,6 +74,7 @@ documentation-index
 effect-inference
 else-if-chain
 enum-match-value
+environment-authority-compiler
 environment-authority-operations
 example-law-evidence
 examples
