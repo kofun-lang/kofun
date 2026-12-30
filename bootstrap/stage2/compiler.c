@@ -4869,6 +4869,27 @@ static int64_t delimiter_fault(
     return -1;
 }
 
+/* #1930. A declaration has nested lists of type arguments and constructor
+ * payloads. Inspect the original token boundaries once, before skip_trivia
+ * can turn the second of two commas into a valid terminal comma. Braces
+ * alone are the record field grammar and keep their own diagnostics. */
+static int64_t nominal_empty_member(const char *source, int64_t start, int64_t end) {
+    if (end <= start || !memchr(source + start, ',', (size_t)(end - start))) return -1;
+    int64_t depth = 0;
+    bool empty = false;
+    for (int64_t at = start; at < end;) {
+        char ch = source[at];
+        if (ch == ',' && depth > 0 && empty) return at;
+        if (ch == '[' || ch == '(') ++depth;
+        if (ch == ']' || ch == ')') --depth;
+        empty = ch == ',' || ch == '[' || ch == '(';
+        int64_t next = token_end(source, at);
+        if (next <= at) return -1;
+        at = skip_lexical_trivia(source, next);
+    }
+    return -1;
+}
+
 static char *validate_delimiter_surface(const char *source) {
     /* Almost every source has a comma, so this guard rarely saves the walk;
      * it exists so a comma-free source pays nothing at all. */
@@ -4877,8 +4898,19 @@ static char *validate_delimiter_surface(const char *source) {
     int64_t cursor = skip_trivia(source, 0);
     char *previous = owned_text("");
     const char *previous_kind = "";
+    int64_t braces = 0;
     while (cursor < length) {
         const char *kind = token_kind(source, cursor);
+        if (source[cursor] == '{') ++braces;
+        if (source[cursor] == '}' && braces > 0) --braces;
+        if (braces == 0 && token_equal(source, cursor, "type")) {
+            int64_t end = type_declaration_end(source, cursor);
+            int64_t comma = nominal_empty_member(source, cursor, end);
+            if (comma >= 0) {
+                free(previous);
+                return delimiter_refusal(source, "empty member in type declaration", comma);
+            }
+        }
         if (token_equal(source, cursor, "[")) {
             /* A literal, not an index or a type argument: nothing that could
              * be indexed or parameterised stands before it. */
@@ -4899,6 +4931,18 @@ static char *validate_delimiter_surface(const char *source) {
             }
         } else if (strcmp(kind, "identifier") == 0) {
             int64_t open = skip_trivia(source, token_end(source, cursor));
+            if (open < length && token_equal(source, open, "[") &&
+                strcmp(previous, "fn") && strcmp(previous, "type") && strcmp(previous, ".")) {
+                int64_t end = balanced_end(source, open, "[", "]");
+                int64_t comma = nominal_empty_member(source, open, end);
+                /* Pay for nominal lookup only on a malformed application.
+                 * An index and a generic call keep their own diagnostics. */
+                if (comma >= 0 && (gr_application_end(source, cursor) >= 0 ||
+                                   ga_application_end(source, cursor) >= 0)) {
+                    free(previous);
+                    return delimiter_refusal(source, "empty member in type application", comma);
+                }
+            }
             if (open < length && token_equal(source, open, "(")) {
                 if (strcmp(previous, "fn") == 0) {
                     int64_t fault = delimiter_fault(source, open, ")");
@@ -50028,7 +50072,13 @@ static char *gr_declarations(const char *source) {
     int64_t cursor = after_optional_module_header(source, 0);
     while (cursor < length) {
         int64_t start = type_declaration_start(source, cursor);
+        int64_t end = top_level_end(source, cursor);
         if (start >= 0 && record_declaration_at(source, start)) {
+            int64_t comma = nominal_empty_member(source, start, end);
+            if (comma >= 0) {
+                free(out.data);
+                return delimiter_refusal(source, "empty member in type declaration", comma);
+            }
             char *names = gr_binder_names(source, start);
             if (strncmp(names, "error[", 6) == 0) { free(out.data); return names; }
             if (gr_comma_count(names) > 0) {
@@ -50039,7 +50089,6 @@ static char *gr_declarations(const char *source) {
             }
             free(names);
         }
-        int64_t end = top_level_end(source, cursor);
         if (end <= cursor) { free(out.data); return gr_refusal("E2S201", "malformed source", cursor); }
         cursor = skip_trivia(source, end);
     }
@@ -50399,6 +50448,11 @@ static char *gr_applications(const char *source, const char *path) {
                 if (strncmp(names, "error[", 6) != 0 && gr_comma_count(names) > 0) {
                     int64_t close = balanced_end(source, after, "[", "]");
                     if (close >= 0) {
+                        int64_t comma = nominal_empty_member(source, after, close);
+                        if (comma >= 0) {
+                            free(names); free(token); free(rows.data);
+                            return delimiter_refusal(source, "empty member in type application", comma);
+                        }
                         char *app = gr_application(source, token, decl,
                             token_end(source, after), close - 1, path, rows.data);
                         if (strncmp(app, "error[", 6) == 0) {
@@ -50913,7 +50967,13 @@ static char *ga_table_for(const char *source, const char *path, bool nominal) {
             free(out.data);
             return gr_refusal("E2S213", "expected a generic record or ADT", cursor);
         }
+        int64_t end = top_level_end(source, cursor);
         if (kind[0] != '\0') {
+            int64_t comma = nominal_empty_member(source, start, end);
+            if (comma >= 0) {
+                free(out.data);
+                return delimiter_refusal(source, "empty member in type declaration", comma);
+            }
             char *name = type_name(source, start);
             if (strlen(name) > 65535) {
                 free(name); free(out.data);
@@ -50925,7 +50985,6 @@ static char *ga_table_for(const char *source, const char *path, bool nominal) {
                 return binders;
             }
             if (nominal && (!*binders || reserved_type_name(name) ||
-                delimiter_fault(source, type_parameter_open(source, start), "]") >= 0 ||
                 ga_reserved_binder(binders))) {
                 free(name); free(binders); free(out.data);
                 return gr_refusal("E2S213", "unsupported nominal declaration", start);
@@ -50951,7 +51010,6 @@ static char *ga_table_for(const char *source, const char *path, bool nominal) {
                 name, kind, start, binders, type_id, visibility_level(source, cursor));
             free(type_id); free(binders); free(name);
         }
-        int64_t end = top_level_end(source, cursor);
         if (end == -2) {
             free(out.data);
             return gr_refusal("E2S217", "an ADT declares more than 64 constructors", cursor);
@@ -51053,10 +51111,6 @@ static char *ga_type_for(const char *source, const char *table, int64_t at, int6
         if (close < 0) {
             free(row); free(token);
             return gr_refusal("E2S213", "unterminated type arguments", after);
-        }
-        if (*view && delimiter_fault(source, after, "]") >= 0) {
-            free(row); free(token);
-            return gr_refusal("E2S213", "empty type argument", after);
         }
         int64_t child_limit = close - 1;
         int64_t cursor = skip_trivia(source, token_end(source, after));
@@ -51346,10 +51400,6 @@ static char *ga_constructors_for(const char *source, const char *table, int64_t 
         int64_t next_pipe = after;
         if (after < length && token_equal(source, after, "(")) {
             int64_t close = balanced_end(source, after, "(", ")");
-            if (*view && delimiter_fault(source, after, ")") >= 0) {
-                free(payload.data); free(names); free(owner); free(out.data);
-                return gr_refusal("E2S216", "empty payload field", after);
-            }
             int64_t limit = close - 1;
             int64_t field = skip_trivia(source, token_end(source, after));
             int64_t colon = skip_trivia(source, token_end(source, field));
@@ -51538,6 +51588,11 @@ static char *ga_applications_of(const char *source, const char *table, const cha
             after < length && token_equal(source, after, "[")) {
             int64_t close = balanced_end(source, after, "[", "]");
             if (close >= 0 && (cursor >= declaration_end || !ga_bound_use(source, cursor, close, binders))) {
+                int64_t comma = nominal_empty_member(source, after, close);
+                if (comma >= 0) {
+                    free(binders); free(out.data);
+                    return delimiter_refusal(source, "empty member in type application", comma);
+                }
                 char *app = ga_application(source, table, name, decl,
                     token_end(source, after), close - 1);
                 if (strncmp(app, "error[", 6) == 0) {

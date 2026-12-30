@@ -36,3 +36,7 @@ kofun_stage2_build "$ROOT" "$WORK/kofun-stage2"
 KOFUN_GENERIC_RECORD_STAGE2="$WORK/kofun-stage2" \
 KOFUN_GENERIC_RECORD_STAGE2_O0="$WORK/kofun-stage2-o0" \
     node "$HERE/check.mjs"
+
+# The generic nominal entries share the declaration delimiter rule (#1930).
+node "$ROOT/spec/generic-adt-hir-v1/nominal-delimiters.mjs" record \
+    "$WORK" "$WORK/kofun-stage2-o0" "$WORK/kofun-stage2"
