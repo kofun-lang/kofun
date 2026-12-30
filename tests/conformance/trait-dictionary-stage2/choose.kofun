@@ -1,0 +1,16 @@
+# expect-exit: 37
+trait Choose[T] {
+    fn choose(first: T, second: T) -> T
+}
+
+impl Choose[Int] for Int {
+    fn choose(first: Int, second: Int) -> Int { return second }
+}
+
+fn pick[T: Choose[T]](left: T, right: T) -> T {
+    return Choose.choose(left, right)
+}
+
+fn main() -> Int {
+    return pick[Int](3, pick[Int](11, 37))
+}

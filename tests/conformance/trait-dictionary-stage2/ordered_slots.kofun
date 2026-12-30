@@ -1,0 +1,18 @@
+# expect-exit: 23
+trait Pair[T] {
+    fn first(left: T, right: T) -> T
+    fn second(left: T, right: T) -> T
+}
+
+impl Pair[Int] for Int {
+    fn second(left: Int, right: Int) -> Int { return right }
+    fn first(left: Int, right: Int) -> Int { return left }
+}
+
+fn pick[T: Pair[T]](a: T, b: T, c: T) -> T {
+    return Pair.first(Pair.second(a, b), c)
+}
+
+fn main() -> Int {
+    return pick[Int](17, 23, 42)
+}

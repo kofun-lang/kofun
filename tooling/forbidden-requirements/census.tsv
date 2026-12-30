@@ -228,6 +228,8 @@ cc	invoke	17	required-today	required	tests/conformance/syntax/issues_35_47/run.s
 cc	invoke	3	required-today	required	tests/conformance/syntax/issues_48_60/run.sh
 cc	invoke	5	required-today	required	tests/conformance/text-results/run.sh
 cc	invoke	4	required-today	required	tests/conformance/trait-dictionary-c11/run.sh
+cc	invoke	1	required-today	required	tests/conformance/trait-dictionary-stage2/check.mjs
+cc	invoke	2	required-today	required	tests/conformance/trait-dictionary-stage2/check.sh
 cc	invoke	3	required-today	required	tests/conformance/traits-production-hir/check.sh
 cc	invoke	3	required-today	required	tests/conformance/traits/run.sh
 cc	invoke	1	required-today	unknown	tests/diagnostics/c-abi/run.sh
@@ -386,6 +388,7 @@ node	invoke	2	required-today	required	tests/conformance/record-list/run.sh
 node	invoke	2	required-today	required	tests/conformance/records/run.sh
 node	invoke	2	required-today	required	tests/conformance/result-propagation/run.sh
 node	invoke	1	required-today	required	tests/conformance/text-results/run.sh
+node	invoke	1	required-today	required	tests/conformance/trait-dictionary-stage2/check.sh
 node	invoke	1	required-today	required	tests/conformance/traits-production-hir/check.sh
 node	invoke	7	required-today	optional	tests/digest/check.sh
 node	invoke	5	required-today	required	tests/docs/documentation-index.sh
@@ -576,6 +579,9 @@ node	source	1	required-today	required	tests/conformance/record-bytes-fields/pair
 node	source	1	required-today	required	tests/conformance/record-list/pair.mjs
 node	source	1	required-today	required	tests/conformance/result-propagation/pair.mjs
 node	source	1	required-today	required	tests/conformance/scoped-parallelism-production/check.mjs
+node	source	1	required-today	required	tests/conformance/trait-dictionary-stage2/cases.mjs
+node	source	1	required-today	required	tests/conformance/trait-dictionary-stage2/check.mjs
+node	source	1	required-today	required	tests/conformance/trait-dictionary-stage2/mutations.mjs
 node	source	1	required-today	required	tests/conformance/traits-production-hir/check.mjs
 node	source	1	required-today	required	tests/conformance/traits-production-hir/ids.mjs
 node	source	1	required-today	required	tests/conformance/traits-production-hir/malformed.mjs
@@ -869,6 +875,8 @@ shell-build-driver	source	1	required-today	required	tests/conformance/syntax/iss
 shell-build-driver	source	1	required-today	required	tests/conformance/syntax/issues_48_60/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/text-results/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/trait-dictionary-c11/run.sh
+shell-build-driver	source	1	required-today	required	tests/conformance/trait-dictionary-stage2/backends.sh
+shell-build-driver	source	1	required-today	required	tests/conformance/trait-dictionary-stage2/check.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/traits-production-hir/check.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/traits/run.sh
 shell-build-driver	source	1	required-today	unknown	tests/diagnostics/bless.sh

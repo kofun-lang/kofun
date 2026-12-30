@@ -1593,6 +1593,11 @@ tests/conformance/text/negative_codepoint_index.kofun
 tests/conformance/text/thai_graphemes.kofun
 tests/conformance/trait-dictionary-c11/equal_int.kofun
 tests/conformance/trait-dictionary-c11/ordered_int.kofun
+tests/conformance/trait-dictionary-stage2/choose.kofun
+tests/conformance/trait-dictionary-stage2/expectations.kofun
+tests/conformance/trait-dictionary-stage2/ordered_slots.kofun
+tests/conformance/trait-dictionary-stage2/recursive.kofun
+tests/conformance/trait-dictionary-stage2/unsatisfied.kofun
 tests/conformance/traits/blanket_implementation.kofun
 tests/conformance/traits/default_method.kofun
 tests/conformance/traits/duplicate_trait.kofun

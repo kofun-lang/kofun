@@ -13,10 +13,11 @@ cat "$work/equal.hir"
 
 The last argument is a canonical, relative UTF-8 logical source path. Moving
 the input on disk has no effect. The ordinary compile entry performs the same
-checks with `unit.kofun`. A checked trait program stops at E2S244 with exit
-class 3 before publishing C, program IR or tokens. A malformed program reports
-its own diagnostic first. The independent C11 dictionary gate still owns the
-standalone execution examples.
+checks with `unit.kofun`. The library examples here lack an executable main
+and stop at E2S244 with exit class 3 before publishing C, program IR or tokens.
+A malformed program reports its own diagnostic first. See the
+[Stage 2 execution tests](../trait-dictionary-stage2/README.md) for programs
+with a concrete entrypoint and supported dictionary layouts.
 
 ## Bounded language
 

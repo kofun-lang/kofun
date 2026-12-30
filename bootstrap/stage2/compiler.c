@@ -4945,6 +4945,8 @@ static char *validate_delimiter_surface(const char *source) {
 }
 
 static char *th_boundary(const char *source);
+static int tc_compile(const char *source, const char *output, const char *ir_output,
+                      const char *tokens_output, const char *tokens);
 
 static char *parse_program(const char *source) {
     char *trait_result = th_boundary(source);
@@ -42219,6 +42221,14 @@ static int compile_file_with_bundle(
         free(source);
         return 1;
     }
+    if (ends_with(output, ".c")) {
+        int status = tc_compile(source, output, ir_output, tokens_output, tokens);
+        if (status >= 0) {
+            free(tokens);
+            free(source);
+            return status;
+        }
+    }
     char *ir = parse_program(source);
     bool generics = ends_with(output, ".c") && strncmp(ir, "error[E2S175]", 13) == 0;
     if (generics) {
@@ -54732,6 +54742,9 @@ static char *th_invocation(const ThBody *body, int64_t at, const char *word, int
     *type++ = '\0';
     error = th_arguments(body, at, open, depth, refs, end, &count);
     if (error) goto done;
+    /* Keep the resolved declaration site independently of its ABI slot. */
+    buffer_format(body->output, "tc-target|%s|%s|%" PRId64 "|%" PRId64 "\n",
+                  target->f[method ? 4 : 2], argument, at, *end);
     if (method) {
         buffer_format(body->output, "method-call|%s|%s|%s|%s|%s|%" PRId64 "|%s|%" PRId64 "|%" PRId64 "\n",
                       body->owner, method_id, via, dictionary_param, target->f[2], count, type, at, *end);
@@ -54770,15 +54783,26 @@ static char *th_expression(const ThBody *body, int64_t at, int64_t depth, int64_
         CheckedPlaceArena arena = {0};
         const char *value = cp_constant(&arena, source, at, *end);
         bool invalid = !*value || cp_error_p(value);
+        if (!invalid) buffer_format(body->output, "tc-literal|Int|%s\n", value);
         capture_release(&arena, NULL);
         if (invalid) return th_fail(source, at, "E2S238", "integer literal exceeds the Int range");
     }
     if (strcmp(kind, "string") == 0) {
         char *checked = text_literal_c_form(source, at);
         if (strncmp(checked, "error[", 6) == 0) return checked;
+        /* Keep the row delimiter and C11 trigraphs out of the encoded value. */
+        buffer_append(body->output, "tc-literal|Text|");
+        for (const char *p = checked; *p; p++) {
+            if (*p == '|') buffer_append(body->output, "\\174");
+            else if (*p == '?') buffer_append(body->output, "\\077");
+            else buffer_format(body->output, "%c", *p);
+        }
+        buffer_append(body->output, "\n");
         free(checked);
     }
     if (literal) {
+        if (!strcmp(literal, "Bool"))
+            buffer_format(body->output, "tc-literal|Bool|%s\n", token_equal(source, at, "true") ? "true" : "false");
         *result = th_ref(body->raw, body->path, literal, "", "");
         return NULL;
     }
@@ -54789,6 +54813,7 @@ static char *th_expression(const ThBody *body, int64_t at, int64_t depth, int64_
     int64_t local = gr_binder_ordinal(locals, word);
     char *error = NULL;
     if (local >= 0 && !token_equal(source, next, ".")) {
+        buffer_format(body->output, "tc-argument|%" PRId64 "\n", local);
         *result = th_argument_ref(body->locals, local);
     } else if (!token_equal(source, next, ".") && !token_equal(source, next, "[") &&
                !token_equal(source, next, "(")) {
@@ -54836,6 +54861,9 @@ static char *th_bodies(const char *source, const char *path, const ThTable *raw)
         if (!token_equal(source, head, "return")) {
             error = th_syntax(source, head, "one return expression");
         } else {
+            buffer_format(&out, "tc-body|%s|%s|%s|%s|%s|%s|%s\n", decl->f[2 + offset],
+                          decl->f[3 + offset], decl->f[1 + offset], owner, refs, type,
+                          member ? decl->f[1] : "");
             const ThBody body = {source, path, raw, &facts, decl, owner, refs, &out};
             int64_t value = th_next(source, head), end = value;
             char *actual = NULL;
@@ -54895,7 +54923,7 @@ static int64_t th_start(const char *source) {
     return -1;
 }
 
-static char *th_checked(const char *source, const char *path) {
+static char *th_program(const char *source, const char *path) {
     int64_t length = source_length(source);
     if (length > 1048576)
         return th_error("E2S243", "trait HIR limit exceeded for source bytes", 1048576, 1048577);
@@ -54919,22 +54947,602 @@ static char *th_checked(const char *source, const char *path) {
     return result;
 }
 
-/* The normal compiler performs the same resolution. It must never pass
- * this checked HIR to the unbounded-function C emitter. */
+/* #1273. Keep checked operands in the private body stream. Only the original
+ * trait HIR rows cross the public projection boundary. */
+static char *tc_public(const char *hir) {
+    Buffer out;
+    buffer_init(&out);
+    for (const char *p = hir; *p; ) {
+        const char *end = strchr(p, '\n');
+        if (!end) break;
+        if (strncmp(p, "tc-", 3)) buffer_format(&out, "%.*s\n", (int)(end - p), p);
+        p = end + 1;
+    }
+    return out.data;
+}
+
+typedef struct {
+    const char *key;
+    const ThRow *function, *dictionary;
+} TcInstance;
+
+typedef struct {
+    ThTable rows;
+    CheckedPlaceArena arena;
+    int64_t start, end;
+    const char *integer, *boolean, *text, *main_id;
+    TcInstance *items;
+    size_t count;
+} TcProgram;
+
+static char *tc_invalid(const TcProgram *p) {
+    return th_error("E2S238", "inconsistent typed dictionary or call", p->start, p->end);
+}
+
+static char *tc_unsupported(const TcProgram *p) {
+    return th_error("E2S244", "trait HIR checked. Dictionary lowering to C is unsupported",
+                    p->start, p->end);
+}
+
+static const char *tc_primitive(CheckedPlaceArena *a, const char *name) {
+    return cp_format(a, "01%s", cp_keep(a, gr_primitive_id(name)));
+}
+
+static const char *tc_substitute(CheckedPlaceArena *a, const char *refs, const char *binder,
+                                 const char *argument) {
+    if (!*binder || !*argument) return refs;
+    return summary_replace(a, refs, cp_format(a, "02%s", binder), argument);
+}
+
+static const ThRow *tc_entry(const ThTable *rows, const char *dict, int64_t slot) {
+    const char *index = slot == 0 ? "0" : "1";
+    for (size_t i = 0; i < rows->count; ++i) {
+        const ThRow *row = &rows->rows[i];
+        if (!strcmp(row->f[0], "dictionary-entry") && !strcmp(row->f[1], dict) &&
+            !strcmp(row->f[2], index)) return row;
+    }
+    return NULL;
+}
+
+static bool tc_has_body(const ThTable *rows, const ThRow *decl, const char *parent) {
+    size_t start = *parent ? 7 : 6;
+    const ThRow *body = th_get(rows, "tc-body", decl->f[start]);
+    return body && !strcmp(body->f[2], decl->f[start + 1]) &&
+        !strcmp(body->f[3], decl->f[*parent ? 4 : 2]) &&
+        !strcmp(body->f[4], *parent ? "" : decl->f[1]) &&
+        !strcmp(body->f[5], decl->f[start - 2]) && !strcmp(body->f[6], decl->f[start - 1]) &&
+        !strcmp(body->f[7], parent);
+}
+
+static bool tc_binder(TcProgram *p, const char *owner, const char *id) {
+    const ThRow *row = th_get(&p->rows, "type-parameter", id);
+    return row && !strcmp(id, cp_keep(&p->arena, gr_parameter_id(owner, 0))) &&
+        !strcmp(row->f[2], owner) && *row->f[3] && !strcmp(row->f[4], "0");
+}
+
+static bool tc_descriptor(TcProgram *p, const ThRow *trait) {
+    CheckedPlaceArena *a = &p->arena;
+    const char *owner = trait->f[1];
+    if (strcmp(owner, cp_keep(a, th_symbol("unit.kofun", trait->f[3], "trait", trait->f[2]))) ||
+        !tc_binder(p, owner, trait->f[4]) ||
+        (strcmp(trait->f[5], "1") && strcmp(trait->f[5], "2"))) return false;
+    const ThRow *abi = th_get(&p->rows, "dictionary-descriptor", cp_keep(a, th_descriptor(owner)));
+    if (!abi || strcmp(abi->f[2], owner) || strcmp(abi->f[3], "abi1") ||
+        gr_comma_count(abi->f[4]) != th_int(trait, 5)) return false;
+    for (int64_t i = 0; i < th_int(trait, 5); ++i) {
+        const char *id = cp_keep(a, th_argument_ref(abi->f[4], i));
+        const ThRow *method = th_get(&p->rows, "method", id);
+        if (!method || strcmp(method->f[2], owner) || strcmp(method->f[4], i ? "1" : "0") ||
+            strcmp(id, cp_keep(a, th_method(owner, i, method->f[3])))) return false;
+    }
+    return true;
+}
+
+/* Check the ordered ABI against the trait, then the instantiated signatures,
+ * names and enclosing implementation against the checked method bodies. */
+static bool tc_dictionary(TcProgram *p, const ThRow *impl) {
+    CheckedPlaceArena *a = &p->arena;
+    const ThTable *rows = &p->rows;
+    const char *id = impl->f[1], *owner = impl->f[2], *arg = impl->f[3];
+    const ThRow *trait = th_get(rows, "trait", owner);
+    if (!trait || strcmp(id, cp_keep(a, th_implementation("unit.kofun", owner, arg, impl->f[4]))))
+        return false;
+    const ThRow *abi = th_get(rows, "dictionary-descriptor", cp_keep(a, th_descriptor(owner)));
+    const char *key = cp_keep(a, th_dictionary(id));
+    const ThRow *dict = th_get(rows, "dictionary", key);
+    if (!abi || !dict || strcmp(dict->f[2], abi->f[1]) || strcmp(dict->f[3], id) ||
+        strcmp(dict->f[4], owner) || strcmp(dict->f[5], impl->f[4]) ||
+        strcmp(dict->f[6], trait->f[5])) return false;
+    const char *names = NULL;
+    int64_t first = 0;
+    for (int64_t slot = 0; slot < th_int(trait, 5); ++slot) {
+        const ThRow *method = th_get(rows, "method", cp_keep(a, th_argument_ref(abi->f[4], slot)));
+        const ThRow *entry = tc_entry(rows, key, slot);
+        if (!entry || !method || strcmp(entry->f[3], method->f[1]) ||
+            strcmp(entry->f[4], method->f[3]) ||
+            strcmp(entry->f[5], tc_substitute(a, method->f[5], trait->f[4], arg)) ||
+            strcmp(entry->f[6], tc_substitute(a, method->f[6], trait->f[4], arg)) ||
+            !tc_has_body(rows, entry, impl->f[6])) return false;
+        int64_t at = th_int(entry, 7);
+        if (!slot) {
+            first = at;
+            names = entry->f[4];
+        } else if (at < first) {
+            names = cp_format(a, "%s,%s", entry->f[4], names);
+        } else {
+            names = cp_format(a, "%s,%s", names, entry->f[4]);
+        }
+    }
+    return names && !strcmp(names, impl->f[5]);
+}
+
+static bool tc_function(TcProgram *p, const ThRow *fn) {
+    CheckedPlaceArena *a = &p->arena;
+    const ThTable *rows = &p->rows;
+    const char *owner = fn->f[1], *binder = fn->f[3];
+    if (strcmp(owner, cp_keep(a, th_symbol("unit.kofun", "local", "function", fn->f[2]))) ||
+        !tc_has_body(rows, fn, "")) return false;
+    const ThRow *bound = th_get(rows, "bound", owner);
+    const ThRow *param = th_get(rows, "dictionary-parameter", cp_keep(a, th_dictionary_parameter(owner)));
+    if (*binder && !tc_binder(p, owner, binder)) return false;
+    if (!bound) return !param;
+    const char *trait = bound->f[3];
+    return param && *binder &&
+        !strcmp(bound->f[2], binder) && !strcmp(bound->f[4], cp_format(a, "02%s", binder)) &&
+        th_get(rows, "trait", trait) && !strcmp(param->f[2], owner) && !strcmp(param->f[3], "0") &&
+        !strcmp(param->f[4], cp_keep(a, th_descriptor(trait))) &&
+        !strcmp(param->f[5], binder) && !strcmp(param->f[6], trait);
+}
+
+typedef struct {
+    const char *params, *result;
+} TcSignature;
+
+/* Method calls resolve through the current dictionary parameter. Concrete
+ * calls must provide the selected implementation for both nominal inputs. */
+static bool tc_edge(TcProgram *p, const char *owner, const ThRow *call, TcSignature *sig) {
+    if (!*owner || strcmp(owner, call->f[1])) return false;
+    const ThTable *rows = &p->rows;
+    CheckedPlaceArena *a = &p->arena;
+    const char *target = call->f[2], *arg = call->f[3];
+    const char *binder, *params, *result;
+    size_t count;
+    if (!strcmp(call->f[0], "call")) {
+        const ThRow *fn = th_get(rows, "function", target);
+        const ThRow *param = th_get(rows, "dictionary-parameter", call->f[8]);
+        const ThRow *dict = th_get(rows, "dictionary", call->f[7]);
+        const ThRow *impl = th_get(rows, "implementation", call->f[6]);
+        if (!fn || !param || !dict || !impl || strcmp(param->f[2], target) ||
+            strcmp(param->f[4], dict->f[2]) || strcmp(dict->f[3], impl->f[1]) ||
+            strcmp(impl->f[3], arg) || strcmp(impl->f[4], arg)) return false;
+        binder = fn->f[3];
+        params = fn->f[4];
+        result = fn->f[5];
+        count = 4;
+    } else {
+        const ThRow *param = th_get(rows, "dictionary-parameter", call->f[4]);
+        const ThRow *method = th_get(rows, "method", target);
+        const ThRow *trait = param ? th_get(rows, "trait", param->f[6]) : NULL;
+        if (!method || !trait || strcmp(param->f[2], owner) || strcmp(param->f[5], arg) ||
+            strcmp(method->f[2], param->f[6]) || strcmp(method->f[4], call->f[5])) return false;
+        binder = trait->f[4];
+        arg = cp_format(a, "02%s", arg);
+        params = method->f[5];
+        result = method->f[6];
+        count = 6;
+    }
+    sig->params = tc_substitute(a, params, binder, arg);
+    sig->result = tc_substitute(a, result, binder, arg);
+    return !strcmp(call->f[count + 1], sig->result) &&
+        !strcmp(call->f[count], cp_format(a, "%" PRId64, gr_comma_count(sig->params)));
+}
+
+typedef struct { bool active, done; int64_t height; } TcDepth;
+
+/* Memoize the longest suffix, including in unused templates. A shared
+ * subgraph can be reached at different depths. */
+static char *tc_depth(TcProgram *p, TcDepth *marks, const ThRow *fn, int64_t depth) {
+    TcDepth *mark = &marks[fn - p->rows.rows];
+    mark->active = true;
+    for (size_t i = 0; i < p->rows.count; ++i) {
+        const ThRow *call = &p->rows.rows[i];
+        if (strcmp(call->f[0], "call") || strcmp(call->f[1], fn->f[1])) continue;
+        const ThRow *target = th_get(&p->rows, "function", call->f[2]);
+        if (!target) return tc_invalid(p);
+        TcDepth *next = &marks[target - p->rows.rows];
+        if (next->active)
+            return th_error("E2S83", "recursive bounded function call", th_int(call, 9), th_int(call, 10));
+        if (!next->done && depth < 8) {
+            char *error = tc_depth(p, marks, target, depth + 1);
+            if (error) return error;
+        }
+        if (depth + next->height + 1 > 8)
+            return th_error("E2S84", "generic instantiation depth exceeds 8", th_int(call, 9), th_int(call, 10));
+        if (mark->height <= next->height) mark->height = next->height + 1;
+    }
+    mark->active = false;
+    mark->done = true;
+    return NULL;
+}
+
+/* One instance per distinct pair of fixed-width IDs, one object per
+ * selected dictionary. Sorting keeps declaration and call discovery order
+ * out of emitted definitions. */
+static int tc_order(const void *left, const void *right) {
+    const TcInstance *a = left, *b = right;
+    return strcmp(a->key, b->key);
+}
+
+/* Both identities contribute to the first 31 characters of an external
+ * tc_f name. Neither loses any digits, including for distinct instances of
+ * the same function. */
+static const char *tc_key(CheckedPlaceArena *a, const char *owner, const char *dict) {
+    return cp_format(a, "%.14s%s%s", owner, dict, owner + 14);
+}
+
+static char *tc_select(TcProgram *p, const ThRow *call) {
+    const ThRow *fn = th_get(&p->rows, "function", call->f[2]);
+    const ThRow *dict = th_get(&p->rows, "dictionary", call->f[7]);
+    bool found = false;
+    int count = 0;
+    for (size_t i = 0; i < p->count; ++i) {
+        TcInstance item = p->items[i];
+        if (item.function == fn) {
+            if (item.dictionary == dict) return NULL;
+            count++;
+        } else if (!item.function && item.dictionary == dict) {
+            found = true;
+        }
+    }
+    if (count >= 8)
+        return th_error("E2S84", "bounded function exceeds 8 instances", th_int(call, 9), th_int(call, 10));
+    if (!found) p->items[p->count++] = (TcInstance){dict->f[1], NULL, dict};
+    const char *key = tc_key(&p->arena, fn->f[1], dict->f[1]);
+    p->items[p->count++] = (TcInstance){key, fn, dict};
+    return NULL;
+}
+
+/* Only the canonical spellings produced by th_expression are C operands.
+ * In particular a leading zero would change a decimal integer into octal. */
+static bool tc_literal(CheckedPlaceArena *a, const ThRow *row) {
+    const char *type = row->f[1], *v = row->f[2];
+    if (*row->f[3]) return false;
+    if (!strcmp(type, "Bool")) return !strcmp(v, "true") || !strcmp(v, "false");
+    size_t n = strlen(v);
+    if (!strcmp(type, "Int"))
+        return n <= 19 && numeric_digit(*v) && !strcmp(v, cp_constant(a, v, 0, (int64_t)n));
+    if (strcmp(type, "Text") || n < 2 || v[0] != '"' || v[n - 1] != '"') return false;
+    for (size_t i = 1; i < n - 1; ++i) {
+        if (v[i] == '\\') {
+            if (!strncmp(v + i, "\\174", 4) || !strncmp(v + i, "\\077", 4)) i += 3;
+            else if (++i >= n - 1 || !text_escape_byte(v[i])) return false;
+        } else if (strchr("\"\n\t\r\b\f?", v[i])) return false;
+    }
+    return true;
+}
+
+static char *tc_plan(TcProgram *p) {
+    const ThTable *rows = &p->rows;
+    const ThRow *entry = th_get(rows, "function", p->main_id);
+    if (!entry || *entry->f[3] || *entry->f[4] || strcmp(entry->f[5], p->integer))
+        return tc_unsupported(p);
+    const char *owner = "";
+    int64_t calls = 0, bodies = 0, methods = 0, descriptors = 0;
+    int64_t dictionaries = 0, entries = 0, parameters = 0, binders = 0;
+    const ThRow *site = NULL;
+    for (size_t i = 1; i < rows->count; ++i) {
+        const ThRow *r = &rows->rows[i];
+        const char *kind = r->f[0];
+        if (site && strcmp(kind, "method-call") && strcmp(kind, "call")) return tc_invalid(p);
+        if (!strcmp(kind, "dictionary-entry")) {
+            if (tc_entry(rows, r->f[1], th_int(r, 2)) != r) return tc_invalid(p);
+        } else if (strcmp(kind, "call") && strcmp(kind, "method-call") &&
+                   (strncmp(kind, "tc-", 3) || !strcmp(kind, "tc-body")) &&
+                   th_get(rows, kind, r->f[1]) != r) {
+            return tc_invalid(p);
+        }
+        if (!strcmp(kind, "trait")) {
+            ++binders;
+            if (!tc_descriptor(p, r)) return tc_invalid(p);
+            ++descriptors;
+            methods += th_int(r, 5);
+        } else if (!strcmp(kind, "type-parameter")) {
+            --binders;
+        } else if (!strcmp(kind, "method")) {
+            --methods;
+        } else if (!strcmp(kind, "dictionary-descriptor")) {
+            --descriptors;
+        } else if (!strcmp(kind, "implementation")) {
+            if (!tc_dictionary(p, r)) return tc_invalid(p);
+            ++dictionaries;
+            entries += th_int(th_get(rows, "trait", r->f[2]), 5);
+        } else if (!strcmp(kind, "dictionary")) {
+            --dictionaries;
+        } else if (!strcmp(kind, "dictionary-entry")) {
+            --entries;
+            ++bodies;
+        } else if (!strcmp(kind, "function")) {
+            if (!tc_function(p, r)) return tc_invalid(p);
+            ++bodies;
+            if (!*r->f[3]) p->items[p->count++] = (TcInstance){r->f[1], r, NULL};
+            else ++binders;
+        } else if (!strcmp(kind, "bound")) {
+            if (!th_get(rows, "function", r->f[1])) return tc_invalid(p);
+            ++parameters;
+        } else if (!strcmp(kind, "dictionary-parameter")) {
+            if (!th_get(rows, "bound", r->f[2]) ||
+                strcmp(r->f[1], cp_keep(&p->arena, th_dictionary_parameter(r->f[2]))))
+                return tc_invalid(p);
+            --parameters;
+        } else if (!strcmp(kind, "tc-literal")) {
+            if (!tc_literal(&p->arena, r)) return tc_invalid(p);
+        } else if (!strcmp(kind, "tc-body")) {
+            --bodies;
+            owner = r->f[4];
+        } else if (!strcmp(kind, "tc-target")) {
+            site = r;
+        } else if (!strcmp(kind, "call") || !strcmp(kind, "method-call")) {
+            TcSignature sig;
+            if (!site || !tc_edge(p, owner, r, &sig)) return tc_invalid(p);
+            bool direct = !strcmp(kind, "call");
+            const ThRow *decl = th_get(rows, direct ? "function" : "method", r->f[2]);
+            const char *arg = direct ? r->f[3] : cp_format(&p->arena, "02%s", r->f[3]);
+            size_t span = direct ? 9 : 8;
+            if (strcmp(site->f[1], decl->f[direct ? 6 : 7]) || strcmp(site->f[2], arg) ||
+                strcmp(site->f[3], r->f[span]) || strcmp(site->f[4], r->f[span + 1]))
+                return tc_invalid(p);
+            site = NULL;
+            if (direct) {
+                if (++calls > 512)
+                    return th_error("E2S84", "call count exceeds 512", th_int(r, 9), th_int(r, 10));
+            }
+        }
+    }
+    if (site || binders || bodies || methods || descriptors || dictionaries || entries || parameters)
+        return tc_invalid(p);
+    TcDepth *marks = allocate(rows->count * sizeof(*marks));
+    memset(marks, 0, rows->count * sizeof(*marks));
+    char *error = NULL;
+    for (size_t i = 1; i < rows->count && !error; ++i) {
+        const ThRow *fn = &rows->rows[i];
+        if (!strcmp(fn->f[0], "function") && !marks[i].done)
+            error = tc_depth(p, marks, fn, *fn->f[3] ? 1 : 0);
+    }
+    free(marks);
+    if (error) return error;
+
+    /* Check unused templates too, but only instantiate the call graph
+     * rooted at concrete functions. Each new instance joins this queue. */
+    for (size_t i = 0; i < p->count; ++i) {
+        const ThRow *fn = p->items[i].function;
+        if (!fn) continue;
+        for (size_t j = 1; j < rows->count; ++j) {
+            const ThRow *call = &rows->rows[j];
+            if (strcmp(call->f[0], "call") || strcmp(call->f[1], fn->f[1])) continue;
+            error = tc_select(p, call);
+            if (error) return error;
+        }
+    }
+    qsort(p->items, p->count, sizeof(*p->items), tc_order);
+    return NULL;
+}
+
+static const char *tc_type(const TcProgram *p, const char *ref) {
+    if (!strcmp(ref, p->integer)) return "int64_t";
+    if (!strcmp(ref, p->boolean)) return "bool";
+    if (!strcmp(ref, p->text)) return "const char *";
+    return NULL;
+}
+
+static const char *tc_formals(TcProgram *p, const char *refs, const char *dict) {
+    CheckedPlaceArena *a = &p->arena;
+    const char *out = *dict ? cp_format(a, "const tc_t%s *dict", dict) : "";
+    for (int64_t i = 0; i < gr_comma_count(refs); ++i) {
+        const char *type = tc_type(p, cp_keep(a, th_argument_ref(refs, i)));
+        if (!type) return NULL;
+        out = cp_format(a, "%s%s%s p%" PRId64, out, *out ? ", " : "", type, i);
+    }
+    return *out ? out : "void";
+}
+
+typedef struct {
+    const char *ref, *value;
+} TcValue;
+
+/* One pending argument per sibling (four arguments and 16 calls deep).
+ * Evaluate nested calls left to right into named values. Text parameters
+ * borrow their caller's storage and Text literals have static lifetime. */
+static char *tc_return(TcProgram *p, Buffer *out, const char *body_start,
+                       const char *binder, const char *argument, const char *dict) {
+    CheckedPlaceArena *a = &p->arena;
+    const ThRow *body = th_get(&p->rows, "tc-body", body_start);
+    if (!body) return tc_invalid(p);
+    const char *params = tc_substitute(a, body->f[5], binder, argument);
+    const char *expected = tc_substitute(a, body->f[6], binder, argument);
+    int64_t arity = gr_comma_count(params);
+    buffer_append(out, " {\n");
+    if (*dict) buffer_append(out, "    (void)dict;\n");
+    for (int64_t i = 0; i < arity; ++i) buffer_format(out, "    (void)p%" PRId64 ";\n", i);
+
+    TcValue stack[4 * 16 + 1];
+    size_t top = 0, temp = 0;
+    for (const ThRow *r = body + 1; r < p->rows.rows + p->rows.count; ++r) {
+        const char *kind = r->f[0];
+        if (!strcmp(kind, "tc-body")) break;
+        if (!strcmp(kind, "tc-target")) continue;
+        if (top >= sizeof(stack) / sizeof(stack[0])) return tc_invalid(p);
+        if (!strcmp(kind, "tc-literal")) {
+            const char *value = r->f[2];
+            if (!strcmp(r->f[1], "Int")) value = cp_format(a, "INT64_C(%s)", value);
+            stack[top++] = (TcValue){tc_primitive(a, r->f[1]), value};
+        } else if (!strcmp(kind, "tc-argument")) {
+            int64_t i = th_int(r, 1);
+            if (i < 0 || i >= arity || strcmp(r->f[1], cp_format(a, "%" PRId64, i))) return tc_invalid(p);
+            stack[top++] = (TcValue){cp_keep(a, th_argument_ref(params, i)), cp_format(a, "p%" PRId64, i)};
+        } else if (!strcmp(kind, "call") || !strcmp(kind, "method-call")) {
+            TcSignature sig;
+            if (!tc_edge(p, body->f[4], r, &sig)) return tc_invalid(p);
+            const char *refs = tc_substitute(a, sig.params, binder, argument);
+            const char *result = tc_substitute(a, sig.result, binder, argument);
+            const char *type = tc_type(p, result);
+            if (!type) return tc_unsupported(p);
+            size_t count = (size_t)gr_comma_count(refs);
+            if (top < count) return tc_invalid(p);
+            top -= count;
+            const char *value = cp_format(a, "v%zu", temp++);
+            buffer_format(out, "    %s %s = ", type, value);
+            bool direct = !strcmp(kind, "call");
+            if (direct) buffer_format(out, "tc_f%s(&tc_d%s", tc_key(a, r->f[2], r->f[7]), r->f[7]);
+            else if (*dict) buffer_format(out, "dict->slot%s(", r->f[5]);
+            else return tc_invalid(p);
+            for (size_t i = 0; i < count; ++i) {
+                TcValue operand = stack[top + i];
+                if (strcmp(operand.ref, cp_keep(a, th_argument_ref(refs, (int64_t)i))))
+                    return tc_invalid(p);
+                if (i || direct) buffer_append(out, ", ");
+                buffer_append(out, operand.value);
+            }
+            buffer_append(out, ");\n");
+            stack[top++] = (TcValue){result, value};
+        } else {
+            return tc_invalid(p);
+        }
+    }
+    if (top != 1 || strcmp(stack[0].ref, expected)) return tc_invalid(p);
+    buffer_format(out, "    return %s;\n}\n", stack[0].value);
+    return NULL;
+}
+
+static char *tc_emit_dictionary(TcProgram *p, Buffer *out, const ThRow *dict) {
+    const char *id = dict->f[1];
+    if (!tc_type(p, dict->f[5])) return tc_unsupported(p);
+    int64_t count = th_int(dict, 6);
+    buffer_append(out, "typedef struct {\n");
+    for (int64_t i = 0; i < count; ++i) {
+        const ThRow *entry = tc_entry(&p->rows, id, i);
+        const char *result = tc_type(p, entry->f[6]);
+        const char *params = tc_formals(p, entry->f[5], "");
+        if (!result || !params) return tc_unsupported(p);
+        buffer_format(out, "    %s (*const slot%" PRId64 ")(%s);\n", result, i, params);
+    }
+    buffer_format(out, "} tc_t%s;\n", id);
+    for (int64_t i = 0; i < count; ++i) {
+        const ThRow *entry = tc_entry(&p->rows, id, i);
+        buffer_format(out, "static %s tc_m%" PRId64 "_%s(%s)", tc_type(p, entry->f[6]),
+                      i, id, tc_formals(p, entry->f[5], ""));
+        char *error = tc_return(p, out, entry->f[7], "", "", "");
+        if (error) return error;
+    }
+    buffer_format(out, "static const tc_t%s tc_d%s = { tc_m0_%s", id, id, id);
+    if (count == 2) buffer_format(out, ", tc_m1_%s", id);
+    buffer_append(out, " };\n");
+    return NULL;
+}
+
+static char *tc_emit_function(TcProgram *p, Buffer *prototypes, Buffer *definitions,
+                              const TcInstance *item) {
+    const ThRow *fn = item->function;
+    const char *dict = item->dictionary ? item->dictionary->f[1] : "";
+    const char *arg = item->dictionary ? item->dictionary->f[5] : "";
+    const char *params = tc_formals(p, tc_substitute(&p->arena, fn->f[4], fn->f[3], arg), dict);
+    const char *result = tc_type(p, tc_substitute(&p->arena, fn->f[5], fn->f[3], arg));
+    if (!params || !result) return tc_unsupported(p);
+    buffer_format(prototypes, "%s tc_f%s(%s);\n", result, item->key, params);
+    buffer_format(definitions, "%s tc_f%s(%s)", result, item->key, params);
+    return tc_return(p, definitions, fn->f[6], fn->f[3], arg, dict);
+}
+
+static char *tc_emit(TcProgram *p) {
+    Buffer out, prototypes, definitions;
+    buffer_init(&out);
+    buffer_init(&prototypes);
+    buffer_init(&definitions);
+    buffer_append(&out, "/* Generated by the Kofun-written Stage 2 Core lowerer. */\n#include <stdbool.h>\n#include <stdint.h>\n\n");
+    char *error = NULL;
+    for (size_t i = 0; i < p->count && !error; ++i) {
+        const TcInstance *item = &p->items[i];
+        error = item->function ? tc_emit_function(p, &prototypes, &definitions, item) :
+            tc_emit_dictionary(p, &out, item->dictionary);
+    }
+    if (error) {
+        free(out.data);
+    } else {
+        buffer_append(&out, prototypes.data);
+        buffer_append(&out, definitions.data);
+        buffer_format(&out, "int main(void) { return (int)tc_f%s(); }\n", p->main_id);
+    }
+    free(prototypes.data);
+    free(definitions.data);
+    return error ? error : out.data;
+}
+
+/* The typed sidecar and non-C backends still stop at the same boundary.
+ * Reject a bad bounded call graph there too. All plan storage is private. */
+static char *tc_lower(const char *hir, int64_t start, int64_t end, bool emit) {
+    TcProgram p = {.rows = th_table(hir), .start = start, .end = end};
+    p.main_id = cp_keep(&p.arena, th_symbol("unit.kofun", "local", "function", "main"));
+    p.integer = tc_primitive(&p.arena, "Int");
+    p.boolean = tc_primitive(&p.arena, "Bool");
+    p.text = tc_primitive(&p.arena, "Text");
+    /* At most a function and a dictionary per source call. */
+    p.items = allocate((2 * p.rows.count + 1) * sizeof(*p.items));
+    char *result = tc_plan(&p);
+    if (!result) result = emit ? tc_emit(&p) : tc_unsupported(&p);
+    free(p.items);
+    capture_release(&p.arena, NULL);
+    th_table_free(&p.rows);
+    return result;
+}
+
 static char *th_boundary(const char *source) {
     int64_t at = th_start(source);
     if (at < 0) return NULL;
-    char *checked = th_checked(source, "unit.kofun");
-    if (!strncmp(checked, "error[", 6)) return checked;
-    free(checked);
-    return th_fail(source, at, "E2S244", "trait HIR checked. Dictionary lowering to C is unsupported");
+    char *program = th_program(source, "unit.kofun");
+    if (cp_error_p(program)) return program;
+    char *result = tc_lower(program, at, token_end(source, at), false);
+    free(program);
+    return result;
+}
+
+/* A negative result delegates to the ordinary compiler. The trait profile
+ * commits no output until every instance has been validated and emitted. */
+static int tc_compile(const char *source, const char *output, const char *ir_output,
+                      const char *tokens_output, const char *tokens) {
+    int64_t at = th_start(source);
+    if (at < 0) return -1;
+    char *program = th_program(source, "unit.kofun");
+    if (cp_error_p(program)) {
+        puts(program);
+        free(program);
+        return 1;
+    }
+    char *code = tc_lower(program, at, token_end(source, at), true);
+    int status = 0;
+    if (cp_error_p(code)) {
+        puts(code);
+        status = !strncmp(code, "error[E2S244]", 13) ? 3 : 1;
+    } else {
+        char *projection = tc_public(program);
+        write_file(tokens_output, tokens);
+        write_file(ir_output, projection);
+        write_file(output, code);
+        puts(output);
+        free(projection);
+    }
+    free(code);
+    free(program);
+    return status;
 }
 
 static char *trait_hir_document(const char *source, const char *path) {
     char *tokens = lex_source(source);
     if (!strncmp(tokens, "error[", 6)) return tokens;
     free(tokens);
-    return th_checked(source, path);
+    char *hir = th_program(source, path);
+    if (cp_error_p(hir)) return hir;
+    char *projection = tc_public(hir);
+    free(hir);
+    return projection;
 }
 
 static int emit_trait_hir_file(const char *input, const char *output, const char *logical_path) {
