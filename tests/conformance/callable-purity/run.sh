@@ -98,7 +98,7 @@ done
 # and effect diagnostics. impure_root_argument above owns the pure slot.
 # #1870. The pure-boundary programs whose root spelling is resolved by scope
 # HIR are compared here too, so both halves resolve it the same way.
-node "$CASES/pair.mjs" "$COMPILER" "$WORK/pair" "$CASES"/*.kofun \
+node "$CASES/pair.mjs" "$COMPILER" "$WORK/pair" --arity "$CASES"/*.kofun \
     "$ROOT/tests/diagnostics/stage2/e2s35_print_value.kofun" \
     "$ROOT/tests/diagnostics/stage2/e2s13_print_call.kofun" \
     "$ROOT/tests/conformance/effects/pure-boundary/callable_root.kofun" \

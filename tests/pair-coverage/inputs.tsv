@@ -893,6 +893,7 @@ tests/conformance/effects/pure-boundary/callable_argument.kofun
 tests/conformance/effects/pure-boundary/callable_argument_pure.kofun
 tests/conformance/effects/pure-boundary/callable_field.kofun
 tests/conformance/effects/pure-boundary/callable_labelled.kofun
+tests/conformance/effects/pure-boundary/callable_labelled_io.kofun
 tests/conformance/effects/pure-boundary/callable_lambda.kofun
 tests/conformance/effects/pure-boundary/callable_module.kofun
 tests/conformance/effects/pure-boundary/callable_return.kofun

@@ -6266,6 +6266,9 @@ fn emit_argument(
                     return "error[E2S15]: Bool helpers require a direct call at byte " +
                     to_text(cursor)
                 }
+                if !authority_entry_checking(hir) && !int_callable_signature(source, name) {
+                    return lower_error("E2S15", "a callable argument requires Int parameters and an Int result", cursor)
+                }
                 return "kofun_fn_" + c_identifier_name(name)
             }
             # A module constant lowers to its own file-scope C constant.
@@ -6382,6 +6385,32 @@ fn scalar_call_needs_slots(source: Text, open: Int) -> Bool {
     return evaluated > 1
 }
 
+# The head of a bare `Int -> Int` annotation is also the head of an
+# integer slot. Recover the full annotation for its C declarator.
+fn callable_slot_type(source: Text, declaration: Int, index: Int) -> Int {
+    let parameter = function_parameter_start_at(source, declaration, index)
+    if parameter < 0 { return -1 }
+    let type_at = parameter_type_start(source, parameter, len(source))
+    if type_at < 0 || callable_type_end(source, type_at) < 0 { return -1 }
+    return type_at
+}
+
+# A named value must fit the same Int pointer as a forwarded parameter.
+# In particular, the first token of `Int?` and `Int -> Int` is still Int.
+fn int_callable_signature(source: Text, name: Text) -> Bool {
+    let declaration = function_start_named(source, name)
+    if name == "main" || function_return_type(source, name) != "Int" ||
+       optional_int_result_at(source, declaration) { return false }
+    let count = parameter_count(source, declaration)
+    let mut slot = 0
+    while slot < count {
+        if function_parameter_type(source, name, slot) != "Int" ||
+           callable_slot_type(source, declaration, slot) >= 0 { return false }
+        slot = slot + 1
+    }
+    return true
+}
+
 fn fixed_slot_call_shape(
     source: Text,
     hir: Text,
@@ -6429,6 +6458,11 @@ fn fixed_slot_call_shape(
             parameter_type == "List[Int]"
         if labelled || piped {
             carried = call_slot_carried(source, parameter_type)
+            # A callable argument needs its full pointer type regardless of
+            # the domain spelling. Slot zero of a pipeline is the subject.
+            if (!piped || index > 0) && !carried {
+                carried = callable_slot_type(source, declaration, index) >= 0
+            }
             # The affine walk resolved this label. Only check the value.
             if labelled && !piped && authority_type_name(parameter_type) && authority_entry_checking(hir) {
                 carried = true
@@ -7778,16 +7812,16 @@ fn emit_fixed_slot_call_temporaries(
                     let mut slot = 0
                     while slot < count {
                         if slot != trailing_slot {
-                            let carrier = function_parameter_type(
-                                source,
-                                callee,
-                                slot
-                            )
-                            emitted = emitted + "    " +
-                                call_slot_declaration_prefix(source, carrier) +
-                                "kofun_call_arg_" + to_text(cursor) + "_" +
-                                to_text(slot) +
-                                " = " + call_slot_zero(source, carrier) + ";\n"
+                            let name = "kofun_call_arg_" + to_text(cursor) + "_" + to_text(slot)
+                            let type_at = callable_slot_type(source, declaration, slot)
+                            if type_at >= 0 {
+                                emitted = emitted + "    " +
+                                    callable_c_declarator(source, type_at, name) + " = 0;\n"
+                            } else {
+                                let carrier = function_parameter_type(source, callee, slot)
+                                emitted = emitted + "    " + call_slot_declaration_prefix(source, carrier) +
+                                    name + " = " + call_slot_zero(source, carrier) + ";\n"
+                            }
                         }
                         slot = slot + 1
                     }
@@ -11298,6 +11332,12 @@ fn validate_core_calls(source: Text, hir: Text, values: Text) -> Text {
                !fixed_result_arm_pattern(source, cursor) &&
                open < len(source) && token_text(source, open) == "(" {
                 let mut expected = function_arity(source, name)
+                # A lexical callable has its own signature and no labels.
+                if expected >= 0 && hir_use_binding_id(hir, cursor) != "" &&
+                   (lambda_call_arity(source, hir, cursor) >= 0 ||
+                    callable_call_arity(source, hir, cursor) >= 0) {
+                    expected = -1
+                }
                 if expected >= 0 {
                     let binding_error = validate_declared_call_arguments(
                         source,
@@ -12428,7 +12468,8 @@ fn validate_removed_callable_notation(source: Text) -> Text {
 #
 # Two conditions, and both are needed. The token before `target` opens or
 # continues an argument list — a `(` that itself follows an identifier, so a
-# parenthesised group does not qualify, or a `,`. And the token after `target`
+# parenthesised group does not qualify, a `,`, or a labelled callable
+# slot. And the token after `target`
 # closes or continues it, so `double` in `print(double + 1)` is excluded while
 # `double` in `apply(double, 21)` is not.
 fn call_argument_position(source: Text, target: Int) -> Bool {
@@ -12453,6 +12494,14 @@ fn call_argument_position(source: Text, target: Int) -> Bool {
     if token_text(source, previous) == "(" {
         return before_previous >= 0 &&
         token_kind(source, before_previous) == "identifier"
+    }
+    if token_text(source, previous) == ":" {
+        let call = call_argument_parameter_property(source, target, "callee")
+        if call == "" { return false }
+        let declaration = function_start_named(source, token_text(source, decimal_value(call)))
+        if declaration < 0 { return false }
+        let slot = call_argument_parameter_property(source, target, "slot")
+        return slot != "" && callable_slot_type(source, declaration, decimal_value(slot)) >= 0
     }
     return token_text(source, previous) == ","
 }
@@ -19106,7 +19155,7 @@ fn build_scope_hir_candidates(
         }
         function_start = next_function_start(source, function_close)
     }
-    let argument_check = validate_pure_callable_arguments(source, hir)
+    let argument_check = validate_callable_arguments(source, hir, false)
     if len(argument_check) > 0 {
         return argument_check
     }
@@ -23193,6 +23242,11 @@ fn emit_lifted_argument_lambdas(
 # callable. Closure conversion — an environment travelling with the code — is
 # #116 and #370, and #703 puts it out of scope, so this refuses rather than
 # lowering something whose observations would not match.
+fn argument_lambda_capture_error(at: Int) -> Text {
+    return "error[E2S96]: lambda argument at byte " + to_text(at) +
+        " captures an enclosing binding; pass a lambda that reads only its parameters"
+}
+
 fn validate_argument_lambda_captures(source: Text, hir: Text) -> Text {
     let mut cursor = skip_trivia(source, 0)
     let mut previous = -1
@@ -23203,10 +23257,7 @@ fn validate_argument_lambda_captures(source: Text, hir: Text) -> Text {
            argument_position_lambda(source, previous, before_previous) {
             let captures = lambda_captures(source, hir, cursor)
             if len(captures) > 0 {
-                return "error[E2S96]: lambda argument at byte " +
-                to_text(cursor) +
-                " captures an enclosing binding; pass a lambda that reads " +
-                "only its parameters"
+                return argument_lambda_capture_error(cursor)
             }
         }
         before_previous = previous
@@ -26623,6 +26674,10 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
     if starts_with(capture_check, "error[") {
         return capture_check
     }
+    # #1943. Bind the enclosing call and reject captures before comparing
+    # function values. The private view omits checked authority modes.
+    let arity_check = validate_callable_arguments(body_source, hir, true)
+    if starts_with(arity_check, "error[") { return arity_check }
     # Module constants come first: every function may read them, and a C file
     # scope constant must be declared before its first use.
     let mut constant_declarations = ""
@@ -27795,17 +27850,67 @@ fn root_through_callee(source: Text, start: Int, end: Int, roots: Text) -> Text 
     return ""
 }
 
-fn pure_argument_parameter(
-    source: Text, declaration: Int, close: Int, slot: Int
-) -> Int {
-    let parameter = function_parameter_start_at(source, declaration, slot)
-    if parameter >= 0 && parameter < close {
-        let type_start = parameter_type_start(source, parameter, close)
-        if type_start >= 0 && pure_callable_requirement_at(source, type_start) {
-            return parameter
-        }
+# #1943. Only a whole function value carries an arity here. A lexical
+# binding wins even when a top-level function has the same name.
+fn callable_arity_error(
+    source: Text, hir: Text, callee: Text, slot: Int, expected: Int, argument: Int, end: Int
+) -> Text {
+    let mut value = argument
+    while token_text(source, value) == "(" { value = fixed_match_next(source, value) }
+    let mut stop = token_end(source, value)
+    while stop < end && token_text(source, skip_trivia(source, stop)) == ")" {
+        stop = token_end(source, skip_trivia(source, stop))
     }
-    return -1
+    let mut actual = -1
+    let mut lambda = -1
+    if token_kind(source, value) == "identifier" && stop == end {
+        let id = hir_use_binding_id(hir, value)
+        if id != "" {
+            let type_at = callable_parameter_type_start(source, hir, id)
+            if type_at >= 0 { actual = callable_type_arity(source, type_at) }
+            else { lambda = lambda_binding_open(source, hir, id) }
+        } else {
+            let name = token_text(source, value)
+            # A Bool helper keeps the direct-call-only diagnostic.
+            if function_result_is_bool(source, name) { return "" }
+            actual = function_arity(source, name)
+        }
+    } else {
+        lambda = lambda_initializer_open(source, argument)
+        if lambda >= 0 && lambda_parameters_end(source, -1, lambda) != end { return "" }
+    }
+    if lambda >= 0 {
+        if lambda_captures(source, hir, lambda) != "" { return argument_lambda_capture_error(argument) }
+        actual = lambda_parameter_count(source, lambda)
+    }
+    if actual == expected { return "" }
+    let mut got = "a non-callable value"
+    if actual >= 0 { got = to_text(actual) }
+    else {
+        # Keep the existing Bool and List diagnostics from emit_argument.
+        let ty = initializer_type_bounded(source, hir, enclosing_function_open(source, argument), argument, end)
+        if ty == "Bool" || ty == "List" || ty == "List[Int]" { return "" }
+    }
+    return lower_error("E2S15", "argument " + to_text(slot + 1) + " of `" + callee +
+        "` expects callable arity " + to_text(expected) + ", got " + got, argument)
+}
+
+fn callable_argument_error(
+    source: Text, hir: Text, io_set: Text, roots: Text, callee: Text,
+    declaration: Int, close: Int, slot: Int, argument: Int, end: Int, arity: Bool
+) -> Text {
+    let parameter = function_parameter_start_at(source, declaration, slot)
+    if parameter < 0 || parameter >= close || end <= argument { return "" }
+    let type_at = parameter_type_start(source, parameter, close)
+    if type_at < 0 { return "" }
+    if arity {
+        let expected = callable_type_arity(source, type_at)
+        if expected < 0 { return "" }
+        return callable_arity_error(source, hir, callee, slot, expected, argument, end)
+    }
+    if !pure_callable_requirement_at(source, type_at) { return "" }
+    return pure_argument_error(source, hir, io_set, roots, callee,
+        parameter_internal_start(source, parameter, close), argument, end)
 }
 
 fn pure_argument_error(
@@ -27888,12 +27993,16 @@ fn pure_argument_error(
     return "error[E2S219]: argument" + slot + " has no proven purity" + location
 }
 
-fn validate_pure_callable_arguments(source: Text, hir: Text) -> Text {
-    if !contains(hir, "|Fn[pure]|") {
-        return ""
+# Share the slot walk, but keep purity in scope resolution and arity
+# after ordinary call validation. Only the former needs effect inference.
+fn validate_callable_arguments(source: Text, hir: Text, arity: Bool) -> Text {
+    if !contains(hir, "|Fn[pure]|") && (!arity || !contains(hir, "|Fn|")) { return "" }
+    let mut roots = ""
+    let mut io_set = ""
+    if !arity {
+        roots = effect_roots_resolved(source, hir, effect_host_roots(source))
+        io_set = inferred_io_functions(source, roots)
     }
-    let roots = effect_roots_resolved(source, hir, effect_host_roots(source))
-    let io_set = inferred_io_functions(source, roots)
     let mut best = ""
     let mut best_at = len(source)
     let mut cursor = skip_trivia(source, 0)
@@ -27906,7 +28015,18 @@ fn validate_pure_callable_arguments(source: Text, hir: Text) -> Text {
            token_text(source, next) == "(" &&
            !pure_callable_requirement_at(source, cursor) {
             let callee = token_text(source, cursor)
-            let declaration = function_start_named(source, callee)
+            let mut declaration = function_start_named(source, callee)
+            if arity && declaration >= 0 {
+                # A constructor or pattern can share its spelling with a
+                # callable. Leave malformed argument lists to the parser.
+                let body = enclosing_function_open(source, cursor)
+                if body < 0 || cursor < body || call_arity(source, next) < 0 ||
+                   enum_match_pattern_token(source, body, cursor) ||
+                   enum_initializer_constructor_token(source, body, cursor) ||
+                   record_initializer_constructor_token(source, body, cursor) {
+                    declaration = -1
+                }
+            }
             if declaration >= 0 && len(hir_use_binding_id(hir, cursor)) == 0 {
                 let parameters = parameter_open(source, declaration)
                 let parameters_end = balanced_end(source, parameters, "(", ")")
@@ -27915,13 +28035,10 @@ fn validate_pure_callable_arguments(source: Text, hir: Text) -> Text {
                 let mut index = 0
                 if subject >= 0 {
                     index = 1
-                    let parameter = pure_argument_parameter(
-                        source, declaration, parameters_end, 0)
-                    if parameter >= 0 && subject < best_at {
-                        let name_at = parameter_internal_start(source, parameter, parameters_end)
+                    if subject < best_at {
                         let end = coalescing_expression_end(source, subject)
-                        let error = pure_argument_error(
-                            source, hir, io_set, roots, callee, name_at, subject, end)
+                        let error = callable_argument_error(source, hir, io_set, roots, callee,
+                            declaration, parameters_end, 0, subject, end, arity)
                         if len(error) > 0 {
                             best = error
                             best_at = subject
@@ -27935,13 +28052,10 @@ fn validate_pure_callable_arguments(source: Text, hir: Text) -> Text {
                         break
                     }
                     let slot = labelled_argument_slot(source, callee, argument, index)
-                    let parameter = pure_argument_parameter(
-                        source, declaration, parameters_end, slot)
                     let value = labelled_argument_value(source, argument)
-                    if parameter >= 0 && value < best_at {
-                        let name_at = parameter_internal_start(source, parameter, parameters_end)
-                        let error = pure_argument_error(
-                            source, hir, io_set, roots, callee, name_at, value, end)
+                    if value < best_at {
+                        let error = callable_argument_error(source, hir, io_set, roots, callee,
+                            declaration, parameters_end, slot, value, end, arity)
                         if len(error) > 0 {
                             best = error
                             best_at = value
@@ -27957,17 +28071,13 @@ fn validate_pure_callable_arguments(source: Text, hir: Text) -> Text {
                 let trailing = call_trailing_lambda_open(source, next)
                 if trailing >= 0 && trailing < best_at {
                     let slot = parameter_count(source, declaration) - 1
-                    let parameter = pure_argument_parameter(
-                        source, declaration, parameters_end, slot)
-                    if parameter >= 0 {
-                        let name_at = parameter_internal_start(source, parameter, parameters_end)
-                        let error = pure_argument_error(source, hir, io_set, roots, callee,
-                            name_at, skip_trivia(source, close),
-                            lambda_parameters_end(source, -1, trailing))
-                        if len(error) > 0 {
-                            best = error
-                            best_at = skip_trivia(source, close)
-                        }
+                    let value = skip_trivia(source, close)
+                    let error = callable_argument_error(source, hir, io_set, roots, callee,
+                        declaration, parameters_end, slot, value,
+                        lambda_parameters_end(source, -1, trailing), arity)
+                    if len(error) > 0 {
+                        best = error
+                        best_at = value
                     }
                 }
             }

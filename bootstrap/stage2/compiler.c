@@ -7611,6 +7611,9 @@ static char *validate_removed_callable_notation(const char *source) {
     return owned_text("ok");
 }
 
+static int64_t decimal_value(const char *value);
+static bool labelled_callable_position(const char *source, int64_t target);
+
 /*
  * Whether `target` is a whole argument of a call.
  *
@@ -7622,7 +7625,8 @@ static char *validate_removed_callable_notation(const char *source) {
  *
  * Two conditions, and both are needed. The token before `target` opens or
  * continues an argument list — a `(` that itself follows an identifier, so a
- * parenthesised group does not qualify, or a `,`. And the token after
+ * parenthesised group does not qualify, a `,`, or a labelled callable
+ * slot. And the token after
  * `target` closes or continues it, so `double` in `print(double + 1)` is
  * excluded while `double` in `apply(double, 21)` is not.
  */
@@ -7646,6 +7650,8 @@ static bool call_argument_position(const char *source, int64_t target) {
         return before_previous >= 0 &&
                strcmp(token_kind(source, before_previous), "identifier") == 0;
     }
+    if (token_equal(source, previous, ":"))
+        return labelled_callable_position(source, target);
     return token_equal(source, previous, ",");
 }
 
@@ -10298,6 +10304,7 @@ static bool function_result_is_bool(const char *source, const char *name) {
 }
 
 static bool ends_with(const char *value, const char *suffix);
+static bool int_callable_signature(const char *source, const char *name);
 
 /* Private to the discarded body check. A public HIR cannot opt in. */
 static bool authority_entry_checking(const char *hir) {
@@ -10611,6 +10618,11 @@ static char *emit_argument(
                     free(value_binding);
                     return lower_error("E2S15", "Bool helpers require a direct call", cursor);
                 }
+                if (!authority_entry_checking(hir) && !int_callable_signature(source, name)) {
+                    free(name);
+                    free(value_binding);
+                    return lower_error("E2S15", "a callable argument requires Int parameters and an Int result", cursor);
+                }
                 char *c_name = c_identifier_name(name);
                 Buffer output;
                 buffer_init(&output);
@@ -10767,6 +10779,35 @@ static bool scalar_call_needs_slots(const char *source, int64_t open) {
     return evaluated > 1;
 }
 
+static int64_t callable_argument_parameter(
+    const char *source, int64_t parameters, int64_t close, int64_t slot
+);
+
+/* The head of a bare `Int -> Int` annotation is also the head of an
+ * integer slot. Recover the full annotation for its C declarator. */
+static int64_t callable_slot_type(const char *source, int64_t declaration, int64_t index) {
+    int64_t parameters = parameter_open(source, declaration);
+    int64_t close = balanced_end(source, parameters, "(", ")");
+    int64_t parameter = callable_argument_parameter(source, parameters, close, index);
+    return parameter < 0 ? -1 : parameter_type_start(source, parameter, close);
+}
+
+/* A label must identify a callable parameter in a direct call. A
+ * type annotation or a field name never makes an identifier a value. */
+static bool labelled_callable_position(const char *source, int64_t target) {
+    char *call = call_argument_parameter_property(source, target, "callee");
+    if (!call[0]) { free(call); return false; }
+    char *name = token_copy(source, decimal_value(call));
+    free(call);
+    int64_t declaration = function_start_named(source, name);
+    free(name);
+    if (declaration < 0) return false;
+    char *slot = call_argument_parameter_property(source, target, "slot");
+    bool callable = slot[0] && callable_slot_type(source, declaration, decimal_value(slot)) >= 0;
+    free(slot);
+    return callable;
+}
+
 static bool fixed_slot_call_shape(
     const char *source,
     const char *hir,
@@ -10811,6 +10852,10 @@ static bool fixed_slot_call_shape(
         bool carried = (labelled || piped)
             ? call_slot_carried(source, type)
             : strcmp(type, "Int") == 0 || strcmp(type, "List[Int]") == 0;
+        /* A callable argument needs its full pointer type regardless of
+         * the domain spelling. Slot zero of a pipeline is the subject. */
+        if ((labelled || piped) && (!piped || index > 0) && !carried)
+            carried = callable_slot_type(source, declaration, index) >= 0;
         /* The affine walk already resolved the labelled binding. Only
          * check its expression here. No slot reaches a C translation. */
         if (labelled && !piped && authority_type_name(type) && authority_entry_checking(hir)) {
@@ -11305,6 +11350,16 @@ static char *emit_fixed_slot_call_temporaries(
                     );
                     for (int64_t slot = 0; slot < count; ++slot) {
                         if (slot == trailing_slot) continue;
+                        int64_t type = callable_slot_type(source, declaration, slot);
+                        if (type >= 0) {
+                            char name[64];
+                            snprintf(name, sizeof(name), "kofun_call_arg_%" PRId64 "_%" PRId64,
+                                     cursor, slot);
+                            char *decl = callable_c_declarator(source, type, name);
+                            buffer_format(&output, "    %s = 0;\n", decl);
+                            free(decl);
+                            continue;
+                        }
                         char *carrier = function_parameter_type(
                             source,
                             callee,
@@ -16381,6 +16436,14 @@ static char *validate_core_calls(const char *source, const char *hir, const char
                 token_equal(source, open, "(")
             ) {
                 int64_t expected = function_arity(source, name);
+                /* A lexical callable has its own signature and no labels. */
+                if (expected >= 0) {
+                    char *id = hir_use_binding_id(hir, cursor);
+                    if (*id && (lambda_binding_open(source, hir, id) >= 0 ||
+                                callable_parameter_type_start(source, hir, id) >= 0))
+                        expected = -1;
+                    free(id);
+                }
                 if (expected >= 0) {
                     char *binding_error = validate_declared_call_arguments(
                         source,
@@ -24257,8 +24320,8 @@ static char *validate_result_propagation(const char *source, const char *hir) {
     return owned_text("ok");
 }
 
-static char *validate_pure_callable_arguments(
-    const char *source, const char *hir
+static char *validate_callable_arguments(
+    const char *source, const char *hir, bool arity
 );
 
 static char *unknown_lexical_binding(const char *source, int64_t cursor) {
@@ -26045,7 +26108,7 @@ static char *build_scope_hir_candidates(
         }
         function_start = next_function_start(source, function_close);
     }
-    char *argument_check = validate_pure_callable_arguments(source, hir.data);
+    char *argument_check = validate_callable_arguments(source, hir.data, false);
     if (argument_check[0] != '\0') {
         free(hir.data);
         return argument_check;
@@ -33951,6 +34014,14 @@ static char *emit_lifted_argument_lambdas(
  * #116 and #370, and #703 puts it out of scope, so this refuses rather than
  * lowering something whose observations would not match.
  */
+static char *argument_lambda_capture_error(int64_t at) {
+    Buffer message;
+    buffer_init(&message);
+    buffer_format(&message, "error[E2S96]: lambda argument at byte %" PRId64
+                  " captures an enclosing binding; pass a lambda that reads only its parameters", at);
+    return message.data;
+}
+
 static char *validate_argument_lambda_captures(
     const char *source,
     const char *hir
@@ -33969,23 +34040,9 @@ static char *validate_argument_lambda_captures(
             bool captured = captures[0] != '\0';
             free(captures);
             if (captured) {
-                Buffer message;
-                buffer_init(&message);
-                buffer_format(
-                    &message,
-                    "error[E2S96]: lambda argument at byte %" PRId64
-                    " captures an enclosing binding; pass a lambda that reads "
-                    "only its parameters",
-                    cursor
-                );
-                stage2_diagnostic_set(
-                    "E2S96",
-                    cursor,
-                    token_end(source, cursor),
-                    true,
-                    message.data
-                );
-                return message.data;
+                char *error = argument_lambda_capture_error(cursor);
+                stage2_diagnostic_set("E2S96", cursor, token_end(source, cursor), true, error);
+                return error;
             }
         }
         before_previous = previous;
@@ -38519,6 +38576,11 @@ static char *lower_c_body(
     char *capture_check = validate_argument_lambda_captures(source, hir);
     if (strncmp(capture_check, "error[", 6) == 0) return capture_check;
     free(capture_check);
+    /* #1943. Bind the enclosing call and reject captures before checking
+     * function values. The private view omits checked authority modes. */
+    char *arity_check = validate_callable_arguments(body_source, hir, true);
+    if (*arity_check) return arity_check;
+    free(arity_check);
 
     Buffer prototypes;
     Buffer bodies;
@@ -40583,7 +40645,7 @@ static const char *root_through_callee(
     return "";
 }
 
-static int64_t pure_argument_parameter(
+static int64_t callable_argument_parameter(
     const char *source, int64_t parameters, int64_t close, int64_t slot
 ) {
     int64_t parameter = skip_trivia(source, token_end(source, parameters));
@@ -40592,7 +40654,7 @@ static int64_t pure_argument_parameter(
         int64_t type = parameter_type_start(source, parameter, close);
         if (type < 0) break;
         if (index == slot) {
-            return pure_callable_requirement_at(source, type) ? parameter : -1;
+            return callable_type_end(source, type) >= 0 ? parameter : -1;
         }
         int64_t end = callable_type_end(source, type);
         if (end < 0) end = optional_int_type_end(source, type);
@@ -40722,12 +40784,117 @@ static void check_pure_argument(
     free(name);
 }
 
-static char *validate_pure_callable_arguments(const char *source, const char *hir) {
-    if (strstr(hir, "|Fn[pure]|") == NULL) return owned_text("");
-    char *spelled = effect_host_roots(source);
-    char *roots = effect_roots_resolved(source, hir, spelled);
-    free(spelled);
-    char *io_set = inferred_io_functions(source, roots);
+/* A named value must fit the same Int pointer as a forwarded parameter.
+ * In particular, the first token of `Int?` and `Int -> Int` is still Int. */
+static bool int_callable_signature(const char *source, const char *name) {
+    int64_t declaration = function_start_named(source, name);
+    char *result = function_return_type(source, name);
+    bool integer = !strcmp(result, "Int");
+    free(result);
+    if (!strcmp(name, "main") || !integer || optional_int_result_at(source, declaration)) return false;
+    int64_t count = parameter_count(source, declaration);
+    for (int64_t slot = 0; slot < count; ++slot) {
+        char *parameter = function_parameter_type(source, name, slot);
+        bool scalar = !strcmp(parameter, "Int");
+        free(parameter);
+        if (!scalar || callable_slot_type(source, declaration, slot) >= 0) return false;
+    }
+    return true;
+}
+
+/* #1943. Only a whole function value carries an arity here. A lexical
+ * binding wins even when a top-level function has the same name. */
+static void check_callable_arity(
+    const char *source, const char *hir, const char *callee, int64_t slot,
+    int64_t expected, int64_t argument, int64_t end, MoveFinding *best
+) {
+    int64_t value = argument;
+    while (token_equal(source, value, "(")) value = fixed_match_next(source, value);
+    int64_t stop = token_end(source, value);
+    while (stop < end && token_equal(source, skip_trivia(source, stop), ")"))
+        stop = token_end(source, skip_trivia(source, stop));
+    int64_t actual = -1, lambda = -1;
+    if (!strcmp(token_kind(source, value), "identifier") && stop == end) {
+        char *id = hir_use_binding_id(hir, value);
+        if (*id) {
+            int64_t type = callable_parameter_type_start(source, hir, id);
+            if (type >= 0) actual = callable_type_arity(source, type);
+            else lambda = lambda_binding_open(source, hir, id);
+            free(id);
+        } else {
+            free(id);
+            char *name = token_copy(source, value);
+            bool direct_only = function_result_is_bool(source, name);
+            actual = function_arity(source, name);
+            free(name);
+            if (direct_only) return;
+        }
+    } else {
+        lambda = lambda_initializer_open(source, argument);
+        if (lambda >= 0 && lambda_parameters_end(source, -1, lambda) != end) return;
+    }
+    MoveFinding finding = {.present = true, .primary_start = argument, .primary_end = end};
+    if (lambda >= 0) {
+        char *captures = lambda_captures(source, hir, lambda);
+        bool captured = *captures != '\0';
+        free(captures);
+        if (captured) {
+            finding.code = "E2S96";
+            finding.message = argument_lambda_capture_error(argument);
+            move_finding_keep(best, finding);
+            return;
+        }
+        actual = lambda_parameter_count(source, lambda);
+    }
+    if (expected == actual) return;
+    if (actual < 0) {
+        /* Keep the existing Bool and List diagnostics from emit_argument. */
+        char *type = initializer_type_bounded(source, hir, enclosing_function_open(source, argument), argument, end);
+        bool deferred = !strcmp(type, "Bool") || !strcmp(type, "List") || !strcmp(type, "List[Int]");
+        free(type);
+        if (deferred) return;
+    }
+    Buffer error;
+    buffer_init(&error);
+    buffer_format(&error, "error[E2S15]: argument %" PRId64 " of `%s` expects callable arity %"
+                  PRId64 ", got ", slot + 1, callee, expected);
+    if (actual < 0) buffer_append(&error, "a non-callable value");
+    else buffer_format(&error, "%" PRId64, actual);
+    buffer_format(&error, " at byte %" PRId64, argument);
+    finding.code = "E2S15";
+    finding.message = error.data;
+    move_finding_keep(best, finding);
+}
+
+static void check_callable_argument(
+    const char *source, const char *hir, const char *io_set, const char *roots,
+    const char *callee, int64_t parameters, int64_t close, int64_t slot,
+    int64_t argument, int64_t end, MoveFinding *best
+) {
+    if (end <= argument || (best->present && argument >= best->primary_start)) return;
+    int64_t parameter = callable_argument_parameter(source, parameters, close, slot);
+    if (parameter < 0) return;
+    int64_t type = parameter_type_start(source, parameter, close);
+    if (io_set) {
+        if (pure_callable_requirement_at(source, type))
+            check_pure_argument(source, hir, io_set, roots, callee, parameter, close, argument, end, best);
+        return;
+    }
+    int64_t expected = callable_type_arity(source, type);
+    check_callable_arity(source, hir, callee, slot, expected, argument, end, best);
+}
+
+/* Share the slot walk, but keep purity in scope resolution and arity
+ * after ordinary call validation. Only the former needs effect inference. */
+static char *validate_callable_arguments(const char *source, const char *hir, bool arity) {
+    if (!strstr(hir, "|Fn[pure]|") && (!arity || !strstr(hir, "|Fn|"))) return owned_text("");
+    char *roots = NULL, *io_set = NULL;
+    if (!arity) {
+        char *spelled = effect_host_roots(source);
+        roots = effect_roots_resolved(source, hir, spelled);
+        free(spelled);
+        io_set = inferred_io_functions(source, roots);
+    }
     MoveFinding best = {0};
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, 0);
@@ -40741,6 +40908,16 @@ static char *validate_pure_callable_arguments(const char *source, const char *hi
             !pure_callable_requirement_at(source, cursor)) {
             char *callee = token_copy(source, cursor);
             int64_t declaration = function_start_named(source, callee);
+            if (arity && declaration >= 0) {
+                /* Constructors and patterns can share a function name.
+                 * Leave malformed argument lists to the parser. */
+                int64_t body = enclosing_function_open(source, cursor);
+                if (body < 0 || cursor < body || call_arity(source, next) < 0 ||
+                    enum_match_pattern_token(source, body, cursor) ||
+                    enum_initializer_constructor_token(source, body, cursor) ||
+                    record_initializer_constructor_token(source, body, cursor))
+                    declaration = -1;
+            }
             char *binding = hir_use_binding_id(hir, cursor);
             if (declaration >= 0 && binding[0] == '\0') {
                 int64_t parameters = parameter_open(source, declaration);
@@ -40749,10 +40926,8 @@ static char *validate_pure_callable_arguments(const char *source, const char *hi
                 int64_t subject = pipeline_subject_for_call(source, cursor);
                 int64_t index = subject >= 0 ? 1 : 0;
                 if (subject >= 0) {
-                    int64_t parameter = pure_argument_parameter(
-                        source, parameters, parameters_end, 0);
-                    check_pure_argument(source, hir, io_set, roots, callee, parameter,
-                        parameters_end, subject, coalescing_expression_end(source, subject),
+                    check_callable_argument(source, hir, io_set, roots, callee, parameters,
+                        parameters_end, 0, subject, coalescing_expression_end(source, subject),
                         &best);
                 }
                 int64_t argument = skip_trivia(source, token_end(source, next));
@@ -40760,10 +40935,8 @@ static char *validate_pure_callable_arguments(const char *source, const char *hi
                     int64_t end = argument_end(source, argument);
                     if (end <= argument || end > close) break;
                     int64_t slot = labelled_argument_slot(source, callee, argument, index);
-                    int64_t parameter = pure_argument_parameter(
-                        source, parameters, parameters_end, slot);
-                    check_pure_argument(source, hir, io_set, roots, callee, parameter,
-                        parameters_end, labelled_argument_value(source, argument), end,
+                    check_callable_argument(source, hir, io_set, roots, callee, parameters,
+                        parameters_end, slot, labelled_argument_value(source, argument), end,
                         &best);
                     int64_t separator = skip_trivia(source, end);
                     if (!token_equal(source, separator, ",")) break;
@@ -40773,10 +40946,8 @@ static char *validate_pure_callable_arguments(const char *source, const char *hi
                 int64_t trailing = call_trailing_lambda_open(source, next);
                 if (trailing >= 0) {
                     int64_t slot = parameter_count(source, declaration) - 1;
-                    int64_t parameter = pure_argument_parameter(
-                        source, parameters, parameters_end, slot);
-                    check_pure_argument(source, hir, io_set, roots, callee, parameter,
-                        parameters_end, skip_trivia(source, close),
+                    check_callable_argument(source, hir, io_set, roots, callee, parameters,
+                        parameters_end, slot, skip_trivia(source, close),
                         lambda_parameters_end(source, -1, trailing), &best);
                 }
             }
@@ -40791,7 +40962,8 @@ static char *validate_pure_callable_arguments(const char *source, const char *hi
     free(roots);
     if (!best.present) return owned_text("");
     stage2_diagnostic_set(best.code, best.primary_start, best.primary_end, true, best.message);
-    stage2_diagnostic_related(best.related_start, best.related_end, best.related_label);
+    if (best.related_label)
+        stage2_diagnostic_related(best.related_start, best.related_end, best.related_label);
     return best.message;
 }
 
