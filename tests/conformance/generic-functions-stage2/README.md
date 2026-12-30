@@ -11,9 +11,36 @@ fn main() {
 }
 ```
 
-The C11 specializer checks a single file of function declarations before
-lowering. A file that mixes a generic function with a top-level `type`
-declaration is still outside this profile (E2S213).
+The C11 specializer checks one file before lowering. Ordinary and
+parameterized records and enums may appear before, after or between functions.
+The following program prints `42`.
+
+```kofun
+type Event[T,E] = | Next(value: T) | Error(problem: E) | Complete
+fn number() -> Int {
+    let event: Event[Int,Bool] = Next(42)
+    match event {
+        Next(value) => { return value },
+        Error(problem) => { return 2 },
+        Complete => { return 3 },
+    }
+    return 0
+}
+fn pass[T](take item: T) -> T { return item }
+fn main() { print(pass[Int](number())) }
+```
+
+An ordinary helper may take scalar arguments supported by Core and return
+a scalar result. It starts with one explicitly typed `let` binding for a
+record or enum, with or without type arguments. The helper can read a
+field or match the local. Its result may be a scalar field, a bound payload,
+an arithmetic expression or a comparison. Additional bindings, printing
+and calls to other functions in the file are outside this form. The
+ordinary compiler checks the local and its uses before specialization,
+even when no call reaches the helper. Type arguments for generic functions
+remain scalar. The standalone function oracle accepts only function
+declarations.
+
 A type parameter belongs to its declaration and ordinal. Its spelling may
 also name a value. Calls specify one to eight type arguments. Ordinary callers supply
 `Int`, `Bool` or `Text`. A generic body may also use a parameter of

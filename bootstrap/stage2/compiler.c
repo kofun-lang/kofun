@@ -4997,6 +4997,40 @@ static int tc_compile(const char *source, const char *output, const char *ir_out
 static char *ac_projection(const char *source);
 static char *ac_structural_limit(const char *source, bool constructors);
 
+static char *function_binder_error(const char *source, const char *name, int64_t binder) {
+    int64_t end = balanced_end(source, binder, "[", "]");
+    Buffer error;
+    buffer_init(&error);
+    buffer_format(&error, "error[E2S175]: type parameters on a function are "
+        "unsupported; `%s` opens a type parameter list at byte %" PRId64, name, binder);
+    stage2_diagnostic_set("E2S175", binder, end < 0 ? token_end(source, binder) : end, true, error.data);
+    return error.data;
+}
+
+/* #1931. A nominal declaration can refer to another one beyond the first
+ * template. Let specialization restore the complete declaration walk before
+ * any layout or field lookup. Keep the usual parser for function-only units. */
+static char *mixed_function_boundary(const char *source) {
+    if (!strchr(source, '[') || !strstr(source, "type")) return NULL;
+    bool nominal = false;
+    for (int64_t at = after_optional_module_header(source, 0); at < source_length(source);) {
+        if (type_declaration_start(source, at) >= 0) nominal = true;
+        int64_t end = top_level_end(source, at);
+        if (end <= at) {
+            int64_t fn = function_declaration_start(source, at);
+            if (!nominal || fn < 0) break;
+            int64_t binder = generic_binder_open(source, fn);
+            if (binder < 0) break;
+            char *name = function_name(source, fn);
+            char *error = function_binder_error(source, name, binder);
+            free(name);
+            return error;
+        }
+        at = skip_trivia(source, end);
+    }
+    return NULL;
+}
+
 static char *parse_program_for(const char *source, bool executable) {
     char *trait_result = th_boundary(source);
     if (trait_result) return trait_result;
@@ -5021,6 +5055,8 @@ static char *parse_program_for(const char *source, bool executable) {
         return pipeline_shape_check;
     }
     free(pipeline_shape_check);
+    char *boundary = mixed_function_boundary(source);
+    if (boundary) return boundary;
     /* Const generic surface (#916). Both checks run before any declaration is
      * recorded, so a refused source never reaches layout, IR, or an
      * artifact. */
@@ -5729,24 +5765,10 @@ static char *parse_program_for(const char *source, bool executable) {
                 ir.length = 0;
                 ir.data[0] = '\0';
                 if (binder >= 0) {
-                    int64_t binder_end = balanced_end(source, binder, "[", "]");
-                    buffer_format(
-                        &ir,
-                        "error[E2S175]: type parameters on a function are "
-                        "unsupported; `%s` opens a type parameter list "
-                        "at byte %" PRId64,
-                        name,
-                        binder
-                    );
-                    stage2_diagnostic_set(
-                        "E2S175",
-                        binder,
-                        binder_end < 0 ? token_end(source, binder) : binder_end,
-                        true,
-                        ir.data
-                    );
+                    free(ir.data);
+                    char *error = function_binder_error(source, name, binder);
                     free(name);
-                    return ir.data;
+                    return error;
                 }
                 free(name);
                 buffer_format(
@@ -10280,6 +10302,24 @@ static bool ends_with(const char *value, const char *suffix);
 /* Private to the discarded body check. A public HIR cannot opt in. */
 static bool authority_entry_checking(const char *hir) {
     return !strncmp(hir, "authority-entry-check\n", sizeof("authority-entry-check\n") - 1);
+}
+
+/* #1931. An explicit nominal first local selects an ordinary Core leaf.
+ * Its signature remains in the generic call graph. Its body has no references
+ * to other functions in the unit, so it cannot hide a specialization edge. */
+static bool gf_nominal_local(const char *source, int64_t open) {
+    int64_t at = skip_lexical_trivia(source, token_end(source, open));
+    if (!token_equal(source, at, "let")) return false;
+    at = skip_lexical_trivia(source, token_end(source, at));
+    if (strcmp(token_kind(source, at), "identifier") != 0) return false;
+    at = skip_lexical_trivia(source, token_end(source, at));
+    if (!token_equal(source, at, ":")) return false;
+    at = skip_lexical_trivia(source, token_end(source, at));
+    if (strcmp(token_kind(source, at), "identifier") != 0) return false;
+    /* The header pass resolves this name in the complete type table.
+     * Ordinary declaration lookup stops at an unspecialized template. */
+    return !token_equal(source, at, "Int") && !token_equal(source, at, "Bool") &&
+           !token_equal(source, at, "Text");
 }
 
 static bool gf_checked(const char *hir) {
@@ -35547,6 +35587,7 @@ static char *validate_numeric_literals(const char *source) {
             KofunDecimalStatus status;
             if (decimal) {
                 KofunDecimal value;
+                kofun_decimal_init(&value);
                 status = kofun_decimal_from_literal(
                     source + cursor,
                     literal_length,
@@ -38639,9 +38680,14 @@ static char *lower_c_body(
             cursor,
             true
         );
+        /* The private Bool extension belongs to checked generic bodies. */
+        char *ordinary = NULL;
+        if (gf_checked(body_hir) && gf_nominal_local(source, open)) {
+            ordinary = source_slice(body_hir, 0, (int64_t)(strlen(body_hir) - strlen("generic-functions|checked\n")));
+        }
         char *body = lower_body(
             body_source,
-            body_hir,
+            ordinary ? ordinary : body_hir,
             open,
             is_main,
             true,
@@ -38649,6 +38695,7 @@ static char *lower_c_body(
             parameter_cleanup,
             parameter_comma
         );
+        free(ordinary);
         if (strncmp(body, "error[", 6) != 0) {
             char *discards = unused_parameter_discards(source, hir, cursor);
             if (discards[0] != '\0') {
@@ -41627,6 +41674,7 @@ typedef struct {
     int application; /* One-based index into the call table. */
     const GfBinding *use;
     bool taking;
+    bool nominal; /* Declared type name in the unit's type namespace. */
     int moved_at; /* Reset at the declaration in each concrete body. */
 } GfToken;
 
@@ -41947,9 +41995,35 @@ static int gf_expression(GfProgram *p, int depth) {
     return gf_error(p, "E2S84", first, first, "unknown value `%s` in `%s`", name, p->t[d->name].word);
 }
 
+static bool gf_leaf(const GfProgram *p, const GfDecl *d) {
+    if (d->arity || d->result == GF_VOID ||
+        strcmp(p->t[d->name].word, "main") == 0 || d->body + 4 >= d->last ||
+        !gf_nominal_local(p->source, p->t[d->body - 1].start)) return false;
+    const char *name = p->t[d->body + 3].word;
+    for (int i = 0; i < p->nt; ++i) {
+        if (p->t[i].nominal && strcmp(p->t[i].word, name) == 0) return true;
+    }
+    return false;
+}
+
 static bool gf_body(GfProgram *p) {
     const GfDecl *d = &p->decl[p->owner];
     const char *name = p->t[d->name].word;
+    if (gf_leaf(p, d)) {
+        /* The annotation is a type position. A concrete record
+         * constructor Box[Int](...) cannot call a non-generic fn Box. */
+        int i = d->body + 4;
+        while (i < d->last && strcmp(p->t[i].word, "=")) ++i;
+        for (; i < d->last; ++i) {
+            const char *next = p->t[i+1].word;
+            bool arguments = !strcmp(next, "(");
+            if (!arguments && strcmp(next, "[")) continue;
+            int callee = gf_find(p, p->t[i].word);
+            if (callee >= 0 && (arguments || p->decl[callee].arity))
+                return gf_error(p, "E2S84", i, i, "a nominal helper cannot call another function");
+        }
+        return true;
+    }
     p->at = d->body;
     while (p->at < d->last) {
         int first = p->at, expected;
@@ -42213,6 +42287,104 @@ static char *gf_emit(GfProgram *p) {
     return out.data;
 }
 
+/* A closed helper can expose a checked scalar field or match result.
+ * Check the original ordinary body before any template changes its offsets. */
+static bool gf_leaf_results(GfProgram *p, const GfDecl *d, const char *s, const char *hir) {
+    const char *local = p->t[d->body + 1].word;
+    int64_t open = p->t[d->body - 1].start;
+    bool read = false;
+    for (int i = d->body + 1; i < d->last; ++i) {
+        const char *token = p->t[i].word;
+        if (!strcmp(token, "let") || (!strcmp(token, "print") && !strcmp(p->t[i+1].word, "(")))
+            return gf_error(p, "E2S84", i, i, "expected a single nominal local and its result");
+        if (!strcmp(token, "match") && !strcmp(p->t[i+1].word, local)) read = true;
+        if (strcmp(token, "return")) continue;
+        int value = i + 1;
+        /* Use the Core expression boundary, including grouping, signs
+         * and field arithmetic. An adjacent statement is not a result. */
+        int64_t through = bool_result_end(s, hir, open, p->t[value].start);
+        if (through < 0) through = arithmetic_expression_end(s, p->t[value].start);
+        int last = value;
+        bool call = false;
+        while (last < d->last && p->t[last].start < through) {
+            const char *next = p->t[last+1].word;
+            if (!strcmp(p->t[last].word, local) && !strcmp(next, ".")) read = true;
+            if (!strcmp(next, "(") && token_equal(s, p->t[last].start, "print")) call = true;
+            if (p->t[last].end >= through) break;
+            ++last;
+        }
+        if (call || last >= d->last || through != p->t[last].end ||
+            (strcmp(p->t[last+1].word, "}") && strcmp(p->t[last+1].word, ";")))
+            return gf_error(p, "E2S84", value, value, "expected a scalar, payload or field in a nominal helper");
+        char *ty = initializer_type_bounded(s, hir, open, p->t[value].start, through);
+        bool matches = !strcmp(ty, gf_display(p, d->result));
+        free(ty);
+        if (!matches) return gf_error(p, "E2S82", value, last, "nominal helper result does not match its signature");
+    }
+    return read || gf_error(p, "E2S84", d->body + 1, d->body + 1, "expected a field read or match on the nominal local");
+}
+
+static char *gr_cycle(const char *);
+
+static bool gf_validate_leaves(GfProgram *p, const char *source) {
+    char *checked = parse_program_for(source, true);
+    if (!strncmp(checked, "error[", 6)) { p->error = checked; return false; }
+    free(checked);
+    /* The ordinary record layout pass only walks concrete applications. */
+    if (!aggregate_layout_enabled(source, true)) {
+        checked = gr_cycle(source);
+        if (*checked) { p->error = checked; return false; }
+        free(checked);
+    }
+    checked = validate_executable_patterns(source);
+    if (!strncmp(checked, "error[", 6)) { p->error = checked; return false; }
+    free(checked);
+    char *hir = build_scope_hir(source);
+    if (!strncmp(hir, "error[", 6)) { p->error = hir; return false; }
+    for (int i = 0; i < p->nd; ++i) {
+        GfDecl *d = &p->decl[i];
+        if (gf_leaf(p, d) && !gf_leaf_results(p, d, source, hir)) {
+            free(hir);
+            return false;
+        }
+    }
+    checked = lower_c(source, hir);
+    free(hir);
+    if (!strncmp(checked, "error[", 6)) { p->error = checked; return false; }
+    free(checked);
+    return true;
+}
+
+/* Keep source byte positions by blanking the other function ranges. The
+ * private projection must never publish a parse or scope prefix. */
+static bool gf_check_leaves(GfProgram *p) {
+    bool found = false;
+    for (int i = 0; i < p->nt; ++i)
+        if (p->t[i].nominal) { found = true; break; }
+    if (!found) return true;
+    Buffer core;
+    buffer_init(&core);
+    buffer_append(&core, p->source);
+    for (int i = 0; i < p->nd; ++i) {
+        GfDecl *d = &p->decl[i];
+        if (gf_leaf(p, d)) continue;
+        int64_t start = p->t[d->first].start;
+        memset(core.data + start, ' ', (size_t)(p->t[d->last].end - start));
+    }
+    buffer_append(&core, "\nfn main() -> Int { return 0 }\n");
+    char **parse = stage2_active_parse_prefix_output;
+    char **scope = stage2_active_scope_prefix_output;
+    stage2_active_parse_prefix_output = NULL;
+    stage2_active_scope_prefix_output = NULL;
+    bool ok = gf_validate_leaves(p, core.data);
+    stage2_active_parse_prefix_output = parse;
+    stage2_active_scope_prefix_output = scope;
+    source_length_text = NULL;
+    token_end_memo_source = NULL;
+    free(core.data);
+    return ok;
+}
+
 static char *gf_check(GfProgram *p) {
     const char *s = p->source;
     int64_t length = source_length(s);
@@ -42230,14 +42402,30 @@ static char *gf_check(GfProgram *p) {
         at = skip_lexical_trivia(s, t->end);
     }
     p->t[p->nt] = (GfToken){.start = length, .end = length, .word = ""};
-    while (p->at < p->nt)
-        if (!gf_header(p)) return p->error;
+    while (p->at < p->nt) {
+        int64_t type = type_declaration_start(s, p->t[p->at].start);
+        if (type >= 0) {
+            /* Leave the declaration in the source between function ranges.
+             * The concrete parser checks it, including unused declarations. */
+            int64_t end = type_declaration_end(s, type);
+            if (end <= type) {
+                gf_error(p, "E2S84", p->at, p->at, "malformed type declaration");
+                return p->error;
+            }
+            while (p->at < p->nt && p->t[p->at].start < end) {
+                if (p->t[p->at].start == type && p->at + 1 < p->nt)
+                    p->t[p->at + 1].nominal = true;
+                p->at++;
+            }
+        } else if (!gf_header(p)) return p->error;
+    }
     for (p->owner = 0; p->owner < p->nd; p->owner++)
         if (!gf_body(p)) return p->error;
     for (int i = 0; i < p->nd; i++) {
         bool seen[GF_DECLS] = {false};
         if (p->decl[i].arity && !gf_acyclic(p, i, i, seen)) return p->error;
     }
+    if (!gf_check_leaves(p)) return p->error;
     return gf_emit(p);
 }
 
@@ -51054,7 +51242,7 @@ static char *ga_type_for(const char *source, const char *table, int64_t at, int6
     if (at < 0 || at >= limit) return gr_refusal("E2S213", "unsupported payload or field type", at);
     char *token = token_copy(source, at);
     int64_t after = skip_trivia(source, token_end(source, at));
-    if (*view && after < limit && token_equal(source, after, "[") &&
+    if ((*view || *owner) && after < limit && token_equal(source, after, "[") &&
         (gr_primitive(token) || gr_has_binder(names, token))) {
         free(token);
         return gr_refusal("E2S213", "type does not take arguments", at);
