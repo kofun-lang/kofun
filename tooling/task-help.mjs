@@ -37,6 +37,7 @@ export const GROUPS = Object.freeze([
             'wasi-host-matrix-policy', 'atomic-write-authority-contract',
             'wasi-command-projection-contract', 'wasi-command-backend-shell', 'wasi-command-memory',
             'adt-match-v2-contract',
+            'adt-match-results',
             'adt-pattern-hir',
             'adt-pattern-ownership',
             'adt-usefulness-stage2',

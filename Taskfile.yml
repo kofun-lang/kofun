@@ -1046,6 +1046,11 @@ tasks:
     cmds:
       - "sh spec/adt-match-v2/check.sh"
 
+  adt-match-results:
+    desc: "Check ADT match result types, ownership modes, nested joins and terminating arms"
+    cmds:
+      - "sh tests/conformance/adt-match-results/check.sh"
+
   adt-pattern-hir:
     desc: "Verify concrete ADT pattern types, payload paths, alternatives, binding scopes and limits"
     cmds:
@@ -1960,6 +1965,7 @@ tasks:
             wasi-command-backend-shell \
             wasi-command-memory \
             adt-match-v2-contract \
+            adt-match-results \
             adt-pattern-hir \
             adt-pattern-ownership \
             adt-usefulness-stage2 \
