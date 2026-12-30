@@ -247,13 +247,19 @@ function, which adds the edge above, and a lambda, whose body lies inside the
 enclosing function, so its calls are already that function's observations —
 `let g = fn(y: Int) => noisy(y)` followed by `apply(g, x)` makes the
 enclosing function `io` through `noisy` without any value edge.
-Returning a function by name, binding one to a local, passing one after an
-argument label, binding one at module level, and storing one in a record field
-are each refused, so no program carrying one compiles; admitting any of them
-has to add the same edge, and `task pure-boundary` pins each refusal so that
-admitting one changes a golden. The match is by name, as it is for calls: a
-parameter or local that shadows a top-level function's name is charged as that
-function, which over-approximates and never classifies optimistically.
+
+A bare function name following an external label adds the same edge when
+that label identifies a callable parameter. For example, given
+`fn apply(via f: (Int) -> Int, num x: Int) -> Int`, the caller of
+`apply(num: x, via: noisy)` reaches `noisy`. A parameter's internal name
+does not supply an external label. The `callable_labelled_io` and
+`callable_labelled` cases in `task pure-boundary` check both rules.
+
+Returning a function by name, binding one to a local or at module level,
+and storing one in a record field remain unsupported. Each would have to
+add the same edge. As with calls, a parameter or local that shadows a
+top-level function's name is charged as that function. This conservative
+rule can classify a pure caller as `io`.
 
 A callee reached through a value reference is explained like any other:
 `effect-io-callee`, with the fact dependency naming the referenced function's

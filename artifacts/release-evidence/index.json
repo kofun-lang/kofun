@@ -6,7 +6,7 @@
     "VERSION": "bc9e78987ea0db86da387f9e15219de9a9dc1f73aa17151f78c87e8f62e1c41a",
     "release/claims.json": "dad586291f15d37cb1593ed7bb9e952024e2bc7bc8242f8947a76245e7d55d1e",
     "spec/release-claim.schema.json": "06af4520ca7f4e5d364d5d795a8eeab6ea4dba6185f005c2bd29f778fd5d5366",
-    "bootstrap/manifest.json": "6a523d50d7866432de8d9a55dc4a5f934501b21d725cbfd6855b1d6dea9858e6"
+    "bootstrap/manifest.json": "68e508ef0e4ecd5b9cfac2e317aea7b569a0df96b6dffa41616dad58047b43b8"
   },
   "states": {
     "checkpoint": 45,

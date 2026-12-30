@@ -62,7 +62,7 @@ compile() {
 # The two programs the boundary must not touch: one that keeps its promise, and
 # one that never made it.
 
-for stem in accept identifier callable_argument_pure discarded_accept host_discard host_declared host_local_name host_called_binding host_called_local host_print_local_value host_member_root; do
+for stem in accept identifier callable_argument_pure callable_labelled_io discarded_accept host_discard host_declared host_local_name host_called_binding host_called_local host_print_local_value host_member_root; do
     compile "$stem"
     assert_num "$stem exit" "$compile_status" -eq 0
     assert_file_nonempty "$stem C output" "$WORK/$stem.c"
@@ -140,11 +140,10 @@ assert_eq 'a local function value spelled like a root is the local' \
 # is the deliberate over-approximation: the receiver never calls the value,
 # and naming it is refused anyway. `callable_lambda` is the control the edge
 # did not change -- a let-bound lambda's body call was already the enclosing
-# function's. The other five are every other way a function value could be
-# created, each refused today -- returned by name, bound to a local, passed
-# after a label, bound at module level, stored in a record field. Their goldens
-# are tripwires: admitting any of those surfaces changes the answer here, and
-# the change has to bring the edge with it.
+# function's. A name passed under an undeclared external label is still
+# unbound. The accepted case callable_labelled_io below checks the edge
+# for a declared callable label. Returning a function by name, binding it
+# to a local or a module name, and storing it in a field remain refused.
 #
 # `host_member` is #1868: `"victim.txt".read_text()` in a `pure fn`. The name
 # after the dot is still not charged, so the answer is lowering's E2S32 naming
@@ -311,22 +310,20 @@ node "$CASES/report.mjs" "$WORK/accept.json" "$CASES/accept.kofun" \
 cmp "$CASES/accept.expected" "$WORK/accept.report" ||
     fail 'the published effect facts changed'
 
-# #1711. The accepted callable program publishes what the boundary accepted:
-# `quiet` passes `double` by name and is `pure`, and so is `apply`.
-"$WORK/kofun-stage2-semantic-events" \
-    "$CASES/callable_argument_pure.kofun" src/callable_argument_pure.kofun \
-    "$WORK/callable_argument_pure.kse" 1
-node "$ROOT/tooling/typed-sidecar/emit-stage2.mjs" \
-    "$WORK/callable_argument_pure.kse" "$WORK/callable_argument_pure.json" \
-    "$CASES/callable_argument_pure.kofun"
-node "$ROOT/spec/typed-sidecar/validate.mjs" validate \
-    "$WORK/callable_argument_pure.json" >/dev/null
-node "$CASES/report.mjs" "$WORK/callable_argument_pure.json" \
-    "$CASES/callable_argument_pure.kofun" \
-    >"$WORK/callable_argument_pure.report"
-cmp "$CASES/callable_argument_pure.expected" \
-    "$WORK/callable_argument_pure.report" ||
-    fail 'the published effect facts of a pure callable argument changed'
+# A named function contributes a may-call edge in both kinds of slot.
+# The positional double is pure. The labelled noisy makes relay and main io.
+for stem in callable_argument_pure callable_labelled_io; do
+    "$WORK/kofun-stage2-semantic-events" \
+        "$CASES/$stem.kofun" "src/$stem.kofun" "$WORK/$stem.kse" 1
+    node "$ROOT/tooling/typed-sidecar/emit-stage2.mjs" \
+        "$WORK/$stem.kse" "$WORK/$stem.json" "$CASES/$stem.kofun"
+    node "$ROOT/spec/typed-sidecar/validate.mjs" validate \
+        "$WORK/$stem.json" >/dev/null
+    node "$CASES/report.mjs" "$WORK/$stem.json" "$CASES/$stem.kofun" \
+        >"$WORK/$stem.report"
+    cmp "$CASES/$stem.expected" "$WORK/$stem.report" ||
+        fail "$stem changed its published effects"
+done
 
 # #1870. The callable parameter spelled `args` publishes what the boundary
 # accepted: `apply` and `quiet` are `pure`. The producer resolves the spelling

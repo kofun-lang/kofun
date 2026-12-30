@@ -1,6 +1,6 @@
-# #1711. A labelled argument is not a whole call argument, so a function name
-# after a label is not a value and is refused before the effect boundary is
-# asked. Admitting it must add the edge the positional argument adds.
+# #1711 and #1943. The declaration has no external labels. Its parameter
+# names f and x do not make a labelled call valid. The function name noisy
+# is still unresolved here. See callable_labelled_io for the declared case.
 fn noisy(x: Int) -> Int {
     print(x)
     return x

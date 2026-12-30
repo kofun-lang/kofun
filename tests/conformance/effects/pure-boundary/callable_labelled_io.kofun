@@ -1,0 +1,18 @@
+# #1943. Named functions in declared callable slots add the same may-call
+# edge as positional arguments. Only noisy calls print.
+fn noisy(value: Int) -> Int {
+    print(value)
+    return value
+}
+
+fn apply(via f: (Int) -> Int, num x: Int) -> Int {
+    return f(x)
+}
+
+fn relay(x: Int) -> Int {
+    return apply(num: x, via: noisy)
+}
+
+fn main() -> Int {
+    return relay(7)
+}
