@@ -4454,9 +4454,10 @@ static bool producer_run(
     KofunStage2InterfaceSnapshot *snapshot,
     KofunStage2DiscoverySnapshot *discovery_snapshot,
     ProducerV3 *sidecar_v3,
+    char **cli_diagnostic,
     KofunStage2SemanticResult *result
 ) {
-    Producer *producer;
+    Producer *producer = NULL;
     bool produced = false;
     Stage2AuthorityContext authority_context;
     Stage2AuthorityResult authority;
@@ -4564,11 +4565,7 @@ static bool producer_run(
             return false;
         }
     }
-    if (!authority.token_span_committed) {
-        stage2_authority_result_destroy(&authority);
-        free(owned_source);
-        return false;
-    }
+    if (!authority.token_span_committed) goto done;
 
     /* The bounded projection tables exceed the default MinGW stack.
      * Keep their lifetime local to this transaction on every host. */
@@ -4702,6 +4699,13 @@ static bool producer_run(
     }
     produced = true;
 done:
+    /* The event fallback is bounded. The CLI owns the complete diagnostic
+     * until publication, without rerunning the compiler or changing the
+     * public result and stream formats. */
+    if (cli_diagnostic != NULL && result->diagnostic_truncated) {
+        *cli_diagnostic = authority.diagnostic;
+        authority.diagnostic = NULL;
+    }
     free(producer);
     stage2_authority_result_destroy(&authority);
     free(owned_source);
@@ -4717,7 +4721,7 @@ bool kofun_stage2_produce_semantic_events(
     KofunSemanticBytes no_edition = {NULL, 0u};
     return producer_run(
         input, sink, cancellation_observed_after_commit,
-        no_edition, NULL, NULL, NULL, result
+        no_edition, NULL, NULL, NULL, NULL, result
     );
 }
 
@@ -4732,7 +4736,7 @@ bool kofun_stage2_compile_interface(
     memset(snapshot, 0, sizeof(*snapshot));
     return producer_run(
         input, NULL, cancellation_observed_after_commit,
-        edition, snapshot, NULL, NULL, result
+        edition, snapshot, NULL, NULL, NULL, result
     );
 }
 
@@ -4746,7 +4750,7 @@ bool kofun_stage2_analyze_discovery(
     if (snapshot == NULL) return false;
     memset(snapshot, 0, sizeof(*snapshot));
     succeeded = producer_run(
-        input, NULL, false, no_edition, NULL, snapshot, NULL, result
+        input, NULL, false, no_edition, NULL, snapshot, NULL, NULL, result
     );
     if (succeeded) {
         result->source_status = snapshot->source_status;
@@ -4848,15 +4852,28 @@ int main(int argc, char **argv) {
     sink = kofun_semantic_stream_sink(stream);
     KofunSemanticBytes no_edition = {NULL, 0u};
     ProducerV3 storage = {0};
-    bool produced = producer_run(&input, &sink, cancel, no_edition, NULL, NULL,
-                                 sidecar_v3 ? &storage : NULL, &result);
+    char *cli_diagnostic = NULL;
+    bool produced = producer_run(
+        &input, &sink, cancel, no_edition, NULL, NULL,
+        sidecar_v3 ? &storage : NULL, &cli_diagnostic, &result
+    );
     for (size_t index = 0; index < storage.count; ++index) free(storage.texts[index]);
+    if (produced &&
+        (!kofun_semantic_stream_bytes(stream, &event_bytes, &event_length) ||
+         event_length == 0u ||
+         !kofun_semantic_stream_commit(stream, argv[offset + 2]))) {
+        free(cli_diagnostic);
+        free(source);
+        kofun_semantic_stream_destroy(stream);
+        return 3;
+    }
+    if (result.has_source_diagnostic) {
+        puts(cli_diagnostic != NULL ? cli_diagnostic : result.diagnostic_fallback);
+    }
+    free(cli_diagnostic);
     if (!produced) {
         const KofunSemanticError *stream_error =
             kofun_semantic_stream_error(stream);
-        if (result.has_source_diagnostic) {
-            puts(result.diagnostic_fallback);
-        }
         if (result.tooling_emission_failed) {
             (void)fprintf(
                 stderr,
@@ -4877,16 +4894,6 @@ int main(int argc, char **argv) {
         if (result.tooling_emission_failed) return 3;
         return result.compiler_exit_class == 0u ?
             1 : (int)result.compiler_exit_class;
-    }
-    if (!kofun_semantic_stream_bytes(stream, &event_bytes, &event_length) ||
-        event_length == 0u ||
-        !kofun_semantic_stream_commit(stream, argv[offset + 2])) {
-        free(source);
-        kofun_semantic_stream_destroy(stream);
-        return 3;
-    }
-    if (result.has_source_diagnostic) {
-        puts(result.diagnostic_fallback);
     }
     free(source);
     kofun_semantic_stream_destroy(stream);

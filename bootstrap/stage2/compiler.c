@@ -186,6 +186,14 @@ static void stage2_diagnostic_set(
         "%s",
         fallback
     );
+    /* The fallback travels as UTF-8 even when the complete diagnostic
+     * (e.g. two member identities and their spans) exceeds the event field. */
+    if (fallback_length >= (int)sizeof(diagnostic->fallback)) {
+        size_t end = sizeof(diagnostic->fallback) - 1u;
+        while (end > 0u && ((unsigned char)fallback[end] & 0xc0u) == 0x80u)
+            --end;
+        diagnostic->fallback[end] = '\0';
+    }
     diagnostic->truncated =
         template_length < 0 ||
         template_length >= (int)sizeof(diagnostic->template_id) ||
@@ -4911,7 +4919,11 @@ static char *validate_delimiter_surface(const char *source) {
     return owned_text("");
 }
 
+static char *th_boundary(const char *source);
+
 static char *parse_program(const char *source) {
+    char *trait_result = th_boundary(source);
+    if (trait_result) return trait_result;
     /* #882 owns attachment/lowering; refuse before ordinary call analysis can
      * reinterpret the trailing lambda as a separate expression. */
     char *surface_check = validate_trailing_lambda_surface(source);
@@ -41044,7 +41056,7 @@ static bool stage2_compile_outcome(
         result->program_ir = result->parse_prefix_ir;
         result->parse_prefix_ir = NULL;
         result->parse_committed = result->program_ir != NULL;
-        result->exit_class = 1u;
+        result->exit_class = strncmp(result->diagnostic, "error[E2S244]", 13) == 0 ? 3u : 1u;
         goto done;
     }
     free(result->parse_prefix_ir);
@@ -41211,7 +41223,7 @@ static bool stage2_ownership_outcome(
         result->program_ir = result->parse_prefix_ir;
         result->parse_prefix_ir = NULL;
         result->parse_committed = result->program_ir != NULL;
-        result->exit_class = 1u;
+        result->exit_class = strncmp(result->diagnostic, "error[E2S244]", 13) == 0 ? 3u : 1u;
         goto done;
     }
     free(result->parse_prefix_ir);
@@ -42110,11 +42122,12 @@ static int compile_file_with_bundle(
         ir = parse_program(source);
     }
     if (strncmp(ir, "error[", 6) == 0) {
+        int status = strncmp(ir, "error[E2S244]", 13) == 0 ? 3 : 1;
         puts(ir);
         free(ir);
         free(tokens);
         free(source);
-        return 1;
+        return status;
     }
     write_file(ir_output, ir);
     write_file(tokens_output, tokens);
@@ -53097,6 +53110,1437 @@ static char *authority_flow_query(const char *source, const char *hir) {
     return out.data;
 }
 
+/* #1272. The anonymous single-file package and synthetic module use the
+ * same identity frame as generic declarations. "foreign" supplies a second
+ * package for the bounded orphan check. Each result belongs to the caller. */
+static char *th_package(const char *path, const char *origin) {
+    Buffer package;
+    buffer_init(&package);
+    buffer_format(&package,
+        "kofun.package-id/v1\nkind=anonymous-single-file\nlogical-source=%s%s\n",
+        strcmp(origin, "foreign") == 0 ? "foreign/" : "", path);
+    return package.data;
+}
+
+static char *th_symbol(const char *path, const char *origin, const char *kind,
+                       const char *name) {
+    char *package = th_package(path, origin);
+    Buffer input, key;
+    buffer_init(&input);
+    buffer_format(&input,
+        "kofun.module-id-input/v1\npackage-payload-begin\n%s"
+        "package-payload-end\nkind=synthetic-root\n", package);
+    char *module_hex = scoped_hir_text_hex(input.data);
+    char *module_id = scoped_hir_hash_frame("kofun.id.module/v1", module_hex, "", "", "");
+    char *namespace_hex = scoped_hir_text_hex(strcmp(kind, "function") == 0
+        ? "kofun.namespace-id/v1\ntag=0\nname=value\n"
+        : "kofun.namespace-id/v1\ntag=1\nname=type\n");
+    char *namespace_id = scoped_hir_hash_frame("kofun.id.namespace/v1", namespace_hex, "", "", "");
+    char *kind_hex = scoped_hir_text_hex(kind);
+    char *name_hex = scoped_hir_text_hex(name);
+    buffer_init(&key);
+    buffer_format(&key,
+        "800100000020%s800200000020%s8003%08" PRIx64 "%s8004%08" PRIx64 "%s",
+        module_id, namespace_id, (uint64_t)strlen(kind), kind_hex, (uint64_t)strlen(name), name_hex);
+    char *id = scoped_hir_hash_frame("kofun.id.symbol/v1", key.data, "", "", "");
+    free(package);
+    free(input.data);
+    free(module_hex);
+    free(module_id);
+    free(namespace_hex);
+    free(namespace_id);
+    free(kind_hex);
+    free(name_hex);
+    free(key.data);
+    return id;
+}
+
+static char *th_method(const char *owner, int64_t slot, const char *name) {
+    char *index = scoped_hir_hex(slot, 4);
+    char *hex = scoped_hir_text_hex(name);
+    char *id = scoped_hir_hash_frame("kofun.id.method/v1", owner, index, hex, "");
+    free(index);
+    free(hex);
+    return id;
+}
+
+static char *th_descriptor(const char *owner) {
+    return scoped_hir_hash_frame("kofun.id.dictionary-descriptor/v1", owner, "0001", "", "");
+}
+
+static char *th_dictionary(const char *implementation) {
+    return scoped_hir_hash_frame("kofun.id.dictionary/v1", implementation, "0001", "", "");
+}
+
+static char *th_dictionary_parameter(const char *owner) {
+    return scoped_hir_hash_frame("kofun.id.dictionary-parameter/v1", owner, "0000", "", "");
+}
+
+/* One argument, the self TypeRef, zero binders, zero constraints and the
+ * local-trait-or-type coherence mode. All sequence counts are u16be. */
+static char *th_implementation(const char *path, const char *trait_id,
+                               const char *argument, const char *receiver) {
+    char *package = th_package(path, "local");
+    char *hex = scoped_hir_text_hex(package);
+    char *package_id = scoped_hir_hash_frame("kofun.id.package/v1", hex, "", "", "");
+    Buffer types;
+    buffer_init(&types);
+    buffer_format(&types, "0001%s%s0000000001", argument, receiver);
+    char *id = scoped_hir_hash_frame("kofun.id.implementation/v1",
+                                     package_id, trait_id, types.data, "");
+    free(package);
+    free(hex);
+    free(package_id);
+    free(types.data);
+    return id;
+}
+
+static char *th_error(const char *code, const char *reason, int64_t start, int64_t end) {
+    Buffer error;
+    buffer_init(&error);
+    buffer_format(&error, "error[%s]: %s at bytes %" PRId64 "..%" PRId64,
+                  code, reason, start, end);
+    stage2_diagnostic_set(code, start, end, true, error.data);
+    return error.data;
+}
+
+static char *th_fail(const char *source, int64_t at, const char *code, const char *reason) {
+    int64_t end = at < source_length(source) ? token_end(source, at) : at;
+    if (end < at) end = source_length(source);
+    return th_error(code, reason, at, end);
+}
+
+static char *th_limit(const char *source, int64_t at, const char *resource) {
+    Buffer reason;
+    buffer_init(&reason);
+    buffer_format(&reason, "trait HIR limit exceeded for %s", resource);
+    char *error = th_fail(source, at, "E2S243", reason.data);
+    free(reason.data);
+    return error;
+}
+
+static char *th_syntax(const char *source, int64_t at, const char *expected) {
+    Buffer reason;
+    buffer_init(&reason);
+    buffer_format(&reason, "expected %s", expected);
+    char *error = th_fail(source, at, "E2S237", reason.data);
+    free(reason.data);
+    return error;
+}
+
+/* Collect source coordinates and spellings before resolving any names. */
+static int64_t th_next(const char *source, int64_t at) {
+    int64_t length = source_length(source);
+    if (at < 0 || at >= length) return length;
+    int64_t end = token_end(source, at);
+    return end <= at ? length : skip_trivia(source, end);
+}
+
+static void th_put_token(Buffer *out, const char *source, int64_t at) {
+    gf_copy(out, source, at, token_end(source, at));
+}
+
+static char *th_collect_parameters(const char *source, int64_t open, Buffer *names,
+                                   Buffer *types, int64_t *result, int64_t remaining) {
+    int64_t at = th_next(source, open);
+    while (!token_equal(source, at, ")")) {
+        if (strcmp(token_kind(source, at), "identifier") != 0)
+            return th_syntax(source, at, "parameter name");
+        int64_t name_start = at;
+        char *label = token_copy(source, at);
+        if (gr_binder_ordinal(names->data, label) >= 0) {
+            Buffer reason;
+            buffer_init(&reason);
+            buffer_format(&reason, "duplicate parameter `%s`", label);
+            char *error = th_fail(source, at, "E2S238", reason.data);
+            free(reason.data);
+            free(label);
+            return error;
+        }
+        if (names->length) buffer_append(names, ",");
+        buffer_append(names, label);
+        free(label);
+        at = th_next(source, at);
+        if (!token_equal(source, at, ":")) return th_syntax(source, at, "parameter type annotation");
+        at = th_next(source, at);
+        if (strcmp(token_kind(source, at), "identifier") != 0)
+            return th_syntax(source, at, "parameter type");
+        if (remaining-- == 0)
+            return th_error("E2S243", "trait HIR limit exceeded for parameters", name_start, token_end(source, at));
+        if (types->length) buffer_append(types, ",");
+        th_put_token(types, source, at);
+        at = th_next(source, at);
+        if (token_equal(source, at, ",")) at = th_next(source, at);
+        else if (!token_equal(source, at, ")")) return th_syntax(source, at, "parameter separator");
+    }
+    at = th_next(source, at);
+    if (!token_equal(source, at, "->")) return th_syntax(source, at, "result arrow");
+    *result = th_next(source, at);
+    if (strcmp(token_kind(source, *result), "identifier") != 0)
+        return th_syntax(source, *result, "result type");
+    return NULL;
+}
+
+/* An owner name offset of zero denotes a top-level function. */
+static char *th_signature(const char *source, int64_t start, int64_t owner, bool requirement,
+                          Buffer *out, int64_t *end, int64_t *arity, int64_t remaining) {
+    int64_t name = th_next(source, start);
+    if (strcmp(token_kind(source, name), "identifier") != 0)
+        return th_syntax(source, name, "function name");
+    int64_t at = th_next(source, name);
+    int64_t parameter = 0, colon = 0, trait = 0, bound_end = 0;
+    if (token_equal(source, at, "[")) {
+        if (owner) return th_fail(source, at, "E2S242", "generic members are unsupported");
+        parameter = th_next(source, at);
+        if (strcmp(token_kind(source, parameter), "identifier") != 0)
+            return th_syntax(source, parameter, "type parameter");
+        at = th_next(source, parameter);
+        if (token_equal(source, at, ":")) {
+            colon = at;
+            trait = th_next(source, colon);
+            if (strcmp(token_kind(source, trait), "identifier") != 0)
+                return th_syntax(source, trait, "trait name");
+            at = th_next(source, trait);
+            if (!token_equal(source, at, "[")) return th_syntax(source, at, "bound arguments");
+            int64_t arg = th_next(source, at);
+            int64_t close = th_next(source, arg);
+            if (!token_equal(source, close, "]")) return th_syntax(source, close, "one bound argument");
+            bound_end = token_end(source, close);
+            if (!source_tokens_equal(source, arg, parameter))
+                return th_error("E2S242", "bound must apply directly to its type parameter", colon, bound_end);
+            at = th_next(source, close);
+        }
+        if (token_equal(source, at, ",")) {
+            int64_t second = th_next(source, at);
+            int64_t separator = th_next(source, second);
+            if (token_equal(source, separator, ":")) {
+                int64_t open = th_next(source, th_next(source, separator));
+                int64_t close = balanced_end(source, open, "[", "]");
+                if (close > open) return th_error("E2S242", "only one bound is supported", separator, close);
+            }
+            return th_fail(source, second, "E2S242", "only one type parameter is supported");
+        }
+        if (!token_equal(source, at, "]")) return th_syntax(source, at, "closing type bracket");
+        at = th_next(source, at);
+    }
+    if (!token_equal(source, at, "(")) return th_syntax(source, at, "parameter list");
+    int64_t parameters = at, result = 0, body = 0;
+    int64_t fault = delimiter_fault(source, parameters, ")");
+    if (fault >= 0) return delimiter_refusal(source, "parameter list has an empty parameter at this comma", fault);
+    Buffer names, types;
+    buffer_init(&names);
+    buffer_init(&types);
+    char *error = th_collect_parameters(source, parameters, &names, &types, &result, remaining);
+    if (error) goto done;
+    *end = token_end(source, result);
+    at = th_next(source, result);
+    if (token_equal(source, at, "{")) {
+        body = at;
+        *end = balanced_end(source, body, "{", "}");
+        if (*end <= body) {
+            error = th_syntax(source, body, "closed function body");
+            goto done;
+        }
+        if (requirement) {
+            Buffer reason;
+            buffer_init(&reason);
+            buffer_append(&reason, "member `");
+            th_put_token(&reason, source, owner);
+            buffer_append(&reason, ".");
+            th_put_token(&reason, source, name);
+            buffer_append(&reason, "` has a default body in a closed member scope. Move the body into each implementation");
+            error = th_error("E372", reason.data, body, *end);
+            free(reason.data);
+            goto done;
+        }
+    } else if (!requirement) {
+        error = th_syntax(source, at, "function body");
+        goto done;
+    }
+    *arity = gr_comma_count(names.data);
+    th_put_token(out, source, name);
+    buffer_format(out, "|%" PRId64 "|%" PRId64 "|%s|%s|", start, *end, names.data, types.data);
+    th_put_token(out, source, result);
+    buffer_format(out, "|%" PRId64 "|%" PRId64 "|%" PRId64, body, parameters, result);
+    if (!owner) {
+        buffer_append(out, "|");
+        if (parameter) th_put_token(out, source, parameter);
+        buffer_append(out, "|");
+        if (trait) th_put_token(out, source, trait);
+        buffer_format(out, "|%" PRId64 "|%" PRId64 "|%" PRId64 "|%" PRId64,
+                      colon, trait, parameter, bound_end);
+    }
+done:
+    free(names.data);
+    free(types.data);
+    return error;
+}
+
+static char *th_inheritance(const char *source, int64_t start) {
+    int64_t at = th_next(source, start), end = token_end(source, start);
+    if (strcmp(token_kind(source, at), "identifier") == 0) {
+        end = token_end(source, at);
+        int64_t open = th_next(source, at);
+        if (token_equal(source, open, "[")) {
+            int64_t close = balanced_end(source, open, "[", "]");
+            if (close > open) end = close;
+        }
+    }
+    Buffer reason;
+    buffer_init(&reason);
+    buffer_append(&reason, "inherited member source `");
+    gf_copy(&reason, source, start, end);
+    buffer_append(&reason, "` is unsupported. Traits contain only direct declarations. Put a bound on the function");
+    char *error = th_error("E371", reason.data, start, end);
+    free(reason.data);
+    return error;
+}
+
+typedef struct {
+    int64_t traits, nominals, implementations, functions;
+    int64_t requirements, methods, parameters;
+} ThDeclCounts;
+
+static char *th_collect_owner(const char *source, int64_t start, const char *origin,
+                              bool requirement, ThDeclCounts *counts, Buffer *rows,
+                              int64_t *after) {
+    int64_t name = th_next(source, start);
+    if (!requirement && token_equal(source, name, "[")) {
+        int64_t close = balanced_end(source, name, "[", "]");
+        if (close <= name) return th_syntax(source, name, "closed type parameters");
+        return th_error("E2S242", "implementation must be concrete", name, close);
+    }
+    if (!requirement && token_equal(source, name, "!"))
+        return th_fail(source, name, "E2S242", "implementation must be positive");
+    if (strcmp(token_kind(source, name), "identifier") != 0) return th_syntax(source, name, "trait name");
+    int64_t at = th_next(source, name);
+    if (!token_equal(source, at, "[")) return th_syntax(source, at, "trait argument list");
+    int64_t arg = th_next(source, at);
+    if (strcmp(token_kind(source, arg), "identifier") != 0) return th_syntax(source, arg, "trait argument");
+    at = th_next(source, arg);
+    if (requirement && token_equal(source, at, ":")) return th_inheritance(source, at);
+    if (token_equal(source, at, ","))
+        return th_fail(source, th_next(source, at), "E2S242", "expected exactly one trait argument");
+    if (!token_equal(source, at, "]")) return th_syntax(source, at, "closing trait bracket");
+    at = th_next(source, at);
+    int64_t receiver = 0;
+    if (requirement) {
+        if (++counts->traits > 64) return th_limit(source, start, "traits");
+        if (token_equal(source, at, "extends") || token_equal(source, at, ":"))
+            return th_inheritance(source, at);
+    } else {
+        if (++counts->implementations > 128) return th_limit(source, start, "implementations");
+        if (!token_equal(source, at, "for")) return th_syntax(source, at, "implementation target");
+        receiver = th_next(source, at);
+        if (strcmp(token_kind(source, receiver), "identifier") != 0)
+            return th_syntax(source, receiver, "self type");
+        at = th_next(source, receiver);
+    }
+    if (!token_equal(source, at, "{")) return th_syntax(source, at, "member scope");
+    at = th_next(source, at);
+    int64_t count = 0, end = 0, arity = 0;
+    Buffer members;
+    buffer_init(&members);
+    char *error = NULL;
+    while (token_equal(source, at, "fn")) {
+        buffer_format(&members, "member|%" PRId64 "|%" PRId64 "|", start, count);
+        error = th_signature(source, at, name, requirement, &members, &end, &arity, 512 - counts->parameters);
+        if (error) goto done;
+        if (requirement) {
+            if (count >= 2) {
+                error = th_error("E2S242", "trait must have one or two methods", at, end);
+                goto done;
+            }
+            if (++counts->requirements > 128) error = th_limit(source, at, "trait methods");
+        } else if (++counts->methods > 128) {
+            error = th_limit(source, at, "implementation methods");
+        }
+        if (error) goto done;
+        counts->parameters += arity;
+        buffer_append(&members, "\n");
+        ++count;
+        at = skip_trivia(source, end);
+    }
+    if (!token_equal(source, at, "}")) {
+        error = th_syntax(source, at, "method or closing brace");
+        goto done;
+    }
+    end = token_end(source, at);
+    if (requirement && !count) {
+        error = th_error("E2S242", "trait must have one or two methods", start, end);
+        goto done;
+    }
+    buffer_append(rows, requirement ? "trait|" : "impl|");
+    th_put_token(rows, source, name);
+    if (requirement) buffer_format(rows, "|%s", origin);
+    buffer_format(rows, "|%" PRId64 "|%" PRId64 "|", start, end);
+    th_put_token(rows, source, arg);
+    if (!requirement) {
+        buffer_append(rows, "|");
+        th_put_token(rows, source, receiver);
+    }
+    buffer_format(rows, "|%" PRId64 "|%" PRId64 "|%" PRId64, count, name, arg);
+    if (!requirement) buffer_format(rows, "|%" PRId64, receiver);
+    buffer_append(rows, "\n");
+    buffer_append(rows, members.data);
+    *after = skip_trivia(source, end);
+done:
+    free(members.data);
+    return error;
+}
+
+static char *th_collect_declaration(const char *source, int64_t at, ThDeclCounts *counts,
+                                    Buffer *rows, int64_t *after) {
+    const char *origin = "local";
+    if (token_equal(source, at, "foreign")) {
+        origin = "foreign";
+        at = th_next(source, at);
+        if (!token_equal(source, at, "type") && !token_equal(source, at, "trait"))
+            return th_syntax(source, at, "foreign type or trait");
+    }
+    if (token_equal(source, at, "type")) {
+        if (++counts->nominals > 64) return th_limit(source, at, "nominal types");
+        int64_t name = th_next(source, at);
+        if (strcmp(token_kind(source, name), "identifier") != 0) return th_syntax(source, name, "type name");
+        int64_t target = 0, cursor = th_next(source, name);
+        if (token_equal(source, cursor, "=")) {
+            target = th_next(source, cursor);
+            if (strcmp(token_kind(source, target), "identifier") != 0)
+                return th_syntax(source, target, "alias target");
+            cursor = th_next(source, target);
+        }
+        buffer_append(rows, "nominal|");
+        th_put_token(rows, source, name);
+        buffer_format(rows, "|%s|%" PRId64 "|", origin, name);
+        if (target) th_put_token(rows, source, target);
+        buffer_format(rows, "|%" PRId64 "\n", target);
+        *after = cursor;
+    } else if (token_equal(source, at, "fn")) {
+        if (++counts->functions > 128) return th_limit(source, at, "functions");
+        int64_t end = 0, arity = 0;
+        buffer_append(rows, "function|");
+        char *error = th_signature(source, at, 0, false, rows, &end, &arity, 512 - counts->parameters);
+        if (error) return error;
+        counts->parameters += arity;
+        buffer_append(rows, "\n");
+        *after = skip_trivia(source, end);
+    } else if (token_equal(source, at, "trait") || token_equal(source, at, "impl")) {
+        bool requirement = token_equal(source, at, "trait");
+        char *error = th_collect_owner(source, at, origin, requirement, counts, rows, after);
+        if (error) return error;
+    } else if (token_equal(source, at, "specialize") || token_equal(source, at, "fallback")) {
+        return th_fail(source, at, "E2S242", "specialized and fallback implementations are unsupported");
+    } else {
+        return th_syntax(source, at, "trait, impl, type or fn");
+    }
+    if (*after <= at) return th_syntax(source, at, "complete declaration");
+    return NULL;
+}
+
+static char *th_collect(const char *source) {
+    Buffer rows;
+    buffer_init(&rows);
+    buffer_append(&rows, "\n");
+    ThDeclCounts counts = {0};
+    int64_t at = skip_trivia(source, 0);
+    while (at < source_length(source)) {
+        char *error = th_collect_declaration(source, at, &counts, &rows, &at);
+        if (error) {
+            free(rows.data);
+            return error;
+        }
+    }
+    return rows.data;
+}
+
+/* Split the private declaration stream once. Row and field lookups borrow
+ * the table's copy, including empty fields between consecutive separators. */
+typedef struct {
+    const char *f[16];
+} ThRow;
+
+typedef struct {
+    ThRow *rows;
+    size_t count;
+    char *storage;
+} ThTable;
+
+static ThTable th_table(const char *raw) {
+    size_t capacity = 1;
+    for (const char *p = raw; *p; p++) {
+        if (*p == '\n') capacity++;
+    }
+    ThTable table = {allocate(capacity * sizeof(ThRow)), 0, owned_text(raw)};
+    char *cursor = table.storage;
+    while (*cursor) {
+        char *line = cursor;
+        cursor += strcspn(cursor, "\n");
+        if (*cursor) *cursor++ = '\0';
+        if (!*line) continue;
+        ThRow *row = &table.rows[table.count++];
+        size_t field = 0;
+        for (;;) {
+            if (field == sizeof(row->f) / sizeof(row->f[0]))
+                fail("stage2 seed: unexpected trait row width");
+            row->f[field++] = line;
+            char *bar = strchr(line, '|');
+            if (!bar) break;
+            *bar = '\0';
+            line = bar + 1;
+        }
+        while (field < sizeof(row->f) / sizeof(row->f[0])) row->f[field++] = "";
+    }
+    return table;
+}
+
+static void th_table_free(ThTable *table) {
+    free(table->storage);
+    free(table->rows);
+    *table = (ThTable){0};
+}
+
+static int64_t th_int(const ThRow *row, size_t field) {
+    return decimal_value(row->f[field]);
+}
+
+static const ThRow *th_get(const ThTable *raw, const char *kind, const char *name) {
+    for (size_t i = 0; i < raw->count; i++) {
+        const ThRow *row = &raw->rows[i];
+        if (strcmp(row->f[0], kind) == 0 && strcmp(row->f[1], name) == 0) return row;
+    }
+    return NULL;
+}
+
+static const ThRow *th_member(const ThTable *raw, const char *owner, int64_t slot) {
+    for (size_t i = 0; i < raw->count; i++) {
+        const ThRow *row = &raw->rows[i];
+        if (strcmp(row->f[0], "member") == 0 && strcmp(row->f[1], owner) == 0 &&
+            th_int(row, 2) == slot) return row;
+    }
+    return NULL;
+}
+
+static const ThRow *th_find_member(const ThTable *raw, const char *owner,
+                                   const char *name, int64_t count) {
+    for (size_t i = 0; i < raw->count; i++) {
+        const ThRow *row = &raw->rows[i];
+        if (strcmp(row->f[0], "member") == 0 && strcmp(row->f[1], owner) == 0 &&
+            th_int(row, 2) < count && strcmp(row->f[3], name) == 0) return row;
+    }
+    return NULL;
+}
+
+/* A longer chain would necessarily revisit a declaration. */
+static const char *th_canonical(const ThTable *raw, const char *name) {
+    size_t remaining = raw->count;
+    while (!gr_primitive(name)) {
+        if (!remaining) return "";
+        remaining--;
+        const ThRow *decl = th_get(raw, "nominal", name);
+        if (!decl) return "";
+        if (!*decl->f[4]) return decl->f[1];
+        name = decl->f[4];
+    }
+    return name;
+}
+
+static char *th_ref(const ThTable *raw, const char *path, const char *name,
+                    const char *binder, const char *argument) {
+    if (*name && strcmp(name, binder) == 0) return owned_text(argument);
+    const char *canonical = th_canonical(raw, name);
+    if (!*canonical) return owned_text("");
+    Buffer ref;
+    buffer_init(&ref);
+    if (gr_primitive(canonical)) {
+        char *id = gr_primitive_id(canonical);
+        buffer_format(&ref, "01%s", id);
+        free(id);
+    } else {
+        const ThRow *decl = th_get(raw, "nominal", canonical);
+        char *id = th_symbol(path, decl->f[2], "type", canonical);
+        buffer_format(&ref, "03%s0000", id);
+        free(id);
+    }
+    return ref.data;
+}
+
+static char *th_trait_id(const char *path, const ThRow *decl) {
+    return th_symbol(path, decl->f[2], "trait", decl->f[1]);
+}
+
+static int64_t th_parameter_at(const char *source, int64_t open, int64_t index) {
+    int64_t name = th_next(source, open);
+    for (int64_t slot = 0; slot < index; slot++) {
+        name = th_next(source, th_next(source, th_next(source, th_next(source, name))));
+    }
+    return th_next(source, th_next(source, name));
+}
+
+static char *th_name_error(const char *source, int64_t at, const char *code,
+                           const char *reason, const char *name) {
+    Buffer message;
+    buffer_init(&message);
+    buffer_format(&message, "%s `%s`", reason, name);
+    char *error = th_fail(source, at, code, message.data);
+    free(message.data);
+    return error;
+}
+
+/* A member has two extra columns (owner and slot) before its signature. */
+static char *th_signature_refs(const char *source, const ThTable *raw, const char *path,
+                               const ThRow *decl, const char *binder, const char *argument) {
+    size_t offset = strcmp(decl->f[0], "member") == 0 ? 2 : 0;
+    char *params = owned_text(decl->f[5 + offset]);
+    char *next = params;
+    Buffer refs;
+    buffer_init(&refs);
+    for (int64_t index = 0; ; index++) {
+        bool result = !*next;
+        const char *name = result ? decl->f[6 + offset] : next;
+        next += strcspn(next, ",");
+        if (*next) *next++ = '\0';
+        char *ref = th_ref(raw, path, name, binder, argument);
+        if (!*ref) {
+            int64_t at = result ? th_int(decl, 9 + offset)
+                : th_parameter_at(source, th_int(decl, 8 + offset), index);
+            char *error = th_name_error(source, at, "E2S238", "unknown type", name);
+            free(ref);
+            free(refs.data);
+            free(params);
+            return error;
+        }
+        if (result) buffer_append(&refs, "|");
+        else if (index) buffer_append(&refs, ",");
+        buffer_append(&refs, ref);
+        free(ref);
+        if (result) break;
+    }
+    free(params);
+    return refs.data;
+}
+
+static char *th_collision(const char *owner, const char *owner_id,
+                          const ThRow *first, const ThRow *second) {
+    const char *name = second->f[3];
+    char *a = th_method(owner_id, th_int(first, 2), name);
+    char *b = th_method(owner_id, th_int(second, 2), name);
+    bool reverse = strcmp(b, a) < 0;
+    const ThRow *left = reverse ? second : first;
+    const ThRow *right = reverse ? first : second;
+    Buffer reason;
+    buffer_init(&reason);
+    buffer_format(&reason, "duplicate value member `%s` of `%s` (%s). "
+                  "Declarations %s@%s..%s, %s@%s..%s. Rename one member",
+                  name, owner, owner_id, reverse ? b : a, left->f[4], left->f[5],
+                  reverse ? a : b, right->f[4], right->f[5]);
+    char *error = th_error("E370", reason.data, th_int(second, 4), th_int(second, 5));
+    stage2_diagnostic_related(th_int(first, 4), th_int(first, 5), "declaration");
+    free(reason.data);
+    free(a);
+    free(b);
+    return error;
+}
+
+static int64_t th_name_at(const char *source, const ThRow *decl) {
+    if (strcmp(decl->f[0], "function") == 0) return th_next(source, th_int(decl, 2));
+    return th_int(decl, strcmp(decl->f[0], "trait") == 0 ? 7 : 3);
+}
+
+/* Only traits and nominal types share a namespace. Look backwards only
+ * within the prefix already visited so an earlier refusal takes priority. */
+static char *th_check_name(const char *source, const ThTable *raw, const ThRow *decl) {
+    bool value = strcmp(decl->f[0], "function") == 0;
+    const char *name = decl->f[1];
+    int64_t at = th_name_at(source, decl);
+    for (const ThRow *prior = raw->rows; prior != decl; prior++) {
+        if (strcmp(prior->f[1], name) != 0) continue;
+        bool same = value ? strcmp(prior->f[0], "function") == 0 :
+            strcmp(prior->f[0], "trait") == 0 || strcmp(prior->f[0], "nominal") == 0;
+        if (!same) continue;
+        int64_t first = th_name_at(source, prior);
+        Buffer reason;
+        buffer_init(&reason);
+        buffer_format(&reason, "duplicate %s name `%s`, first declared at bytes %" PRId64 "..%" PRId64,
+                      value ? "value" : "type", name, first, token_end(source, first));
+        char *error = th_fail(source, at, "E2S246", reason.data);
+        stage2_diagnostic_related(first, token_end(source, first), "declaration");
+        free(reason.data);
+        return error;
+    }
+    if (!value && reserved_type_name(name))
+        return th_name_error(source, at, "E2S238", "reserved type name", name);
+    if (value || !strcmp(decl->f[0], "trait")) {
+        const char *binder = decl->f[value ? 10 : 5];
+        if (reserved_type_name(binder))
+            return th_name_error(source, th_int(decl, value ? 14 : 8),
+                                 "E2S238", "reserved type name", binder);
+    }
+    return NULL;
+}
+
+static void th_binder_row(Buffer *out, const char *source, const char *owner,
+                          const char *parameter, const char *name, int64_t at) {
+    buffer_format(out, "type-parameter|%s|%s|%s|0|%" PRId64 "|%" PRId64 "\n",
+                  parameter, owner, name, at, token_end(source, at));
+}
+
+static char *th_trait_head(Buffer *out, const char *source, const char *path,
+                           const ThTable *raw, const ThRow *decl) {
+    char *owner = th_trait_id(path, decl);
+    char *parameter = gr_parameter_id(owner, 0);
+    Buffer argument, methods;
+    buffer_init(&argument);
+    buffer_init(&methods);
+    buffer_format(&argument, "02%s", parameter);
+    buffer_format(out, "trait|%s|%s|%s|%s|%s|%s|%s\n", owner, decl->f[1], decl->f[2],
+                  parameter, decl->f[6], decl->f[3], decl->f[4]);
+    th_binder_row(out, source, owner, parameter, decl->f[5], th_int(decl, 8));
+    char *error = NULL;
+    for (int64_t slot = 0; slot < th_int(decl, 6); slot++) {
+        const ThRow *member = th_member(raw, decl->f[3], slot);
+        const char *name = member->f[3];
+        const ThRow *prior = th_find_member(raw, decl->f[3], name, slot);
+        if (prior) {
+            error = th_collision(decl->f[1], owner, prior, member);
+            break;
+        }
+        char *refs = th_signature_refs(source, raw, path, member, decl->f[5], argument.data);
+        if (strncmp(refs, "error[", 6) == 0) {
+            error = refs;
+            break;
+        }
+        char *id = th_method(owner, slot, name);
+        buffer_format(&methods, "%s%s", slot ? "," : "", id);
+        buffer_format(out, "method|%s|%s|%s|%" PRId64 "|%s|%s|%s\n",
+                      id, owner, name, slot, refs, member->f[4], member->f[5]);
+        free(id);
+        free(refs);
+    }
+    if (!error) {
+        char *descriptor = th_descriptor(owner);
+        buffer_format(out, "dictionary-descriptor|%s|%s|abi1|%s\n", descriptor, owner, methods.data);
+        free(descriptor);
+    }
+    free(methods.data);
+    free(argument.data);
+    free(parameter);
+    free(owner);
+    return error;
+}
+
+static char *th_function_head(Buffer *out, const char *source, const char *path,
+                              const ThTable *raw, const ThRow *decl) {
+    char *id = th_symbol(path, "local", "function", decl->f[1]);
+    const char *binder = decl->f[10], *bound = decl->f[11];
+    char *parameter = *binder ? gr_parameter_id(id, 0) : owned_text("");
+    Buffer argument;
+    buffer_init(&argument);
+    buffer_format(&argument, "02%s", parameter);
+    char *refs = th_signature_refs(source, raw, path, decl, binder, argument.data);
+    char *error = NULL;
+    if (strncmp(refs, "error[", 6) == 0) {
+        error = refs;
+    } else {
+        buffer_format(out, "function|%s|%s|%s|%s|%s|%s\n",
+                      id, decl->f[1], parameter, refs, decl->f[2], decl->f[3]);
+        free(refs);
+        if (*binder) th_binder_row(out, source, id, parameter, binder, th_int(decl, 14));
+        if (*bound) {
+            const ThRow *target = th_get(raw, "trait", bound);
+            if (!strcmp(binder, bound) || !target) {
+                error = th_name_error(source, th_int(decl, 13), "E2S239", "unknown trait", bound);
+            } else {
+                char *owner = th_trait_id(path, target);
+                char *dictionary = th_dictionary_parameter(id);
+                char *descriptor = th_descriptor(owner);
+                buffer_format(out, "bound|%s|%s|%s|%s|%s|%s\n", id, parameter, owner,
+                              argument.data, decl->f[12], decl->f[15]);
+                buffer_format(out, "dictionary-parameter|%s|%s|0|%s|%s|%s\n",
+                              dictionary, id, descriptor, parameter, owner);
+                free(descriptor);
+                free(dictionary);
+                free(owner);
+            }
+        }
+    }
+    free(argument.data);
+    free(parameter);
+    free(id);
+    return error;
+}
+
+static char *th_heads(const char *source, const char *path, const ThTable *raw) {
+    Buffer out;
+    buffer_init(&out);
+    buffer_append(&out, "kofun-trait-hir/v1\n");
+    for (size_t i = 0; i < raw->count; i++) {
+        const ThRow *decl = &raw->rows[i];
+        const char *kind = decl->f[0], *name = decl->f[1];
+        if (strcmp(kind, "nominal") && strcmp(kind, "trait") && strcmp(kind, "function")) continue;
+        char *error = th_check_name(source, raw, decl);
+        if (!error) {
+            if (strcmp(kind, "nominal") == 0) {
+                char *ref = th_ref(raw, path, name, "", "");
+                if (!*ref)
+                    error = th_name_error(source, th_int(decl, 5), "E2S238",
+                                          "unresolved or cyclic type alias", name);
+                else {
+                    const char *canonical = th_canonical(raw, name);
+                    const ThRow *target = th_get(raw, "nominal", canonical);
+                    buffer_format(&out, "type|%s|%s|%s|%s\n", name,
+                                  target ? target->f[2] : "foreign", canonical, ref);
+                }
+                free(ref);
+            } else if (strcmp(kind, "trait") == 0) {
+                error = th_trait_head(&out, source, path, raw, decl);
+            } else {
+                error = th_function_head(&out, source, path, raw, decl);
+            }
+        }
+        if (error) {
+            free(out.data);
+            return error;
+        }
+    }
+    return out.data;
+}
+
+/* Point to the original signatures, even when the implementation reorders
+ * its methods. Preserve the requirement as a related diagnostic span. */
+static char *th_diff(const char *reason, const char *name, int64_t start, int64_t end,
+                     int64_t other, int64_t stop) {
+    Buffer message;
+    buffer_init(&message);
+    buffer_format(&message, "%s `%s`, declaration at bytes %" PRId64 "..%" PRId64,
+                  reason, name, other, stop);
+    char *error = th_error("E2S246", message.data, start, end);
+    stage2_diagnostic_related(other, stop, "declaration");
+    free(message.data);
+    return error;
+}
+
+static char *th_signature_error(const char *source, const ThRow *expected, const ThRow *actual,
+                                const char *want, const char *got) {
+    const char *name = expected->f[3];
+    int64_t open = th_int(actual, 10), other = th_int(expected, 10);
+    char *required = pattern_record_field(want, 0);
+    char *supplied = pattern_record_field(got, 0);
+    int64_t count = gr_comma_count(required);
+    bool same_count = count == gr_comma_count(supplied);
+    free(required);
+    free(supplied);
+    if (!same_count)
+        return th_diff("wrong parameter count for", name, open, balanced_end(source, open, "(", ")"),
+                       other, balanced_end(source, other, "(", ")"));
+    for (int64_t i = 0; i < count; ++i) {
+        size_t width = strcspn(want, ",|");
+        if (width != strcspn(got, ",|") || memcmp(want, got, width) != 0) {
+            int64_t a = th_parameter_at(source, open, i);
+            int64_t b = th_parameter_at(source, other, i);
+            return th_diff("wrong parameter type for", name, a, token_end(source, a), b, token_end(source, b));
+        }
+        want += width + 1;
+        got += width + 1;
+    }
+    int64_t a = th_int(actual, 11), b = th_int(expected, 11);
+    return th_diff("wrong result type for", name, a, token_end(source, a), b, token_end(source, b));
+}
+
+/* Check supplied names in source order, then fill slots in trait order. */
+static char *th_entries(const char *source, const char *path, const ThTable *raw,
+                        const ThRow *decl, const ThRow *impl, const char *argument,
+                        const char *trait_id, const char *dictionary, Buffer *names, Buffer *entries) {
+    int64_t expected = th_int(decl, 6), supplied = th_int(impl, 6);
+    const char *owner = decl->f[3], *implementation = impl->f[2];
+    for (int64_t i = 0; i < supplied; ++i) {
+        const ThRow *member = th_member(raw, implementation, i);
+        const char *name = member->f[3];
+        int64_t at = th_next(source, th_int(member, 4));
+        const ThRow *prior = th_find_member(raw, implementation, name, i);
+        if (prior) {
+            int64_t previous = th_next(source, th_int(prior, 4));
+            return th_diff("duplicate implementation member", name, at, token_end(source, at),
+                           previous, token_end(source, previous));
+        }
+        if (!th_find_member(raw, owner, name, expected)) {
+            if (supplied == expected) {
+                /* Refer to the first unfulfilled slot in trait order. */
+                for (int64_t slot = 0; slot < expected; ++slot) {
+                    const ThRow *missing = th_member(raw, owner, slot);
+                    if (th_find_member(raw, implementation, missing->f[3], supplied)) continue;
+                    int64_t other = th_next(source, th_int(missing, 4));
+                    return th_diff("unknown implementation member", name, at, token_end(source, at),
+                                   other, token_end(source, other));
+                }
+            }
+            Buffer reason;
+            buffer_init(&reason);
+            buffer_format(&reason, "extra implementation member `%s`", name);
+            char *error = th_error("E2S238", reason.data, th_int(member, 4), th_int(member, 5));
+            free(reason.data);
+            return error;
+        }
+        if (i) buffer_append(names, ",");
+        buffer_append(names, name);
+    }
+    for (int64_t slot = 0; slot < expected; ++slot) {
+        const ThRow *requirement = th_member(raw, owner, slot);
+        const char *name = requirement->f[3];
+        const ThRow *method = th_find_member(raw, implementation, name, supplied);
+        if (!method)
+            return th_diff("missing implementation member", name, th_int(impl, 2), th_int(impl, 3),
+                           th_int(requirement, 4), th_int(requirement, 5));
+        char *want = th_signature_refs(source, raw, path, requirement, decl->f[5], argument);
+        if (strncmp(want, "error[", 6) == 0) return want;
+        char *got = th_signature_refs(source, raw, path, method, "", "");
+        if (strncmp(got, "error[", 6) == 0) {
+            free(want);
+            return got;
+        }
+        if (strcmp(want, got) != 0) {
+            char *error = th_signature_error(source, requirement, method, want, got);
+            free(want);
+            free(got);
+            return error;
+        }
+        char *id = th_method(trait_id, slot, name);
+        buffer_format(entries, "dictionary-entry|%s|%" PRId64 "|%s|%s|%s|%s|%s\n",
+                      dictionary, slot, id, name, got, method->f[4], method->f[5]);
+        free(id);
+        free(want);
+        free(got);
+    }
+    return NULL;
+}
+
+static char *th_request(const char *name, const char *arg, const char *receiver) {
+    Buffer key;
+    buffer_init(&key);
+    buffer_format(&key, "%s[%s] for %s", name, arg, receiver);
+    return key.data;
+}
+
+/* Only earlier successful implementations appear in the output. */
+static char *th_overlap(const char *out, const ThRow *impl, const char *id, const char *key) {
+    Buffer needle;
+    buffer_init(&needle);
+    buffer_format(&needle, "implementation|%s", id);
+    int64_t prior = hir_record_start(out, needle.data, 0);
+    free(needle.data);
+    if (prior < 0) return NULL;
+    char *start = hir_field(out, prior, 6);
+    char *end = hir_field(out, prior, 7);
+    Buffer reason;
+    buffer_init(&reason);
+    buffer_format(&reason, "overlapping implementation `%s` (%s), declaration at bytes %s..%s",
+                  key, id, start, end);
+    char *error = th_error("E2S240", reason.data, th_int(impl, 2), th_int(impl, 3));
+    stage2_diagnostic_related(decimal_value(start), decimal_value(end), "declaration");
+    free(reason.data);
+    free(start);
+    free(end);
+    return error;
+}
+
+static char *th_append_instance(const char *source, const char *path, const ThTable *raw,
+                                const ThRow *impl, Buffer *out) {
+    const char *name = impl->f[1];
+    const ThRow *decl = th_get(raw, "trait", name);
+    if (!decl) return th_name_error(source, th_int(impl, 7), "E2S239", "unknown trait", name);
+    const char *arg_name = th_canonical(raw, impl->f[4]);
+    const char *self_name = th_canonical(raw, impl->f[5]);
+    if (!*arg_name) return th_fail(source, th_int(impl, 8), "E2S238", "unknown trait argument");
+    if (!*self_name) return th_fail(source, th_int(impl, 9), "E2S238", "unknown self type");
+    char *key = th_request(name, arg_name, self_name);
+    const ThRow *self = th_get(raw, "nominal", self_name);
+    if (strcmp(decl->f[2], "local") != 0 && (!self || strcmp(self->f[2], "local") != 0)) {
+        Buffer reason;
+        buffer_init(&reason);
+        buffer_format(&reason, "orphan implementation `%s`. Declare the trait or the outer self type in this package", key);
+        char *error = th_error("E2S241", reason.data, th_int(impl, 2), th_int(impl, 3));
+        free(reason.data);
+        free(key);
+        return error;
+    }
+    char *owner = th_trait_id(path, decl);
+    char *argument = th_ref(raw, path, arg_name, "", "");
+    char *receiver = th_ref(raw, path, self_name, "", "");
+    char *id = th_implementation(path, owner, argument, receiver);
+    char *error = th_overlap(out->data, impl, id, key);
+    free(key);
+    if (!error) {
+        Buffer names, entries;
+        buffer_init(&names);
+        buffer_init(&entries);
+        char *dictionary = th_dictionary(id);
+        error = th_entries(source, path, raw, decl, impl, argument, owner, dictionary, &names, &entries);
+        if (!error) {
+            char *descriptor = th_descriptor(owner);
+            buffer_format(out, "implementation|%s|%s|%s|%s|%s|%s|%s\n", id, owner, argument,
+                          receiver, names.data, impl->f[2], impl->f[3]);
+            buffer_format(out, "dictionary|%s|%s|%s|%s|%s|%s\n", dictionary, descriptor, id,
+                          owner, receiver, decl->f[6]);
+            buffer_append(out, entries.data);
+            free(descriptor);
+        }
+        free(dictionary);
+        free(names.data);
+        free(entries.data);
+    }
+    free(owner);
+    free(argument);
+    free(receiver);
+    free(id);
+    return error;
+}
+
+static char *th_instances(const char *source, const char *path, const ThTable *raw) {
+    char *heads = th_heads(source, path, raw);
+    if (strncmp(heads, "error[", 6) == 0) return heads;
+    Buffer out;
+    buffer_init(&out);
+    buffer_append(&out, heads);
+    free(heads);
+    for (size_t i = 0; i < raw->count; ++i) {
+        const ThRow *row = &raw->rows[i];
+        if (strcmp(row->f[0], "impl") != 0) continue;
+        char *error = th_append_instance(source, path, raw, row, &out);
+        if (error) {
+            free(out.data);
+            return error;
+        }
+    }
+    return out.data;
+}
+
+/* The two tables outlive every expression. Output belongs to the caller
+ * and is published only after checking all returned types. */
+typedef struct {
+    const char *source, *path;
+    const ThTable *raw, *instances;
+    const ThRow *caller;
+    const char *owner, *locals;
+    Buffer *output;
+} ThBody;
+
+static char *th_argument_ref(const char *refs, int64_t index) {
+    const char *start = refs;
+    while (index-- > 0) {
+        const char *comma = strchr(start, ',');
+        if (!comma) return owned_text("");
+        start = comma + 1;
+    }
+    size_t width = strcspn(start, ",");
+    char *value = allocate(width + 1);
+    memcpy(value, start, width);
+    value[width] = '\0';
+    return value;
+}
+
+typedef struct {
+    char *id, *key;
+    const char *reason;
+} ThCandidate;
+
+static int th_by_id(const void *left, const void *right) {
+    const ThCandidate *a = left, *b = right;
+    return strcmp(a->id, b->id);
+}
+
+/* Stable candidate disclosure includes both the trait argument and
+ * the self type. A matching receiver alone cannot discharge a bound. */
+static char *th_unsatisfied(const ThBody *body, const ThRow *callee, const char *trait_id,
+                            const char *type, int64_t start, int64_t end) {
+    const char *bound = callee->f[11];
+    const ThTable *raw = body->raw;
+    ThCandidate *near = allocate((raw->count + 1) * sizeof(*near));
+    size_t count = 0;
+    for (size_t i = 0; i < raw->count; ++i) {
+        const ThRow *decl = &raw->rows[i];
+        if (strcmp(decl->f[0], "impl") || strcmp(decl->f[1], bound)) continue;
+        const char *arg = th_canonical(raw, decl->f[4]);
+        const char *receiver = th_canonical(raw, decl->f[5]);
+        char *a = th_ref(raw, body->path, arg, "", "");
+        char *b = th_ref(raw, body->path, receiver, "", "");
+        ThCandidate *candidate = &near[count++];
+        candidate->id = th_implementation(body->path, trait_id, a, b);
+        candidate->key = th_request(bound, arg, receiver);
+        candidate->reason = !strcmp(arg, type) ? "self type" :
+            !strcmp(receiver, type) ? "trait argument" : "trait argument and self type";
+        free(a);
+        free(b);
+    }
+    qsort(near, count, sizeof(*near), th_by_id);
+    Buffer message;
+    buffer_init(&message);
+    char *request = th_request(bound, type, type);
+    buffer_format(&message, "unsatisfied bound `%s` required by `%s` at bytes %s..%s. Candidates ",
+                  request, callee->f[1], callee->f[13], callee->f[15]);
+    free(request);
+    if (!count) buffer_append(&message, "none");
+    for (size_t i = 0; i < count; ++i) {
+        if (i) buffer_append(&message, ", ");
+        buffer_format(&message, "%s (%s, mismatched %s)", near[i].key, near[i].id, near[i].reason);
+        free(near[i].key);
+        free(near[i].id);
+    }
+    free(near);
+    char *error = th_error("E2S247", message.data, start, end);
+    stage2_diagnostic_related(th_int(callee, 13), th_int(callee, 15), "required bound");
+    free(message.data);
+    return error;
+}
+
+static char *th_expression(const ThBody *body, int64_t at, int64_t depth, int64_t *end, char **result);
+
+static char *th_arguments(const ThBody *body, int64_t at, int64_t open, int64_t depth,
+                          const char *expected, int64_t *end, int64_t *count) {
+    const char *source = body->source;
+    int64_t cursor = th_next(source, open);
+    int64_t fault = delimiter_fault(source, open, ")");
+    if (fault >= 0) return delimiter_refusal(source, "argument list has an empty argument at this comma", fault);
+    const int64_t arity = gr_comma_count(expected);
+    *count = 0;
+    while (!token_equal(source, cursor, ")")) {
+        if (*count >= 4) return th_limit(source, cursor, "value arguments");
+        char *actual = NULL;
+        int64_t stop = cursor;
+        char *error = th_expression(body, cursor, depth + 1, &stop, &actual);
+        if (error) return error;
+        if (*count < arity) {
+            char *want = th_argument_ref(expected, *count);
+            if (strcmp(want, actual)) {
+                char reason[80];
+                snprintf(reason, sizeof(reason), "wrong argument type at slot %" PRId64, *count);
+                error = th_error("E2S238", reason, cursor, stop);
+            }
+            free(want);
+        }
+        free(actual);
+        if (error) return error;
+        ++*count;
+        cursor = skip_trivia(source, stop);
+        if (token_equal(source, cursor, ",")) cursor = th_next(source, cursor);
+        else if (!token_equal(source, cursor, ")")) return th_syntax(source, cursor, "argument separator");
+    }
+    *end = token_end(source, cursor);
+    if (*count != arity) return th_error("E2S238", "wrong argument count", at, *end);
+    return NULL;
+}
+
+static char *th_invocation(const ThBody *body, int64_t at, const char *word, int64_t next,
+                           int64_t depth, int64_t *end, char **result) {
+    const char *source = body->source, *path = body->path;
+    const ThTable *raw = body->raw;
+    const ThRow *target = NULL;
+    const bool method = token_equal(source, next, ".");
+    const char *binder;
+    int64_t open = next, count = 0;
+    char *argument = NULL, *concrete = NULL, *refs = NULL, *error = NULL;
+    char *owner = NULL, *method_id = NULL, *via = NULL, *dictionary_param = NULL;
+    if (method) {
+        if (strcmp(body->caller->f[11], word))
+            return th_name_error(source, at, "E2S239", "no bound provides trait", word);
+        const ThRow *trait_decl = th_get(raw, "trait", word);
+        int64_t name_at = th_next(source, next);
+        char *name = token_copy(source, name_at);
+        target = th_find_member(raw, trait_decl->f[3], name, th_int(trait_decl, 6));
+        if (!target) {
+            owner = th_trait_id(path, trait_decl);
+            Buffer message;
+            buffer_init(&message);
+            buffer_format(&message, "unknown value member `%s` of `%s` (%s)", name, word, owner);
+            error = th_fail(source, name_at, "E2S239", message.data);
+            free(message.data);
+            free(owner);
+            free(name);
+            return error;
+        }
+        open = th_next(source, name_at);
+        binder = trait_decl->f[5];
+        via = gr_parameter_id(body->owner, 0);
+        Buffer parameter;
+        buffer_init(&parameter);
+        buffer_format(&parameter, "02%s", via);
+        argument = parameter.data;
+        owner = th_trait_id(path, trait_decl);
+        method_id = th_method(owner, th_int(target, 2), name);
+        dictionary_param = th_dictionary_parameter(body->owner);
+        free(name);
+    } else {
+        target = th_get(raw, "function", word);
+        if (!target) return th_name_error(source, at, "E2S239", "unknown function", word);
+        if (!token_equal(source, next, "[") || !*target->f[11])
+            return th_fail(source, at, "E2S242", "expected a bounded function with one explicit type argument");
+        int64_t type_at = th_next(source, next), close = th_next(source, type_at);
+        if (!token_equal(source, close, "]")) return th_syntax(source, close, "one concrete type argument");
+        char *type = token_copy(source, type_at);
+        const char *canonical = th_canonical(raw, type);
+        if (!*canonical || !strcmp(type, body->caller->f[10])) {
+            free(type);
+            return th_fail(source, type_at, "E2S242", "expected a concrete call type");
+        }
+        concrete = owned_text(canonical);
+        free(type);
+        open = th_next(source, close);
+        binder = target->f[10];
+        argument = th_ref(raw, path, concrete, "", "");
+        owner = th_symbol(path, "local", "function", word);
+        dictionary_param = th_dictionary_parameter(owner);
+    }
+    if (!token_equal(source, open, "(")) {
+        error = th_syntax(source, open, "argument list");
+        goto done;
+    }
+    refs = th_signature_refs(source, raw, path, target, binder, argument);
+    if (!strncmp(refs, "error[", 6)) { error = refs; refs = NULL; goto done; }
+    char *type = strchr(refs, '|');
+    *type++ = '\0';
+    error = th_arguments(body, at, open, depth, refs, end, &count);
+    if (error) goto done;
+    if (method) {
+        buffer_format(body->output, "method-call|%s|%s|%s|%s|%s|%" PRId64 "|%s|%" PRId64 "|%" PRId64 "\n",
+                      body->owner, method_id, via, dictionary_param, target->f[2], count, type, at, *end);
+    } else {
+        char *trait_id = th_trait_id(path, th_get(raw, "trait", target->f[11]));
+        char *selected = th_implementation(path, trait_id, argument, argument);
+        if (!th_get(body->instances, "implementation", selected)) {
+            error = th_unsatisfied(body, target, trait_id, concrete, at, *end);
+        } else {
+            char *dictionary = th_dictionary(selected);
+            buffer_format(body->output, "call|%s|%s|%s|%" PRId64 "|%s|%s|%s|%s|%" PRId64 "|%" PRId64 "\n",
+                          body->owner, owner, argument, count, type, selected, dictionary, dictionary_param, at, *end);
+            free(dictionary);
+        }
+        free(selected);
+        free(trait_id);
+    }
+    if (!error) *result = owned_text(type);
+done:
+    free(owner);
+    free(dictionary_param);
+    free(method_id);
+    free(via);
+    free(argument);
+    free(concrete);
+    free(refs);
+    return error;
+}
+
+static char *th_expression(const ThBody *body, int64_t at, int64_t depth, int64_t *end, char **result) {
+    const char *source = body->source, *kind = token_kind(source, at);
+    const char *literal = !strcmp(kind, "integer") ? "Int" : !strcmp(kind, "string") ? "Text" :
+        token_equal(source, at, "true") || token_equal(source, at, "false") ? "Bool" : NULL;
+    *end = token_end(source, at);
+    if (strcmp(kind, "integer") == 0) {
+        CheckedPlaceArena arena = {0};
+        const char *value = cp_constant(&arena, source, at, *end);
+        bool invalid = !*value || cp_error_p(value);
+        capture_release(&arena, NULL);
+        if (invalid) return th_fail(source, at, "E2S238", "integer literal exceeds the Int range");
+    }
+    if (strcmp(kind, "string") == 0) {
+        char *checked = text_literal_c_form(source, at);
+        if (strncmp(checked, "error[", 6) == 0) return checked;
+        free(checked);
+    }
+    if (literal) {
+        *result = th_ref(body->raw, body->path, literal, "", "");
+        return NULL;
+    }
+    if (strcmp(kind, "identifier")) return th_syntax(source, at, "literal, parameter or bounded call");
+    int64_t next = th_next(source, at);
+    char *word = token_copy(source, at);
+    const char *locals = body->caller->f[!strcmp(body->caller->f[0], "member") ? 6 : 4];
+    int64_t local = gr_binder_ordinal(locals, word);
+    char *error = NULL;
+    if (local >= 0 && !token_equal(source, next, ".")) {
+        *result = th_argument_ref(body->locals, local);
+    } else if (!token_equal(source, next, ".") && !token_equal(source, next, "[") &&
+               !token_equal(source, next, "(")) {
+        error = th_name_error(source, at, "E2S238", "unknown value", word);
+    } else if (depth >= 16) {
+        error = th_limit(source, at, "nested calls");
+    } else if (!*body->owner) {
+        error = th_fail(source, at, "E2S242", "implementation bodies require a literal or parameter");
+    } else {
+        error = th_invocation(body, at, word, next, depth, end, result);
+    }
+    free(word);
+    return error;
+}
+
+static char *th_bodies(const char *source, const char *path, const ThTable *raw) {
+    char *instances = th_instances(source, path, raw);
+    if (!strncmp(instances, "error[", 6)) return instances;
+    ThTable facts = th_table(instances);
+    Buffer out;
+    buffer_init(&out);
+    buffer_append(&out, instances);
+    free(instances);
+    char *error = NULL;
+    for (size_t i = 0; i < raw->count && !error; ++i) {
+        const ThRow *decl = &raw->rows[i];
+        const bool member = !strcmp(decl->f[0], "member");
+        if (member ? !th_int(decl, 9) : strcmp(decl->f[0], "function") != 0) continue;
+        size_t offset = member ? 2 : 0;
+        char *owner = member ? owned_text("") : th_symbol(path, "local", "function", decl->f[1]);
+        const char *binder = member ? "" : decl->f[10];
+        Buffer argument;
+        buffer_init(&argument);
+        if (*binder) {
+            char *id = gr_parameter_id(owner, 0);
+            buffer_format(&argument, "02%s", id);
+            free(id);
+        }
+        char *refs = th_signature_refs(source, raw, path, decl, binder, argument.data);
+        free(argument.data);
+        if (!strncmp(refs, "error[", 6)) { free(owner); error = refs; break; }
+        char *type = strchr(refs, '|');
+        *type++ = '\0';
+        int64_t head = th_next(source, th_int(decl, 7 + offset));
+        if (!token_equal(source, head, "return")) {
+            error = th_syntax(source, head, "one return expression");
+        } else {
+            const ThBody body = {source, path, raw, &facts, decl, owner, refs, &out};
+            int64_t value = th_next(source, head), end = value;
+            char *actual = NULL;
+            error = th_expression(&body, value, 0, &end, &actual);
+            if (!error) {
+                int64_t close = skip_trivia(source, end);
+                if (close != th_int(decl, 3 + offset) - 1)
+                    error = th_syntax(source, close, "end of function body");
+                else if (strcmp(type, actual))
+                    error = th_error("E2S238", "wrong return type", value, end);
+            }
+            free(actual);
+        }
+        free(refs);
+        free(owner);
+    }
+    th_table_free(&facts);
+    if (error) { free(out.data); return error; }
+    return out.data;
+}
+
+static int64_t th_start(const char *source) {
+    if (!strstr(source, "trait") && !strstr(source, "impl")) return -1;
+    int64_t prior = -1, length = source_length(source);
+    for (int64_t at = skip_trivia(source, 0); at < length; ) {
+        int64_t next = th_next(source, at);
+        const char *open = token_equal(source, at, "{") ? "{" :
+                           token_equal(source, at, "(") ? "(" :
+                           token_equal(source, at, "[") ? "[" : NULL;
+        if (open) {
+            const char *close = *open == '{' ? "}" : *open == '(' ? ")" : "]";
+            int64_t end = balanced_end(source, at, open, close);
+            if (end <= at) return -1;
+            next = skip_trivia(source, end);
+        } else if ((prior < 0 || (!token_equal(source, prior, "fn") &&
+                    !token_equal(source, prior, "type") && !token_equal(source, prior, "let"))) &&
+                   (token_equal(source, at, "trait") || token_equal(source, at, "impl"))) {
+            /* A record named impl can also be followed by type arguments. */
+            int64_t name = next;
+            if (token_equal(source, at, "impl") && token_equal(source, next, "[")) {
+                int64_t end = balanced_end(source, next, "[", "]");
+                if (end <= next) return -1;
+                name = skip_trivia(source, end);
+            } else if (token_equal(source, at, "impl") && token_equal(source, next, "!")) {
+                name = th_next(source, next);
+            }
+            if (strcmp(token_kind(source, name), "identifier") == 0) {
+                int64_t after = th_next(source, name);
+                if (token_equal(source, after, "[") ||
+                    token_equal(source, after, "{") ||
+                    (token_equal(source, at, "impl") && token_equal(source, after, "for"))) return at;
+            }
+        }
+        prior = at;
+        at = next;
+    }
+    return -1;
+}
+
+static char *th_checked(const char *source, const char *path) {
+    int64_t length = source_length(source);
+    if (length > 1048576)
+        return th_error("E2S243", "trait HIR limit exceeded for source bytes", 1048576, 1048577);
+    int64_t count = 0;
+    for (int64_t at = skip_lexical_trivia(source, 0); at < length; ) {
+        if (count++ >= 8192) return th_limit(source, at, "tokens");
+        int64_t end = token_end(source, at);
+        if (end - at > 127) return th_limit(source, at, "token bytes");
+        at = skip_lexical_trivia(source, end);
+    }
+    char *rows = th_collect(source);
+    if (!strncmp(rows, "error[", 6)) return rows;
+    if (!strstr(rows, "\ntrait|") && !strstr(rows, "\nimpl|")) {
+        free(rows);
+        return th_syntax(source, skip_trivia(source, 0), "trait or implementation");
+    }
+    ThTable table = th_table(rows);
+    free(rows);
+    char *result = th_bodies(source, path, &table);
+    th_table_free(&table);
+    return result;
+}
+
+/* The normal compiler performs the same resolution. It must never pass
+ * this checked HIR to the unbounded-function C emitter. */
+static char *th_boundary(const char *source) {
+    int64_t at = th_start(source);
+    if (at < 0) return NULL;
+    char *checked = th_checked(source, "unit.kofun");
+    if (!strncmp(checked, "error[", 6)) return checked;
+    free(checked);
+    return th_fail(source, at, "E2S244", "trait HIR checked. Dictionary lowering to C is unsupported");
+}
+
+static char *trait_hir_document(const char *source, const char *path) {
+    char *tokens = lex_source(source);
+    if (!strncmp(tokens, "error[", 6)) return tokens;
+    free(tokens);
+    return th_checked(source, path);
+}
+
+static int emit_trait_hir_file(const char *input, const char *output, const char *logical_path) {
+    Stage2FileIdentity identity = stage2_same_file(input, output);
+    if (identity == STAGE2_FILE_LOOKUP_ERROR) { stage2_host_lookup_error(); return 2; }
+    if (identity == STAGE2_FILE_SAME) {
+        puts("error[E2S245]: trait HIR input and output must be distinct");
+        return 1;
+    }
+    if (!scoped_hir_logical_path(logical_path)) {
+        puts("error[E2S245]: trait HIR logical path must be canonical relative UTF-8 (1..4096 bytes)");
+        return 1;
+    }
+    size_t source_bytes = 0;
+    char *source = read_file_with_length(input, &source_bytes);
+    if (source_bytes > UINT32_MAX) {
+        puts("error[E2S245]: trait HIR source span exceeds u32");
+        free(source);
+        return 1;
+    }
+    /* Validate the complete byte span before lexing can stop at a NUL. */
+    if (memchr(source, 0, source_bytes)) {
+        KofunUnicodeError error;
+        if (!kofun_unicode_validate_source((const uint8_t *)source, source_bytes, &error)) {
+            char message[1024];
+            kofun_unicode_format_error(&error, getenv("KOFUN_DIAGNOSTIC_LOCALE"), message, sizeof(message));
+            puts(message);
+            free(source);
+            return 1;
+        }
+    }
+    char *document = trait_hir_document(source, logical_path);
+    free(source);
+    if (strncmp(document, "error[", 6) == 0) { puts(document); free(document); return 1; }
+    bool written = write_file_transactional(output, document);
+    free(document);
+    if (!written) { puts("error[E2S245]: cannot commit trait HIR output"); return 1; }
+    return 0;
+}
+
 static int emit_scope_hir_v2_file(const char *input, const char *output, const char *logical_path) {
     Stage2FileIdentity identity = stage2_same_file(input, output);
     if (identity == STAGE2_FILE_LOOKUP_ERROR) { stage2_host_lookup_error(); return 2; }
@@ -55096,6 +56540,9 @@ int main(int argc, char **argv) {
     if (argc == 5 && strcmp(argv[1], "--emit-adt-pattern-hir") == 0) {
         return emit_adt_pattern_hir_file(argv[2], argv[3], argv[4]);
     }
+    if (argc == 5 && strcmp(argv[1], "--emit-trait-hir") == 0) {
+        return emit_trait_hir_file(argv[2], argv[3], argv[4]);
+    }
     if (argc == 4 && strcmp(argv[1], "--emit-scope-hir") == 0) {
         return emit_scope_hir_file(argv[2], argv[3]);
     }
@@ -55124,6 +56571,7 @@ int main(int argc, char **argv) {
             "       kofun-stage2 --emit-generic-record-hir INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --emit-generic-adt-hir INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --emit-adt-pattern-hir INPUT.kofun OUTPUT.hir LOGICAL-PATH\n"
+            "       kofun-stage2 --emit-trait-hir INPUT.kofun OUTPUT.hir LOGICAL-PATH\n"
             "       kofun-stage2 --emit-capture-hir-v2 INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --emit-complete-capture-hir-v2 INPUT.kofun OUTPUT.json LOGICAL-PATH\n"
             "       kofun-stage2 --check-scoped-ownership INPUT.kofun OUTPUT.json LOGICAL-PATH\n"

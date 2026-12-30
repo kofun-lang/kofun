@@ -61,6 +61,7 @@ export const GROUPS = Object.freeze([
             'generic-record-hir', 'generic-records-stage2', 'generic-adt-hir', 'generic-adts-stage2',
             'law-declaration-hir', 'law-operation-bodies', 'law-case-plan', 'law-bool-counterexample', 'hm-levels', 'effect-inference',
             'pure-boundary', 'traits',
+            'traits-production-hir',
             'trait-dictionary-c11',
             'fixed-decimal-profile', 'decimal-backend-profiles',
             'generics-execution-profile', 'generic-proof-kernel-profile',
