@@ -1032,7 +1032,7 @@ tasks:
       - "sh spec/adt-match-v2/check.sh"
 
   adt-pattern-hir:
-    desc: "Verify non-generic ADT pattern identities, alternatives, binding scopes and limits"
+    desc: "Verify concrete ADT pattern types, payload paths, alternatives, binding scopes and limits"
     cmds:
       - "sh tests/conformance/adt-pattern-hir/check.sh"
 

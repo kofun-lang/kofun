@@ -522,6 +522,8 @@ node	source	1	required-today	required	tests/concurrency/hir/check.mjs
 node	source	1	required-today	required	tests/concurrency/places/check.mjs
 node	source	1	required-today	required	tests/conformance/adt-pattern-hir/check.mjs
 node	source	1	required-today	required	tests/conformance/adt-pattern-hir/expected.mjs
+node	source	1	required-today	required	tests/conformance/adt-pattern-hir/generic-refusals.mjs
+node	source	1	required-today	required	tests/conformance/adt-pattern-hir/generic.mjs
 node	source	1	required-today	required	tests/conformance/adt-pattern-hir/limits.mjs
 node	source	1	required-today	required	tests/conformance/adt-pattern-hir/refusals.mjs
 node	source	1	required-today	required	tests/conformance/aggregate-bridge/check-capability-truth.mjs

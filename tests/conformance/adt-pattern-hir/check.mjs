@@ -4,7 +4,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { bytes, loadCompiler, text } from "../../../bootstrap/stage2/host-driver.mjs";
 import { expected, ownerId } from "./expected.mjs";
-import { budget, refusals } from "./refusals.mjs";
+import { budget, genericSubject, refusals } from "./refusals.mjs";
+import { genericCases, checkGeneric } from "./generic.mjs";
+import { genericDiagnostic, genericLimits, genericRefusals } from "./generic-refusals.mjs";
+import { constructedTypeId, declarationTypeId, primitiveTypeId } from "../../../spec/generic-adt-hir-v1/model.mjs";
 import { limitCases } from "./limits.mjs";
 
 const directory = process.argv[2];
@@ -153,6 +156,62 @@ ordinary("comment", 0);
 ordinary("nested", 3,
     "error[E2S24]: general pattern syntax is parsed but not executable in Stage 2 Core at byte " +
     nested.indexOf("Wrap(Present") + "\n");
+
+// The original generic scrutinee now resolves to a concrete instance.
+const simple = records(compare({ name: "generic-subject", source: genericSubject() }));
+const opt = declarationTypeId("unit.kofun", "Opt", "adt");
+const int = primitiveTypeId("Int");
+const optInt = constructedTypeId(opt, [{ tag: "primitive", id: int }]);
+assert.equal(simple.find(r => r[0] === "match")[2], optInt);
+assert.deepEqual(simple.find(r => r[0] === "binding").slice(2, 6), ["x", int, opt + ".c1:0", "read"]);
+
+// Remapping the pattern document changes its file record. Its nominal
+// identities still belong to the anonymous unit.
+function genericDocument(name) {
+    const path = local(name + ".json");
+    const args = [local(name + ".kofun"), path, "unit.kofun"];
+    assert.equal(run("seed-O2", ["--emit-generic-adt-hir", ...args], 0), "");
+    const generic = read(path);
+    fs.unlinkSync(path);
+    printed = "";
+    assert.ok(host.emit_generic_adt_hir_file(...args.map(bytes)));
+    assert.equal(printed, "");
+    assert.equal(read(path), generic, name);
+    return JSON.parse(generic);
+}
+
+for (const sample of genericCases()) {
+    const { name, source } = sample;
+    const document = compare(sample);
+    checkGeneric(sample, document, genericDocument(name));
+    if (name === "generic-swap") {
+        ordinary(name, 3, "error[E2S24]: general pattern syntax is parsed but not executable in Stage 2 Core at byte " +
+            source.indexOf("Hold(Right") + "\n");
+    }
+}
+// Generic HIR lists written closed terms. Pattern resolution also counts
+// the Opt[P7] introduced only by substituting Host[P7]'s payload.
+const applications = new Map([
+    ["generic-formal-named-opt", 0],
+    ["generic-binder-nominal-8", 7],
+    ["generic-trailing-repeat", 8],
+]);
+for (const sample of [...genericRefusals(), ...genericLimits()]) {
+    const document = compare({ ...sample, diagnostic: genericDiagnostic(sample) });
+    if (applications.has(sample.name)) {
+        const { declarations } = genericDocument(sample.name);
+        const seen = declarations.find(d => d.name === "Opt").applications;
+        const expected = Array.from({ length: applications.get(sample.name) }, (_, i) =>
+            constructedTypeId(opt, [{ tag: "nominal", arguments: [],
+                id: declarationTypeId("unit.kofun", "P" + i, "record") }]));
+        assert.deepEqual(seen.map(a => a.id), expected, sample.name);
+        applications.delete(sample.name);
+    }
+    if (sample.name === "generic-trailing-comma") {
+        assert.equal(records(document).find(r => r[0] === "match")[2], optInt);
+    }
+}
+assert.equal(applications.size, 0);
 
 // Compare lexical references, including outer roles used in an inner arm.
 // Mark the expected reads in the source so identical spellings cannot hide
