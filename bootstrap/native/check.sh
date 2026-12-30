@@ -761,6 +761,10 @@ if test -z "$AARCH64_DEBUGGER"; then
     done
 fi
 if test -n "$AARCH64_RUNNER" && test -n "$AARCH64_DEBUGGER"; then
+    # QEMU starts stopped at main. Break one AArch64 instruction later,
+    # still on line 3 (main through main+11, checked above). GDB's prologue
+    # heuristic can move a symbolic breakpoint to line 4. Suppress addresses
+    # so a stop within a line prints the same named frame as a line boundary.
     gdbstub_port=${KOFUN_AARCH64_GDB_PORT:-45023}
     "$AARCH64_RUNNER" -g "$gdbstub_port" \
         "$WORK/core_debug_lines_42-aarch64-debug.elf" \
@@ -774,8 +778,9 @@ if test -n "$AARCH64_RUNNER" && test -n "$AARCH64_DEBUGGER"; then
             -ex 'set debuginfod enabled off' \
             -ex 'set pagination off' \
             -ex 'set architecture aarch64' \
+            -ex 'set print address off' \
             -ex "target remote localhost:$gdbstub_port" \
-            -ex 'break main' \
+            -ex 'break *main+4' \
             -ex 'continue' \
             -ex 'bt' \
             -ex 'next' \
