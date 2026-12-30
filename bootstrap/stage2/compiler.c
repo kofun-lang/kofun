@@ -41043,6 +41043,19 @@ static char *validate_authority_uses(const char *source) {
     return result;
 }
 
+/* #1921. After a scope failure this probe only chooses the exit
+ * class. Preserve the original diagnostic and its binding span in
+ * both adapters, including when the probe itself reports E2S20. */
+static int scope_failure_status(const char *source) {
+    Stage2AuthorityContext *context = stage2_active_authority_context;
+    stage2_active_authority_context = NULL;
+    char *ownership = borrowed_collection_check(source);
+    stage2_active_authority_context = context;
+    int status = strcmp(ownership, "ok") == 0 ? 3 : 1;
+    free(ownership);
+    return status;
+}
+
 static bool unsupported_lowering_error(const char *diagnostic) {
     return strncmp(
                diagnostic,
@@ -41234,7 +41247,6 @@ static bool stage2_compile_outcome(
     result->scope_hir = build_scope_hir(source);
     if (strncmp(result->scope_hir, "error[", 6) == 0) {
         char *scope_error = result->scope_hir;
-        char *ownership;
         result->scope_hir = result->scope_prefix_hir;
         result->scope_prefix_hir = NULL;
         result->scope_committed = result->scope_hir != NULL;
@@ -41249,14 +41261,8 @@ static bool stage2_compile_outcome(
             goto done;
         }
         free(list_fallback);
-        Stage2StructuredDiagnostic saved = context == NULL ?
-            (Stage2StructuredDiagnostic){0} : context->diagnostic;
         result->diagnostic = scope_error;
-        ownership = borrowed_collection_check(source);
-        result->exit_class =
-            strncmp(ownership, "error[", 6) == 0 ? 1u : 3u;
-        free(ownership);
-        if (context != NULL) context->diagnostic = saved;
+        result->exit_class = scope_failure_status(source);
         goto done;
     }
     free(result->scope_prefix_hir);
@@ -42324,10 +42330,8 @@ static int compile_file_with_bundle(
                 return 1;
             }
             free(list_fallback);
-            char *ownership = borrowed_collection_check(source);
-            int status = strcmp(ownership, "ok") == 0 ? 3 : 1;
+            int status = scope_failure_status(source);
             puts(hir);
-            free(ownership);
             free(hir);
             free(ir);
             free(tokens);

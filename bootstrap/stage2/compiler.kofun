@@ -28809,6 +28809,13 @@ fn validate_authority_uses(source: Text) -> Text {
     return "ok"
 }
 
+# #1921. This probe chooses only the exit class. The scope failure
+# retains the original diagnostic and binding span.
+fn scope_failure_status(source: Text) -> Int {
+    if borrowed_collection_check(source) == "ok" { return 3 }
+    return 1
+}
+
 fn unsupported_lowering_error(diagnostic: Text) -> Bool {
     return starts_with(
         diagnostic,
@@ -30850,11 +30857,7 @@ fn compile_file_outputs(
                 return 1
             }
             print(hir)
-            let ownership = borrowed_collection_check(source)
-            if ownership == "ok" {
-                return 3
-            }
-            return 1
+            return scope_failure_status(source)
         }
         let mut root_input = -1
         if authority_check != "ok" { root_input = decimal_value(authority_check) }

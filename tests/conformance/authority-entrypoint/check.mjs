@@ -233,18 +233,14 @@ for (const item of cases) {
                     assert.equal(run.stdout, adapter === "cli" ? output + ".c\n" : "", output);
                     if (adapter === "cli") assert.ok(artifacts[0]?.includes("main("), output);
                 }
-                // A failed scope recovers differently in the command's
-                // scratch context. The API owns the structured scope error.
-                if (code !== "E2S35" || adapter === "api") {
-                    assert.equal(report[2], "code|" + (code || "-"), output);
-                    if (primary) assert.equal(report[3], "primary|" + primary.join("|"), output);
-                    assert.deepEqual(report.slice(4), related ? [related] : [], output);
-                }
+                assert.equal(report[2], "code|" + (code || "-"), output);
+                if (primary) assert.equal(report[3], "primary|" + primary.join("|"), output);
+                assert.deepEqual(report.slice(4), related ? [related] : [], output);
                 for (const artifact of artifacts) {
                     if (artifact) assert.doesNotMatch(artifact, /entry-candidate\||transfer\|kofun\.environment-authority/);
                 }
                 const diagnostic = status ? run.stdout : "";
-                const data = { flow, count: Number(report[0].split("|")[1]), diagnostic };
+                const data = { flow, count: Number(report[0].split("|")[1]), diagnostic, report };
                 if (!baseline) {
                     checkTransfer(item, flow);
                     if (name === "opt-in") mutations(item, flow);
