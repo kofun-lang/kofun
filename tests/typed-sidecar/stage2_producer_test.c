@@ -58,7 +58,15 @@ typedef struct {
 } Capture;
 
 typedef struct {
+    const char *code;
+    KofunSemanticSpan primary;
+    KofunSemanticSpan related;
+    const char *label;
+} ExpectedDiagnostic;
+
+typedef struct {
     KofunSemanticSink *downstream;
+    const ExpectedDiagnostic *expected;
     Capture capture;
     unsigned calls[AUDIT_PHASES];
     unsigned reject_phase;
@@ -441,6 +449,16 @@ static bool audit_diagnostic(
 ) {
     Audit *audit = (Audit *)context;
     if (!audit_enter(audit, AUDIT_DIAGNOSTIC)) return false;
+    if (audit->expected != NULL) {
+        const ExpectedDiagnostic *expected = audit->expected;
+        CHECK(text_is(diagnostic->code, expected->code));
+        CHECK(diagnostic->primary_span.start == expected->primary.start);
+        CHECK(diagnostic->primary_span.end == expected->primary.end);
+        CHECK(diagnostic->related_count == 1u);
+        CHECK(diagnostic->related[0].span.start == expected->related.start);
+        CHECK(diagnostic->related[0].span.end == expected->related.end);
+        CHECK(text_is(diagnostic->related[0].label, expected->label));
+    }
     if (audit->downstream != NULL &&
         !kofun_semantic_diagnostic(audit->downstream, diagnostic)) {
         return false;
@@ -719,7 +737,8 @@ static void test_invalid_paths_emit_nothing(
 static void test_dual_sink(
     const uint8_t *source,
     size_t source_length,
-    const char *logical_path
+    const char *logical_path,
+    const ExpectedDiagnostic *expected
 ) {
     Audit direct;
     Audit decoded;
@@ -738,6 +757,7 @@ static void test_dual_sink(
     unsigned phase;
     memset(&direct, 0, sizeof(direct));
     memset(&decoded, 0, sizeof(decoded));
+    direct.expected = decoded.expected = expected;
     memset(&rejected, 0, sizeof(rejected));
     memset(&input, 0, sizeof(input));
     CHECK(stream != NULL);
@@ -785,6 +805,11 @@ static void test_dual_sink(
     CHECK(kofun_semantic_replay_stream(
         bytes, length, &decoded_sink, &replay_error
     ));
+    if (expected != NULL) {
+        CHECK(direct_result.compiler_exit_class == 1u);
+        CHECK(direct.calls[AUDIT_DIAGNOSTIC - 1u] == 1u);
+        CHECK(decoded.calls[AUDIT_DIAGNOSTIC - 1u] == 1u);
+    }
     CHECK(direct.capture.length == decoded.capture.length);
     CHECK(memcmp(
         direct.capture.bytes,
@@ -818,6 +843,31 @@ static void test_dual_sink(
     audit_destroy(&decoded);
     audit_destroy(&rejected);
     kofun_semantic_stream_destroy(stream);
+}
+
+/* #1244. Both the live sink and the replayed stream must point at the
+ * returned identifier and the transfer or parameter that explains it. */
+static void test_authority_diagnostics(void) {
+    static const uint8_t moved[] =
+        "fn once(take root: RootAuthority) -> Int {\n"
+        "    take root\n    return root\n}\n"
+        "fn main() -> Int { return 0 }\n";
+    static const uint8_t borrowed[] =
+        "fn escape(read authority: EnvironmentAuthority) -> EnvironmentAuthority {\n"
+        "    return authority\n}\n"
+        "fn main() -> Int { return 0 }\n";
+    uint32_t use = source_offset(moved, "root\n}");
+    uint32_t take = source_offset(moved, "take root\n");
+    uint32_t escape = source_offset(borrowed, "authority\n}");
+    uint32_t parameter = source_offset(borrowed, "authority:");
+    const ExpectedDiagnostic reuse = {
+        "E354", {use, use + 4u}, {take, take + 9u}, "transferred by `take`"
+    };
+    const ExpectedDiagnostic returned = {
+        "E355", {escape, escape + 9u}, {parameter, parameter + 9u}, "borrowed here"
+    };
+    test_dual_sink(moved, sizeof(moved) - 1u, "src/reuse.kofun", &reuse);
+    test_dual_sink(borrowed, sizeof(borrowed) - 1u, "src/escape.kofun", &returned);
 }
 
 static void reject_phase_preserves_language(
@@ -1182,11 +1232,12 @@ int main(int argc, char **argv) {
          path_index < sizeof(valid_paths) / sizeof(valid_paths[0]);
          path_index += 1u) {
         CHECK(kofun_semantic_validate_logical_path(text(valid_paths[path_index])));
-        test_dual_sink(valid_source, valid_length, valid_paths[path_index]);
+        test_dual_sink(valid_source, valid_length, valid_paths[path_index], NULL);
     }
     test_dual_sink(
-        invalid_source, invalid_length, "src/invalid.kofun"
+        invalid_source, invalid_length, "src/invalid.kofun", NULL
     );
+    test_authority_diagnostics();
     for (phase = AUDIT_BEGIN; phase <= AUDIT_END; phase += 1u) {
         if (phase == AUDIT_DIAGNOSTIC) continue;
         reject_phase_preserves_language(

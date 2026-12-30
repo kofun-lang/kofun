@@ -1,0 +1,10 @@
+# diagnostic-mode: compile
+# expect-code: E2S236
+# expect-span: byte 194
+fn consume(take root: RootAuthority) -> Int { return 0 }
+
+fn probe(take root: RootAuthority) -> Int {
+    return consume(root)
+}
+
+fn main() -> Int { return 0 }
