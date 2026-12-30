@@ -155,6 +155,7 @@ cc	invoke	7	required-today	optional	tests/conformance/adt-usefulness-v2/run.sh
 cc	invoke	5	required-today	required	tests/conformance/adt/run.sh
 cc	invoke	1	required-today	required	tests/conformance/aggregate-bridge/run.sh
 cc	invoke	1	required-today	required	tests/conformance/authority-affine-state/run.sh
+cc	invoke	1	required-today	required	tests/conformance/authority-entrypoint/run.sh
 cc	invoke	1	required-today	required	tests/conformance/backends/c11-stage1.sh
 cc	invoke	1	required-today	required	tests/conformance/backends/c11-stage2.sh
 cc	invoke	6	required-today	required	tests/conformance/bytes-carrier/run.sh
@@ -346,6 +347,7 @@ node	invoke	2	required-today	required	tests/conformance/adt/run.sh
 node	invoke	7	required-today	required	tests/conformance/aggregate-bridge/run.sh
 node	invoke	3	required-today	required	tests/conformance/authority-affine-state/run.sh
 node	invoke	1	required-today	required	tests/conformance/authority-carrier/run.sh
+node	invoke	1	required-today	required	tests/conformance/authority-entrypoint/run.sh
 node	invoke	1	required-today	required	tests/conformance/authority-structural-kind/run.sh
 node	invoke	1	required-today	unknown	tests/conformance/backends/wasm32-node.sh
 node	invoke	2	required-today	required	tests/conformance/bytes-read-stream/run.sh
@@ -533,6 +535,7 @@ node	source	1	required-today	required	tests/conformance/aggregate-bridge/check-p
 node	source	1	required-today	required	tests/conformance/aggregate-bridge/check-sidecar.mjs
 node	source	1	required-today	required	tests/conformance/authority-affine-state/check.mjs
 node	source	1	required-today	required	tests/conformance/authority-affine-state/flow-cases.mjs
+node	source	1	required-today	required	tests/conformance/authority-entrypoint/check.mjs
 node	source	1	required-today	required	tests/conformance/authority-structural-kind/list-payloads.mjs
 node	source	1	required-today	required	tests/conformance/bytes-read-stream/pair.mjs
 node	source	1	required-today	required	tests/conformance/callable-purity/pair.mjs
@@ -781,6 +784,7 @@ shell-build-driver	source	1	required-today	required	tests/conformance/adt/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/aggregate-bridge/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/authority-affine-state/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/authority-carrier/run.sh
+shell-build-driver	source	1	required-today	required	tests/conformance/authority-entrypoint/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/authority-structural-kind/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/backends/c11-stage1.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/backends/c11-stage2.sh
