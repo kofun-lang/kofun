@@ -51240,6 +51240,19 @@ static char *ga_application(const char *source, const char *table, const char *n
     return app.data;
 }
 
+/* In a declaration body a formal can shadow a nominal. Find nested
+ * concrete applications, but never count an open term as an instance. */
+static bool ga_bound_use(const char *source, int64_t at, int64_t end, const char *binders) {
+    if (!*binders) return false;
+    for (; at < end; at = skip_trivia(source, token_end(source, at))) {
+        char *word = token_copy(source, at);
+        bool bound = gr_binder_ordinal(binders, word) >= 0;
+        free(word);
+        if (bound) return true;
+    }
+    return false;
+}
+
 /* The applications of the declaration `name`, as a JSON array or an
  * `error[...]`: every concrete `name[...]` the file writes, in first-use order,
  * each distinct argument tuple once. One pass of the file per declaration keeps
@@ -51252,18 +51265,30 @@ static char *ga_applications_of(const char *source, const char *table, const cha
     Buffer out;
     buffer_init(&out);
     int64_t length = source_length(source), found = 0;
+    int64_t declaration_end = 0;
+    char *binders = owned_text("");
     int64_t cursor = after_optional_module_header(source, 0);
     while (cursor < length) {
         int64_t after = skip_trivia(source, token_end(source, cursor));
-        if (token_equal(source, cursor, name) &&
+        if (token_equal(source, cursor, "type")) {
+            char *head = token_copy(source, after);
+            char *current = ga_row(table, head);
+            if (*current && ga_number(current, 2) == cursor) {
+                declaration_end = type_declaration_end(source, cursor);
+                free(binders);
+                binders = ga_field(current, 3);
+                after = skip_trivia(source, token_end(source, type_equals_token(source, cursor)));
+            }
+            free(head); free(current);
+        } else if (token_equal(source, cursor, name) &&
             strcmp(token_kind(source, cursor), "identifier") == 0 &&
             after < length && token_equal(source, after, "[")) {
             int64_t close = balanced_end(source, after, "[", "]");
-            if (close >= 0) {
+            if (close >= 0 && (cursor >= declaration_end || !ga_bound_use(source, cursor, close, binders))) {
                 char *app = ga_application(source, table, name, decl,
                     token_end(source, after), close - 1);
                 if (strncmp(app, "error[", 6) == 0) {
-                    free(out.data);
+                    free(binders); free(out.data);
                     return app;
                 }
                 if (app[0] != '\0' && strstr(out.data, app) == NULL) {
@@ -51273,7 +51298,7 @@ static char *ga_applications_of(const char *source, const char *table, const cha
                         buffer_init(&message);
                         buffer_format(&message, "`%s` has more than 8 instantiations", name);
                         char *error = gr_refusal("E2S208", message.data, decl);
-                        free(message.data); free(app); free(out.data);
+                        free(message.data); free(app); free(binders); free(out.data);
                         return error;
                     }
                     if (out.length > 0) buffer_append(&out, ",");
@@ -51287,7 +51312,7 @@ static char *ga_applications_of(const char *source, const char *table, const cha
     Buffer result;
     buffer_init(&result);
     buffer_format(&result, "[%s]", out.data);
-    free(out.data);
+    free(binders); free(out.data);
     return result.data;
 }
 
@@ -51635,12 +51660,20 @@ static int emit_generic_adt_hir_file(const char *input, const char *output,
 typedef struct {
     char *name, *owner, *payload;
     int64_t ordinal;
+    bool generic;
 } ApConstructor;
+
+typedef struct {
+    char *identity, *id, *owner;
+    bool adt;
+} ApInstance;
 
 typedef struct {
     const char *source, *table, *hir;
     ApConstructor *constructors;
     size_t count;
+    ApInstance *instances;
+    size_t instance_count;
 } ApUnit;
 
 /* A unary alternative ends in either no binding or a single binding role.
@@ -51737,9 +51770,10 @@ static char *ap_constructors(ApUnit *unit) {
             free(row); free(kind);
             return ap_invalid("pattern type redeclares a primitive", decl);
         }
-        bool concrete = strcmp(kind, "adt") == 0 && type_parameter_open(source, decl) < 0;
+        bool adt = strcmp(kind, "adt") == 0;
+        bool generic = type_parameter_open(source, decl) >= 0;
         free(kind);
-        if (!concrete) { free(row); continue; }
+        if (!adt) { free(row); continue; }
         char *shape = ga_shape(source, decl);
         if (*shape) { free(row); return shape; }
         free(shape);
@@ -51750,6 +51784,7 @@ static char *ap_constructors(ApUnit *unit) {
             ApConstructor *ctor = &unit->constructors[unit->count++];
             ctor->owner = ga_field(row, 4);
             ctor->ordinal = j;
+            ctor->generic = generic;
             ctor->name = token_copy(source, head);
             ctor->payload = NULL;
             if (token_equal(source, after, "(")) {
@@ -51761,8 +51796,8 @@ static char *ap_constructors(ApUnit *unit) {
                     free(row);
                     return ap_invalid("invalid pattern payload type", type);
                 }
-                ctor->payload = copy_span(source, type, stop);
-                if (!strchr(ctor->payload, '[') && !gr_primitive(ctor->payload)) {
+                ctor->payload = gr_substitute_tokens(source, type, stop, "", "");
+                if (!generic && !strchr(ctor->payload, '[') && !gr_primitive(ctor->payload)) {
                     char *nominal = ga_row(unit->table, ctor->payload);
                     bool known = *nominal != '\0';
                     free(nominal);
@@ -51779,14 +51814,210 @@ static char *ap_constructors(ApUnit *unit) {
     return NULL;
 }
 
+/* #1283. A constructed TypeId identifies a particular application. Each
+ * constructor and payload path still refers to the declaration's ordinal. */
+static char *aggregate_argument_hexes(const char *, const char *, const char *);
+
+static const ApInstance *ap_instance(const ApUnit *unit, const char *identity) {
+    for (size_t i = 0; i < unit->instance_count; i++)
+        if (!strcmp(unit->instances[i].identity, identity)) return &unit->instances[i];
+    return NULL;
+}
+
+static char *ap_register_instance(ApUnit *unit, const char *identity, int64_t at) {
+    if (!strchr(identity, '[') || ap_instance(unit, identity)) return NULL;
+    char *base = const_type_base(identity);
+    char *decl = ga_row(unit->table, base);
+    char *binders = ga_field(decl, 3);
+    if (!*decl || !*binders) {
+        free(binders); free(decl); free(base);
+        return ap_invalid("invalid constructed pattern type", at);
+    }
+    free(binders);
+    char *owner = ga_field(decl, 4);
+    size_t count = 0;
+    for (size_t i = 0; i < unit->instance_count; i++)
+        if (!strcmp(unit->instances[i].owner, owner)) count++;
+    if (count >= 8) {
+        Buffer message;
+        buffer_init(&message);
+        buffer_format(&message, "`%s` has more than 8 instantiations", base);
+        char *error = gr_refusal("E2S208", message.data, ga_number(decl, 2));
+        free(message.data); free(owner); free(decl); free(base);
+        return error;
+    }
+    char *args = aggregate_argument_hexes(unit->source, identity, "unit.kofun");
+    char *kind = ga_field(decl, 1);
+    bool adt = !strcmp(kind, "adt");
+    /* At most eight entries per generic declaration, including applications
+     * reached only by substituting the fields of another declaration. */
+    ApInstance *item = &unit->instances[unit->instance_count++];
+    item->identity = owned_text(identity);
+    item->owner = owner;
+    item->id = gr_constructed_id(owner, args);
+    item->adt = adt;
+    free(kind); free(args); free(decl); free(base);
+    char *arguments = gr_executable_args(identity);
+    int64_t arity = gr_lines(arguments);
+    for (int64_t i = 0; i < arity; i++) {
+        char *arg = gr_line(arguments, i);
+        char *error = ap_register_instance(unit, arg, at);
+        free(arg);
+        if (error) { free(arguments); return error; }
+    }
+    free(arguments);
+    if (!adt) {
+        int64_t fields = record_field_count(unit->source, identity);
+        for (int64_t i = 0; i < fields; i++) {
+            char *field = record_field_text(unit->source, identity, i, true);
+            char *error = ap_register_instance(unit, field, at);
+            free(field);
+            if (error) return error;
+        }
+        return NULL;
+    }
+    for (size_t i = 0; i < unit->count; i++) {
+        const ApConstructor *ctor = &unit->constructors[i];
+        if (!ctor->payload || strcmp(ctor->owner, owner)) continue;
+        char *payload = adt_payload_type(unit->source, identity, ctor->name);
+        char *error = *payload ? ap_register_instance(unit, payload, at) :
+            ap_invalid("invalid pattern payload type", at);
+        free(payload);
+        if (error) return error;
+    }
+    return NULL;
+}
+
+/* An application cannot continue past a primitive or parameter leaf. */
+static char *ap_arguments(const char *source, int64_t open, int64_t end,
+                          const char *binders, int64_t declaration_end) {
+    int64_t fault = delimiter_fault(source, open, "]");
+    if (fault >= 0) return gr_refusal("E2S213", "malformed type argument", fault);
+    int64_t previous = open;
+    for (int64_t at = ap_next(source, open); at < end - 1; ) {
+        int64_t next = ap_next(source, at);
+        if (!strcmp(token_kind(source, at), "identifier")) {
+            if (token_equal(source, next, "[")) {
+                char *word = token_copy(source, at);
+                bool invalid = gr_primitive(word) ||
+                    (at < declaration_end && gr_binder_ordinal(binders, word) >= 0);
+                free(word);
+                if (invalid) return ap_invalid("invalid constructed pattern type", at);
+            }
+            if (!token_equal(source, previous, "[") && !token_equal(source, previous, ","))
+                return gr_refusal("E2S213", "malformed type argument", at);
+        }
+        previous = at;
+        at = next;
+    }
+    return NULL;
+}
+
+static char *ap_application(ApUnit *unit, int64_t at, int64_t open,
+                            int64_t *argument_end, const char *binders, int64_t declaration_end) {
+    const char *source = unit->source;
+    int64_t end = balanced_end(source, open, "[", "]");
+    if (end <= open) return gr_refusal("E2S213", "unterminated type arguments", open);
+    if (end > *argument_end) *argument_end = end;
+    char *error = ap_arguments(source, open, end, binders, declaration_end);
+    if (error) return error;
+    if (at < declaration_end && ga_bound_use(source, at, end, binders)) return NULL;
+    char *ref = ga_type(source, unit->table, at, end, "", "", "", "", -1);
+    if (!strncmp(ref, "error[", 6)) return ref;
+    free(ref);
+    char *identity = gr_substitute_tokens(source, at, end, "", "");
+    error = ap_register_instance(unit, identity, at);
+    free(identity);
+    return error;
+}
+
+static char *ap_instances(ApUnit *unit) {
+    const char *source = unit->source;
+    char *listed = ga_listed(unit->table);
+    int64_t count = gr_lines(listed);
+    if (!count) { free(listed); return NULL; }
+    /* Apply declaration checks first, then source application checks in
+     * generic HIR order. Neither a wildcard nor a phantom can hide an error. */
+    for (int pass = 0; pass < 2; pass++) {
+        for (int64_t i = 0; i < count; i++) {
+            char *name = gr_line(listed, i);
+            char *row = ga_row(unit->table, name);
+            char *kind = ga_field(row, 1);
+            int64_t start = ga_number(row, 2);
+            if (!pass) {
+                int64_t equal = type_equals_token(source, start);
+                int64_t binder = ap_next(source, type_parameter_open(source, start));
+                for (; binder < equal; binder = ap_next(source, binder)) {
+                    char *word = token_copy(source, binder);
+                    bool primitive = gr_primitive(word);
+                    free(word);
+                    if (primitive) {
+                        free(name); free(row); free(kind); free(listed);
+                        return ap_invalid("pattern type redeclares a primitive", binder);
+                    }
+                }
+            }
+            char *checked = pass ? ga_applications_of(source, unit->table, name) :
+                ga_members_json(source, unit->table, start, kind, "", "");
+            free(name); free(row); free(kind);
+            if (!strncmp(checked, "error[", 6)) { free(listed); return checked; }
+            free(checked);
+        }
+    }
+    free(listed);
+    unit->instances = allocate((size_t)count * 8 * sizeof(ApInstance));
+    int64_t previous = -1, declaration_end = 0, argument_end = 0;
+    int64_t length = source_length(source);
+    char *binders = owned_text(""), *error = NULL;
+    for (int64_t at = after_optional_module_header(source, 0); at < length && !error; ) {
+        int64_t next = ap_next(source, at);
+        if (token_equal(source, at, "type")) {
+            char *name = token_copy(source, next);
+            char *decl = ga_row(unit->table, name);
+            if (*decl) {
+                declaration_end = type_declaration_end(source, at);
+                free(binders);
+                binders = ga_field(decl, 3);
+                next = ap_next(source, type_equals_token(source, at));
+            }
+            free(name); free(decl);
+        } else if (strcmp(token_kind(source, at), "identifier") == 0) {
+            char *name = token_copy(source, at);
+            char *decl = ga_row(unit->table, name);
+            bool formal = at < declaration_end && gr_binder_ordinal(binders, name) >= 0;
+            bool typed = at < argument_end || (previous >= 0 &&
+                (token_equal(source, previous, ":") || token_equal(source, previous, "->")));
+            if (token_equal(source, next, "[")) {
+                if (typed && (gr_primitive(name) || formal))
+                    error = ap_invalid("invalid constructed pattern type", at);
+                else if (typed && at < declaration_end && !*decl && !formal) {
+                    Buffer message;
+                    buffer_init(&message);
+                    buffer_format(&message, "unknown nominal type `%s`", name);
+                    error = gr_refusal("E2S207", message.data, at);
+                    free(message.data);
+                } else if (*decl && !formal)
+                    error = ap_application(unit, at, next, &argument_end, binders, declaration_end);
+            } else if (typed && !formal && *decl && type_parameter_open(source, ga_number(decl, 2)) >= 0) {
+                error = ga_type(source, unit->table, at, token_end(source, at), "", "", "", "", 0);
+            }
+            free(name); free(decl);
+        }
+        previous = at;
+        at = next;
+    }
+    free(binders);
+    return error;
+}
+
 static const ApConstructor *ap_constructor(const ApUnit *unit, const char *owner,
-                                            const char *name, bool *foreign) {
+                                            const char *name, bool include_generic, bool *foreign) {
     *foreign = false;
     for (size_t i = 0; i < unit->count; ++i) {
         const ApConstructor *ctor = &unit->constructors[i];
         if (strcmp(ctor->name, name) != 0) continue;
         if (strcmp(ctor->owner, owner) == 0) return ctor;
-        *foreign = true;
+        if (!ctor->generic || include_generic) *foreign = true;
     }
     return NULL;
 }
@@ -51795,7 +52026,14 @@ static const ApConstructor *ap_constructor(const ApUnit *unit, const char *owner
  * No constructed type is silently reduced to its bare declaration. */
 static char *ap_type(const ApUnit *unit, const char *name, int64_t start,
                      bool scrutinee, char **type_id, bool *adt) {
-    if (strchr(name, '[')) return ap_invalid("generic ADT patterns require substitution", start);
+    if (strchr(name, '[')) {
+        const ApInstance *instance = ap_instance(unit, name);
+        if (!instance) return ap_invalid("generic ADT patterns require substitution", start);
+        *adt = instance->adt;
+        if (scrutinee && !*adt) return ap_invalid("match scrutinee must have an ADT type", start);
+        *type_id = owned_text(instance->id);
+        return NULL;
+    }
     char *row = ga_row(unit->table, name);
     char *kind = ga_field(row, 1);
     *adt = strcmp(kind, "adt") == 0;
@@ -51894,10 +52132,12 @@ static char *ap_node(ApTree *tree, int64_t number, const char *parent, const cha
         bool explicit_payload = strcmp(syntax, "ConstructorPattern") == 0;
         bool foreign;
         display = pattern_record_field(record, 5);
-        ctor = ap_constructor(match->unit, type_id, display, &foreign);
+        const ApInstance *instance = ap_instance(match->unit, type);
+        const char *owner = instance ? instance->owner : type_id;
+        ctor = ap_constructor(match->unit, owner, display, adt || explicit_payload, &foreign);
         if (ctor) {
             kind = "constructor";
-            ctor_id = ap_id(type_id, 'c', ctor->ordinal);
+            ctor_id = ap_id(ctor->owner, 'c', ctor->ordinal);
             if ((explicit_payload ? ap_number(record, 12) : 0) != (ctor->payload ? 1 : 0))
                 error = ap_invalid("wrong constructor payload arity", start);
             else if (explicit_payload)
@@ -51926,7 +52166,10 @@ static char *ap_node(ApTree *tree, int64_t number, const char *parent, const cha
             buffer_init(&next);
             if (strcmp(path, "-") != 0) buffer_format(&next, "%s,", path);
             buffer_format(&next, "%s:0", ctor_id);
-            error = ap_node(tree, decimal_value(children), id, ctor->payload, next.data, depth + 1, columns + 1);
+            char *payload = strchr(type, '[') ? adt_payload_type(match->unit->source, type, ctor->name) : NULL;
+            error = ap_node(tree, decimal_value(children), id, payload ? payload : ctor->payload,
+                            next.data, depth + 1, columns + 1);
+            free(payload);
             free(next.data);
         } else {
             char *cursor = children;
@@ -52167,7 +52410,7 @@ static char *ap_uses(ApFunction *fn, const char *facts) {
                     }
                 }
                 bool constructor;
-                (void)ap_constructor(fn->unit, "", name, &constructor);
+                (void)ap_constructor(fn->unit, "", name, true, &constructor);
                 if ((inside || escaped) && !constructor && !constant_is_declared(fn->unit->source, name) &&
                     !(function_arity(fn->unit->source, name) >= 0 &&
                       call_argument_position(fn->unit->source, start))) {
@@ -52237,6 +52480,7 @@ static char *adt_pattern_document(const char *source, const char *logical_path) 
     free(cycle);
     ApUnit unit = { .source = source, .table = table };
     char *error = ap_constructors(&unit);
+    if (!error) error = ap_instances(&unit);
     char *hir = NULL;
     if (!error) {
         hir = build_scope_hir_candidates(source, true, false, true);
@@ -52269,6 +52513,12 @@ static char *adt_pattern_document(const char *source, const char *logical_path) 
         free(unit.constructors[i].payload);
     }
     free(unit.constructors);
+    for (size_t i = 0; i < unit.instance_count; i++) {
+        free(unit.instances[i].identity);
+        free(unit.instances[i].owner);
+        free(unit.instances[i].id);
+    }
+    free(unit.instances);
     hir_index_invalidate();
     free(hir); free(table);
     if (error) { free(out.data); return error; }

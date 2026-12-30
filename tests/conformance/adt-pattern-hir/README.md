@@ -1,4 +1,4 @@
-# Non-generic ADT pattern HIR
+# ADT pattern HIR
 
 Run `task adt-pattern-hir` to exercise the production C and Kofun entries.
 The standalone syntax tree, the flat exhaustiveness projection, and the
@@ -35,6 +35,25 @@ tracks source remapping separately. Nominals and primitive types reuse the
 generic ADT identity preimages. A constructor uses its owner's ID and its
 zero-based declaration ordinal (`.cN`). A nonempty path lists the constructor
 and the payload field ordinal `:0` at each descent, separated by commas.
+
+### Concrete payloads
+
+For a scrutinee of type `Wrap[Int, Text]` with a constructor
+`Hold(inner: Choice[B, A])`, the node inside `Hold` has the TypeId of
+`Choice[Text, Int]`. A field of type `Y` in `Choice[X, Y]` then has the
+primitive TypeId of `Int`. Reversing the type arguments changes both
+constructed IDs. The path still names the original declarations and slots.
+Two alternatives can share a binding only if its name, concrete type,
+field path and access mode all agree.
+
+The projection checks each generic declaration even if every arm uses a
+wildcard. It counts distinct concrete arguments per declaration, including
+applications reached only through substitution, nested type arguments or
+record fields. A type parameter shadows a same-named nominal in its scope.
+Primitive names are reserved. The generic ADT profile permits eight distinct
+instances and a depth of eight per written type reference.
+
+### Lexical bindings
 
 The function owner uses the `kofun.stage2.pattern-owner/v1` frame over the
 unit, LF, and function name. Matches and arms use ordinal suffixes `.mN`

@@ -19,6 +19,10 @@ fn main() {}
 `;
 }
 
+export function genericSubject() {
+    return program("Present(x)", "x", "type Opt[T] = | Missing | Present(n: T)", "Opt[Int]");
+}
+
 export function budget(limit, at) {
     const reasons = {
         constructors: "constructor count exceeds 64",
@@ -53,8 +57,6 @@ export function refusals() {
         program("_").replace("match value", "match absent"));
     invalid("scalar-subject", "", "value {", "match scrutinee must have an ADT type",
         program("_", "0", maybe, "Int"));
-    invalid("generic-subject", "", "value {", "generic ADT patterns require substitution",
-        program("Present(x)", "x", "type Opt[T] = | Missing | Present(n: T)", "Opt[Int]"));
     invalid("empty-match", "", "match", "empty match", program("_").replace("_ => { return 0 },", ""));
     invalid("empty-guard", "Present(x) if", "if", "malformed match guard");
     invalid("unknown-mode", "", "read", "unsupported match access mode", program("_", "0", maybe, "Maybe", "read "));
