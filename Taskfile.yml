@@ -356,6 +356,11 @@ tasks:
     cmds:
       - "sh tests/conformance/traits/run.sh"
 
+  traits-production-hir:
+    desc: "Verify production trait resolution, dictionary slots and bounded calls before C lowering"
+    cmds:
+      - "sh tests/conformance/traits-production-hir/check.sh"
+
   trait-dictionary-c11:
     desc: "Execute the bounded one-method Equal[Int] dictionary in C11"
     cmds:
@@ -1793,6 +1798,7 @@ tasks:
             effect-inference \
             pure-boundary \
             traits \
+            traits-production-hir \
             optional \
             optional-narrowing \
             optional-construction \

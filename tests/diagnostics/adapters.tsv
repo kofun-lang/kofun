@@ -37,6 +37,7 @@ selfhost-a1	tests/diagnostics/selfhost-a1/run.sh	verify	tests/diagnostics/report
 stage2	tests/diagnostics/stage2/run.sh	tests/diagnostics/stage2/bless.sh	tests/diagnostics/reports/stage2.tsv
 text-results	tests/conformance/text-results/run.sh	verify	tests/diagnostics/reports/text-results.tsv
 traits	tests/conformance/traits/run.sh	verify	tests/diagnostics/reports/traits.tsv
+traits-production-hir	tests/conformance/traits-production-hir/check.sh	verify	tests/diagnostics/reports/traits-production-hir.tsv
 unicode	tests/diagnostics/unicode/run.sh	verify	tests/diagnostics/reports/unicode.tsv
 visibility-api-leaks	tests/diagnostics/visibility-api-leaks.sh	verify	tests/diagnostics/reports/visibility-api-leaks.tsv
 wasm32	tests/diagnostics/wasm32/scoped.sh	verify	tests/diagnostics/reports/wasm32.tsv

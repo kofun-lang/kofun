@@ -3912,6 +3912,12 @@ fn validate_delimiter_surface(source: Text) -> Text {
 }
 
 fn parse_program(source: Text) -> Text {
+    let trait_at = th_start(source)
+    if trait_at >= 0 {
+        let checked = th_checked(source, "unit.kofun")
+        if starts_with(checked, "error[") { return checked }
+        return th_fail(source, trait_at, "E2S244", "trait HIR checked. Dictionary lowering to C is unsupported")
+    }
     # #882 owns attachment/lowering; refuse before ordinary call analysis can
     # reinterpret the trailing lambda as a separate expression.
     let surface_check = validate_trailing_lambda_surface(source)
@@ -30636,6 +30642,7 @@ fn compile_file_outputs(
     }
     if starts_with(ir, "error[") {
         print(ir)
+        if starts_with(ir, "error[E2S244]") { return 3 }
         return 1
     }
     write_text(tokens_path, tokens)
@@ -41370,6 +41377,950 @@ fn emit_adt_pattern_hir_file(input: Text, output: Text, logical_path: Text) -> B
     return true
 }
 
+# #1272. A trait owns an ordered descriptor. A concrete implementation
+# discharges exactly one coherence key in this closed single-file profile.
+# Use the same anonymous package, synthetic module and TypeRef framing as
+# generic declarations. "foreign" is a second package for the orphan check.
+fn th_package(path: Text, origin: Text) -> Text {
+    let mut logical = path
+    if origin == "foreign" { logical = "foreign/" + path }
+    return "kofun.package-id/v1\nkind=anonymous-single-file\nlogical-source=" + logical + "\n"
+}
+
+fn th_symbol(path: Text, origin: Text, kind: Text, name: Text) -> Text {
+    let package = th_package(path, origin)
+    let module_id = scoped_hir_hash_frame("kofun.id.module/v1", scoped_hir_text_hex(
+        "kofun.module-id-input/v1\npackage-payload-begin\n" + package +
+        "package-payload-end\nkind=synthetic-root\n"), "", "", "")
+    let mut ns = "1\nname=type"
+    if kind == "function" { ns = "0\nname=value" }
+    let namespace_id = scoped_hir_hash_frame("kofun.id.namespace/v1",
+        scoped_hir_text_hex("kofun.namespace-id/v1\ntag=" + ns + "\n"), "", "", "")
+    let key = "800100000020" + module_id + "800200000020" + namespace_id +
+        "8003" + scoped_hir_hex(len(kind), 8) + scoped_hir_text_hex(kind) +
+        "8004" + scoped_hir_hex(len(name), 8) + scoped_hir_text_hex(name)
+    return scoped_hir_hash_frame("kofun.id.symbol/v1", key, "", "", "")
+}
+
+fn th_method(owner: Text, slot: Int, name: Text) -> Text {
+    return scoped_hir_hash_frame("kofun.id.method/v1", owner, scoped_hir_hex(slot, 4),
+        scoped_hir_text_hex(name), "")
+}
+
+fn th_descriptor(owner: Text) -> Text {
+    return scoped_hir_hash_frame("kofun.id.dictionary-descriptor/v1", owner, "0001", "", "")
+}
+
+fn th_dictionary(implementation: Text) -> Text {
+    return scoped_hir_hash_frame("kofun.id.dictionary/v1", implementation, "0001", "", "")
+}
+
+fn th_dictionary_parameter(owner: Text) -> Text {
+    return scoped_hir_hash_frame("kofun.id.dictionary-parameter/v1", owner, "0000", "", "")
+}
+
+# Payload: implementing package, trait, one canonical argument, self,
+# zero binders, zero nested constraints, local-trait-or-type coherence.
+fn th_implementation(path: Text, trait_id: Text, argument: Text, receiver: Text) -> Text {
+    let package_id = scoped_hir_hash_frame("kofun.id.package/v1",
+        scoped_hir_text_hex(th_package(path, "local")), "", "", "")
+    return scoped_hir_hash_frame("kofun.id.implementation/v1", package_id, trait_id,
+        "0001" + argument, receiver + "0000000001")
+}
+
+fn th_error(code: Text, reason: Text, start: Int, end: Int) -> Text {
+    return "error[" + code + "]: " + reason + " at bytes " + diagnostic_span(start, end)
+}
+
+fn th_fail(source: Text, at: Int, code: Text, reason: Text) -> Text {
+    let mut end = at
+    if at < len(source) { end = token_end(source, at) }
+    if end < at { end = len(source) }
+    return th_error(code, reason, at, end)
+}
+
+fn th_limit(source: Text, at: Int, resource: Text) -> Text {
+    return th_fail(source, at, "E2S243", "trait HIR limit exceeded for " + resource)
+}
+
+fn th_syntax(source: Text, at: Int, expected: Text) -> Text {
+    return th_fail(source, at, "E2S237", "expected " + expected)
+}
+
+# The declaration pass stores source coordinates and spellings only.
+# Bind names after collecting every owner, including later declarations.
+fn th_next(source: Text, at: Int) -> Int {
+    if at >= len(source) { return len(source) }
+    let end = token_end(source, at)
+    if end <= at { return len(source) }
+    return skip_trivia(source, end)
+}
+
+fn th_get(rows: Text, key: Text) -> Text {
+    let at = hir_record_start(rows, key, 0)
+    if at < 0 { return "" }
+    return text_slice(rows, at, capture_line_end(rows, at))
+}
+
+fn th_signature(source: Text, start: Int, owner: Text, requirement: Bool, remaining: Int) -> Text {
+    let name_at = th_next(source, start)
+    if token_kind(source, name_at) != "identifier" { return th_syntax(source, name_at, "function name") }
+    let name = token_text(source, name_at)
+    let mut cursor = th_next(source, name_at)
+    let mut binder = ""
+    let mut bound = ""
+    let mut parameter = 0
+    let mut colon = 0
+    let mut trait_at = 0
+    let mut bound_end = 0
+    if token_text(source, cursor) == "[" {
+        if owner != "" { return th_fail(source, cursor, "E2S242", "generic members are unsupported") }
+        parameter = th_next(source, cursor)
+        if token_kind(source, parameter) != "identifier" { return th_syntax(source, parameter, "type parameter") }
+        binder = token_text(source, parameter)
+        cursor = th_next(source, parameter)
+        if token_text(source, cursor) == ":" {
+            colon = cursor
+            trait_at = th_next(source, colon)
+            if token_kind(source, trait_at) != "identifier" { return th_syntax(source, trait_at, "trait name") }
+            bound = token_text(source, trait_at)
+            cursor = th_next(source, trait_at)
+            if token_text(source, cursor) != "[" { return th_syntax(source, cursor, "bound arguments") }
+            let arg = th_next(source, cursor)
+            let end = th_next(source, arg)
+            if token_text(source, end) != "]" { return th_syntax(source, end, "one bound argument") }
+            bound_end = token_end(source, end)
+            if token_text(source, arg) != binder {
+                return th_error("E2S242", "bound must apply directly to its type parameter", colon, bound_end)
+            }
+            cursor = th_next(source, end)
+        }
+        if token_text(source, cursor) == "," {
+            let second = th_next(source, cursor)
+            let separator = th_next(source, second)
+            if token_text(source, separator) == ":" {
+                let extra = th_next(source, separator)
+                let open = th_next(source, extra)
+                let end = balanced_end(source, open, "[", "]")
+                if end > open { return th_error("E2S242", "only one bound is supported", separator, end) }
+            }
+            return th_fail(source, second, "E2S242", "only one type parameter is supported")
+        }
+        if token_text(source, cursor) != "]" { return th_syntax(source, cursor, "closing type bracket") }
+        cursor = th_next(source, cursor)
+    }
+    if token_text(source, cursor) != "(" { return th_syntax(source, cursor, "parameter list") }
+    let parameters = cursor
+    let fault = delimiter_fault(source, parameters, ")")
+    if fault >= 0 { return delimiter_refusal("parameter list has an empty parameter at this comma", fault) }
+    cursor = th_next(source, cursor)
+    let mut names = ""
+    let mut types = ""
+    let mut quota = remaining
+    while token_text(source, cursor) != ")" {
+        if token_kind(source, cursor) != "identifier" { return th_syntax(source, cursor, "parameter name") }
+        let name_start = cursor
+        let label = token_text(source, cursor)
+        if generic_record_binder_ordinal(names, label) >= 0 {
+            return th_fail(source, cursor, "E2S238", "duplicate parameter `" + label + "`")
+        }
+        names = gf_add(names, label)
+        cursor = th_next(source, cursor)
+        if token_text(source, cursor) != ":" { return th_syntax(source, cursor, "parameter type annotation") }
+        cursor = th_next(source, cursor)
+        if token_kind(source, cursor) != "identifier" { return th_syntax(source, cursor, "parameter type") }
+        if quota == 0 {
+            return th_error("E2S243", "trait HIR limit exceeded for parameters", name_start, token_end(source, cursor))
+        }
+        quota = quota - 1
+        types = gf_add(types, token_text(source, cursor))
+        cursor = th_next(source, cursor)
+        if token_text(source, cursor) == "," {
+            cursor = th_next(source, cursor)
+        } else if token_text(source, cursor) != ")" { return th_syntax(source, cursor, "parameter separator") }
+    }
+    cursor = th_next(source, cursor)
+    if token_text(source, cursor) != "->" { return th_syntax(source, cursor, "result arrow") }
+    let result_at = th_next(source, cursor)
+    if token_kind(source, result_at) != "identifier" { return th_syntax(source, result_at, "result type") }
+    let result = token_text(source, result_at)
+    let mut end = token_end(source, result_at)
+    let mut body = 0
+    cursor = th_next(source, result_at)
+    if token_text(source, cursor) == "{" {
+        body = cursor
+        end = balanced_end(source, body, "{", "}")
+        if end <= body { return th_syntax(source, body, "closed function body") }
+        if requirement {
+            return th_error("E372", "member `" + owner + "." + name +
+                "` has a default body in a closed member scope. Move the body into each implementation", body, end)
+        }
+    } else if !requirement {
+        return th_syntax(source, cursor, "function body")
+    }
+    let signature = name + "|" + to_text(start) + "|" + to_text(end) + "|" + names + "|" + types +
+        "|" + result + "|" + to_text(body) + "|" + to_text(parameters) + "|" + to_text(result_at)
+    if owner != "" { return signature }
+    return signature + "|" + binder + "|" + bound + "|" + to_text(colon) + "|" +
+        to_text(trait_at) + "|" + to_text(parameter) + "|" + to_text(bound_end)
+}
+
+fn th_inheritance(source: Text, start: Int) -> Text {
+    let at = th_next(source, start)
+    let mut end = token_end(source, start)
+    if token_kind(source, at) == "identifier" {
+        end = token_end(source, at)
+        let open = th_next(source, at)
+        if token_text(source, open) == "[" {
+            let close = balanced_end(source, open, "[", "]")
+            if close > open { end = close }
+        }
+    }
+    return th_error("E371", "inherited member source `" + text_slice(source, start, end) +
+        "` is unsupported. Traits contain only direct declarations. Put a bound on the function", start, end)
+}
+
+fn th_collect(source: Text) -> Text {
+    let mut rows = "\n"
+    let mut at = skip_trivia(source, 0)
+    let mut traits = 0
+    let mut nominals = 0
+    let mut implementations = 0
+    let mut functions = 0
+    let mut requirements = 0
+    let mut methods = 0
+    let mut parameters = 0
+    while at < len(source) {
+        let mut origin = "local"
+        if token_text(source, at) == "foreign" {
+            origin = "foreign"
+            at = th_next(source, at)
+            if token_text(source, at) != "type" && token_text(source, at) != "trait" {
+                return th_syntax(source, at, "foreign type or trait")
+            }
+        }
+        let kind = token_text(source, at)
+        let name_at = th_next(source, at)
+        let name = token_text(source, name_at)
+        let mut cursor = th_next(source, name_at)
+        if kind == "type" {
+            if nominals >= 64 { return th_limit(source, at, "nominal types") }
+            nominals = nominals + 1
+            if token_kind(source, name_at) != "identifier" { return th_syntax(source, name_at, "type name") }
+            let mut alias = ""
+            let mut target = 0
+            if token_text(source, cursor) == "=" {
+                target = th_next(source, cursor)
+                if token_kind(source, target) != "identifier" { return th_syntax(source, target, "alias target") }
+                alias = token_text(source, target)
+                cursor = th_next(source, target)
+            }
+            rows = rows + "nominal|" + name + "|" + origin + "|" + to_text(name_at) +
+                "|" + alias + "|" + to_text(target) + "\n"
+        } else if kind == "fn" {
+            if functions >= 128 { return th_limit(source, at, "functions") }
+            functions = functions + 1
+            let sig = th_signature(source, at, "", false, 512 - parameters)
+            if starts_with(sig, "error[") { return sig }
+            parameters = parameters + generic_record_comma_count(hir_field(sig, 0, 3))
+            rows = rows + "function|" + sig + "\n"
+            cursor = skip_trivia(source, decimal_value(hir_field(sig, 0, 2)))
+        } else if kind == "trait" || kind == "impl" {
+            let requirement = kind == "trait"
+            if !requirement && name == "[" {
+                let close = balanced_end(source, name_at, "[", "]")
+                if close <= name_at { return th_syntax(source, name_at, "closed type parameters") }
+                return th_error("E2S242", "implementation must be concrete", name_at, close)
+            }
+            if !requirement && name == "!" { return th_fail(source, name_at, "E2S242", "implementation must be positive") }
+            if token_kind(source, name_at) != "identifier" { return th_syntax(source, name_at, "trait name") }
+            if token_text(source, cursor) != "[" { return th_syntax(source, cursor, "trait argument list") }
+            let arg_at = th_next(source, cursor)
+            if token_kind(source, arg_at) != "identifier" { return th_syntax(source, arg_at, "trait argument") }
+            let arg = token_text(source, arg_at)
+            cursor = th_next(source, arg_at)
+            if requirement && token_text(source, cursor) == ":" { return th_inheritance(source, cursor) }
+            if token_text(source, cursor) == "," {
+                return th_fail(source, th_next(source, cursor), "E2S242", "expected exactly one trait argument")
+            }
+            if token_text(source, cursor) != "]" { return th_syntax(source, cursor, "closing trait bracket") }
+            cursor = th_next(source, cursor)
+            let mut receiver_at = 0
+            if requirement {
+                if traits >= 64 { return th_limit(source, at, "traits") }
+                traits = traits + 1
+                if token_text(source, cursor) == "extends" || token_text(source, cursor) == ":" {
+                    return th_inheritance(source, cursor)
+                }
+            } else {
+                if implementations >= 128 { return th_limit(source, at, "implementations") }
+                implementations = implementations + 1
+                if token_text(source, cursor) != "for" { return th_syntax(source, cursor, "implementation target") }
+                receiver_at = th_next(source, cursor)
+                if token_kind(source, receiver_at) != "identifier" { return th_syntax(source, receiver_at, "self type") }
+                cursor = th_next(source, receiver_at)
+            }
+            if token_text(source, cursor) != "{" { return th_syntax(source, cursor, "member scope") }
+            cursor = th_next(source, cursor)
+            let mut count = 0
+            let mut members = ""
+            while token_text(source, cursor) == "fn" {
+                let sig = th_signature(source, cursor, name, requirement, 512 - parameters)
+                if starts_with(sig, "error[") { return sig }
+                let end = decimal_value(hir_field(sig, 0, 2))
+                if requirement {
+                    if count >= 2 { return th_error("E2S242", "trait must have one or two methods", cursor, end) }
+                    requirements = requirements + 1
+                    if requirements > 128 { return th_limit(source, cursor, "trait methods") }
+                } else {
+                    methods = methods + 1
+                    if methods > 128 { return th_limit(source, cursor, "implementation methods") }
+                }
+                parameters = parameters + generic_record_comma_count(hir_field(sig, 0, 3))
+                members = members + "member|" + to_text(at) + "|" + to_text(count) + "|" + sig + "\n"
+                count = count + 1
+                cursor = skip_trivia(source, end)
+            }
+            if token_text(source, cursor) != "}" { return th_syntax(source, cursor, "method or closing brace") }
+            let end = token_end(source, cursor)
+            if requirement {
+                if count == 0 { return th_error("E2S242", "trait must have one or two methods", at, end) }
+                rows = rows + "trait|" + name + "|" + origin + "|" + to_text(at) + "|" + to_text(end) +
+                    "|" + arg + "|" + to_text(count) + "|" + to_text(name_at) + "|" + to_text(arg_at) + "\n"
+            } else {
+                rows = rows + "impl|" + name + "|" + to_text(at) + "|" + to_text(end) + "|" + arg +
+                    "|" + token_text(source, receiver_at) + "|" + to_text(count) + "|" + to_text(name_at) +
+                    "|" + to_text(arg_at) + "|" + to_text(receiver_at) + "\n"
+            }
+            rows = rows + members
+            cursor = skip_trivia(source, end)
+        } else if kind == "specialize" || kind == "fallback" {
+            return th_fail(source, at, "E2S242", "specialized and fallback implementations are unsupported")
+        } else {
+            return th_syntax(source, at, "trait, impl, type or fn")
+        }
+        if cursor <= at { return th_syntax(source, at, "complete declaration") }
+        at = cursor
+    }
+    return rows
+}
+
+fn th_f(row: Text, field: Int) -> Text {
+    return hir_field(row, 0, field)
+}
+
+fn th_int(row: Text, field: Int) -> Int {
+    return decimal_value(th_f(row, field))
+}
+
+fn th_at(rows: Text, at: Int) -> Text {
+    return text_slice(rows, at, capture_line_end(rows, at))
+}
+
+fn th_canonical(raw: Text, name: Text) -> Text {
+    let mut current = name
+    let mut seen = ""
+    while !generic_record_primitive(current) {
+        if generic_record_has_binder(seen, current) { return "" }
+        seen = gf_add(seen, current)
+        let nominal = th_get(raw, "nominal|" + current)
+        if nominal == "" { return "" }
+        let alias = th_f(nominal, 4)
+        if alias == "" { return current }
+        current = alias
+    }
+    return current
+}
+
+# A canonical TypeRef is a tag followed by a full ID. Concrete nominal
+# types have an empty u16 argument sequence. A binder is never a spelling.
+fn th_ref(raw: Text, path: Text, name: Text, binder: Text, argument: Text) -> Text {
+    if name != "" && name == binder { return argument }
+    let canonical = th_canonical(raw, name)
+    if canonical == "" { return "" }
+    if generic_record_primitive(canonical) { return "01" + generic_record_primitive_id(canonical) }
+    let decl = th_get(raw, "nominal|" + canonical)
+    return "03" + th_symbol(path, th_f(decl, 2), "type", canonical) + "0000"
+}
+
+fn th_trait_id(path: Text, decl: Text) -> Text {
+    return th_symbol(path, th_f(decl, 2), "trait", th_f(decl, 1))
+}
+
+fn th_member(raw: Text, owner: Text, slot: Int) -> Text {
+    return th_get(raw, "member|" + owner + "|" + to_text(slot))
+}
+
+fn th_find_member(raw: Text, owner: Text, name: Text, count: Int) -> Text {
+    let mut slot = 0
+    while slot < count {
+        let member = th_member(raw, owner, slot)
+        if th_f(member, 3) == name { return member }
+        slot = slot + 1
+    }
+    return ""
+}
+
+fn th_parameter_at(source: Text, open: Int, index: Int) -> Int {
+    let mut name = th_next(source, open)
+    let mut slot = 0
+    while slot < index {
+        name = th_next(source, th_next(source, th_next(source, th_next(source, name))))
+        slot = slot + 1
+    }
+    return th_next(source, th_next(source, name))
+}
+
+fn th_signature_refs(
+    source: Text, raw: Text, path: Text, declaration: Text, binder: Text, argument: Text
+) -> Text {
+    let mut offset = 0
+    if th_f(declaration, 0) == "member" { offset = 2 }
+    let params = th_f(declaration, 5 + offset)
+    let mut refs = ""
+    let mut index = 0
+    let count = generic_record_comma_count(params)
+    while index < count {
+        let name = gf_item(params, index)
+        let ref = th_ref(raw, path, name, binder, argument)
+        if ref == "" {
+            let at = th_parameter_at(source, th_int(declaration, 8 + offset), index)
+            return th_fail(source, at, "E2S238", "unknown type `" + name + "`")
+        }
+        refs = gf_add(refs, ref)
+        index = index + 1
+    }
+    let name = th_f(declaration, 6 + offset)
+    let result = th_ref(raw, path, name, binder, argument)
+    if result == "" {
+        return th_fail(source, th_int(declaration, 9 + offset), "E2S238", "unknown type `" + name + "`")
+    }
+    return refs + "|" + result
+}
+
+# Member diagnostics disclose both identities in canonical ID order,
+# including their original byte ranges. The later declaration is primary.
+fn th_collision(owner: Text, owner_id: Text, first: Text, second: Text) -> Text {
+    let name = th_f(second, 3)
+    let a = th_method(owner_id, th_int(first, 2), name)
+    let b = th_method(owner_id, th_int(second, 2), name)
+    let earlier = a + "@" + th_f(first, 4) + ".." + th_f(first, 5)
+    let later = b + "@" + th_f(second, 4) + ".." + th_f(second, 5)
+    let mut order = earlier + ", " + later
+    if capture_hex_before(b, a) { order = later + ", " + earlier }
+    return th_error("E370", "duplicate value member `" + name + "` of `" + owner + "` (" +
+        owner_id + "). Declarations " + order + ". Rename one member", th_int(second, 4), th_int(second, 5))
+}
+
+fn th_binder_row(source: Text, owner: Text, name: Text, at: Int) -> Text {
+    return "type-parameter|" + generic_record_parameter_id(owner, 0) + "|" + owner + "|" + name +
+        "|0|" + to_text(at) + "|" + to_text(token_end(source, at)) + "\n"
+}
+
+fn th_heads(source: Text, path: Text, raw: Text) -> Text {
+    let mut out = "kofun-trait-hir/v1\n"
+    let mut names = "\n"
+    let mut row = 1
+    while row < len(raw) {
+        let decl = th_at(raw, row)
+        let kind = th_f(decl, 0)
+        let name = th_f(decl, 1)
+        if kind == "trait" || kind == "nominal" || kind == "function" {
+            let mut ns = "type"
+            let mut at = th_int(decl, 3)
+            if kind == "trait" { at = th_int(decl, 7) }
+            if kind == "function" {
+                at = th_next(source, th_int(decl, 2))
+                ns = "value"
+            }
+            let prior = th_get(names, ns + "|" + name)
+            if prior != "" {
+                return th_fail(source, at, "E2S246", "duplicate " + ns + " name `" + name +
+                    "`, first declared at bytes " + th_f(prior, 2) + ".." + th_f(prior, 3))
+            }
+            if ns == "type" && reserved_type_name(name) {
+                return th_fail(source, at, "E2S238", "reserved type name `" + name + "`")
+            }
+            if kind == "trait" && reserved_type_name(th_f(decl, 5)) {
+                return th_fail(source, th_int(decl, 8), "E2S238", "reserved type name `" + th_f(decl, 5) + "`")
+            }
+            if kind == "function" && reserved_type_name(th_f(decl, 10)) {
+                return th_fail(source, th_int(decl, 14), "E2S238", "reserved type name `" + th_f(decl, 10) + "`")
+            }
+            names = names + ns + "|" + name + "|" + to_text(at) + "|" + to_text(token_end(source, at)) + "\n"
+        }
+        if kind == "nominal" {
+            let ref = th_ref(raw, path, name, "", "")
+            if ref == "" { return th_fail(source, th_int(decl, 5), "E2S238", "unresolved or cyclic type alias `" + name + "`") }
+            let canonical = th_canonical(raw, name)
+            let target = th_get(raw, "nominal|" + canonical)
+            let mut origin = "foreign"
+            if target != "" { origin = th_f(target, 2) }
+            out = out + "type|" + name + "|" + origin + "|" + canonical + "|" + ref + "\n"
+        } else if kind == "trait" {
+            let owner = th_trait_id(path, decl)
+            let binder = th_f(decl, 5)
+            let parameter = generic_record_parameter_id(owner, 0)
+            out = out + "trait|" + owner + "|" + name + "|" + th_f(decl, 2) + "|" + parameter + "|" +
+                th_f(decl, 6) + "|" + th_f(decl, 3) + "|" + th_f(decl, 4) + "\n" +
+                th_binder_row(source, owner, binder, th_int(decl, 8))
+            let mut methods = ""
+            let mut slot = 0
+            while slot < th_int(decl, 6) {
+                let member = th_member(raw, th_f(decl, 3), slot)
+                let method_name = th_f(member, 3)
+                let prior = th_find_member(raw, th_f(decl, 3), method_name, slot)
+                if prior != "" { return th_collision(name, owner, prior, member) }
+                let id = th_method(owner, slot, method_name)
+                let refs = th_signature_refs(source, raw, path, member, binder, "02" + parameter)
+                if starts_with(refs, "error[") { return refs }
+                methods = gf_add(methods, id)
+                out = out + "method|" + id + "|" + owner + "|" + method_name + "|" + to_text(slot) +
+                    "|" + refs + "|" + th_f(member, 4) + "|" + th_f(member, 5) + "\n"
+                slot = slot + 1
+            }
+            out = out + "dictionary-descriptor|" + th_descriptor(owner) + "|" + owner + "|abi1|" + methods + "\n"
+        } else if kind == "function" {
+            let id = th_symbol(path, "local", "function", name)
+            let binder = th_f(decl, 10)
+            let mut parameter = ""
+            if binder != "" { parameter = generic_record_parameter_id(id, 0) }
+            let refs = th_signature_refs(source, raw, path, decl, binder, "02" + parameter)
+            if starts_with(refs, "error[") { return refs }
+            out = out + "function|" + id + "|" + name + "|" + parameter + "|" + refs + "|" +
+                th_f(decl, 2) + "|" + th_f(decl, 3) + "\n"
+            if binder != "" { out = out + th_binder_row(source, id, binder, th_int(decl, 14)) }
+            let bound = th_f(decl, 11)
+            if bound != "" {
+                let target = th_get(raw, "trait|" + bound)
+                if bound == binder || target == "" { return th_fail(source, th_int(decl, 13), "E2S239", "unknown trait `" + bound + "`") }
+                let owner = th_trait_id(path, target)
+                out = out + "bound|" + id + "|" + parameter + "|" + owner + "|02" + parameter + "|" +
+                    th_f(decl, 12) + "|" + th_f(decl, 15) + "\n" +
+                    "dictionary-parameter|" + th_dictionary_parameter(id) + "|" + id + "|0|" +
+                    th_descriptor(owner) + "|" + parameter + "|" + owner + "\n"
+            }
+        }
+        row = capture_line_end(raw, row) + 1
+    }
+    return out
+}
+
+# Locate a disagreement on the original signature. The related bytes
+# identify the requirement even when implementations reorder their methods.
+fn th_diff(reason: Text, start: Int, end: Int, other: Int, stop: Int) -> Text {
+    return th_error("E2S246", reason + ", declaration at bytes " + diagnostic_span(other, stop), start, end)
+}
+
+fn th_signature_error(source: Text, expected: Text, actual: Text, want: Text, got: Text) -> Text {
+    let required = th_f(want, 0)
+    let supplied = th_f(got, 0)
+    let name = th_f(expected, 3)
+    let open = th_int(actual, 10)
+    let other = th_int(expected, 10)
+    let count = generic_record_comma_count(required)
+    if generic_record_comma_count(supplied) != count {
+        return th_diff("wrong parameter count for `" + name + "`", open, balanced_end(source, open, "(", ")"),
+            other, balanced_end(source, other, "(", ")"))
+    }
+    let mut index = 0
+    while index < count {
+        if gf_item(required, index) != gf_item(supplied, index) {
+            let a = th_parameter_at(source, open, index)
+            let b = th_parameter_at(source, other, index)
+            return th_diff("wrong parameter type for `" + name + "`", a, token_end(source, a), b, token_end(source, b))
+        }
+        index = index + 1
+    }
+    let a = th_int(actual, 11)
+    let b = th_int(expected, 11)
+    return th_diff("wrong result type for `" + name + "`", a, token_end(source, a), b, token_end(source, b))
+}
+
+fn th_entries(source: Text, path: Text, raw: Text, trait_decl: Text, impl: Text, argument: Text, id: Text) -> Text {
+    let expected = th_int(trait_decl, 6)
+    let supplied = th_int(impl, 6)
+    let owner = th_f(trait_decl, 3)
+    let implementation = th_f(impl, 2)
+    let mut index = 0
+    let mut names = ""
+    while index < supplied {
+        let member = th_member(raw, implementation, index)
+        let name = th_f(member, 3)
+        let at = th_next(source, th_int(member, 4))
+        let prior = th_find_member(raw, implementation, name, index)
+        if prior != "" {
+            let previous = th_next(source, th_int(prior, 4))
+            return th_diff("duplicate implementation member `" + name + "`", at, token_end(source, at),
+                previous, token_end(source, previous))
+        }
+        if th_find_member(raw, owner, name, expected) == "" {
+            if supplied == expected {
+                # Implementation order is independent of the trait's slots.
+                let mut slot = 0
+                while slot < expected {
+                    let missing = th_member(raw, owner, slot)
+                    if th_find_member(raw, implementation, th_f(missing, 3), supplied) == "" {
+                        let other = th_next(source, th_int(missing, 4))
+                        return th_diff("unknown implementation member `" + name + "`", at, token_end(source, at),
+                            other, token_end(source, other))
+                    }
+                    slot = slot + 1
+                }
+            }
+            return th_error("E2S238", "extra implementation member `" + name + "`", th_int(member, 4), th_int(member, 5))
+        }
+        names = gf_add(names, name)
+        index = index + 1
+    }
+    let trait_id = th_trait_id(path, trait_decl)
+    let dictionary = th_dictionary(id)
+    let mut entries = ""
+    let mut slot = 0
+    while slot < expected {
+        let requirement = th_member(raw, owner, slot)
+        let name = th_f(requirement, 3)
+        let method = th_find_member(raw, implementation, name, supplied)
+        if method == "" {
+            return th_diff("missing implementation member `" + name + "`", th_int(impl, 2), th_int(impl, 3),
+                th_int(requirement, 4), th_int(requirement, 5))
+        }
+        let want = th_signature_refs(source, raw, path, requirement, th_f(trait_decl, 5), argument)
+        if starts_with(want, "error[") { return want }
+        let got = th_signature_refs(source, raw, path, method, "", "")
+        if starts_with(got, "error[") { return got }
+        if want != got { return th_signature_error(source, requirement, method, want, got) }
+        entries = entries + "dictionary-entry|" + dictionary + "|" + to_text(slot) + "|" +
+            th_method(trait_id, slot, name) + "|" + name + "|" + got + "|" + th_f(method, 4) +
+            "|" + th_f(method, 5) + "\n"
+        slot = slot + 1
+    }
+    return names + "\n" + entries
+}
+
+fn th_request(name: Text, arg: Text, receiver: Text) -> Text {
+    return name + "[" + arg + "] for " + receiver
+}
+
+fn th_instances(source: Text, path: Text, raw: Text) -> Text {
+    let heads = th_heads(source, path, raw)
+    if starts_with(heads, "error[") { return heads }
+    let mut out = heads
+    let mut row = hir_record_start(raw, "impl", 0)
+    while row >= 0 {
+        let impl = th_at(raw, row)
+        let name = th_f(impl, 1)
+        let decl = th_get(raw, "trait|" + name)
+        if decl == "" { return th_fail(source, th_int(impl, 7), "E2S239", "unknown trait `" + name + "`") }
+        let arg_name = th_canonical(raw, th_f(impl, 4))
+        let self_name = th_canonical(raw, th_f(impl, 5))
+        if arg_name == "" { return th_fail(source, th_int(impl, 8), "E2S238", "unknown trait argument") }
+        if self_name == "" { return th_fail(source, th_int(impl, 9), "E2S238", "unknown self type") }
+        let key = th_request(name, arg_name, self_name)
+        if th_f(decl, 2) != "local" && th_f(th_get(raw, "nominal|" + self_name), 2) != "local" {
+            return th_error("E2S241", "orphan implementation `" + key +
+                "`. Declare the trait or the outer self type in this package", th_int(impl, 2), th_int(impl, 3))
+        }
+        let owner = th_trait_id(path, decl)
+        let argument = th_ref(raw, path, arg_name, "", "")
+        let receiver = th_ref(raw, path, self_name, "", "")
+        let id = th_implementation(path, owner, argument, receiver)
+        let prior = th_get(out, "implementation|" + id)
+        if prior != "" {
+            return th_error("E2S240", "overlapping implementation `" + key + "` (" + id +
+                "), declaration at bytes " + th_f(prior, 6) + ".." + th_f(prior, 7), th_int(impl, 2), th_int(impl, 3))
+        }
+        let entries = th_entries(source, path, raw, decl, impl, argument, id)
+        if starts_with(entries, "error[") { return entries }
+        let split = capture_line_end(entries, 0)
+        out = out + "implementation|" + id + "|" + owner + "|" + argument + "|" + receiver + "|" +
+            text_slice(entries, 0, split) + "|" + th_f(impl, 2) + "|" + th_f(impl, 3) + "\n" +
+            "dictionary|" + th_dictionary(id) + "|" + th_descriptor(owner) + "|" + id + "|" + owner +
+            "|" + receiver + "|" + th_f(decl, 6) + "\n" + text_slice(entries, split + 1, len(entries))
+        row = hir_record_start(raw, "impl", row + 1)
+    }
+    return out
+}
+
+# A candidate must match the trait, its argument and the self type. Sort
+# disclosed near misses by stable ImplementationId, never discovery order.
+fn th_unsatisfied(
+    raw: Text, path: Text, bound: Text, type_name: Text, callee: Text, start: Int, end: Int
+) -> Text {
+    let mut candidates = ""
+    let mut row = hir_record_start(raw, "impl|" + bound, 0)
+    let trait_id = th_trait_id(path, th_get(raw, "trait|" + bound))
+    while row >= 0 {
+        let decl = th_at(raw, row)
+        let arg = th_canonical(raw, th_f(decl, 4))
+        let receiver = th_canonical(raw, th_f(decl, 5))
+        let id = th_implementation(path, trait_id, th_ref(raw, path, arg, "", ""), th_ref(raw, path, receiver, "", ""))
+        let mut reason = "self type"
+        if arg != type_name {
+            reason = "trait argument"
+            if receiver != type_name { reason = "trait argument and self type" }
+        }
+        candidates = candidates + "candidate|" + id + "|" + th_request(bound, arg, receiver) + "|" + reason + "\n"
+        row = hir_record_start(raw, "impl|" + bound, row + 1)
+    }
+    let ordered = capture_sort(candidates)
+    let mut list = ""
+    let mut cursor = 0
+    while cursor < len(ordered) {
+        if list != "" { list = list + ", " }
+        list = list + hir_field(ordered, cursor, 2) + " (" + hir_field(ordered, cursor, 1) +
+            ", mismatched " + hir_field(ordered, cursor, 3) + ")"
+        cursor = capture_line_end(ordered, cursor) + 1
+    }
+    if list == "" { list = "none" }
+    let required = th_f(callee, 13) + ".." + th_f(callee, 15)
+    return th_error("E2S247", "unsatisfied bound `" + th_request(bound, type_name, type_name) +
+        "` required by `" + th_f(callee, 1) + "` at bytes " + required + ". Candidates " + list, start, end)
+}
+
+# Each expression returns its exclusive end, canonical result TypeRef and
+# postorder invocation rows. No source-level dispatch is performed here.
+fn th_expression(
+    source: Text, path: Text, raw: Text, instances: Text, caller: Text,
+    caller_id: Text, locals: Text, at: Int, depth: Int
+) -> Text {
+    let word = token_text(source, at)
+    let kind = token_kind(source, at)
+    let mut value = ""
+    if kind == "integer" {
+        let checked = checked_place_constant(word, 0, len(word))
+        if checked == "" || starts_with(checked, "error[") {
+            return th_fail(source, at, "E2S238", "integer literal exceeds the Int range")
+        }
+        value = "Int"
+    }
+    if kind == "string" {
+        let checked = text_literal_c_form(source, at)
+        if starts_with(checked, "error[") { return checked }
+        value = "Text"
+    }
+    if word == "true" || word == "false" { value = "Bool" }
+    if value != "" { return to_text(token_end(source, at)) + "|01" + generic_record_primitive_id(value) + "\n" }
+    if kind != "identifier" { return th_syntax(source, at, "literal, parameter or bounded call") }
+    let next = th_next(source, at)
+    let op = token_text(source, next)
+    let mut names = th_f(caller, 4)
+    if th_f(caller, 0) == "member" { names = th_f(caller, 6) }
+    let local = generic_record_binder_ordinal(names, word)
+    if local >= 0 && op != "." {
+        return to_text(token_end(source, at)) + "|" + gf_item(locals, local) + "\n"
+    }
+    if op != "." && op != "[" && op != "(" {
+        return th_fail(source, at, "E2S238", "unknown value `" + word + "`")
+    }
+    if depth >= 16 { return th_limit(source, at, "nested calls") }
+    if caller_id == "" { return th_fail(source, at, "E2S242", "implementation bodies require a literal or parameter") }
+    let mut open = next
+    let mut target = ""
+    let mut callee = ""
+    let mut parameter = ""
+    let mut argument = ""
+    let mut concrete = ""
+    let mut prefix = ""
+    let mut suffix = ""
+    if op == "." {
+        if th_f(caller, 11) != word {
+            return th_fail(source, at, "E2S239", "no bound provides trait `" + word + "`")
+        }
+        let trait_decl = th_get(raw, "trait|" + word)
+        let name_at = th_next(source, next)
+        let method = token_text(source, name_at)
+        target = th_find_member(raw, th_f(trait_decl, 3), method, th_int(trait_decl, 6))
+        if target == "" {
+            return th_fail(source, name_at, "E2S239", "unknown value member `" + method +
+                "` of `" + word + "` (" + th_trait_id(path, trait_decl) + ")")
+        }
+        open = th_next(source, name_at)
+        parameter = th_f(trait_decl, 5)
+        let via = generic_record_parameter_id(caller_id, 0)
+        argument = "02" + via
+        let slot = th_int(target, 2)
+        let id = th_method(th_trait_id(path, trait_decl), slot, method)
+        prefix = "method-call|" + caller_id + "|" + id + "|" + via + "|" +
+            th_dictionary_parameter(caller_id) + "|" + to_text(slot)
+    } else {
+        callee = th_get(raw, "function|" + word)
+        if callee == "" { return th_fail(source, at, "E2S239", "unknown function `" + word + "`") }
+        if op != "[" || th_f(callee, 11) == "" {
+            return th_fail(source, at, "E2S242", "expected a bounded function with one explicit type argument")
+        }
+        let type_at = th_next(source, next)
+        let close = th_next(source, type_at)
+        if token_text(source, close) != "]" { return th_syntax(source, close, "one concrete type argument") }
+        concrete = th_canonical(raw, token_text(source, type_at))
+        if concrete == "" || token_text(source, type_at) == th_f(caller, 10) {
+            return th_fail(source, type_at, "E2S242", "expected a concrete call type")
+        }
+        open = th_next(source, close)
+        parameter = th_f(callee, 10)
+        argument = th_ref(raw, path, concrete, "", "")
+        target = callee
+        prefix = "call|" + caller_id + "|" + th_symbol(path, "local", "function", word) + "|" + argument
+    }
+    if token_text(source, open) != "(" { return th_syntax(source, open, "argument list") }
+    let fault = delimiter_fault(source, open, ")")
+    if fault >= 0 { return delimiter_refusal("argument list has an empty argument at this comma", fault) }
+    let refs = th_signature_refs(source, raw, path, target, parameter, argument)
+    if starts_with(refs, "error[") { return refs }
+    let expected = th_f(refs, 0)
+    let result = th_f(refs, 1)
+    let mut args = ""
+    let mut cursor = th_next(source, open)
+    let mut count = 0
+    while token_text(source, cursor) != ")" {
+        if count >= 4 { return th_limit(source, cursor, "value arguments") }
+        let item = th_expression(source, path, raw, instances, caller, caller_id, locals, cursor, depth + 1)
+        if starts_with(item, "error[") { return item }
+        let end = th_int(item, 0)
+        if count < generic_record_comma_count(expected) && gf_item(expected, count) != th_f(item, 1) {
+            return th_error("E2S238", "wrong argument type at slot " + to_text(count), cursor, end)
+        }
+        args = args + text_slice(item, capture_line_end(item, 0) + 1, len(item))
+        count = count + 1
+        cursor = skip_trivia(source, end)
+        if token_text(source, cursor) == "," { cursor = th_next(source, cursor) }
+        else if token_text(source, cursor) != ")" { return th_syntax(source, cursor, "argument separator") }
+    }
+    let end = token_end(source, cursor)
+    if count != generic_record_comma_count(expected) { return th_error("E2S238", "wrong argument count", at, end) }
+    if callee != "" {
+        let bound = th_f(callee, 11)
+        let owner = th_trait_id(path, th_get(raw, "trait|" + bound))
+        let selected = th_implementation(path, owner, argument, argument)
+        if th_get(instances, "implementation|" + selected) == "" {
+            return th_unsatisfied(raw, path, bound, concrete, callee, at, end)
+        }
+        let id = th_symbol(path, "local", "function", word)
+        suffix = "|" + selected + "|" + th_dictionary(selected) + "|" + th_dictionary_parameter(id)
+    }
+    return to_text(end) + "|" + result + "\n" + args + prefix + "|" + to_text(count) +
+        "|" + result + suffix + "|" + to_text(at) + "|" + to_text(end) + "\n"
+}
+
+fn th_bodies(source: Text, path: Text, raw: Text) -> Text {
+    let instances = th_instances(source, path, raw)
+    if starts_with(instances, "error[") { return instances }
+    let mut out = instances
+    let mut row = 1
+    while row < len(raw) {
+        let decl = th_at(raw, row)
+        let kind = th_f(decl, 0)
+        if kind == "function" || (kind == "member" && th_int(decl, 9) != 0) {
+            let mut owner = ""
+            let mut binder = ""
+            let mut argument = ""
+            let mut offset = 2
+            if kind == "function" {
+                owner = th_symbol(path, "local", "function", th_f(decl, 1))
+                binder = th_f(decl, 10)
+                if binder != "" { argument = "02" + generic_record_parameter_id(owner, 0) }
+                offset = 0
+            }
+            let refs = th_signature_refs(source, raw, path, decl, binder, argument)
+            if starts_with(refs, "error[") { return refs }
+            let head = th_next(source, th_int(decl, 7 + offset))
+            if token_text(source, head) != "return" { return th_syntax(source, head, "one return expression") }
+            let value = th_next(source, head)
+            let result = th_expression(source, path, raw, instances, decl, owner, th_f(refs, 0), value, 0)
+            if starts_with(result, "error[") { return result }
+            let end = th_int(result, 0)
+            let close = skip_trivia(source, end)
+            if close != th_int(decl, 3 + offset) - 1 { return th_syntax(source, close, "end of function body") }
+            if th_f(result, 1) != th_f(refs, 1) { return th_error("E2S238", "wrong return type", value, end) }
+            out = out + text_slice(result, capture_line_end(result, 0) + 1, len(result))
+        }
+        row = capture_line_end(raw, row) + 1
+    }
+    return out
+}
+
+# Route only a declaration introducer. A comment, local variable or
+# function named impl must not select the trait profile.
+fn th_start(source: Text) -> Int {
+    if !contains(source, "trait") && !contains(source, "impl") { return -1 }
+    let mut at = skip_trivia(source, 0)
+    let mut previous = ""
+    while at < len(source) {
+        let word = token_text(source, at)
+        let mut next = th_next(source, at)
+        if word == "{" || word == "(" || word == "[" {
+            let mut close = "}"
+            if word == "(" { close = ")" }
+            if word == "[" { close = "]" }
+            let end = balanced_end(source, at, word, close)
+            if end <= at { return -1 }
+            next = skip_trivia(source, end)
+        } else if previous != "fn" && previous != "type" && previous != "let" &&
+                  (word == "trait" || word == "impl") {
+            # Distinguish impl[T] Trait[T] for T from a use of a record named impl.
+            let mut name = next
+            if word == "impl" && token_text(source, next) == "[" {
+                let end = balanced_end(source, next, "[", "]")
+                if end <= next { return -1 }
+                name = skip_trivia(source, end)
+            } else if word == "impl" && token_text(source, next) == "!" {
+                name = th_next(source, next)
+            }
+            if token_kind(source, name) == "identifier" {
+                let after = token_text(source, th_next(source, name))
+                if after == "[" || after == "{" ||
+                   (word == "impl" && after == "for") { return at }
+            }
+        }
+        previous = word
+        at = next
+    }
+    return -1
+}
+
+fn th_checked(source: Text, path: Text) -> Text {
+    if len(source) > 1048576 { return th_error("E2S243", "trait HIR limit exceeded for source bytes", 1048576, 1048577) }
+    let mut at = skip_lexical_trivia(source, 0)
+    let mut count = 0
+    while at < len(source) {
+        if count >= 8192 { return th_limit(source, at, "tokens") }
+        let end = token_end(source, at)
+        if end - at > 127 { return th_limit(source, at, "token bytes") }
+        count = count + 1
+        at = skip_lexical_trivia(source, end)
+    }
+    let raw = th_collect(source)
+    if starts_with(raw, "error[") { return raw }
+    if hir_record_start(raw, "trait", 0) < 0 && hir_record_start(raw, "impl", 0) < 0 {
+        return th_syntax(source, skip_trivia(source, 0), "trait or implementation")
+    }
+    return th_bodies(source, path, raw)
+}
+
+fn trait_hir_document(source: Text, path: Text) -> Text {
+    let tokens = lex(source)
+    if starts_with(tokens, "error[") { return tokens }
+    return th_checked(source, path)
+}
+
+fn emit_trait_hir_file(input: Text, output: Text, logical_path: Text) -> Bool {
+    if stage2_same_file(input, output) == 1 {
+        print("error[E2S245]: trait HIR input and output must be distinct")
+        return false
+    }
+    if !scoped_hir_logical_path(logical_path) {
+        print("error[E2S245]: trait HIR logical path must be canonical relative UTF-8 (1..4096 bytes)")
+        return false
+    }
+    let document = trait_hir_document(read_text(input), logical_path)
+    if starts_with(document, "error[") {
+        print(document)
+        return false
+    }
+    write_text(output, document)
+    return true
+}
+
 # Concrete law declaration analysis (#1772). Parser results are bounded HIR
 # fields (end byte | type | JSON | local symbols); diagnostics pass through.
 # Tables use identifier keys, canonical type spellings and source-byte offsets.
@@ -42459,6 +43410,12 @@ fn main() -> Int {
         }
         return 0
     }
+    if len(arguments) == 4 && arguments[0] == "--emit-trait-hir" {
+        if !emit_trait_hir_file(arguments[1], arguments[2], arguments[3]) {
+            return 1
+        }
+        return 0
+    }
     if len(arguments) == 3 && arguments[0] == "--emit-scope-hir" {
         if !emit_scope_hir_file(arguments[1], arguments[2]) {
             return 1
@@ -42495,6 +43452,7 @@ fn main() -> Int {
             "       kofun-stage2 --emit-generic-record-hir INPUT.kofun OUTPUT.json LOGICAL-PATH\n" +
             "       kofun-stage2 --emit-generic-adt-hir INPUT.kofun OUTPUT.json LOGICAL-PATH\n" +
             "       kofun-stage2 --emit-adt-pattern-hir INPUT.kofun OUTPUT.hir LOGICAL-PATH\n" +
+            "       kofun-stage2 --emit-trait-hir INPUT.kofun OUTPUT.hir LOGICAL-PATH\n" +
             "       kofun-stage2 --emit-capture-hir-v2 INPUT.kofun OUTPUT.json LOGICAL-PATH\n" +
             "       kofun-stage2 --emit-complete-capture-hir-v2 INPUT.kofun OUTPUT.json LOGICAL-PATH\n" +
             "       kofun-stage2 --check-scoped-ownership INPUT.kofun OUTPUT.json LOGICAL-PATH\n" +

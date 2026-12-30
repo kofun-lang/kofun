@@ -1,0 +1,17 @@
+# code	adapter	channel	exit	primary-span	secondary-span	artifact
+E2S12	traits-production-hir	stdout	1	required	not-applicable	forbidden
+E2S182	traits-production-hir	stdout	1	required	not-applicable	forbidden
+E2S237	traits-production-hir	stdout	1	required	not-applicable	forbidden
+E2S238	traits-production-hir	stdout	1	required	not-applicable	forbidden
+E2S239	traits-production-hir	stdout	1	required	not-applicable	forbidden
+E2S240	traits-production-hir	stdout	1	required	required	forbidden
+E2S241	traits-production-hir	stdout	1	required	not-applicable	forbidden
+E2S242	traits-production-hir	stdout	1	required	not-applicable	forbidden
+E2S243	traits-production-hir	stdout	1	required	not-applicable	forbidden
+E2S244	traits-production-hir	stdout	3	required	not-applicable	forbidden
+E2S245	traits-production-hir	stdout	1	not-applicable	not-applicable	preserve
+E2S246	traits-production-hir	stdout	1	required	required	forbidden
+E2S247	traits-production-hir	stdout	1	required	required	forbidden
+E370	traits-production-hir	stdout	1	required	required	forbidden
+E371	traits-production-hir	stdout	1	required	not-applicable	forbidden
+E372	traits-production-hir	stdout	1	required	not-applicable	forbidden
