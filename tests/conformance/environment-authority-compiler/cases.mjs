@@ -109,9 +109,15 @@ for (const [name, body, code, signature = head] of [
     ["twice", take + take + "return 0", "E2S123"],
     ["propagation", 'let x = EnvironmentKey.parse("DB_URL")? return 0', "E2S221"],
 ]) {
-    const source = signature + " { " + read + body + " }\n";
+    // A read alone would reach E356. A missing grant before that read
+    // would issue E350. Each earlier authority error must win over both.
+    const prior = /^E35[2-5]$/.test(code) ? ["", "let ignored = Environment.get(k) "] : [""];
+    for (const prefix of prior) addPriorityCase(name, code, signature, prefix, body);
+}
+function addPriorityCase(name, code, signature, prefix, body) {
+    const source = signature + " { " + prefix + read + body + " }\n";
     const doc = bytes(source);
-    const item = { name, source, code };
+    const item = { name: prefix ? name + "-over-missing" : name, source, code };
     const point = at => [at, at];
     if (name === "forge") item.primary = point(doc.indexOf("1 return"));
     if (name === "copy") item.primary = point(doc.indexOf("a return"));
@@ -145,6 +151,8 @@ const discarded = sink + "\n" + fetch + "\npure fn guard" + signature + " { sink
 const at = bytes(discarded).indexOf("sink(1)");
 cases.push({ name: "ordinary-discard-error", source: discarded, code: "E2S223", primary: [at, at] });
 export const mixed = [
+    ["forge-over-missing", "copy-over-missing", "pure-unknown", "reuse-over-missing",
+        "escape-over-missing", "pure-sibling-missing-before", "forge-over-missing"],
     ["chain", "pure-unknown", "direct-pure", "read-unknown", "copy", "outside-pure", "chain"],
     ["cycle", "unrelated", "host", "shadow-binding", "branch", "cycle-reversed", "unrelated"],
     ["pure-read", "two-reads", "pure-sibling-denied-after", "pure-read", "pure-sibling-missing-before"],
