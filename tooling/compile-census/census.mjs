@@ -180,7 +180,18 @@ export function isEphemeral(argv, root = '') {
  * one that tells every local run to lower a ceiling that is correct.
  */
 export function sawLauncherResolver(rows) {
-    return rows.some((row) => row.output === 'kofun-module-resolver')
+    return rows.some((row) => {
+        if (row.output === 'kofun-module-resolver') return true
+        if (row.output !== 'binary') return false
+        // Atomic publication gives every launcher tool the same basename.
+        // Both local verify and CI preparation build in module-resolver,
+        // while the failed-refresh control builds in interrupted-resolver.
+        const argv = decodeArgv(row.argv_hex)
+        if (!argv) return false
+        const output = argv.lastIndexOf('-o')
+        return output >= 0 &&
+            /(?:^|\/)module-resolver\/\.publish\.[A-Za-z0-9]{6}\/binary$/.test(argv[output + 1])
+    })
 }
 
 export function parseRow(line) {

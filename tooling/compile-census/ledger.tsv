@@ -63,7 +63,12 @@
 # committing fixture compiles the bundle once through `bin/kofun build`.
 # The clean four-issue integration check measured 87 repeats; the
 # effect-plan gate brought the measured count to 88.
-# repeated-ceiling: 88
+#
+# The failed-refresh test in tests/cli_stage2_outcomes.sh (#1898) needs a
+# private, working resolver to age and preserve. With the launcher and module
+# inventory that makes three -O2 resolver builds. The cold run at 35adb89d
+# measured 157 tracked compiles, 68 distinct families and 89 repeats (#1916).
+# repeated-ceiling: 89
 #
 # count	profile	macros	sources	reason
 4	-O0 -fanalyzer	-	bootstrap/stage2/imports_selective.c	compiled by 2 gates: tests/conformance/modules/import-aliases/run.sh tests/conformance/modules/imports-selective/run.sh
@@ -79,7 +84,7 @@
 2	-O1 -fno-omit-frame-pointer -fsanitize=address,undefined -g	-	bootstrap/stage2/module_symbols.c bootstrap/stage2/sha256.c unicode/kofun_unicode.c	compiled by 4 gates: tests/conformance/adt-exhaustiveness/run.sh tests/conformance/modules/imports-qualified/run.sh tests/conformance/modules/raw-imports/run.sh tests/conformance/modules/top-level-declarations/run.sh
 2	-O2 -g	-	bootstrap/stage2/semantic_events.c bootstrap/stage2/sha256.c tests/typed-sidecar/stage2_events_test.c unicode/kofun_unicode.c	compiled by 2 gates: tests/tooling/discovery-sanitizer-reuse/check.sh tests/tooling/verify-object-reuse/check.sh
 4	-	-DKOFUN_TEST_DIAGNOSTIC_FAULTS	bootstrap/stage2/imports_selective.c bootstrap/stage2/kif_v1.c bootstrap/stage2/sha256.c bootstrap/stage2/visibility_access.c unicode/kofun_unicode.c	compiled by 2 gates: tests/conformance/modules/import-aliases/run.sh tests/conformance/modules/imports-selective/run.sh
-2	-O2	-	bootstrap/stage2/imports_qualified.c bootstrap/stage2/kif_v1.c bootstrap/stage2/sha256.c bootstrap/stage2/visibility_access.c unicode/kofun_unicode.c	compiled by 4 gates: tests/conformance/modules/import-aliases/run.sh tests/conformance/modules/imports-qualified/run.sh tests/conformance/modules/raw-imports/run.sh tests/modules/inventory/check.sh
+3	-O2	-	bootstrap/stage2/imports_qualified.c bootstrap/stage2/kif_v1.c bootstrap/stage2/sha256.c bootstrap/stage2/visibility_access.c unicode/kofun_unicode.c	launcher (bin/kofun), tests/modules/inventory/check.sh and private refresh fixture in tests/cli_stage2_outcomes.sh
 3	-O2	-DKOFUN_TEST_DIAGNOSTIC_FAULTS	bootstrap/stage2/kif_v1_tool.c	compiled by 6 gates: tests/artifact-qualification/check.sh tests/conformance/incremental/run.sh tests/conformance/modules/kif-v1/run.sh tests/conformance/modules/re-exports/run.sh tests/conformance/modules/stage2-kif-producer/run.sh tests/tooling/verify-object-reuse/check.sh
 2	-O2	-DKOFUN_TEST_DIAGNOSTIC_FAULTS	bootstrap/stage2/re_exports.c	compiled by 2 gates: tests/conformance/modules/raw-re-exports/run.sh tests/conformance/modules/re-exports/run.sh
 2	-O0 -fanalyzer	-	bootstrap/stage2/module_symbols.c	compiled by 4 gates: tests/conformance/adt-exhaustiveness/run.sh tests/conformance/modules/imports-qualified/run.sh tests/conformance/modules/raw-imports/run.sh tests/conformance/modules/top-level-declarations/run.sh
