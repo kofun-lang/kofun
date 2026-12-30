@@ -7747,6 +7747,20 @@ static int64_t optional_int_coalescing_transparent_bound(
     const char *source, int64_t start, int64_t end, bool want_start
 );
 
+/* Skip whole values, including any match arms with their own commas.
+ * Looking up an argument slot must work before flat lowering exists. */
+static int64_t argument_separator(const char *source, int64_t at, int64_t close) {
+    while (at < close && !token_equal(source, at, ",")) {
+        int64_t next = token_end(source, at);
+        if (token_equal(source, at, "(")) next = balanced_end(source, at, "(", ")");
+        if (token_equal(source, at, "[")) next = balanced_end(source, at, "[", "]");
+        if (token_equal(source, at, "{")) next = balanced_end(source, at, "{", "}");
+        if (next <= at || next > close) return -1;
+        at = skip_lexical_trivia(source, next);
+    }
+    return at;
+}
+
 /*
  * Expected type or ownership mode of the call argument beginning exactly at
  * `target`.
@@ -7943,13 +7957,8 @@ static char *call_argument_parameter_property(
                             free(callee);
                             return type;
                         }
-                        int64_t end = argument_end(source, argument);
-                        if (end < 0) break;
-                        int64_t separator = skip_trivia(source, end);
-                        if (
-                            separator < close &&
-                            token_equal(source, separator, ",")
-                        ) {
+                        int64_t separator = argument_separator(source, argument, close - 1);
+                        if (separator >= 0 && separator < target && token_equal(source, separator, ",")) {
                             argument = skip_trivia(
                                 source,
                                 token_end(source, separator)
@@ -25911,7 +25920,7 @@ static char *build_scope_hir_candidates(
                     } else if (
                         preserve_pattern_candidates &&
                         (!token_equal(source, after, "(") ||
-                         (check_pattern_calls && propagation_unresolved_callee(source, hir.data, cursor)))
+                         (check_pattern_calls && strcmp(name, "take") && propagation_unresolved_callee(source, hir.data, cursor)))
                     ) {
                         ++use_count;
                         if (use_count > 4096) {
@@ -52662,7 +52671,7 @@ typedef struct {
 
 typedef struct {
     const char *source, *table, *hir;
-    bool coverage, general;
+    bool coverage, general, results;
     Buffer preceding;
     ApConstructor *constructors;
     size_t count;
@@ -53635,6 +53644,10 @@ static char *ap_match(ApFunction *fn, int64_t start, int64_t index) {
         mode = "take";
         subject = ap_next(source, subject);
     }
+    if (unit->results && !strcmp(mode, "read") &&
+        (token_equal(source, subject, "true") || token_equal(source, subject, "false") ||
+         condition_end(source, subject) > token_end(source, subject) || bool_binding_at(source, unit->hir, subject)))
+        return NULL;
     int64_t open = ap_next(source, subject);
     if (!token_equal(source, open, "{") &&
         (token_equal(source, subject, "edit") || token_equal(source, subject, "read")))
@@ -53824,7 +53837,8 @@ typedef struct {
     int64_t first, last;
 } AoFlow;
 typedef struct {
-    const char *source, *rows, *id, *role, *name, *payload;
+    const ApUnit *unit;
+    const char *rows, *id, *role, *name, *payload;
     int64_t start;
     bool copy;
     Buffer *out;
@@ -53965,9 +53979,12 @@ static AoPlace ao_operand(const char *source, int64_t from, int64_t at, const ch
     return place;
 }
 
+static bool ar_arm_constructor(const ApUnit *, int64_t, const char *);
+
 /* Follow the innermost call/list, keeping the name across Box[T].
  * A nested call or index does not transfer its operands to the parent. */
-static bool ao_stored(const char *source, int64_t from, int64_t before, int64_t operand) {
+static bool ao_stored(const ApUnit *unit, int64_t from, int64_t before, int64_t operand) {
+    const char *source = unit->source;
     if (!token_equal(source, before, ":") && !token_equal(source, before, ",") &&
         !token_equal(source, before, "(") && !token_equal(source, before, "[")) return false;
     int64_t previous = -1, group = -1, owner = -1;
@@ -54002,14 +54019,16 @@ static bool ao_stored(const char *source, int64_t from, int64_t before, int64_t 
         int64_t open = enclosing_function_open(source, owner);
         stored = (record && record_initializer_constructor_token(source, open, owner)) ||
             (*adt && (enum_initializer_constructor_token(source, open, owner) ||
-                      enum_value_position(source, owner, adt, false)));
+                      enum_value_position(source, owner, adt, false) ||
+                      ar_arm_constructor(unit, owner, adt)));
     }
     free(adt); free(name);
     return stored;
 }
 
 typedef enum { AO_READ, AO_TAKE, AO_EDIT, AO_ALIAS, AO_RESULT } AoIntent;
-static AoIntent ao_intent(const char *source, int64_t from, int64_t before, AoPlace place) {
+static AoIntent ao_intent(const ApUnit *unit, int64_t from, int64_t before, AoPlace place) {
+    const char *source = unit->source;
     int64_t operand = place.start;
     if (token_equal(source, before, "take")) return AO_TAKE;
     if (token_equal(source, before, "edit")) return AO_EDIT;
@@ -54024,7 +54043,7 @@ static AoIntent ao_intent(const char *source, int64_t from, int64_t before, AoPl
     free(parameter);
     if (mode != AO_READ) return mode;
     if (place.copy) return AO_READ;
-    if (ao_stored(source, from, before, operand)) return AO_TAKE;
+    if (ao_stored(unit, from, before, operand)) return AO_TAKE;
     if (token_equal(source, before, "=")) return AO_ALIAS;
     if (token_equal(source, before, "return") || token_equal(source, before, "=>")) return AO_RESULT;
     if (token_equal(source, before, "{") &&
@@ -54039,10 +54058,10 @@ static void ao_exit(AoArm *arm, AoFlow flow, const char *kind, int64_t at) {
 }
 
 static char *ao_use(AoArm *arm, AoFlow *flow, int64_t at, bool guard, int64_t value, bool nested) {
-    const char *source = arm->source;
+    const char *source = arm->unit->source;
     AoPlace place = ao_operand(source, arm->start, at, arm->payload);
     int64_t prior = ao_previous(source, arm->start, place.start);
-    AoIntent mode = ao_intent(source, arm->start, prior, place);
+    AoIntent mode = ao_intent(arm->unit, arm->start, prior, place);
     int64_t start = token_equal(source, prior, "edit") || token_equal(source, prior, "take") ? prior : at;
     const char *op = arm->copy ? "copy" : "read";
     bool result = mode == AO_RESULT || (value == place.start && !place.field && ao_whole(source, place.after));
@@ -54086,7 +54105,7 @@ static char *ao_walk(AoArm *, AoFlow *, int64_t, int64_t, int64_t, int, bool);
 /* An inner match has a single pending subject. Guards see the incoming
  * outer state. Only the selected body receives the transfer. */
 static char *ao_nested(AoArm *arm, AoFlow *flow, int64_t at, int64_t open, int64_t close, int depth) {
-    const char *source = arm->source;
+    const char *source = arm->unit->source;
     int64_t access = ap_next(source, at);
     int64_t subject = token_equal(source, access, "take") ? ap_next(source, access) : access;
     AoFlow selected = *flow, joined = { .state = AO_DONE };
@@ -54149,7 +54168,7 @@ static int64_t ao_branch_end(const char *source, int64_t start) {
 static char *ao_walk(AoArm *arm, AoFlow *flow, int64_t from, int64_t limit,
                      int64_t value, int depth, bool guard) {
     if (depth > 16) return ap_budget("ownership depth exceeds 16", from);
-    const char *source = arm->source;
+    const char *source = arm->unit->source;
     int64_t cursor = from, returning = -1, returned = -1;
     while (cursor < limit && flow->state != AO_DONE) {
         int64_t next = ap_next(source, cursor);
@@ -54253,7 +54272,7 @@ static char *ao_walk(AoArm *arm, AoFlow *flow, int64_t from, int64_t limit,
 static char *ao_arm(CheckedPlaceArena *arena, const ApUnit *unit, const char *rows,
                     const char *mode, Buffer *out) {
     const char *source = unit->source;
-    AoArm arm = { .source = source, .rows = rows, .out = out,
+    AoArm arm = { .unit = unit, .rows = rows, .out = out,
         .id = cp_field(arena, rows, 0, 1), .role = "-", .start = ap_number(rows, 3) };
     int64_t end = ap_number(rows, 4);
     int64_t binding = hir_record_start(rows, "binding", 0);
@@ -54373,7 +54392,7 @@ static char *ao_subject_branch(CheckedPlaceArena *a, const ApUnit *unit,
                     buffer_format(&uses, "\nuse|%s|%" PRId64 "|subject\n", subject, pos);
                 free(id);
             }
-            AoArm owner = { .source = source, .rows = uses.data, .id = subject,
+            AoArm owner = { .unit = unit, .rows = uses.data, .id = subject,
                 .role = subject, .name = cp_keep(a, hir_binding_field(hir, binding, 3)),
                 .payload = payload, .copy = copy, .start = cursor, .out = &scratch };
             *boundary = stop;
@@ -54434,7 +54453,7 @@ static char *ao_subject(CheckedPlaceArena *a, const ApUnit *unit,
         if (later && moved.state == AO_DONE) return ao_refuse("unreachable match scrutinee use", pos);
         AoPlace place = ao_operand(source, at, pos, payload);
         int64_t before = ao_previous(source, at, place.start);
-        AoIntent param = ao_intent(source, at, before, place);
+        AoIntent param = ao_intent(unit, at, before, place);
         bool taking = param == AO_TAKE;
         if (ao_pending(current, pos) || !consuming) {
             if (taking || param == AO_EDIT || ((param == AO_ALIAS || param == AO_RESULT) &&
@@ -54500,7 +54519,601 @@ static char *ao_validate(const ApUnit *unit, const char *rows) {
     return out.data;
 }
 
-static char *ap_document(const char *source, const char *logical_path, bool coverage, bool ownership) {
+/* #1286. Only value contexts have a result join. A match statement may
+ * return on every path. Project the checked snapshot and arm identities
+ * without re-evaluating the scrutinee or choosing an alternative. */
+typedef struct {
+    const ApUnit *unit;
+    const char *rows;
+    Buffer inferred;
+    CheckedPlaceArena arena;
+} ArContext;
+
+typedef struct {
+    const char *name, *id, *mode;
+    bool needs_lowering;
+} ArValue;
+
+/* The generic call resolver only needs a subset of result annotations.
+ * A result join also distinguishes List[Text] and List[Record]. */
+static const char *ar_return_type(ArContext *ctx, int64_t start) {
+    const char *s = ctx->unit->source, *hir = ctx->unit->hir;
+    int64_t owner = -1;
+    for (int64_t row = hir_record_start(hir, "hir-function", 0); row >= 0;
+         row = hir_record_start(hir, "hir-function", row + 1)) {
+        int64_t at = ap_number(hir + row, 1);
+        if (at > start) break;
+        owner = at;
+    }
+    if (owner >= 0) {
+        int64_t params = parameter_open(s, owner);
+        int64_t end = params < 0 ? -1 : balanced_end(s, params, "(", ")");
+        if (end > 0) {
+            int64_t arrow = skip_lexical_trivia(s, end);
+            if (token_equal(s, arrow, "->")) {
+                int64_t type = ap_next(s, arrow);
+                if (parameter_list_type_end(s, type, start) >= 0)
+                    return cp_keep(&ctx->arena, parameter_list_type_text(s, type, start));
+            }
+        }
+    }
+    return cp_keep(&ctx->arena, function_return_type_containing(s, start));
+}
+
+/* A let inferred from a previous join supersedes the provisional scope
+ * type for exactly that binding. A shadowing local has its own ID. */
+static const char *ar_binding_type(ArContext *ctx, const char *id) {
+    const char *key = cp_format(&ctx->arena, "\njoined-type|%s|", id);
+    const char *known = strstr(ctx->inferred.data, key);
+    if (known) return cp_field(&ctx->arena, known + 1, 0, 2);
+    return cp_keep(&ctx->arena, hir_binding_field(ctx->unit->hir, id, 5));
+}
+
+/* A grouped argument has two relevant starts. Resolve both parameter
+ * properties at the outer parenthesis, and diagnose the match itself. */
+typedef struct {
+    const char *position, *expected, *target, *access;
+} ArSlot;
+
+static ArSlot ar_position(ArContext *ctx, int64_t start) {
+    ArSlot slot = { "", "", "", "" };
+    const char *s = ctx->unit->source, *hir = ctx->unit->hir;
+    CheckedPlaceArena *a = &ctx->arena;
+    int64_t from = enclosing_function_open(s, start);
+    int64_t before = ao_previous(s, from, start);
+    while (before >= from && token_equal(s, before, "(")) {
+        int64_t head = ao_previous(s, from, before);
+        if (head >= from && (!strcmp(token_kind(s, head), "identifier") || token_equal(s, head, "]"))) break;
+        start = before;
+        before = head;
+    }
+    if (before < from) return slot;
+    if (token_equal(s, before, "return")) return (ArSlot){ "return", ar_return_type(ctx, start), "", "" };
+    if (token_equal(s, before, "=")) {
+        int64_t decl = -1;
+        for (int64_t at = from; at < before; at = ap_next(s, at))
+            if (token_equal(s, at, "let")) decl = at;
+        if (decl >= 0 && propagation_let_head_end(s, decl, start) == before) {
+            int64_t name = ap_next(s, decl);
+            if (token_equal(s, name, "mut")) name = ap_next(s, name);
+            const char *id = cp_keep(a, hir_definition_id_at(hir, name));
+            slot.position = "let";
+            if (token_equal(s, ap_next(s, name), ":")) slot.expected = cp_keep(a, hir_binding_field(hir, id, 5));
+            else slot.target = id;
+            return slot;
+        }
+        int64_t lhs = ao_previous(s, from, before);
+        const char *id = cp_keep(a, hir_use_binding_id(hir, lhs));
+        return (ArSlot){ "assign", ar_binding_type(ctx, id), "", "" };
+    }
+    if (token_equal(s, before, "(") || token_equal(s, before, ",") || token_equal(s, before, ":")) {
+        slot.position = "argument";
+        slot.expected = cp_keep(a, call_argument_parameter_property(s, start, "type"));
+        slot.access = cp_keep(a, call_argument_parameter_property(s, start, "mode"));
+    }
+    return slot;
+}
+
+/* An enclosing value if or Bool match can supply the slot even when
+ * there is no ADT row for the outer expression. Keep statement bodies
+ * out of the result pass. Typed ADT parents visit their children first. */
+static ArSlot ar_slot(ArContext *ctx, int64_t start) {
+    const char *s = ctx->unit->source;
+    ArSlot direct = ar_position(ctx, start);
+    if (*direct.position) return direct;
+    int64_t from = enclosing_function_open(s, start);
+    int64_t previous = ao_previous(s, from, start);
+    if (previous <= from || (!token_equal(s, previous, "{") && !token_equal(s, previous, "=>") &&
+                             !token_equal(s, previous, "("))) return direct;
+    for (int64_t at = ap_next(s, from); at < start; at = ap_next(s, at)) {
+        if (!value_control(s, at)) continue;
+        if (propagation_block_expression_end(s, at, source_length(s)) <= start) continue;
+        ArSlot parent = ar_position(ctx, at);
+        if (*parent.position) direct = (ArSlot){ "arm", parent.expected, "", parent.access };
+    }
+    return direct;
+}
+
+/* A typed arm can select a constructor over a same-named function.
+ * The earlier ownership pass must recognize the same storage as the join. */
+static bool ar_arm_constructor(const ApUnit *unit, int64_t callee, const char *owner) {
+    ArContext ctx = { .unit = unit };
+    buffer_init(&ctx.inferred);
+    ArSlot slot = ar_slot(&ctx, callee);
+    bool stored = !strcmp(slot.position, "arm") && same_enum_owner(slot.expected, owner);
+    capture_release(&ctx.arena, NULL);
+    free(ctx.inferred.data);
+    return stored;
+}
+
+/* Keep the full application. An open declaration is never a TypeRef.
+ * Lists use a carrier tag followed by the canonical element identity. */
+static const char *ar_identity(ArContext *ctx, const char *name) {
+    CheckedPlaceArena *a = &ctx->arena;
+    if (!strncmp(name, "List[", 5) && ends_with(name, "]")) {
+        const char *element = cp_keep(a, copy_span(name, 5, (int64_t)strlen(name) - 1));
+        if (strcmp(element, "Int") && strcmp(element, "Text") &&
+            record_declaration_start(ctx->unit->source, element) < 0) return "";
+        const char *id = ar_identity(ctx, element);
+        return *id ? cp_format(a, "list:%s", id) : "";
+    }
+    if (!strcmp(name, "Float") || !strcmp(name, "Decimal") || gr_primitive(name))
+        return cp_keep(a, gr_primitive_id(name));
+    const ApInstance *instance = ap_instance(ctx->unit, name);
+    if (instance) return instance->id;
+    const char *row = cp_keep(a, ga_row(ctx->unit->table, name));
+    if (!*row || type_parameter_open(ctx->unit->source, ga_number(row, 2)) >= 0) return "";
+    return cp_keep(a, ga_field(row, 4));
+}
+
+static const char *ar_payload(ArContext *ctx, const char *id) {
+    static const char *const primitive[] = {"Int", "Bool", "Text", "Unit"};
+    for (size_t i = 0; i < sizeof(primitive) / sizeof(*primitive); ++i)
+        if (!strcmp(id, ar_identity(ctx, primitive[i]))) return primitive[i];
+    return ao_payload(&ctx->arena, ctx->unit, id);
+}
+
+static const char *ar_find(const char *rows, int64_t start) {
+    for (int64_t at = hir_record_start(rows, "match", 0); at >= 0;
+         at = hir_record_start(rows, "match", at + 1))
+        if (ap_number(rows + at, 5) == start) return rows + at;
+    return NULL;
+}
+
+static char *ar_join(ArContext *, const char *, ArSlot, int, bool, ArValue *, Buffer *);
+
+static char *ar_error(const char *reason, int64_t at) {
+    return lower_error("E2S30", reason, at);
+}
+
+static char *ar_span(const char *reason, int64_t at, int64_t end) {
+    char *message = ar_error(reason, at);
+    stage2_diagnostic_set("E2S30", at, end, true, message);
+    return message;
+}
+
+static char *ar_value(ArContext *, int64_t, int64_t, const char *, int, ArValue *, Buffer *);
+
+/* Validate every element and every labelled field. Classifying a list
+ * by its first element alone would silently admit heterogeneous arms. */
+static char *ar_items(ArContext *ctx, int64_t at, int64_t end, const char *name,
+                      bool list, int depth, Buffer *nested) {
+    const char *s = ctx->unit->source;
+    CheckedPlaceArena *a = &ctx->arena;
+    const char *element = list ? cp_keep(a, copy_span(name, 5, (int64_t)strlen(name) - 1)) : "";
+    int64_t count = 0, fields = list ? 0 : record_field_count(s, name);
+    const char *seen = "|";
+    int64_t cursor = ap_next(s, at);
+    while (cursor < end - 1) {
+        const char *type = element;
+        if (!list) {
+            int64_t colon = ap_next(s, cursor);
+            const char *label = cp_keep(a, token_copy(s, cursor));
+            type = cp_keep(a, record_field_type_named(s, name, label));
+            if (!*type || !token_equal(s, colon, ":") || strstr(seen, cp_format(a, "|%s|", label)))
+                return ar_error("invalid match result field", cursor);
+            seen = cp_format(a, "%s%s|", seen, label);
+            cursor = ap_next(s, colon);
+        }
+        int64_t limit = argument_separator(s, cursor, end - 1);
+        if (limit < 0) return ar_error("invalid match result element", cursor);
+        ArValue member = {0};
+        char *error = ar_value(ctx, cursor, ap_token_stop(s, cursor, limit), type, depth + 1, &member, nested);
+        if (error) return error;
+        if (!member.id || strcmp(member.id, ar_identity(ctx, type)))
+            return ar_span("match result element type mismatch", cursor, ap_token_stop(s, cursor, limit));
+        ++count;
+        cursor = ap_next(s, limit);
+    }
+    if (!list && count != fields) return ar_error("missing match result field", at);
+    return NULL;
+}
+
+/* Only an actual exit is absent from a join. In particular the success
+ * edge of a postfix question mark still supplies its payload. */
+static char *ar_if(ArContext *ctx, int64_t at, int64_t end, const char *expected,
+                   int depth, ArValue *value, Buffer *nested) {
+    const char *s = ctx->unit->source;
+    int64_t test = condition_end(s, ap_next(s, at));
+    int64_t then_end = if_then_branch_end(s, at);
+    if (test < 0 || then_end < 0 || then_end >= end)
+        return ar_error("match result if requires an else branch", at);
+    int64_t mark = skip_lexical_trivia(s, then_end);
+    if (!token_equal(s, mark, "else") || propagation_block_expression_end(s, at, end) != end)
+        return ar_error("match result if requires an else branch", at);
+    int64_t yes = ap_next(s, skip_lexical_trivia(s, test));
+    int64_t no = ap_next(s, mark), limit = end;
+    if (token_equal(s, no, "{")) {
+        no = ap_next(s, no);
+        limit = ap_token_stop(s, no, end - 1);
+    }
+    ArValue left = {0}, right = {0};
+    char *error = ar_value(ctx, yes, ap_token_stop(s, yes, then_end - 1), expected, depth + 1, &left, nested);
+    if (!error) error = ar_value(ctx, no, limit, expected, depth + 1, &right, nested);
+    if (error) return error;
+    if (left.id && right.id) {
+        if (strcmp(left.id, right.id)) return ar_span("match result types differ", no, limit);
+        if (strcmp(left.mode, right.mode)) return ar_span("match result ownership modes differ", no, limit);
+    }
+    *value = left.id ? left : right;
+    value->needs_lowering |= left.needs_lowering || right.needs_lowering;
+    return NULL;
+}
+
+/* A nested Bool match has no ADT snapshot. Reuse its own coverage
+ * checker before asking for the value on each continuing edge. */
+static char *ar_bool(ArContext *ctx, int64_t at, int64_t end, const char *expected,
+                     int depth, ArValue *joined, Buffer *nested) {
+    const char *s = ctx->unit->source;
+    ValueMatchParts parts;
+    char *checked = parse_value_match(s, ctx->unit->hir, at, &parts, false);
+    if (!strncmp(checked, "error[", 6)) return checked;
+    free(checked);
+    if (parts.end != end) return ar_error("invalid nested match result", at);
+    int64_t arm = ap_next(s, parts.arms_open);
+    while (arm < end - 1) {
+        int64_t arrow = pattern_arm_arrow(s, arm, end - 1);
+        if (arrow < 0) return ar_error("invalid nested match result", arm);
+        int64_t open = ap_next(s, arrow), start = ap_next(s, open);
+        int64_t close = balanced_end(s, open, "{", "}");
+        if (close <= arm || close >= end) return ar_error("invalid nested match result", arm);
+        int64_t limit = ap_token_stop(s, start, close - 1);
+        ArValue value = {0};
+        char *error = ar_value(ctx, start, limit, expected, depth + 1, &value, nested);
+        if (error) return error;
+        if (value.id) {
+            if (joined->id && strcmp(joined->id, value.id))
+                return ar_span("match result types differ", start, limit);
+            if (joined->mode && strcmp(joined->mode, value.mode))
+                return ar_span("match result ownership modes differ", start, limit);
+            joined->id = value.id;
+            joined->name = value.name;
+            joined->mode = value.mode;
+        }
+        joined->needs_lowering |= value.needs_lowering;
+        arm = skip_lexical_trivia(s, close);
+        if (token_equal(s, arm, ",")) arm = ap_next(s, arm);
+    }
+    if (!joined->id) return ar_span("every match arm terminates and Never is unavailable", at, end);
+    return NULL;
+}
+
+/* Nested arguments have their own type and access even in a call
+ * used as a match result. Keep their rows before the enclosing arm. */
+static char *ar_call_results(ArContext *ctx, int64_t open, int64_t end, int depth, Buffer *nested) {
+    const char *rows = ctx->rows;
+    for (int64_t at = hir_record_start(rows, "match", 0); at >= 0;
+         at = hir_record_start(rows, "match", at + 1)) {
+        int64_t start = ap_number(rows + at, 5);
+        if (start <= open || start >= end) continue;
+        const char *key = cp_format(&ctx->arena, "result|%s|", cp_field(&ctx->arena, rows, at, 1));
+        if (nested->length && strstr(nested->data, key)) continue;
+        ArSlot slot = ar_slot(ctx, start);
+        if (!*slot.position) continue;
+        ArValue item = {0};
+        char *error = ar_join(ctx, rows + at, slot, depth + 1, true, &item, nested);
+        if (error) return error;
+    }
+    return NULL;
+}
+
+/* The expression's own type wins over the slot. A bare constructor is
+ * the one exception. Its nominal declaration needs a closed substitution
+ * from the slot, and the payload still has to check against that instance. */
+static char *ar_value(ArContext *ctx, int64_t start, int64_t end, const char *expected,
+                      int depth, ArValue *value, Buffer *nested) {
+    const char *s = ctx->unit->source, *hir = ctx->unit->hir;
+    CheckedPlaceArena *a = &ctx->arena;
+    if (depth > 64) return ap_budget("match result depth exceeds 64", start);
+    int64_t at = start;
+    while (at < end && token_equal(s, at, "(") && balanced_end(s, at, "(", ")") == end) {
+        at = ap_next(s, at);
+        end = ap_token_stop(s, at, end - 1);
+    }
+    if (at >= end) return ar_error("value-position match arm must produce a value", start);
+    if (token_equal(s, at, "return")) {
+        const char *result = ar_return_type(ctx, start);
+        int64_t operand = ap_next(s, at);
+        if (operand < end) {
+            ArValue returned = {0};
+            char *error = ar_value(ctx, operand, end, result, depth + 1, &returned, nested);
+            if (error) return error;
+            if (!returned.id || strcmp(ar_identity(ctx, result), returned.id))
+                return ar_span("match arm return type differs from function result", operand, end);
+        } else if (*result && strcmp(result, "Void") && strcmp(result, "Unit")) {
+            return ar_error("match arm return requires a value", at);
+        }
+        value->needs_lowering = true;
+        return NULL;
+    }
+    if (token_equal(s, at, "if")) return ar_if(ctx, at, end, expected, depth, value, nested);
+    if (token_equal(s, at, "match")) {
+        const char *inner = ar_find(ctx->rows, at);
+        if (inner && ap_number(inner, 6) == end) {
+            value->needs_lowering = start != at;
+            ArSlot slot = ar_position(ctx, at);
+            if (!*slot.position) slot.position = "arm";
+            slot.expected = expected;
+            return ar_join(ctx, inner, slot, depth + 1, false, value, nested);
+        }
+        return ar_bool(ctx, at, end, expected, depth, value, nested);
+    }
+    if (token_equal(s, at, "print")) return ar_error("value-position match arm must produce Int, not Void", at);
+    int64_t open = enclosing_function_open(s, at);
+    bool take = token_equal(s, at, "take");
+    if (take) {
+        at = ap_next(s, at);
+        while (at < end && token_equal(s, at, "(") && balanced_end(s, at, "(", ")") == end) {
+            at = ap_next(s, at);
+            end = ap_token_stop(s, at, end - 1);
+        }
+        if (at >= end) return ar_error("cannot take an empty match result", start);
+    }
+    int64_t next = ap_next(s, at);
+    const char *name = "", *access = "";
+    bool whole = token_end(s, at) == end;
+    int64_t bound = expression_end(s, at);
+    if (bound != end && condition_end(s, at) == end) bound = end;
+    bool list = token_equal(s, at, "[") && balanced_end(s, at, "[", "]") == end;
+    if (list) bound = end;
+    if (next < end && token_equal(s, next, "(") && balanced_end(s, next, "(", ")") == end &&
+        function_start_named(s, cp_keep(a, token_copy(s, at))) >= 0) {
+        size_t before = nested->length;
+        char *error = ar_call_results(ctx, next, end, depth, nested);
+        if (error) return error;
+        if (nested->length > before) {
+            bound = end;
+            value->needs_lowering = true;
+        }
+    }
+    int64_t last = ao_previous(s, at, end);
+    bool propagated = last > at && token_equal(s, last, "?");
+    if (propagated) bound = ap_token_stop(s, at, last);
+    if (!propagated && bound != end)
+        return ar_error("value-position match arm must contain one final expression",
+                        bound > at && bound < end ? skip_lexical_trivia(s, bound) : start);
+    if (propagated) {
+        const char *operand = cp_keep(a, propagation_operand_type(s, hir, open, at, bound));
+        if (!strcmp(operand, "Int?")) name = "Int";
+        else return ar_error("unsupported propagated match result", at);
+        value->needs_lowering = true;
+    } else {
+        int64_t base = at;
+        while (base < end && token_equal(s, base, "(")) base = ap_next(s, base);
+        int64_t dot = ap_next(s, base);
+        while (dot < end && token_equal(s, dot, ")")) dot = ap_next(s, dot);
+        if (dot >= end || !token_equal(s, dot, ".")) base = at;
+        const char *role = ao_role_at(ctx->rows, base);
+        const char *id = cp_keep(a, hir_use_binding_id(hir, base));
+        const char *word = cp_keep(a, token_copy(s, at));
+        if (role) {
+            const char *key = cp_format(a, "\nbinding|%.*s|", (int)strcspn(role, "|"), role);
+            const char *binding = strstr(ctx->rows, key);
+            if (!binding) return ar_error("unresolved match result binding", at);
+            name = ar_payload(ctx, cp_field(a, binding + 1, 0, 3));
+            access = cp_field(a, binding + 1, 0, 5);
+        } else if (*id && (token_end(s, at) == end || (dot < end && token_equal(s, dot, ".")))) {
+            name = ar_binding_type(ctx, id);
+            access = cp_keep(a, hir_binding_field(hir, id, 6));
+        }
+        if (*name && dot < end && token_equal(s, dot, ".")) {
+            while (dot < end && token_equal(s, dot, ".")) {
+                int64_t field = ap_next(s, dot);
+                const char *key = cp_keep(a, token_copy(s, field));
+                name = cp_keep(a, record_field_type_named(s, name, key));
+                if (!*name) return ar_error("invalid match result field", field);
+                dot = ap_next(s, field);
+                while (dot < end && token_equal(s, dot, ")")) dot = ap_next(s, dot);
+            }
+            whole = dot >= end;
+        }
+        /* A field keeps its access mode only as a whole place. A comparison
+         * after a field or an arithmetic prefix produces a fresh Bool. */
+        if (!whole && !list) {
+            for (int64_t op = at; op < end; ) {
+                if (comparison_operator(s, op) || token_equal(s, op, "&&") || token_equal(s, op, "||") ||
+                    token_equal(s, op, "!")) { name = "Bool"; break; }
+                int64_t stop = token_end(s, op);
+                if (token_equal(s, op, "(")) stop = balanced_end(s, op, "(", ")");
+                if (token_equal(s, op, "[")) stop = balanced_end(s, op, "[", "]");
+                if (stop <= op) break;
+                op = skip_lexical_trivia(s, stop);
+            }
+        }
+        if (!*name)
+            name = cp_keep(a, initializer_type_bounded(s, hir, open, at, end));
+        if (list && !strncmp(name, "List[", 5)) {
+            if (token_equal(s, next, "]") && !strncmp(expected, "List[", 5)) name = expected;
+            char *error = ar_items(ctx, at, end, name, true, depth, nested);
+            if (error) return error;
+        }
+        if (!role && !*id && !strcmp(token_kind(s, at), "identifier")) {
+            if (!strcmp(cp_keep(a, const_type_base(name)), word) && record_declaration_start(s, name) >= 0) {
+                int64_t args = next;
+                if (token_equal(s, args, "[")) {
+                    int64_t close = balanced_end(s, args, "[", "]");
+                    if (close < 0) return ar_error("invalid match result field", args);
+                    args = skip_lexical_trivia(s, close);
+                }
+                if (token_equal(s, args, "(") && balanced_end(s, args, "(", ")") == end) {
+                    char *error = ar_items(ctx, args, end, name, false, depth, nested);
+                    if (error) return error;
+                }
+            }
+            const char *owner = cp_keep(a, enum_constructor_owner(s, word));
+            if (*owner && ((!strcmp(name, owner) && function_arity(s, word) < 0) ||
+                           (*expected && same_enum_owner(expected, owner)))) {
+                if (*expected && same_enum_owner(expected, owner)) name = expected;
+                const char *payload = cp_keep(a, adt_payload_type(s, name, word));
+                if (*payload) {
+                    if (next >= end || !token_equal(s, next, "(") || balanced_end(s, next, "(", ")") != end)
+                        return ar_error("match result constructor requires a payload", at);
+                    int64_t field = ap_next(s, next);
+                    ArValue item = {0};
+                    char *error = ar_value(ctx, field, ap_token_stop(s, field, end - 1), payload, depth + 1, &item, nested);
+                    if (error) return error;
+                    if (!item.id || strcmp(item.id, ar_identity(ctx, payload)))
+                        return ar_span("match result constructor payload type mismatch", field, ap_token_stop(s, field, end - 1));
+                } else if (next < end) return ar_error("unexpected match result constructor payload", next);
+            } else if (!*owner && token_end(s, at) == end && strcmp(word, "true") && strcmp(word, "false") &&
+                       !constant_is_declared(s, word)) {
+                return ar_error("unresolved match result binding", at);
+            }
+        }
+    }
+    const char *type = ar_identity(ctx, name);
+    if (!*type || !strcmp(name, "Unit")) return ar_error("unsupported match result type", start);
+    if (take && (!strcmp(access, "read") || !strcmp(access, "edit")))
+        return ar_error("cannot take a borrowed match result", start);
+    value->name = name;
+    value->id = type;
+    value->mode = ao_copy(ctx->unit, type, name) ? "copy" :
+        !take && whole && (!strcmp(access, "read") || !strcmp(access, "edit")) ? "read" : "take";
+    value->needs_lowering |= strcmp(name, "Int") != 0 || take;
+    return NULL;
+}
+
+static char *ar_join(ArContext *ctx, const char *match, ArSlot slot, int depth, bool check_slot,
+                     ArValue *joined, Buffer *out) {
+    const char *position = slot.position, *expected = slot.expected;
+    const char *s = ctx->unit->source;
+    CheckedPlaceArena *a = &ctx->arena;
+    int64_t begin = ap_number(match, 5), stop = ap_number(match, 6);
+    if (depth > 64) return ap_budget("match result depth exceeds 64", begin);
+    const char *id = cp_field(a, match, 0, 1);
+    int64_t limit = hir_record_start(match, "match", 1);
+    Buffer arms;
+    buffer_init(&arms);
+    char *error = NULL;
+    for (int64_t n = hir_record_start(match, "arm", 0); n >= 0 && (limit < 0 || n < limit);
+         n = hir_record_start(match, "arm", n + 1)) {
+        const char *arm = match + n;
+        const char *key = cp_field(a, arm, 0, 1);
+        int64_t end = ap_number(arm, 4), arrow = pattern_arm_arrow(s, ap_number(arm, 3), end);
+        int64_t start = ap_next(s, arrow);
+        if (token_equal(s, start, "{")) {
+            start = ap_next(s, start);
+            end = ap_token_stop(s, start, end - 1);
+        }
+        if (start >= end) { error = ar_error("value-position match arm must produce a value", start); break; }
+        ArValue value = {0};
+        error = ar_value(ctx, start, end, expected, depth + 1, &value, &arms);
+        if (error) break;
+        if (!value.id) {
+            buffer_format(&arms, "arm-result|%s|return|-|-|%" PRId64 "|%" PRId64 "\n", key, start, end);
+            joined->needs_lowering = true;
+            continue;
+        }
+        if (joined->id && strcmp(joined->id, value.id)) {
+            error = ar_span("match result types differ", start, end);
+            break;
+        }
+        if (joined->mode && strcmp(joined->mode, value.mode)) {
+            error = ar_span("match result ownership modes differ", start, end);
+            break;
+        }
+        joined->id = value.id;
+        joined->name = value.name;
+        joined->mode = value.mode;
+        joined->needs_lowering |= value.needs_lowering;
+        buffer_format(&arms, "arm-result|%s|value|%s|%s|%" PRId64 "|%" PRId64 "\n",
+                      key, value.id, value.mode, start, end);
+    }
+    if (!error && !joined->id) error = ar_span("every match arm terminates and Never is unavailable", begin, stop);
+    if (!error && check_slot && *expected && strcmp(ar_identity(ctx, expected), joined->id))
+        error = ar_span("match result does not match its destination type", begin, stop);
+    if (!error && !strcmp(slot.access, "take") && !strcmp(joined->mode, "read"))
+        error = ar_span("cannot take a borrowed match result", begin, stop);
+    if (!error && !strcmp(slot.access, "edit"))
+        error = ar_span("a match result cannot supply an edit argument", begin, stop);
+    if (!error) {
+        buffer_format(out, "result|%s|%s|%s|%s|%s|%s|%" PRId64 "|%" PRId64 "\n",
+                      id, position, joined->id, joined->mode, cp_field(a, match, 0, 4),
+                      cp_field(a, match, 0, 3), begin, stop);
+        buffer_append(out, arms.data);
+    }
+    free(arms.data);
+    return error;
+}
+
+static char *ar_results(const ApUnit *unit, const char *rows, const char *trace,
+                        bool projection, int64_t *unsupported) {
+    ArContext ctx = { .unit = unit, .rows = rows };
+    buffer_init(&ctx.inferred);
+    buffer_append(&ctx.inferred, "\n");
+    Buffer out;
+    buffer_init(&out);
+    const char *file = rows + hir_record_start(rows, "file", 0);
+    buffer_format(&out, "kofun-adt-match-results/v1\n%.*s\n", (int)strcspn(file, "\n"), file);
+    char *error = NULL;
+    for (int64_t at = hir_record_start(rows, "match", 0); at >= 0 && !error;
+         at = hir_record_start(rows, "match", at + 1)) {
+        int64_t start = ap_number(rows + at, 5);
+        ArSlot slot = ar_slot(&ctx, start);
+        const char *position = slot.position, *expected = slot.expected, *target = slot.target;
+        const char *key = cp_format(&ctx.arena, "\nresult|%s|", cp_field(&ctx.arena, rows, at, 1));
+        if (*position && !strstr(out.data, key)) {
+            ArValue result = {0};
+            error = ar_join(&ctx, rows + at, slot, 0, true, &result, &out);
+            if (!strcmp(position, "argument") && *expected) result.needs_lowering = true;
+            if (!projection && (error || result.needs_lowering) && !unit->general) {
+                /* Let existing flat syntax, coverage and enum-use checks keep
+                 * their diagnostics and parse products on old bad inputs. */
+                Stage2AuthorityContext *context = stage2_active_authority_context;
+                Stage2StructuredDiagnostic saved = context ? context->diagnostic : (Stage2StructuredDiagnostic){0};
+                int64_t ignored = -1;
+                char *prior = ac_preceding(unit, start);
+                if (!prior) prior = ac_match(unit, rows + at, &ignored);
+                if (!prior && error && !strcmp(expected, "Int")) {
+                    char *uses = validate_enum_uses(unit->source, unit->hir);
+                    if (!strncmp(uses, "error[E2S32]", 12)) prior = uses;
+                    else free(uses);
+                }
+                if (context) context->diagnostic = saved;
+                const char *shape = "error[E2S30]: value-position match arm must";
+                if (prior || (error && !strncmp(error, shape, strlen(shape)))) {
+                    free(prior);
+                    free(error);
+                    error = owned_text("defer-flat");
+                }
+            }
+            if (!error && *target) buffer_format(&ctx.inferred, "joined-type|%s|%s\n", target, result.name);
+            if (!error && result.needs_lowering && *unsupported < 0) *unsupported = start;
+        }
+        capture_release(&ctx.arena, NULL);
+    }
+    free(ctx.inferred.data);
+    if (error) { free(out.data); return error; }
+    /* Reuse the exact rollback, transfer, drop and exit edges, keyed by
+     * arm. Never infer cleanup from the joined type. */
+    if (projection) {
+        const char *line = strchr(trace, '\n');
+        if (line && (line = strchr(line + 1, '\n'))) buffer_append(&out, line + 1);
+    }
+    return out.data;
+}
+
+static char *ap_document_view(const char *source, const char *logical_path, bool coverage, bool ownership, bool results) {
     if (!coverage) {
         char *tokens = lex_source(source);
         if (strncmp(tokens, "error[", 6) == 0) return tokens;
@@ -54517,7 +55130,7 @@ static char *ap_document(const char *source, const char *logical_path, bool cove
     char *cycle = ga_cycle(source, table);
     if (*cycle) { free(table); return cycle; }
     free(cycle);
-    ApUnit unit = { .source = source, .table = table, .coverage = coverage };
+    ApUnit unit = { .source = source, .table = table, .coverage = coverage, .results = results };
     buffer_init(&unit.preceding);
     char *error = ap_constructors(&unit);
     if (!error) error = ap_instances(&unit);
@@ -54556,7 +55169,17 @@ static char *ap_document(const char *source, const char *logical_path, bool cove
     if (!error && (coverage || ownership)) {
         char *checked = ao_validate(&unit, out.data);
         if (!strncmp(checked, "error[", 6)) error = checked;
-        else { free(out.data); out.data = checked; }
+        else {
+            if ((coverage || results) && strncmp(checked, "defer-flat", 10)) {
+                char *joined = ar_results(&unit, out.data, checked, results, &unsupported);
+                if (results || !strncmp(joined, "error[", 6) || !strcmp(joined, "defer-flat")) {
+                    free(checked);
+                    checked = joined;
+                } else free(joined);
+            }
+            if (!strncmp(checked, "error[", 6)) error = checked;
+            else { free(out.data); out.data = checked; }
+        }
     }
     if (!error && !ownership && unsupported >= 0)
         error = lower_error("E2S24", "general pattern syntax is parsed but not executable in Stage 2 Core", unsupported);
@@ -54579,6 +55202,10 @@ static char *ap_document(const char *source, const char *logical_path, bool cove
     return out.data;
 }
 
+static char *ap_document(const char *source, const char *logical_path, bool coverage, bool ownership) {
+    return ap_document_view(source, logical_path, coverage, ownership, false);
+}
+
 static char *adt_pattern_document(const char *source, const char *logical_path) {
     return ap_document(source, logical_path, false, false);
 }
@@ -54592,6 +55219,7 @@ static char *ac_checked(const char *source, char **moves) {
     char *check = ap_document(source, "unit.kofun", true, false);
     stage2_active_scope_prefix_output = prefix;
     if (!strncmp(check, "error[E2S29]", 12) || !strncmp(check, "error[E2S32]", 12) ||
+        !strncmp(check, "error[E2S30]", 12) ||
         !strncmp(check, "error[E2S122]", 13) || !strncmp(check, "error[E2S123]", 13) ||
         !strncmp(check, "error[E2S233]", 13) || !strncmp(check, "error[E2S234]", 13) ||
         !strncmp(check, "error[E2S25]", 12) || !strncmp(check, "error[E2S26]", 12) ||

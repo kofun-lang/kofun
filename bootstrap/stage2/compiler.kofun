@@ -12551,6 +12551,21 @@ fn argument_end(source: Text, start: Int) -> Int {
     return expression_end(source, start)
 }
 
+# Find the next separator in a checked argument or element list. Earlier
+# values can include if or match blocks that have no flat expression end.
+fn argument_separator(source: Text, start: Int, close: Int) -> Int {
+    let mut at = start
+    while at < close && token_text(source, at) != "," {
+        let mut next = token_end(source, at)
+        if token_text(source, at) == "(" { next = balanced_end(source, at, "(", ")") }
+        if token_text(source, at) == "[" { next = balanced_end(source, at, "[", "]") }
+        if token_text(source, at) == "{" { next = balanced_end(source, at, "{", "}") }
+        if next <= at || next > close { return -1 }
+        at = skip_lexical_trivia(source, next)
+    }
+    return at
+}
+
 # Expected type or ownership mode of the call argument beginning exactly at
 # `target`. Enum constructors are calls themselves, so this walks the enclosing
 # named call instead of relying on the single-token function-value predicate
@@ -12684,30 +12699,11 @@ fn call_argument_parameter_property(
                                 slot
                             )
                         }
-                        let argument_close = argument_end(
-                            source,
-                            argument
-                        )
-                        if argument_close < 0 {
-                            scanning = false
-                        } else {
-                            let separator = skip_trivia(
-                                source,
-                                argument_close
-                            )
-                            if separator < close &&
-                               token_text(source, separator) == "," {
-                                argument = skip_trivia(
-                                    source,
-                                    token_end(source, separator)
-                                )
-                                if label < 0 {
-                                    positional_index = positional_index + 1
-                                }
-                            } else {
-                                scanning = false
-                            }
-                        }
+                        let separator = argument_separator(source, argument, close - 1)
+                        if separator >= 0 && separator < target && token_text(source, separator) == "," {
+                            argument = skip_trivia(source, token_end(source, separator))
+                            if label < 0 { positional_index = positional_index + 1 }
+                        } else { scanning = false }
                     }
                 }
             }
@@ -19062,7 +19058,7 @@ fn build_scope_hir_candidates(
                         unresolved_assignment = true
                     } else if preserve_pattern_candidates &&
                               (token_text(source, after) != "(" ||
-                               (check_pattern_calls && propagation_unresolved_callee(source, hir, cursor))) {
+                               (check_pattern_calls && name != "take" && propagation_unresolved_callee(source, hir, cursor))) {
                         use_count = use_count + 1
                         if use_count > 4096 {
                             return "error[E2S35]: lexical use limit is 4096 per function at byte " +
@@ -43733,7 +43729,7 @@ fn ao_operand(source: Text, from: Int, at: Int, payload: Text) -> Text {
 # complete groups (including type arguments), retaining the constructor
 # name for Box[T](value: x). A nested call like Box(value: len(x))
 # reads x, and an index like items[x] is not a list element.
-fn ao_stored(source: Text, from: Int, before: Int, operand: Int) -> Bool {
+fn ao_stored(source: Text, hir: Text, from: Int, before: Int, operand: Int) -> Bool {
     let word = token_text(source, before)
     if word != ":" && word != "," && word != "(" && word != "[" { return false }
     let mut cursor = from
@@ -43772,10 +43768,11 @@ fn ao_stored(source: Text, from: Int, before: Int, operand: Int) -> Bool {
     let open = enclosing_function_open(source, callee)
     return (record && record_initializer_constructor_token(source, open, callee)) ||
         (adt != "" && (enum_initializer_constructor_token(source, open, callee) ||
-            enum_value_position(source, callee, adt, false)))
+            enum_value_position(source, callee, adt, false) ||
+            ar_arm_constructor(source, hir, callee, adt)))
 }
 
-fn ao_intent(source: Text, from: Int, before: Int, place: Text) -> Text {
+fn ao_intent(source: Text, hir: Text, from: Int, before: Int, place: Text) -> Text {
     let operand = ao_number(place, 0, 0)
     let after = ao_number(place, 0, 1)
     let word = token_text(source, before)
@@ -43790,7 +43787,7 @@ fn ao_intent(source: Text, from: Int, before: Int, place: Text) -> Text {
     let mode = call_argument_expected_mode(source, operand)
     if mode == "edit" || mode == "take" { return mode }
     if hir_field(place, 0, 2) == "copy" { return "read" }
-    if ao_stored(source, from, before, operand) { return "take" }
+    if ao_stored(source, hir, from, before, operand) { return "take" }
     if word == "=" { return "alias" }
     if word == "return" || word == "=>" { return "result" }
     if word == "{" && token_text(source, after) == "}" {
@@ -43807,7 +43804,7 @@ fn ao_exit(id: Text, state: Text, kind: Text, at: Int) -> Text {
 
 # The first line is a private continuation. A transfer carries its
 # original span for E2S123. Only the checked event rows leave the walk.
-fn ao_use(source: Text, arm: Text, state: Text, at: Int, guard: Bool, value: Int, copy: Bool, payload: Text, nested: Bool) -> Text {
+fn ao_use(source: Text, hir: Text, arm: Text, state: Text, at: Int, guard: Bool, value: Int, copy: Bool, payload: Text, nested: Bool) -> Text {
     let role = hir_record_start(arm, "binding", 0)
     let id = hir_field(arm, role, 1)
     let from = ao_number(arm, 0, 3)
@@ -43816,7 +43813,7 @@ fn ao_use(source: Text, arm: Text, state: Text, at: Int, guard: Bool, value: Int
     let projection = hir_field(place, 0, 2)
     let prior = ao_previous(source, from, operand)
     let word = token_text(source, prior)
-    let mode = ao_intent(source, from, prior, place)
+    let mode = ao_intent(source, hir, from, prior, place)
     let mut start = at
     if word == "take" || word == "edit" { start = prior }
     let mut op = "read"
@@ -43857,7 +43854,7 @@ fn ao_use(source: Text, arm: Text, state: Text, at: Int, guard: Bool, value: Int
 # Every selected arm of an inner match starts from the same outer
 # state. Reading the inner subject as a guard is legal until selection.
 fn ao_nested(
-    source: Text, arm: Text, initial: Text, at: Int, open: Int, close: Int, depth: Int, copy: Bool, payload: Text
+    source: Text, hir: Text, arm: Text, initial: Text, at: Int, open: Int, close: Int, depth: Int, copy: Bool, payload: Text
 ) -> Text {
     let id = hir_field(arm, 0, 1)
     let suffix = "|" + id + "|" + to_text(at) + "\n"
@@ -43869,12 +43866,12 @@ fn ao_nested(
     let mut rows = ""
     if ao_role_at(arm, subject) != "" &&
             adt_pattern_next(source, subject) == open {
-        let step = ao_use(source, arm, initial, subject, false, -1, copy, payload, true)
+        let step = ao_use(source, hir, arm, initial, subject, false, -1, copy, payload, true)
         if starts_with(step, "error[") { return step }
         selected = ac_line(step)
         rows = capture_tail(step)
     } else {
-        let step = ao_walk(source, arm, initial, access, open, -1, depth, false, copy, payload)
+        let step = ao_walk(source, hir, arm, initial, access, open, -1, depth, false, copy, payload)
         if starts_with(step, "error[") { return step }
         selected = ac_line(step)
         pending_state = selected
@@ -43889,7 +43886,7 @@ fn ao_nested(
         if first { rows = rows + "fork" + suffix }
         else { rows = rows + "else" + suffix }
         first = false
-        let pending = ao_walk(source, arm, pending_state, cursor, arrow, -1, depth, true, copy, payload)
+        let pending = ao_walk(source, hir, arm, pending_state, cursor, arrow, -1, depth, true, copy, payload)
         if starts_with(pending, "error[") { return pending }
         rows = rows + capture_tail(pending)
         if pending_state != selected { rows = rows + "transfer" + suffix }
@@ -43905,7 +43902,7 @@ fn ao_nested(
             stop = pattern_recovery_end(source, body)
         }
         if stop < start || stop > close { return ao_refuse("unresolved nested match arm", cursor) }
-        let branch = ao_walk(source, arm, selected, start, stop, value, depth, false, copy, payload)
+        let branch = ao_walk(source, hir, arm, selected, start, stop, value, depth, false, copy, payload)
         if starts_with(branch, "error[") { return branch }
         rows = rows + capture_tail(branch)
         let state = ac_line(branch)
@@ -43940,7 +43937,7 @@ fn ao_branch_end(source: Text, start: Int) -> Int {
 # A branch returning early leaves no state at its join. Both continuing
 # branches must agree about whether this payload still needs a drop.
 fn ao_walk(
-    source: Text, arm: Text, incoming: Text, from: Int, limit: Int, value: Int, depth: Int, guard: Bool, copy: Bool, payload: Text
+    source: Text, hir: Text, arm: Text, incoming: Text, from: Int, limit: Int, value: Int, depth: Int, guard: Bool, copy: Bool, payload: Text
 ) -> Text {
     if depth > 16 { return adt_pattern_budget("ownership depth exceeds 16", from) }
     let id = hir_field(arm, 0, 1)
@@ -43981,7 +43978,7 @@ fn ao_walk(
             if open < next { return ao_refuse("unresolved nested match arm", cursor) }
             let stop = balanced_end(source, open, "{", "}")
             if stop <= open || stop > limit { return ao_refuse("unresolved nested match arm", cursor) }
-            let inner = ao_nested(source, arm, state, cursor, open, stop - 1, depth + 1, copy, payload)
+            let inner = ao_nested(source, hir, arm, state, cursor, open, stop - 1, depth + 1, copy, payload)
             if starts_with(inner, "error[") { return inner }
             rows = rows + capture_tail(inner)
             state = ac_line(inner)
@@ -43994,7 +43991,7 @@ fn ao_walk(
             if token == "??" { stop = expression_end(source, next) }
             else { stop = condition_span(source, next, 0, 0) }
             if stop <= next || stop > limit { stop = limit }
-            let right = ao_walk(source, arm, state, next, stop, -1, depth + 1, false, copy, payload)
+            let right = ao_walk(source, hir, arm, state, next, stop, -1, depth + 1, false, copy, payload)
             if starts_with(right, "error[") { return right }
             if ac_line(right) != state {
                 return ao_refuse("match payload ownership differs across continuing branches", cursor)
@@ -44009,7 +44006,7 @@ fn ao_walk(
             rows = rows + ao_exit(id, state, "error", cursor)
         }
         if ao_role_at(arm, cursor) != "" {
-            let step = ao_use(source, arm, state, cursor, guard, value, copy, payload, false)
+            let step = ao_use(source, hir, arm, state, cursor, guard, value, copy, payload, false)
             if starts_with(step, "error[") { return step }
             state = text_slice(step, 0, capture_line_end(step, 0))
             rows = rows + capture_tail(step)
@@ -44019,13 +44016,13 @@ fn ao_walk(
             if stop <= cursor || stop > limit { return ao_refuse("unbounded match payload branch", cursor) }
             let branch = skip_trivia(source, condition_end(source, next))
             let end = if_then_branch_end(source, cursor)
-            let predicate = ao_walk(source, arm, state, next, branch, -1, depth + 1, false, copy, payload)
+            let predicate = ao_walk(source, hir, arm, state, next, branch, -1, depth + 1, false, copy, payload)
             if starts_with(predicate, "error[") { return predicate }
             if token == "while" && state != ac_line(predicate) {
                 return ao_refuse("a loop condition cannot consume a match payload", cursor)
             }
             state = ac_line(predicate)
-            let yes = ao_walk(source, arm, state, adt_pattern_next(source, branch),
+            let yes = ao_walk(source, hir, arm, state, adt_pattern_next(source, branch),
                 end - 1, -1, depth + 1, false, copy, payload)
             if starts_with(yes, "error[") { return yes }
             let mut no = state + "\n"
@@ -44037,7 +44034,7 @@ fn ao_walk(
                     begin = adt_pattern_next(source, other)
                     until = stop - 1
                 }
-                no = ao_walk(source, arm, state, begin, until, -1, depth + 1, false, copy, payload)
+                no = ao_walk(source, hir, arm, state, begin, until, -1, depth + 1, false, copy, payload)
                 if starts_with(no, "error[") { return no }
             }
             let left = text_slice(yes, 0, capture_line_end(yes, 0))
@@ -44073,7 +44070,7 @@ fn ao_walk(
 }
 
 
-fn ao_arm(source: Text, types: Text, arm: Text, mode: Text) -> Text {
+fn ao_arm(source: Text, hir: Text, types: Text, arm: Text, mode: Text) -> Text {
     let id = hir_field(arm, 0, 1)
     let start = ao_number(arm, 0, 3)
     let end = ao_number(arm, 0, 4)
@@ -44107,7 +44104,7 @@ fn ao_arm(source: Text, types: Text, arm: Text, mode: Text) -> Text {
     let mut rows = "arm|" + id + "|" + to_text(count) + "\n" + declared
     let guard = hir_record_start(arm, "guard", 0)
     if guard >= 0 {
-        let flow = ao_walk(source, arm, "borrow", adt_pattern_next(source, ao_number(arm, guard, 2)),
+        let flow = ao_walk(source, hir, arm, "borrow", adt_pattern_next(source, ao_number(arm, guard, 2)),
             ao_number(arm, guard, 3), -1, 0, true, copy, payload)
         if starts_with(flow, "error[") { return flow }
         rows = rows + text_slice(arm, guard, capture_line_end(arm, guard) + 1) + capture_tail(flow) +
@@ -44128,7 +44125,7 @@ fn ao_arm(source: Text, types: Text, arm: Text, mode: Text) -> Text {
         limit = end - 1
         kind = "end"
     }
-    let flow = ao_walk(source, arm, state, body, limit, value, 0, false, copy, payload)
+    let flow = ao_walk(source, hir, arm, state, body, limit, value, 0, false, copy, payload)
     if starts_with(flow, "error[") { return flow }
     state = text_slice(flow, 0, capture_line_end(flow, 0))
     rows = rows + capture_tail(flow)
@@ -44206,7 +44203,7 @@ fn ao_subject_branch(source: Text, hir: Text, rows: Text, binding: Text, subject
                 }
                 row = hir_record_start(hir, "use", row + 1)
             }
-            let flow = ao_walk(source, uses, "whole", cursor, stop, -1, 0, false, copy, payload)
+            let flow = ao_walk(source, hir, uses, "whole", cursor, stop, -1, 0, false, copy, payload)
             if starts_with(flow, "error[") { return flow }
             return to_text(stop) + "|" + ac_line(flow)
         }
@@ -44265,7 +44262,7 @@ fn ao_subject(source: Text, hir: Text, types: Text, rows: Text, current: Text) -
                     let place = ao_operand(source, at, pos, payload)
                     let before = ao_previous(source, at, ao_number(place, 0, 0))
                     let word = token_text(source, before)
-                    let param = ao_intent(source, at, before, place)
+                    let param = ao_intent(source, hir, at, before, place)
                     let taking = param == "take"
                     let pending = ao_pending(current, pos)
                     if pending || !consuming {
@@ -44318,7 +44315,7 @@ fn ao_validate(source: Text, hir: Text, types: Text, rows: Text, earlier: Text) 
             let following = hir_record_start(current, "arm", arm + 1)
             let mut limit = following
             if following < 0 { limit = len(current) }
-            let events = ao_arm(source, types, text_slice(current, arm, limit), mode)
+            let events = ao_arm(source, hir, types, text_slice(current, arm, limit), mode)
             if starts_with(events, "error[") { return ao_prior(source, hir, types, earlier, current, events) }
             result = result + events
             arm = following
@@ -44331,8 +44328,547 @@ fn ao_validate(source: Text, hir: Text, types: Text, rows: Text, earlier: Text) 
     return result
 }
 
-fn adt_pattern_check(
-    source: Text, logical_path: Text, cell_limit: Int, coverage: Bool, visit_limit: Int, ownership: Bool
+# #1286. A statement can return on every path. Only value positions join.
+# Use the declared slot when there is one. An inferred let's provisional
+# Int entry cannot constrain its own initializer.
+fn ar_return_type(source: Text, start: Int) -> Text {
+    let owner = enclosing_function_start(source, start)
+    if owner >= 0 {
+        let params = parameter_open(source, owner)
+        if params >= 0 {
+            let end = balanced_end(source, params, "(", ")")
+            if end > 0 {
+                let arrow = skip_lexical_trivia(source, end)
+                if token_text(source, arrow) == "->" {
+                    let typed = adt_pattern_next(source, arrow)
+                    if parameter_list_type_end(source, typed, start) >= 0 {
+                        return parameter_list_type_text(source, typed, start)
+                    }
+                }
+            }
+        }
+    }
+    return function_return_type_containing(source, start)
+}
+
+# Earlier joins can supply the type of an unannotated local. Use binding
+# identities so a shadowing declaration cannot inherit the result.
+fn ar_binding_type(hir: Text, rows: Text, id: Text) -> Text {
+    let known = adt_pattern_row(rows, "joined-type|" + id)
+    if known != "" { return hir_field(known, 0, 2) }
+    return hir_binding_field(hir, id, 5)
+}
+
+fn ar_position(source: Text, hir: Text, rows: Text, match_at: Int) -> Text {
+    let from = enclosing_function_open(source, match_at)
+    let mut start = match_at
+    let mut before = ao_previous(source, from, start)
+    while before >= from && token_text(source, before) == "(" {
+        let head = ao_previous(source, from, before)
+        if head >= from && (token_kind(source, head) == "identifier" || token_text(source, head) == "]") { break }
+        start = before
+        before = head
+    }
+    if before < from { return "" }
+    let token = token_text(source, before)
+    if token == "return" { return "return|" + ar_return_type(source, start) }
+    if token == "=" {
+        let mut decl = -1
+        let mut at = from
+        while at < before {
+            if token_text(source, at) == "let" { decl = at }
+            at = adt_pattern_next(source, at)
+        }
+        if decl >= 0 && propagation_let_head_end(source, decl, start) == before {
+            let mut name = adt_pattern_next(source, decl)
+            if token_text(source, name) == "mut" { name = adt_pattern_next(source, name) }
+            if token_text(source, adt_pattern_next(source, name)) == ":" {
+                return "let|" + hir_binding_field(hir, hir_definition_id_at(hir, name), 5)
+            }
+            return "let||" + hir_definition_id_at(hir, name)
+        }
+        let lhs = ao_previous(source, from, before)
+        return "assign|" + ar_binding_type(hir, rows, hir_use_binding_id(hir, lhs))
+    }
+    if token == "(" || token == "," || token == ":" {
+        # Resolve type and access at the same outer argument, including
+        # parentheses. The result and its diagnostic still use match_at.
+        return "argument|" + call_argument_parameter_property(source, start, "type") + "||" +
+            call_argument_parameter_property(source, start, "mode")
+    }
+    return ""
+}
+
+# An if or Bool match has no ADT row. Its value context still constrains
+# a nested match. Statement branches need no join.
+fn ar_slot(source: Text, hir: Text, rows: Text, start: Int) -> Text {
+    let direct = ar_position(source, hir, rows, start)
+    if direct != "" { return direct }
+    let from = enclosing_function_open(source, start)
+    let previous = ao_previous(source, from, start)
+    if previous <= from { return "" }
+    let token = token_text(source, previous)
+    if token != "{" && token != "=>" && token != "(" { return "" }
+    let mut slot = ""
+    let mut at = adt_pattern_next(source, from)
+    while at < start {
+        if value_control(token_text(source, at)) && propagation_block_expression_end(source, at, len(source)) > start {
+            let parent = ar_position(source, hir, rows, at)
+            if parent != "" { slot = "arm|" + hir_field(parent, 0, 1) + "||" + hir_field(parent, 0, 3) }
+        }
+        at = adt_pattern_next(source, at)
+    }
+    return slot
+}
+
+# The ownership walk runs first. A typed arm selects its constructor
+# even if an ordinary function has the same name.
+fn ar_arm_constructor(source: Text, hir: Text, callee: Int, owner: Text) -> Bool {
+    let slot = ar_slot(source, hir, "", callee)
+    return ac_first(slot) == "arm" && same_enum_owner(hir_field(slot, 0, 1), owner)
+}
+
+# Preserve the full substitution. An open declaration is never a TypeRef.
+fn ar_identity(source: Text, types: Text, name: Text) -> Text {
+    if starts_with(name, "List[") && ends_with(name, "]") {
+        let element = text_slice(name, 5, len(name) - 1)
+        if element != "Int" && element != "Text" && record_declaration_start(source, element) < 0 { return "" }
+        let id = ar_identity(source, types, element)
+        if id == "" { return "" }
+        return "list:" + id
+    }
+    if name == "Float" || name == "Decimal" { return generic_record_primitive_id(name) }
+    let row = adt_pattern_row(types, "type|" + name)
+    if row == "" || hir_field(row, 0, 3) == "generic" { return "" }
+    return hir_field(row, 0, 2)
+}
+
+fn ar_error(reason: Text, at: Int) -> Text {
+    return lower_error("E2S30", reason, at)
+}
+
+fn ar_find(rows: Text, start: Int) -> Int {
+    let mut at = hir_record_start(rows, "match", 0)
+    while at >= 0 {
+        if ao_number(rows, at, 5) == start { return at }
+        at = hir_record_start(rows, "match", at + 1)
+    }
+    return -1
+}
+
+# Every field and list element checks against its substituted slot.
+fn ar_items(source: Text, hir: Text, types: Text, rows: Text,
+    at: Int, end: Int, name: Text, list: Bool, depth: Int) -> Text {
+    let mut element = ""
+    let mut fields = 0
+    if list { element = text_slice(name, 5, len(name) - 1) }
+    else { fields = record_field_count(source, name) }
+    let mut count = 0
+    let mut seen = "|"
+    let mut cursor = adt_pattern_next(source, at)
+    let mut nested = ""
+    while cursor < end - 1 {
+        let mut typed = element
+        if !list {
+            let colon = adt_pattern_next(source, cursor)
+            let label = token_text(source, cursor)
+            typed = record_field_type_named(source, name, label)
+            if typed == "" || token_text(source, colon) != ":" || contains(seen, "|" + label + "|") {
+                return ar_error("invalid match result field", cursor)
+            }
+            seen = seen + label + "|"
+            cursor = adt_pattern_next(source, colon)
+        }
+        let limit = argument_separator(source, cursor, end - 1)
+        if limit < 0 { return ar_error("invalid match result element", cursor) }
+        let member = ar_value(source, hir, types, rows, cursor, adt_pattern_trim(source, cursor, limit),
+            typed, depth + 1)
+        if starts_with(member, "error[") { return member }
+        if hir_field(member, 0, 1) == "" || hir_field(member, 0, 1) != ar_identity(source, types, typed) {
+            return ar_error("match result element type mismatch", cursor)
+        }
+        count = count + 1
+        nested = nested + capture_tail(member)
+        cursor = adt_pattern_next(source, limit)
+    }
+    if !list && count != fields { return ar_error("missing match result field", at) }
+    return nested
+}
+
+# A return leaves a join. The success edge of a postfix question mark
+# still contributes its value.
+fn ar_if(source: Text, hir: Text, types: Text, rows: Text, at: Int, end: Int, expected: Text, depth: Int) -> Text {
+    let test = condition_end(source, adt_pattern_next(source, at))
+    let then_end = if_then_branch_end(source, at)
+    if test < 0 || then_end < 0 || then_end >= end {
+        return ar_error("match result if requires an else branch", at)
+    }
+    let mark = skip_lexical_trivia(source, then_end)
+    if token_text(source, mark) != "else" || propagation_block_expression_end(source, at, end) != end {
+        return ar_error("match result if requires an else branch", at)
+    }
+    let yes = adt_pattern_next(source, skip_lexical_trivia(source, test))
+    let mut no = adt_pattern_next(source, mark)
+    let mut limit = end
+    if token_text(source, no) == "{" {
+        no = adt_pattern_next(source, no)
+        limit = adt_pattern_trim(source, no, end - 1)
+    }
+    let left = ar_value(source, hir, types, rows, yes, adt_pattern_trim(source, yes, then_end - 1), expected, depth + 1)
+    if starts_with(left, "error[") { return left }
+    let right = ar_value(source, hir, types, rows, no, limit, expected, depth + 1)
+    if starts_with(right, "error[") { return right }
+    if hir_field(left, 0, 1) != "" && hir_field(right, 0, 1) != "" {
+        if hir_field(left, 0, 1) != hir_field(right, 0, 1) { return ar_error("match result types differ", no) }
+        if hir_field(left, 0, 2) != hir_field(right, 0, 2) { return ar_error("match result ownership modes differ", no) }
+    }
+    let mut chosen = left
+    if hir_field(left, 0, 1) == "" { chosen = right }
+    let mut lower = "flat"
+    if hir_field(left, 0, 3) == "pending" || hir_field(right, 0, 3) == "pending" { lower = "pending" }
+    return hir_field(chosen, 0, 0) + "|" + hir_field(chosen, 0, 1) + "|" + hir_field(chosen, 0, 2) +
+        "|" + lower + "\n" + capture_tail(left) + capture_tail(right)
+}
+
+# Bool matches retain their own coverage checker. An enclosing ADT arm
+# still needs the actual value type of each continuing branch.
+fn ar_bool(source: Text, hir: Text, types: Text, rows: Text,
+    at: Int, end: Int, expected: Text, depth: Int) -> Text {
+    let checked = validate_value_match(source, hir, at, false)
+    if starts_with(checked, "error[") { return checked }
+    let test = condition_end(source, adt_pattern_next(source, at))
+    let open = skip_lexical_trivia(source, test)
+    if balanced_end(source, open, "{", "}") != end { return ar_error("invalid nested match result", at) }
+    let mut arm = adt_pattern_next(source, open)
+    let mut name = ""
+    let mut identity = ""
+    let mut mode = ""
+    let mut lower = "flat"
+    let mut nested = ""
+    while arm < end - 1 {
+        let arrow = pattern_arm_arrow(source, arm, end - 1)
+        if arrow < 0 { return ar_error("invalid nested match result", arm) }
+        let body = adt_pattern_next(source, arrow)
+        let start = adt_pattern_next(source, body)
+        let close = balanced_end(source, body, "{", "}")
+        if close <= arm || close >= end { return ar_error("invalid nested match result", arm) }
+        let limit = adt_pattern_trim(source, start, close - 1)
+        let value = ar_value(source, hir, types, rows, start, limit, expected, depth + 1)
+        if starts_with(value, "error[") { return value }
+        if hir_field(value, 0, 1) != "" {
+            if identity != "" && identity != hir_field(value, 0, 1) { return ar_error("match result types differ", start) }
+            if mode != "" && mode != hir_field(value, 0, 2) { return ar_error("match result ownership modes differ", start) }
+            name = hir_field(value, 0, 0)
+            identity = hir_field(value, 0, 1)
+            mode = hir_field(value, 0, 2)
+        }
+        if hir_field(value, 0, 3) == "pending" { lower = "pending" }
+        nested = nested + capture_tail(value)
+        arm = skip_lexical_trivia(source, close)
+        if token_text(source, arm) == "," { arm = adt_pattern_next(source, arm) }
+    }
+    if identity == "" { return ar_error("every match arm terminates and Never is unavailable", at) }
+    return name + "|" + identity + "|" + mode + "|" + lower + "\n" + nested
+}
+
+# A call returning from an arm may consume a different type. Check its
+# nested arguments against their own slots, before emitting the arm row.
+fn ar_call_results(source: Text, hir: Text, types: Text, rows: Text, open: Int, end: Int, depth: Int) -> Text {
+    let mut at = hir_record_start(rows, "match", 0)
+    let mut nested = ""
+    while at >= 0 {
+        let start = ao_number(rows, at, 5)
+        if start > open && start < end && !contains("\n" + nested, "\nresult|" + hir_field(rows, at, 1) + "|") {
+            let slot = ar_slot(source, hir, rows, start)
+            if slot != "" {
+                let result = ar_join(source, hir, types, rows, at, slot, hir_field(slot, 0, 1), depth + 1, false, true)
+                if starts_with(result, "error[") { return result }
+                nested = nested + capture_tail(result)
+            }
+        }
+        at = hir_record_start(rows, "match", at + 1)
+    }
+    return nested
+}
+
+# A value starts with its type, identity, mode and lowering requirement.
+# Nested results follow in source order. Their rows carry the same match
+# and arm identities as coverage and ownership.
+fn ar_value(source: Text, hir: Text, types: Text, rows: Text,
+    start: Int, stop: Int, expected: Text, depth: Int) -> Text {
+    if depth > 64 { return adt_pattern_budget("match result depth exceeds 64", start) }
+    let mut at = start
+    let mut end = stop
+    while at < end && token_text(source, at) == "(" && balanced_end(source, at, "(", ")") == end {
+        at = adt_pattern_next(source, at)
+        end = adt_pattern_trim(source, at, end - 1)
+    }
+    if at >= end { return ar_error("value-position match arm must produce a value", start) }
+    if token_text(source, at) == "return" {
+        let result = ar_return_type(source, start)
+        let operand = adt_pattern_next(source, at)
+        if operand < end {
+            let returned = ar_value(source, hir, types, rows, operand, end, result, depth + 1)
+            if starts_with(returned, "error[") { return returned }
+            if hir_field(returned, 0, 1) == "" || ar_identity(source, types, result) != hir_field(returned, 0, 1) {
+                return ar_error("match arm return type differs from function result", operand)
+            }
+            return "|||pending\n" + capture_tail(returned)
+        }
+        if result != "" && result != "Void" && result != "Unit" {
+            return ar_error("match arm return requires a value", at)
+        }
+        return "|||pending\n"
+    }
+    if token_text(source, at) == "if" { return ar_if(source, hir, types, rows, at, end, expected, depth) }
+    if token_text(source, at) == "match" {
+        let inner = ar_find(rows, at)
+        if inner >= 0 && ao_number(rows, inner, 6) == end {
+            let mut slot = ar_position(source, hir, rows, at)
+            if slot == "" { slot = "arm" }
+            return ar_join(source, hir, types, rows, inner, slot, expected, depth + 1, start != at, false)
+        }
+        return ar_bool(source, hir, types, rows, at, end, expected, depth)
+    }
+    if token_text(source, at) == "print" { return ar_error("value-position match arm must produce Int, not Void", at) }
+    let open = enclosing_function_open(source, at)
+    let moving = token_text(source, at) == "take"
+    if moving {
+        at = adt_pattern_next(source, at)
+        while at < end && token_text(source, at) == "(" && balanced_end(source, at, "(", ")") == end {
+            at = adt_pattern_next(source, at)
+            end = adt_pattern_trim(source, at, end - 1)
+        }
+        if at >= end { return ar_error("cannot take an empty match result", start) }
+    }
+    let next = adt_pattern_next(source, at)
+    let mut name = ""
+    let mut access = ""
+    let mut nested = ""
+    let mut whole = token_end(source, at) == end
+    let mut bound = expression_end(source, at)
+    if bound != end && condition_end(source, at) == end { bound = end }
+    let list = token_text(source, at) == "[" && balanced_end(source, at, "[", "]") == end
+    if list { bound = end }
+    if next < end && token_text(source, next) == "(" && balanced_end(source, next, "(", ")") == end &&
+       function_start_named(source, token_text(source, at)) >= 0 {
+        nested = ar_call_results(source, hir, types, rows, next, end, depth)
+        if starts_with(nested, "error[") { return nested }
+        if nested != "" { bound = end }
+    }
+    let last = ao_previous(source, at, end)
+    let propagated = last > at && token_text(source, last) == "?"
+    if propagated { bound = adt_pattern_trim(source, at, last) }
+    if !propagated && bound != end {
+        let mut fault = start
+        if bound > at && bound < end { fault = skip_lexical_trivia(source, bound) }
+        return ar_error("value-position match arm must contain one final expression", fault)
+    }
+    if propagated {
+        let operand = propagation_operand_type(source, hir, open, at, bound)
+        if operand != "Int?" { return ar_error("unsupported propagated match result", at) }
+        name = "Int"
+    } else {
+        let mut base = at
+        while base < end && token_text(source, base) == "(" { base = adt_pattern_next(source, base) }
+        let mut dot = adt_pattern_next(source, base)
+        while dot < end && token_text(source, dot) == ")" { dot = adt_pattern_next(source, dot) }
+        if dot >= end || token_text(source, dot) != "." { base = at }
+        let role = ao_role_at(rows, base)
+        let id = hir_use_binding_id(hir, base)
+        let word = token_text(source, at)
+        if role != "" {
+            let binding = adt_pattern_row(rows, "binding|" + role)
+            if binding == "" { return ar_error("unresolved match result binding", at) }
+            name = hir_field(adt_pattern_row(types, "id|" + hir_field(binding, 0, 3)), 0, 2)
+            access = hir_field(binding, 0, 5)
+        } else if id != "" && (token_end(source, at) == end || (dot < end && token_text(source, dot) == ".")) {
+            name = ar_binding_type(hir, rows, id)
+            access = hir_binding_field(hir, id, 6)
+        }
+        if name != "" && dot < end && token_text(source, dot) == "." {
+            while dot < end && token_text(source, dot) == "." {
+                let field = adt_pattern_next(source, dot)
+                name = record_field_type_named(source, name, token_text(source, field))
+                if name == "" { return ar_error("invalid match result field", field) }
+                dot = adt_pattern_next(source, field)
+                while dot < end && token_text(source, dot) == ")" { dot = adt_pattern_next(source, dot) }
+            }
+            whole = dot >= end
+        }
+        if !whole && !list {
+            let mut op = at
+            while op < end {
+                let token = token_text(source, op)
+                if comparison_operator(token) || token == "&&" || token == "||" || token == "!" {
+                    name = "Bool"
+                    break
+                }
+                let mut bound_end = token_end(source, op)
+                if token == "(" { bound_end = balanced_end(source, op, "(", ")") }
+                if token == "[" { bound_end = balanced_end(source, op, "[", "]") }
+                if bound_end <= op { break }
+                op = skip_lexical_trivia(source, bound_end)
+            }
+        }
+        if name == "" { name = initializer_type_bounded(source, hir, open, at, end) }
+        if list && starts_with(name, "List[") {
+            if token_text(source, next) == "]" && starts_with(expected, "List[") { name = expected }
+            nested = ar_items(source, hir, types, rows, at, end, name, true, depth)
+            if starts_with(nested, "error[") { return nested }
+        }
+        if role == "" && id == "" && token_kind(source, at) == "identifier" {
+            if const_type_base(name) == word && record_declaration_start(source, name) >= 0 {
+                let mut args = next
+                if token_text(source, args) == "[" {
+                    let close = balanced_end(source, args, "[", "]")
+                    if close < 0 { return ar_error("invalid match result field", args) }
+                    args = skip_lexical_trivia(source, close)
+                }
+                if token_text(source, args) == "(" && balanced_end(source, args, "(", ")") == end {
+                    nested = ar_items(source, hir, types, rows, args, end, name, false, depth)
+                    if starts_with(nested, "error[") { return nested }
+                }
+            }
+            let owner = enum_constructor_owner(source, word)
+            if owner != "" && ((name == owner && function_arity(source, word) < 0) ||
+               (expected != "" && same_enum_owner(expected, owner))) {
+                if expected != "" && same_enum_owner(expected, owner) { name = expected }
+                let payload = adt_payload_type(source, name, word)
+                if payload != "" {
+                    if next >= end || token_text(source, next) != "(" || balanced_end(source, next, "(", ")") != end {
+                        return ar_error("match result constructor requires a payload", at)
+                    }
+                    let field = adt_pattern_next(source, next)
+                    let item = ar_value(source, hir, types, rows, field, adt_pattern_trim(source, field, end - 1),
+                        payload, depth + 1)
+                    if starts_with(item, "error[") { return item }
+                    if hir_field(item, 0, 1) != ar_identity(source, types, payload) {
+                        return ar_error("match result constructor payload type mismatch", field)
+                    }
+                    nested = capture_tail(item)
+                } else if next < end { return ar_error("unexpected match result constructor payload", next) }
+            } else if owner == "" && token_end(source, at) == end && word != "true" && word != "false" &&
+                      !constant_is_declared(source, word) {
+                return ar_error("unresolved match result binding", at)
+            }
+        }
+    }
+    let identity = ar_identity(source, types, name)
+    if identity == "" || name == "Unit" { return ar_error("unsupported match result type", start) }
+    if moving && (access == "read" || access == "edit") {
+        return ar_error("cannot take a borrowed match result", start)
+    }
+    let mut mode = "take"
+    if copy_type(name) || ao_copy(source, types, identity) { mode = "copy" }
+    else if !moving && whole && (access == "read" || access == "edit") { mode = "read" }
+    let mut lower = "flat"
+    if name != "Int" || moving || propagated || nested != "" { lower = "pending" }
+    return name + "|" + identity + "|" + mode + "|" + lower + "\n" + nested
+}
+
+fn ar_join(source: Text, hir: Text, types: Text, rows: Text, at: Int,
+    slot: Text, expected: Text, depth: Int, grouped: Bool, check_slot: Bool) -> Text {
+    let position = ac_first(slot)
+    let begin = ao_number(rows, at, 5)
+    if depth > 64 { return adt_pattern_budget("match result depth exceeds 64", begin) }
+    let id = hir_field(rows, at, 1)
+    let limit = hir_record_start(rows, "match", at + 1)
+    let mut arms = ""
+    let mut name = ""
+    let mut identity = ""
+    let mut mode = ""
+    let mut lower = "flat"
+    if grouped || (position == "argument" && expected != "") { lower = "pending" }
+    let mut arm = hir_record_start(rows, "arm", at)
+    while arm >= 0 && (limit < 0 || arm < limit) {
+        let key = hir_field(rows, arm, 1)
+        let mut end = ao_number(rows, arm, 4)
+        let arrow = pattern_arm_arrow(source, ao_number(rows, arm, 3), end)
+        let mut start = adt_pattern_next(source, arrow)
+        if token_text(source, start) == "{" {
+            start = adt_pattern_next(source, start)
+            end = adt_pattern_trim(source, start, end - 1)
+        }
+        if start >= end { return ar_error("value-position match arm must produce a value", start) }
+        let span = "|" + to_text(start) + "|" + to_text(end) + "\n"
+        let value = ar_value(source, hir, types, rows, start, end, expected, depth + 1)
+        if starts_with(value, "error[") { return value }
+        if hir_field(value, 0, 1) == "" {
+            arms = arms + capture_tail(value) + "arm-result|" + key + "|return|-|-" + span
+            lower = "pending"
+        } else {
+            if identity != "" && identity != hir_field(value, 0, 1) {
+                return ar_error("match result types differ", start)
+            }
+            if mode != "" && mode != hir_field(value, 0, 2) {
+                return ar_error("match result ownership modes differ", start)
+            }
+            name = hir_field(value, 0, 0)
+            identity = hir_field(value, 0, 1)
+            mode = hir_field(value, 0, 2)
+            if hir_field(value, 0, 3) == "pending" { lower = "pending" }
+            arms = arms + capture_tail(value) + "arm-result|" + key + "|value|" + identity + "|" + mode + span
+        }
+        arm = hir_record_start(rows, "arm", arm + 1)
+    }
+    if identity == "" { return ar_error("every match arm terminates and Never is unavailable", begin) }
+    if check_slot && expected != "" && ar_identity(source, types, expected) != identity {
+        return ar_error("match result does not match its destination type", begin)
+    }
+    let access = hir_field(slot, 0, 3)
+    if access == "take" && mode == "read" { return ar_error("cannot take a borrowed match result", begin) }
+    if access == "edit" { return ar_error("a match result cannot supply an edit argument", begin) }
+    return name + "|" + identity + "|" + mode + "|" + lower + "\nresult|" + id + "|" + position +
+        "|" + identity + "|" + mode + "|" + hir_field(rows, at, 4) + "|" + hir_field(rows, at, 3) +
+        "|" + to_text(begin) + "|" + hir_field(rows, at, 6) + "\n" + arms
+}
+
+fn ar_results(source: Text, hir: Text, types: Text, rows: Text, trace: Text,
+    earlier: Text, projection: Bool, prior: Text) -> Text {
+    let file = hir_record_start(rows, "file", 0)
+    let mut out = "kofun-adt-match-results/v1\nfile|" + hir_field(rows, file, 1) + "\n"
+    let mut at = hir_record_start(rows, "match", 0)
+    let mut unsupported = -1
+    let mut known = rows
+    while at >= 0 {
+        let start = ao_number(rows, at, 5)
+        let slot = ar_slot(source, hir, known, start)
+        if slot != "" && !contains(out, "\nresult|" + hir_field(rows, at, 1) + "|") {
+            let expected = hir_field(slot, 0, 1)
+            let result = ar_join(source, hir, types, known, at, slot, expected, 0, false, true)
+            let failed = starts_with(result, "error[")
+            let pending = hir_field(result, 0, 3) == "pending"
+            if !projection && earlier != "" && (failed || pending) {
+                let mut stop = hir_record_start(rows, "match", at + 1)
+                if stop < 0 { stop = len(rows) }
+                let current = text_slice(rows, at, stop)
+                if ao_prior(source, hir, types, earlier, current, "") != "" { return "defer-flat" }
+                if failed && expected == "Int" && starts_with(validate_enum_uses(source, hir), "error[E2S32]") {
+                    return "defer-flat"
+                }
+                if starts_with(result, "error[E2S30]: value-position match arm must") { return "defer-flat" }
+            }
+            if failed { return result }
+            let target = hir_field(slot, 0, 2)
+            if target != "" { known = known + "joined-type|" + target + "|" + hir_field(result, 0, 0) + "\n" }
+            if pending && unsupported < 0 { unsupported = start }
+            out = out + capture_tail(result)
+        }
+        at = hir_record_start(rows, "match", at + 1)
+    }
+    # Share rollback, transfer and cleanup edges by identity. Reconstructing
+    # the edges from a type would conflate an owned payload with a fresh value.
+    if projection { return out + capture_tail(capture_tail(trace)) }
+    if starts_with(prior, "error[") { return prior }
+    if unsupported >= 0 {
+        return lower_error("E2S24", "general pattern syntax is parsed but not executable in Stage 2 Core", unsupported)
+    }
+    return trace
+}
+
+fn adt_pattern_check_view(
+    source: Text, logical_path: Text, cell_limit: Int, coverage: Bool, visit_limit: Int, ownership: Bool, results: Bool
 ) -> Text {
     if !coverage {
         let tokens = lex(source)
@@ -44381,6 +44917,14 @@ fn adt_pattern_check(
             if token_text(source, subject_at) == "take" {
                 mode = "take"
                 subject_at = adt_pattern_next(source, subject_at)
+            }
+            if results && mode == "read" &&
+                (token_text(source, subject_at) == "true" || token_text(source, subject_at) == "false" ||
+                 condition_end(source, subject_at) > token_end(source, subject_at) ||
+                 bool_binding_at(source, hir, subject_at)) {
+                count = count + 1
+                at = adt_pattern_next(source, at)
+                continue
             }
             let open = adt_pattern_next(source, subject_at)
             if coverage && (token_text(source, open) != "{" ||
@@ -44440,8 +44984,18 @@ fn adt_pattern_check(
     if !ownership && !coverage { return rows }
     if general { preceding = "" }
     let checked = ao_validate(source, hir, types, rows, preceding)
-    if ownership || starts_with(checked, "error[") || !starts_with(prior, "error[") { return checked }
-    return prior
+    if starts_with(checked, "error[") || checked == "defer-flat" || (ownership && !results) { return checked }
+    return ar_results(source, hir, types, rows, checked, preceding, results, prior)
+}
+
+fn adt_pattern_check(
+    source: Text, logical_path: Text, cell_limit: Int, coverage: Bool, visit_limit: Int, ownership: Bool
+) -> Text {
+    return adt_pattern_check_view(source, logical_path, cell_limit, coverage, visit_limit, ownership, false)
+}
+
+fn adt_match_results(source: Text, logical_path: Text) -> Text {
+    return adt_pattern_check_view(source, logical_path, 65536, false, 65536, true, true)
 }
 
 fn adt_pattern_projection(
@@ -44462,6 +45016,7 @@ fn ac_checked(source: Text) -> Text {
     if !contains(source, "match") || !contains(source, "|") { return "" }
     let check = adt_pattern_projection(source, "unit.kofun", 65536, true, 65536)
     if starts_with(check, "error[E2S29]") || starts_with(check, "error[E2S32]") ||
+        starts_with(check, "error[E2S30]") ||
         starts_with(check, "error[E2S122]") || starts_with(check, "error[E2S123]") ||
         starts_with(check, "error[E2S233]") || starts_with(check, "error[E2S234]") ||
         starts_with(check, "error[E2S25]") || starts_with(check, "error[E2S26]") ||
