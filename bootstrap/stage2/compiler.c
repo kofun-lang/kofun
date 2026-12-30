@@ -10211,6 +10211,11 @@ static bool function_result_is_bool(const char *source, const char *name) {
 
 static bool ends_with(const char *value, const char *suffix);
 
+/* Private to the discarded body check. A public HIR cannot opt in. */
+static bool authority_entry_checking(const char *hir) {
+    return !strncmp(hir, "authority-entry-check\n", sizeof("authority-entry-check\n") - 1);
+}
+
 static bool gf_checked(const char *hir) {
     return ends_with(hir, "\ngeneric-functions|checked\n");
 }
@@ -10401,7 +10406,13 @@ static char *emit_argument(
         start,
         end
     );
+    bool scalar_pair = (!strcmp(actual_type, "Text") || !strcmp(actual_type, "Int") ||
+                        !strcmp(actual_type, "Bool")) &&
+                       (!strcmp(expected_type, "Text") || !strcmp(expected_type, "Int") ||
+                        !strcmp(expected_type, "Bool"));
     if (
+        (authority_entry_checking(hir) && strcmp(expected_type, actual_type) &&
+         (authority_type_name(expected_type) || authority_type_name(actual_type) || scalar_pair)) ||
         /* A standalone literal outside the Int grammar keeps E2S12. */
         (strcmp(actual_type, "Bool") == 0 && expected_type[0] != '\0' &&
          strcmp(expected_type, "Bool") != 0 &&
@@ -10694,6 +10705,11 @@ static bool fixed_slot_call_shape(
         bool carried = (labelled || piped)
             ? call_slot_carried(source, type)
             : strcmp(type, "Int") == 0 || strcmp(type, "List[Int]") == 0;
+        /* The affine walk already resolved the labelled binding. Only
+         * check its expression here. No slot reaches a C translation. */
+        if (labelled && !piped && authority_type_name(type) && authority_entry_checking(hir)) {
+            carried = true;
+        }
         if (strcmp(type, "List[Int]") == 0) has_list = true;
         free(type);
         if (!carried) carried_all = false;
@@ -14936,7 +14952,7 @@ static char *builtin_argument_check(
  * the declared result type. Match guards, value-position `if`, and
  * value-control operands are skipped rather than guessed.
  */
-static char *validate_core_types(const char *source, const char *hir) {
+static char *validate_core_types(const char *source, const char *hir, bool checking_entry) {
     int64_t length = source_length(source);
     int64_t function_start = next_function_start(source, 0);
     while (function_start < length) {
@@ -15068,8 +15084,8 @@ static char *validate_core_types(const char *source, const char *hir) {
                     /* #1659. An authority read out of a record is known
                      * too; see `authority_read_type` for why a bare
                      * authority parameter is not. */
-                    bool authority_read = false;
-                    if (authority_type_name(value_type)) {
+                    bool authority_read = checking_entry && authority_type_name(value_type);
+                    if (!authority_read && authority_type_name(value_type)) {
                         char *read = authority_read_type(
                             source,
                             hir,
@@ -15245,7 +15261,8 @@ static char *validate_declared_call_arguments(
     const char *source,
     const char *callee,
     int64_t call_start,
-    int64_t open
+    int64_t open,
+    const char *values
 ) {
     int64_t declaration = function_start_named(source, callee);
     if (declaration < 0) return owned_text("");
@@ -15525,7 +15542,8 @@ static char *validate_declared_call_arguments(
         free(internal);
         free(external);
         ++source_index;
-        int64_t end = argument_end(source, argument);
+        /* #1921. Bind the original token, advance over the whole value. */
+        int64_t end = argument_end(values, argument);
         if (end < 0) break;
         int64_t separator = skip_trivia(source, end);
         argument = separator < close && token_equal(source, separator, ",")
@@ -16151,7 +16169,8 @@ static char *validate_pipeline_calls(const char *source, const char *hir) {
                         source,
                         name,
                         callee,
-                        open
+                        open,
+                        source
                     );
                     if (strncmp(binding, "error[", 6) == 0) {
                         free(name);
@@ -16209,7 +16228,7 @@ static bool fixed_result_arm_pattern(const char *source, int64_t cursor) {
         token_equal(source, arrow, "if");
 }
 
-static char *validate_core_calls(const char *source, const char *hir) {
+static char *validate_core_calls(const char *source, const char *hir, const char *values) {
     int64_t length = source_length(source);
     int64_t cursor = next_function_start(source, 0);
     char *previous = owned_text("");
@@ -16261,7 +16280,8 @@ static char *validate_core_calls(const char *source, const char *hir) {
                         source,
                         name,
                         cursor,
-                        open
+                        open,
+                        values
                     );
                     if (binding_error[0] != '\0') {
                         free(name);
@@ -16430,7 +16450,7 @@ static char *validate_core_calls(const char *source, const char *hir) {
                         return error.data;
                     }
                 }
-                int64_t written = call_arity(source, open);
+                int64_t written = call_arity(values, open);
                 int64_t actual = written;
                 /* A pipeline supplies slot 0 from outside the parentheses, so
                  * its subject is one of the call's arguments. Counting only
@@ -17479,10 +17499,25 @@ static char *authority_creation(const char *name, int64_t at) {
     return error;
 }
 
+static char *authority_carrier_error(const char *source, int64_t at) {
+    char *name = token_copy(source, at);
+    Buffer message;
+    buffer_init(&message);
+    buffer_format(&message, "unsupported Core parameter type %s", name);
+    char *error = lower_error("E2S10", message.data, at);
+    free(message.data);
+    free(name);
+    return error;
+}
+
+/* #1921. For a root entrypoint, return the first deferred authority
+ * type offset (or empty text), and never a C parameter list. Keep
+ * checking every parameter, even after the missing carrier. */
 static char *core_parameters(
     const char *source,
     const char *hir,
-    int64_t function_start
+    int64_t function_start,
+    bool checking_entry
 ) {
     int64_t parameters = parameter_open(source, function_start);
     if (parameters < 0) {
@@ -17742,7 +17777,7 @@ static char *core_parameters(
         {
             char *authority_name = token_copy(source, type_cursor);
             if (authority_type_name(authority_name)) {
-                char *error;
+                char *error = NULL;
                 /* #1242. An Owned authority arrives by whole-binding transfer
                  * or by borrow; a parameter head with no ownership mode is a
                  * copy in, and copying an unforgeable value is the forgery
@@ -17759,18 +17794,19 @@ static char *core_parameters(
                 if (authority_type_is_owned(authority_name) &&
                     !ownership_mode_token(source, cursor)) {
                     error = authority_copy_parameter(authority_name, cursor);
+                } else if (checking_entry) {
+                    type_end = token_end(source, type_cursor);
+                    if (!emitted.length) buffer_format(&emitted, "%" PRId64, type_cursor);
                 } else {
-                    Buffer message;
-                    buffer_init(&message);
-                    buffer_format(&message, "unsupported Core parameter type %s", authority_name);
-                    error = lower_error("E2S10", message.data, type_cursor);
-                    free(message.data);
+                    error = authority_carrier_error(source, type_cursor);
                 }
-                free(authority_name);
-                free(declarator);
-                free(name);
-                free(emitted.data);
-                return error;
+                if (error) {
+                    free(authority_name);
+                    free(declarator);
+                    free(name);
+                    free(emitted.data);
+                    return error;
+                }
             }
             free(authority_name);
         }
@@ -17815,8 +17851,10 @@ static char *core_parameters(
                 cursor
             );
         }
-        if (count > 0) buffer_append(&emitted, ", ");
-        buffer_append(&emitted, declarator);
+        if (!checking_entry) {
+            if (count > 0) buffer_append(&emitted, ", ");
+            buffer_append(&emitted, declarator);
+        }
         free(declarator);
         free(name);
         ++count;
@@ -20172,21 +20210,30 @@ static bool function_result_is_bytes(const char *source, const char *wanted) {
     return bytes;
 }
 
+static int64_t core_checked_body_open(
+    const char *source, int64_t function_start, bool is_main, bool checking_entry
+);
+
 static int64_t core_body_open(
     const char *source,
     const char *hir,
     int64_t function_start,
     bool is_main
 ) {
+    char *parameters = core_parameters(source, hir, function_start, false);
+    bool valid = strncmp(parameters, "error[", 6) != 0;
+    free(parameters);
+    return valid ? core_checked_body_open(source, function_start, is_main, false) : -1;
+}
+
+static int64_t core_checked_body_open(
+    const char *source, int64_t function_start, bool is_main, bool checking_entry
+) {
     int64_t length = source_length(source);
     int64_t parameters = parameter_open(source, function_start);
     if (parameters < 0) return -1;
     int64_t parameters_end = balanced_end(source, parameters, "(", ")");
     if (parameters_end < 0) return -1;
-    char *parameter_text = core_parameters(source, hir, function_start);
-    bool parameters_valid = strncmp(parameter_text, "error[", 6) != 0;
-    free(parameter_text);
-    if (!parameters_valid) return -1;
     int64_t cursor = skip_trivia(source, parameters_end);
     if (cursor < length && token_equal(source, cursor, "->")) {
         cursor = skip_trivia(source, token_end(source, cursor));
@@ -20221,6 +20268,7 @@ static int64_t core_body_open(
         bool supported_result =
             strcmp(result_type, "Int") == 0 ||
             (!is_main && strcmp(result_type, "Bool") == 0) ||
+            (checking_entry && authority_type_name(result_type)) ||
             strcmp(result_type, "Text") == 0 ||
             strcmp(result_type, "Bytes") == 0 ||
             (strcmp(result_type, "Fixed") == 0 && annotation_type_end(source, cursor) > token_end(source, cursor)) ||
@@ -37942,6 +37990,8 @@ static char *emit_lambda_references(const char *source, const char *hir) {
 typedef struct {
     char *record_result_types[128];
     int64_t record_result_count;
+    char *entry_view;
+    Buffer entry_hir;
 } LowerCWorkspace;
 
 /*
@@ -38063,10 +38113,61 @@ static char *validate_builtin_named_calls(const char *source, const char *hir) {
     return owned_text("");
 }
 
+static char *authority_checked_entrypoint(const char *source, const char *hir, int64_t at);
+
+/* #1921. The affine walk checked these modes. The Core expression
+ * scanner takes a value argument, so give it the same resolved use
+ * without the preceding mode token. Keep every byte offset, definition,
+ * shadow and non-authority argument intact. This view cannot emit C. */
+static char *authority_entry_view(const char *source, const char *hir) {
+    char *view = owned_text(source);
+    int64_t length = source_length(source);
+    for (int64_t at = skip_lexical_trivia(source, 0); at < length;
+         at = skip_lexical_trivia(source, token_end(source, at))) {
+        if (!token_equal(source, at, "(") && !token_equal(source, at, ",")) continue;
+        int64_t mode = skip_lexical_trivia(source, token_end(source, at));
+        if (mode >= length || !token_equal(source, mode, "take")) continue;
+        int64_t use = fixed_match_next(source, mode);
+        char *id = hir_use_binding_id(hir, use);
+        if (id[0]) {
+            char *type = hir_binding_field(hir, id, 5);
+            if (authority_type_is_owned(type)) {
+                memset(view + mode, ' ', (size_t)(token_end(source, mode) - mode));
+            }
+            free(type);
+        }
+        free(id);
+    }
+    return view;
+}
+
+/* An explicit take needs a direct slot that can receive it. The view is
+ * complete here, including any earlier arguments that also transfer. */
+static char *authority_entry_arguments(const char *source, const char *view, const char *hir) {
+    int64_t length = source_length(source);
+    for (int64_t at = skip_trivia(source, 0); at < length; at = fixed_match_next(source, at)) {
+        if (source[at] == view[at]) continue;
+        int64_t value = fixed_match_next(source, at);
+        char *callee = call_argument_parameter_property(view, value, "callee");
+        char *binding = callee[0] ? hir_use_binding_id(hir, decimal_value(callee)) : owned_text("");
+        char *type = call_argument_expected_type(view, value);
+        char *mode = call_argument_expected_mode(view, value);
+        bool unsupported = !callee[0] || binding[0] || !type[0] ||
+            (authority_type_is_owned(type) && strcmp(mode, "take"));
+        free(callee);
+        free(binding);
+        free(type);
+        free(mode);
+        if (unsupported) return lower_error("E2S236", "unsupported authority flow shape", at);
+    }
+    return owned_text("");
+}
+
 static char *lower_c_body(
     const char *source,
     const char *hir,
-    LowerCWorkspace *workspace
+    LowerCWorkspace *workspace,
+    int64_t root_input
 ) {
     int64_t length = source_length(source);
     char *identity_check = validate_struct_identity(source);
@@ -38223,7 +38324,7 @@ static char *lower_c_body(
         return authority_read_check;
     }
     free(authority_read_check);
-    char *type_check = validate_core_types(source, hir);
+    char *type_check = validate_core_types(source, hir, root_input >= 0);
     if (strncmp(type_check, "error[", 6) == 0) return type_check;
     free(type_check);
     /* Immediately before the call validators, and no earlier. A pipeline that
@@ -38233,9 +38334,24 @@ static char *lower_c_body(
     char *pipeline_check = validate_pipeline_calls(source, hir);
     if (strncmp(pipeline_check, "error[", 6) == 0) return pipeline_check;
     free(pipeline_check);
-    char *call_check = validate_core_calls(source, hir);
+    bool checking_entry = root_input >= 0;
+    int64_t carrier_at = -1;
+    if (checking_entry) {
+        workspace->entry_view = authority_entry_view(source, hir);
+        buffer_init(&workspace->entry_hir);
+        buffer_append(&workspace->entry_hir, "authority-entry-check\n");
+        buffer_append(&workspace->entry_hir, hir);
+    }
+    const char *body_source = checking_entry ? workspace->entry_view : source;
+    const char *body_hir = checking_entry ? workspace->entry_hir.data : hir;
+    char *call_check = validate_core_calls(source, hir, body_source);
     if (strncmp(call_check, "error[", 6) == 0) return call_check;
     free(call_check);
+    if (checking_entry) {
+        char *arguments = authority_entry_arguments(source, body_source, hir);
+        if (arguments[0]) return arguments;
+        free(arguments);
+    }
     char *list_lambda_check = validate_list_int_lambda_uses(source, hir);
     if (strncmp(list_lambda_check, "error[", 6) == 0) {
         return list_lambda_check;
@@ -38379,7 +38495,7 @@ static char *lower_c_body(
             c_result = c_result_record;
         }
         int64_t arity = parameter_count(source, cursor);
-        char *parameters = core_parameters(source, hir, cursor);
+        char *parameters = core_parameters(source, hir, cursor, checking_entry);
         if (strncmp(parameters, "error[", 6) == 0) {
             free(name);
             free(c_name);
@@ -38389,9 +38505,10 @@ static char *lower_c_body(
         }
         const char *c_parameters =
             parameters[0] == '\0' ? "void" : parameters;
+        if (checking_entry && carrier_at < 0 && parameters[0]) carrier_at = decimal_value(parameters);
         if (is_main) {
             ++main_count;
-            if (arity != 0) {
+            if (!checking_entry && arity != 0) {
                 free(parameters);
                 free(name);
                 free(c_name);
@@ -38403,7 +38520,7 @@ static char *lower_c_body(
                     -1
                 );
             }
-        } else {
+        } else if (!checking_entry) {
             buffer_format(
                 &prototypes,
                 "static %s kofun_fn_%s(%s);\n",
@@ -38412,7 +38529,7 @@ static char *lower_c_body(
                 c_parameters
             );
         }
-        int64_t open = core_body_open(source, hir, cursor, is_main);
+        int64_t open = core_checked_body_open(source, cursor, is_main, checking_entry);
         if (open < 0) {
             Buffer error;
             buffer_init(&error);
@@ -38449,8 +38566,8 @@ static char *lower_c_body(
             true
         );
         char *body = lower_body(
-            source,
-            hir,
+            body_source,
+            body_hir,
             open,
             is_main,
             true,
@@ -38479,7 +38596,9 @@ static char *lower_c_body(
             free(bodies.data);
             return body;
         }
-        if (is_main) {
+        if (checking_entry) {
+            /* Only errors from the body check matter without a carrier. */
+        } else if (is_main) {
             buffer_append(
                 &bodies,
                 uses_command || uses_args
@@ -38564,6 +38683,19 @@ static char *lower_c_body(
             -1
         );
     }
+    if (checking_entry) {
+        free(prototypes.data);
+        free(bodies.data);
+        if (carrier_at < 0) return lower_error("E2S236", "unsupported authority flow shape", root_input);
+        char *transfer = authority_checked_entrypoint(source, hir, root_input);
+        if (!strncmp(transfer, "error[", 6)) return transfer;
+#ifdef KOFUN_AUTHORITY_ENTRY_OBSERVE
+        KOFUN_AUTHORITY_ENTRY_OBSERVE(transfer);
+#endif
+        free(transfer);
+        return authority_carrier_error(source, carrier_at);
+    }
+
     int64_t text_site_count = count_text_sites(bodies.data);
     if (text_site_count > 256) {
         free(prototypes.data);
@@ -39611,18 +39743,24 @@ static char *lower_c_body(
     return output.data;
 }
 
-static char *lower_c(const char *source, const char *hir) {
+static char *lower_c_for_entry(const char *source, const char *hir, int64_t root_input) {
     LowerCWorkspace workspace;
     memset(&workspace, 0, sizeof(workspace));
     FunctionEndCache cache = {.source = source};
     FunctionEndCache *previous = function_end_cache;
     function_end_cache = &cache;
-    char *result = lower_c_body(source, hir, &workspace);
+    char *result = lower_c_body(source, hir, &workspace, root_input);
     function_end_cache = previous;
+    free(workspace.entry_view);
+    free(workspace.entry_hir.data);
     for (int64_t index = 0; index < workspace.record_result_count; ++index) {
         free(workspace.record_result_types[index]);
     }
     return result;
+}
+
+static char *lower_c(const char *source, const char *hir) {
+    return lower_c_for_entry(source, hir, -1);
 }
 
 static bool ends_with(const char *value, const char *suffix) {
@@ -40899,8 +41037,10 @@ static char *validate_authority_uses(const char *source) {
     hir_index_invalidate();
     free(hir);
     if (!strncmp(projection, "error[", 6)) return projection;
+    int64_t entry = hir_record_start(projection, "entry-candidate", 0);
+    char *result = entry < 0 ? owned_text("ok") : hir_field(projection, entry, 1);
     free(projection);
-    return owned_text("ok");
+    return result;
 }
 
 static bool unsupported_lowering_error(const char *diagnostic) {
@@ -41050,6 +41190,7 @@ static bool stage2_compile_outcome(
         result->exit_class = 1u;
         goto done;
     }
+    int64_t root_input = !strcmp(authority_check, "ok") ? -1 : decimal_value(authority_check);
     free(authority_check);
 
     /* #1245. The same check as in `compile_file`, and it has to be in both:
@@ -41126,7 +41267,8 @@ static bool stage2_compile_outcome(
         buffer_init(&observations);
         buffer_append(&observations, "kofun-stage2-observations/v1\n");
         stage2_active_semantic_observer = &observations;
-        lowered = lower_c(source, result->scope_hir);
+        lowered = root_input < 0 ? lower_c(source, result->scope_hir) :
+            lower_c_for_entry(source, result->scope_hir, root_input);
         stage2_active_semantic_observer = previous_semantic_observer;
         /* lower_c may reallocate observations; retain the final owner. */
         result->semantic_observations = observations.data;
@@ -42122,6 +42264,7 @@ static int compile_file_with_bundle(
             free(source);
             return 1;
         }
+        int64_t root_input = !strcmp(authority_check, "ok") ? -1 : decimal_value(authority_check);
         free(authority_check);
         /* #1245. Beside the authority check and for the same reason: an
          * annotation that parses and is never enforced is a promise nothing
@@ -42199,7 +42342,9 @@ static int compile_file_with_bundle(
             buffer_append(&checked, hir);
             buffer_append(&checked, "generic-functions|checked\n");
         }
-        char *c_source = lower_c(source, generics ? checked.data : hir);
+        const char *private_hir = generics ? checked.data : hir;
+        char *c_source = root_input < 0 ? lower_c(source, private_hir) :
+            lower_c_for_entry(source, private_hir, root_input);
         free(checked.data);
         if (strncmp(c_source, "error[", 6) == 0) {
             int status = unsupported_lowering_error(c_source) ? 3 : 1;
@@ -52656,7 +52801,7 @@ static char *af_operation(const AuthorityFlow *fn, Buffer *rows, const char *sha
                 char *name = token_copy(source, pos);
                 if (af_direct_callee(fn, pos) && function_arity(source, name) >= 0) {
                     int64_t open = fixed_match_next(source, pos);
-                    char *check = validate_declared_call_arguments(source, name, pos, open);
+                    char *check = validate_declared_call_arguments(source, name, pos, open, source);
                     if (*check) { free(name); free(callee); free(labelled); return check; }
                     free(check);
                     char *expected = call_argument_expected_type(source, at);
@@ -53221,6 +53366,63 @@ static char *af_walk(AuthorityWalk *run, AuthorityPaths *paths, const char *star
     return NULL;
 }
 
+/* #1921. A direct take is already an input to the affine walk. Select
+ * that same parameter, never an outer name or a shadow in the body. The
+ * byte offset is a private link between the two scope passes on this input. */
+static bool af_entry_parameter(const char *source, int64_t start, int64_t open,
+                               const AuthorityParam *param) {
+    if (strcmp(param->type, "RootAuthority") || strcmp(param->mode, "take") ||
+        strcmp(param->name, "root") || function_arity(source, "main") != 1) return false;
+    /* next_function_start skips a visibility or effect qualifier. The
+     * exact RFC-0014 opt-in has neither. */
+    int64_t decl = after_optional_module_header(source, 0);
+    while (decl < start) {
+        int64_t end = top_level_end(source, decl);
+        if (end <= decl) return false;
+        decl = skip_trivia(source, end);
+    }
+    if (decl != start) return false;
+    int64_t mode = fixed_match_next(source, parameter_open(source, start));
+    if (!token_equal(source, mode, "take") || fixed_match_next(source, mode) != param->start)
+        return false;
+    int64_t type = parameter_type_start(source, mode, open);
+    if (type < 0) return false;
+    int64_t close = fixed_match_next(source, type);
+    if (!token_equal(source, close, ")")) return false;
+    int64_t arrow = fixed_match_next(source, close);
+    if (!token_equal(source, arrow, "->")) return false;
+    int64_t result = fixed_match_next(source, arrow);
+    return token_equal(source, result, "Int") && fixed_match_next(source, result) == open;
+}
+
+/* Issue the compiler-private fact only after both the flow query and
+ * Core validators succeeded. The owner and slot are the stable identity
+ * used by #1244. The declaration and type spans identify the input sites. */
+static char *authority_checked_entrypoint(const char *source, const char *hir, int64_t at) {
+    char *binding = hir_definition_id_at(hir, at);
+    char *type = hir_binding_field(hir, binding, 5);
+    char *mode = hir_binding_field(hir, binding, 6);
+    int64_t start = function_start_named(source, "main");
+    bool valid = binding[0] && start >= 0 && !strcmp(type, "RootAuthority") && !strcmp(mode, "take");
+    free(binding);
+    if (!valid) {
+        free(type); free(mode);
+        return lower_error("E2S236", "unsupported authority flow shape", at);
+    }
+    char *hex = scoped_hir_text_hex("main");
+    char *id = scoped_hir_hash_frame("kofun.stage2.authority-owner/v1", hex, "", "", "");
+    char *ty = gr_primitive_id(type);
+    int64_t type_at = fixed_match_next(source, fixed_match_next(source, at));
+    Buffer row;
+    buffer_init(&row);
+    buffer_format(&row, "transfer|kofun.environment-authority/compiler-v1|runtime|%s|0|%s|%s|"
+        "%" PRId64 "|%" PRId64 "|%" PRId64 "|%" PRId64 "|%" PRId64 "|%" PRId64 "\n",
+        id, ty, mode, start, function_end(source, start), at, token_end(source, at),
+        type_at, token_end(source, type_at));
+    free(type); free(mode); free(hex); free(id); free(ty);
+    return row.data;
+}
+
 static char *af_function(AuthorityFlow *fn, const char *facts, Buffer *out) {
     const char *source = fn->source, *hir = fn->hir;
     char *scope = pattern_record_field(facts, 3);
@@ -53233,6 +53435,10 @@ static char *af_function(AuthorityFlow *fn, const char *facts, Buffer *out) {
     char *hex = scoped_hir_text_hex(name);
     char *id = scoped_hir_hash_frame("kofun.stage2.authority-owner/v1", hex, "", "", "");
     buffer_format(out, "owner|%s|%" PRId64 "\n", id, start);
+    if (fn->count == 1 && !strcmp(name, "main") &&
+        af_entry_parameter(source, start, open, fn->params)) {
+        buffer_format(out, "entry-candidate|%" PRId64 "\n", fn->params[0].start);
+    }
     free(id); free(hex); free(name);
     for (int64_t i = 0; i < fn->count; ++i) {
         AuthorityParam *p = &fn->params[i];

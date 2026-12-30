@@ -1538,6 +1538,11 @@ tasks:
     cmds:
       - "sh tests/conformance/authority-structural-kind/run.sh"
 
+  authority-entrypoint:
+    desc: "Check the exact root-aware main, its affine input and the pre-ABI refusal"
+    cmds:
+      - "sh tests/conformance/authority-entrypoint/run.sh"
+
   authority-affine-state:
     desc: "Verify authority transfers, branch and loop states, borrow escapes and exit obligations"
     cmds:
@@ -1781,6 +1786,7 @@ tasks:
             records \
             move-call-crossings \
             authority-structural-kind \
+            authority-entrypoint \
             authority-affine-state \
             aggregate-bridge \
             generics \

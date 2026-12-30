@@ -6007,6 +6007,11 @@ fn emit_record_value(
 # `emit_primary`, because only argument position accepts them and only this
 # caller knows it is in argument position. Everything else lowers through the
 # ordinary expression emitter unchanged.
+# Private to the discarded body check. A public HIR cannot opt in.
+fn authority_entry_checking(hir: Text) -> Bool {
+    return starts_with(hir, "authority-entry-check\n")
+}
+
 fn emit_argument(
     source: Text,
     hir: Text,
@@ -6120,8 +6125,12 @@ fn emit_argument(
         start,
         end
     )
+    let scalar_pair = (actual_type == "Int" || actual_type == "Bool" || actual_type == "Text") &&
+        (expected_type == "Int" || expected_type == "Bool" || expected_type == "Text")
     # A standalone literal outside the Int expression grammar keeps E2S12.
-    if (actual_type == "Bool" && len(expected_type) > 0 && expected_type != "Bool" &&
+    if (authority_entry_checking(hir) && expected_type != actual_type &&
+        (authority_type_name(expected_type) || authority_type_name(actual_type) || scalar_pair)) ||
+       (actual_type == "Bool" && len(expected_type) > 0 && expected_type != "Bool" &&
         expression_end(source, start) >= 0) ||
        actual_type == "List" || actual_type == "List[Int]" && expected_type != "List[Int]" {
         let mut actual = actual_type
@@ -6334,6 +6343,10 @@ fn fixed_slot_call_shape(
             parameter_type == "List[Int]"
         if labelled || piped {
             carried = call_slot_carried(source, parameter_type)
+            # The affine walk resolved this label. Only check the value.
+            if labelled && !piped && authority_type_name(parameter_type) && authority_entry_checking(hir) {
+                carried = true
+            }
         }
         if parameter_type == "List[Int]" {
             has_list = true
@@ -10282,7 +10295,7 @@ fn newline_between(source: Text, start: Int, finish: Int) -> Bool {
 # byte for byte for `if`); value returns must not confidently mismatch
 # the declared result type. Match guards, value-position `if`, and
 # value-control operands are skipped rather than guessed.
-fn validate_core_types(source: Text, hir: Text) -> Text {
+fn validate_core_types(source: Text, hir: Text, checking_entry: Bool) -> Text {
     let mut function_start = next_function_start(source, 0)
     while function_start < len(source) {
         let function_close = function_end(source, function_start)
@@ -10379,12 +10392,12 @@ fn validate_core_types(source: Text, hir: Text) -> Text {
                         # authority parameter is not.
                         let authority_read =
                             authority_type_name(value_type) &&
-                            len(authority_read_type(
+                            (checking_entry || len(authority_read_type(
                                 source,
                                 hir,
                                 function_open,
                                 value
-                            )) > 0
+                            )) > 0)
                         let known =
                             value_type == "Int" || value_type == "Bool" ||
                             value_type == "Text" || value_type == "List" ||
@@ -10546,7 +10559,8 @@ fn validate_declared_call_arguments(
     source: Text,
     callee: Text,
     call_start: Int,
-    open: Int
+    open: Int,
+    values: Text
 ) -> Text {
     let declaration = function_start_named(source, callee)
     if declaration < 0 {
@@ -10704,7 +10718,8 @@ fn validate_declared_call_arguments(
         if slot >= 0 {
             bound = bound + to_text(slot) + "|"
         }
-        let end = argument_end(source, argument)
+        # #1921. Bind the original token, advance over the whole value.
+        let end = argument_end(values, argument)
         if end < 0 {
             scanning = false
         } else {
@@ -11108,7 +11123,8 @@ fn validate_pipeline_calls(source: Text, hir: Text) -> Text {
                         source,
                         token_text(source, callee_at),
                         callee_at,
-                        open_at
+                        open_at,
+                        source
                     )
                     if starts_with(binding, "error[") {
                         return binding
@@ -11164,7 +11180,7 @@ fn fixed_result_arm_pattern(source: Text, cursor: Int) -> Bool {
     token_text(source, arrow) == "if"
 }
 
-fn validate_core_calls(source: Text, hir: Text) -> Text {
+fn validate_core_calls(source: Text, hir: Text, values: Text) -> Text {
     let mut cursor = next_function_start(source, 0)
     let mut previous = ""
     while cursor < len(source) {
@@ -11201,7 +11217,8 @@ fn validate_core_calls(source: Text, hir: Text) -> Text {
                         source,
                         name,
                         cursor,
-                        open
+                        open,
+                        values
                     )
                     if len(binding_error) > 0 {
                         return binding_error
@@ -11281,7 +11298,7 @@ fn validate_core_calls(source: Text, hir: Text) -> Text {
                 # its subject is one of the call's arguments. Counting only what
                 # is written between them is what made every pipeline report
                 # `expects N, got N-1` before #1190.
-                let written = call_arity(source, open)
+                let written = call_arity(values, open)
                 let mut actual = written
                 if call_is_pipeline_target(source, cursor) {
                     actual = actual + 1
@@ -11326,10 +11343,17 @@ fn authority_creation(name: Text, at: Int) -> Text {
         "; it is produced by the runtime and received as a parameter", at)
 }
 
+fn authority_carrier_error(source: Text, at: Int) -> Text {
+    return lower_error("E2S10", "unsupported Core parameter type " + token_text(source, at), at)
+}
+
+# #1921. Checking the opt-in returns the first deferred authority type
+# offset (or empty text) instead of a C parameter list. Validate all slots.
 fn core_parameters(
     source: Text,
     hir: Text,
-    function_start: Int
+    function_start: Int,
+    checking_entry: Bool
 ) -> Text {
     let parameters = parameter_open(source, function_start)
     if parameters < 0 {
@@ -11495,9 +11519,9 @@ fn core_parameters(
                !ownership_mode_token(source, cursor) {
                 return authority_copy_parameter(token_text(source, type_cursor), cursor)
             }
-            return "error[E2S10]: unsupported Core parameter type " +
-            token_text(source, type_cursor) + " at byte " +
-            to_text(type_cursor)
+            if !checking_entry { return authority_carrier_error(source, type_cursor) }
+            type_end = token_end(source, type_cursor)
+            if emitted == "" { emitted = to_text(type_cursor) }
         }
         # #1243. A nominal record or ADT that can contain an Owned authority is
         # itself Owned; a mode-less parameter head copies it, which RFC-0002
@@ -11519,10 +11543,10 @@ fn core_parameters(
             return "error[E2S15]: Core parameters must have type Int, Text, a concrete enum, or a nominal record at byte " +
             to_text(cursor)
         }
-        if count > 0 {
-            emitted = emitted + ", "
+        if !checking_entry {
+            if count > 0 { emitted = emitted + ", " }
+            emitted = emitted + declarator
         }
-        emitted = emitted + declarator
         count = count + 1
         let separator = skip_trivia(source, type_end)
         if separator < parameters_end &&
@@ -15031,13 +15055,17 @@ fn core_body_open(
     function_start: Int,
     is_main: Bool
 ) -> Int {
+    if starts_with(core_parameters(source, hir, function_start, false), "error[") { return -1 }
+    return core_checked_body_open(source, function_start, is_main, false)
+}
+
+fn core_checked_body_open(source: Text, function_start: Int, is_main: Bool, checking_entry: Bool) -> Int {
     let parameters = parameter_open(source, function_start)
     if parameters < 0 {
         return -1
     }
     let parameters_end = balanced_end(source, parameters, "(", ")")
-    if parameters_end < 0 ||
-       starts_with(core_parameters(source, hir, function_start), "error[") {
+    if parameters_end < 0 {
         return -1
     }
     let mut cursor = skip_trivia(source, parameters_end)
@@ -15067,6 +15095,7 @@ fn core_body_open(
         if cursor >= len(source) ||
            (token_text(source, cursor) != "Int" &&
             (is_main || token_text(source, cursor) != "Bool") &&
+            (!checking_entry || !authority_type_name(token_text(source, cursor))) &&
             token_text(source, cursor) != "Text" &&
             token_text(source, cursor) != "Bytes" &&
             (token_text(source, cursor) != "Fixed" || annotation_type_end(source, cursor) == token_end(source, cursor)) &&
@@ -26125,7 +26154,49 @@ fn validate_builtin_named_calls(source: Text, hir: Text) -> Text {
     return ""
 }
 
-fn lower_c_body(source: Text, hir: Text) -> Text {
+# #1921. The affine walk checked these modes. The Core expression
+# scanner takes a value argument. Blank only the mode of a resolved
+# authority use, preserving every byte position and lexical shadow.
+# No C output is possible for this private view.
+fn authority_entry_view(source: Text, hir: Text) -> Text {
+    let mut view = ""
+    let mut from = 0
+    let mut at = skip_lexical_trivia(source, 0)
+    while at < len(source) {
+        let next = skip_lexical_trivia(source, token_end(source, at))
+        if (token_text(source, at) == "(" || token_text(source, at) == ",") &&
+           next < len(source) && token_text(source, next) == "take" {
+            let id = hir_use_binding_id(hir, fixed_match_next(source, next))
+            if id != "" && authority_type_is_owned(hir_binding_field(hir, id, 5)) {
+                view = view + text_slice(source, from, next) + "    "
+                from = token_end(source, next)
+            }
+        }
+        at = next
+    }
+    return view + text_slice(source, from, len(source))
+}
+
+# An explicit take needs a direct slot that can receive it. The view
+# includes any earlier arguments that also transfer.
+fn authority_entry_arguments(source: Text, view: Text, hir: Text) -> Text {
+    let mut at = skip_trivia(source, 0)
+    while at < len(source) {
+        let value = fixed_match_next(source, at)
+        if text_slice(source, at, at + 1) != text_slice(view, at, at + 1) {
+            let callee = call_argument_parameter_property(view, value, "callee")
+            let ty = call_argument_expected_type(view, value)
+            if callee == "" || hir_use_binding_id(hir, decimal_value(callee)) != "" ||
+               ty == "" || (authority_type_is_owned(ty) && call_argument_expected_mode(view, value) != "take") {
+                return authority_flow_unsupported(at)
+            }
+        }
+        at = value
+    }
+    return ""
+}
+
+fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
     let identity_check = validate_struct_identity(source)
     if len(identity_check) > 0 {
         return identity_check
@@ -26392,7 +26463,7 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
     if starts_with(authority_read_check, "error[") {
         return authority_read_check
     }
-    let type_check = validate_core_types(source, hir)
+    let type_check = validate_core_types(source, hir, root_input >= 0)
     if starts_with(type_check, "error[") {
         return type_check
     }
@@ -26404,9 +26475,21 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
     if starts_with(pipeline_check, "error[") {
         return pipeline_check
     }
-    let call_check = validate_core_calls(source, hir)
+    let checking_entry = root_input >= 0
+    let mut carrier_at = -1
+    let mut body_source = source
+    let mut body_hir = hir
+    if checking_entry {
+        body_source = authority_entry_view(source, hir)
+        body_hir = "authority-entry-check\n" + hir
+    }
+    let call_check = validate_core_calls(source, hir, body_source)
     if starts_with(call_check, "error[") {
         return call_check
+    }
+    if checking_entry {
+        let slot_check = authority_entry_arguments(source, body_source, hir)
+        if slot_check != "" { return slot_check }
     }
     let list_lambda_check = validate_list_int_lambda_uses(source, hir)
     if starts_with(list_lambda_check, "error[") {
@@ -26482,7 +26565,7 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
             )
         }
         let arity = parameter_count(source, cursor)
-        let parameters = core_parameters(source, hir, cursor)
+        let parameters = core_parameters(source, hir, cursor, checking_entry)
         if starts_with(parameters, "error[") {
             return parameters
         }
@@ -26490,16 +26573,17 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
         if len(c_parameters) == 0 {
             c_parameters = "void"
         }
+        if checking_entry && carrier_at < 0 && parameters != "" { carrier_at = decimal_value(parameters) }
         if is_main {
             main_count = main_count + 1
-            if arity != 0 {
+            if !checking_entry && arity != 0 {
                 return "error[E2S15]: Core main must have zero parameters"
             }
-        } else {
+        } else if !checking_entry {
             prototypes = prototypes + "static " + c_result +
             " kofun_fn_" + c_identifier_name(name) + "(" + c_parameters + ");\n"
         }
-        let open = core_body_open(source, hir, cursor, is_main)
+        let open = core_checked_body_open(source, cursor, is_main, checking_entry)
         if open < 0 {
             return "error[E2S15]: Core function `" + name +
             "` requires Int or concrete enum parameters and return"
@@ -26509,8 +26593,8 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
         # one is discarded explicitly because this slice ships no operation
         # that reads it yet.
         let mut body = lower_body(
-            source,
-            hir,
+            body_source,
+            body_hir,
             open,
             is_main,
             true,
@@ -26524,7 +26608,9 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
         if starts_with(body, "error[") {
             return body
         }
-        if is_main {
+        if checking_entry {
+            # Only errors from the body check matter without a carrier.
+        } else if is_main {
             let mut decimal_cleanup = ""
             if fractional_values {
                 decimal_cleanup =
@@ -26558,6 +26644,12 @@ fn lower_c_body(source: Text, hir: Text) -> Text {
     }
     if main_count != 1 {
         return "error[E2S15]: C11 Core requires exactly one `fn main()`"
+    }
+    if checking_entry {
+        if carrier_at < 0 { return authority_flow_unsupported(root_input) }
+        let transfer = authority_checked_entrypoint(source, hir, root_input)
+        if starts_with(transfer, "error[") { return transfer }
+        return authority_carrier_error(source, carrier_at)
     }
     let text_site_count = count_text_sites(bodies)
     if text_site_count > 256 {
@@ -27040,7 +27132,7 @@ fn emit_int_bit_c_runtime() -> Text {
 }
 
 fn lower_c(source: Text, hir: Text) -> Text {
-    return lower_c_body(source, hir)
+    return lower_c_body(source, hir, -1)
 }
 
 fn emit_kofun(source: Text, ir: Text) -> Text {
@@ -28026,7 +28118,7 @@ fn authority_flow_operation(
            function_arity(source, token_text(source, decimal_value(callee))) >= 0 {
             let pos = decimal_value(callee)
             let open = fixed_match_next(source, pos)
-            let check = validate_declared_call_arguments(source, token_text(source, pos), pos, open)
+            let check = validate_declared_call_arguments(source, token_text(source, pos), pos, open, source)
             if check != "" { return check }
             let expected = call_argument_expected_type(source, at)
             if expected != "" && expected != ty {
@@ -28543,6 +28635,51 @@ fn authority_flow_prerequisites(source: Text, hir: Text) -> Text {
     return "ok"
 }
 
+# #1921. Select the same parameter the affine walk starts live. A label
+# or qualifier changes the exact RFC-0014 entrypoint. Use the declaration
+# span to link the two scope passes, never a lookup from inside the body.
+fn authority_entry_parameter(source: Text, start: Int, open: Int, params: Text, param: Int) -> Bool {
+    if hir_field(params, param, 3) != "root" || hir_field(params, param, 4) != "RootAuthority" ||
+       hir_field(params, param, 5) != "take" || function_arity(source, "main") != 1 { return false }
+    let mut decl = after_optional_module_header(source, 0)
+    while decl < start {
+        let end = top_level_end(source, decl)
+        if end <= decl { return false }
+        decl = skip_trivia(source, end)
+    }
+    if decl != start { return false }
+    let mode = fixed_match_next(source, parameter_open(source, start))
+    if token_text(source, mode) != "take" ||
+       fixed_match_next(source, mode) != decimal_value(hir_field(params, param, 6)) { return false }
+    let type_at = parameter_type_start(source, mode, open)
+    if type_at < 0 { return false }
+    let close = fixed_match_next(source, type_at)
+    if token_text(source, close) != ")" { return false }
+    let arrow = fixed_match_next(source, close)
+    if token_text(source, arrow) != "->" { return false }
+    let result = fixed_match_next(source, arrow)
+    return token_text(source, result) == "Int" && fixed_match_next(source, result) == open
+}
+
+# Commit only after the flow walk, types and calls have all checked.
+# The owner and slot are the stable identity used by #1244.
+fn authority_checked_entrypoint(source: Text, hir: Text, at: Int) -> Text {
+    let binding = hir_definition_id_at(hir, at)
+    let ty = hir_binding_field(hir, binding, 5)
+    let mode = hir_binding_field(hir, binding, 6)
+    let start = function_start_named(source, "main")
+    if binding == "" || start < 0 || ty != "RootAuthority" || mode != "take" {
+        return authority_flow_unsupported(at)
+    }
+    let id = scoped_hir_hash_frame("kofun.stage2.authority-owner/v1", scoped_hir_text_hex("main"), "", "", "")
+    let type_at = fixed_match_next(source, fixed_match_next(source, at))
+    return "transfer|kofun.environment-authority/compiler-v1|runtime|" + id + "|0|" +
+        generic_record_primitive_id(ty) + "|" + mode + "|" + to_text(start) + "|" +
+        to_text(function_end(source, start)) + "|" + to_text(at) + "|" +
+        to_text(token_end(source, at)) + "|" + to_text(type_at) + "|" +
+        to_text(token_end(source, type_at)) + "\n"
+}
+
 fn authority_flow_query(source: Text, hir: Text) -> Text {
     let problem = authority_flow_prerequisites(source, hir)
     if problem != "ok" { return problem }
@@ -28560,6 +28697,9 @@ fn authority_flow_query(source: Text, hir: Text) -> Text {
             let mut trace = "owner|" + id + "|" + start + "\n"
             let mut live = ""
             let mut param = hir_record_start(params, "param", 0)
+            if name == "main" && authority_entry_parameter(source, decimal_value(start), open, params, param) {
+                trace = trace + "entry-candidate|" + hir_field(params, param, 6) + "\n"
+            }
             while param >= 0 {
                 let ty = generic_record_primitive_id(hir_field(params, param, 4))
                 trace = trace + "binding|" + hir_field(params, param, 2) + "|" + ty + "|" +
@@ -28664,6 +28804,8 @@ fn validate_authority_uses(source: Text) -> Text {
     if starts_with(hir, "error[") { return "ok" }
     let projection = authority_flow_query(source, hir)
     if starts_with(projection, "error[") { return projection }
+    let entry = hir_record_start(projection, "entry-candidate", 0)
+    if entry >= 0 { return hir_field(projection, entry, 1) }
     return "ok"
 }
 
@@ -30714,7 +30856,9 @@ fn compile_file_outputs(
             }
             return 1
         }
-        let c_source = lower_c(source, hir + generic_check)
+        let mut root_input = -1
+        if authority_check != "ok" { root_input = decimal_value(authority_check) }
+        let c_source = lower_c_body(source, hir + generic_check, root_input)
         if starts_with(c_source, "error[") {
             print(c_source)
             if unsupported_lowering_error(c_source) {

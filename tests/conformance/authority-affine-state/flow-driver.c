@@ -7,6 +7,18 @@ static char *flow_projection;
     if (++flow_count == 1) flow_projection = owned_text(projection); \
 } while (0)
 
+/* #1921. Join the committed transfer to the successful walk in this
+ * test process only. An earlier type or call error cannot commit it. */
+#define KOFUN_AUTHORITY_ENTRY_OBSERVE(transfer) do { \
+    if (flow_count != 1 || !flow_projection) fail("missing authority flow"); \
+    Buffer joined; \
+    buffer_init(&joined); \
+    buffer_append(&joined, flow_projection); \
+    buffer_append(&joined, transfer); \
+    free(flow_projection); \
+    flow_projection = joined.data; \
+} while (0)
+
 #define main kofun_seed_main
 #define KOFUN_STAGE2_AUTHORITY_API 1
 #ifndef KOFUN_FLOW_COMPILER

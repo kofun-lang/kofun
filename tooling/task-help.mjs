@@ -49,7 +49,7 @@ export const GROUPS = Object.freeze([
         tasks: [
             'diagnostics', 'fuzz', 'fuzz-sanitizer-reuse', 'unicode', 'patterns', 'adt', 'records',
             'aggregate-bridge',
-            'move-assertion', 'move-call-crossings', 'authority-structural-kind', 'authority-affine-state', 'usability-corpus', 'call-arguments',
+            'move-assertion', 'move-call-crossings', 'authority-structural-kind', 'authority-entrypoint', 'authority-affine-state', 'usability-corpus', 'call-arguments',
             'call-arguments-spec',
             'call-arguments-surface',
             'affine-resumption', 'affine-resource-handle',
