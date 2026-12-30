@@ -43400,23 +43400,34 @@ fn ao_number(rows: Text, row: Int, field: Int) -> Int {
     return decimal_value(hir_field(rows, row, field))
 }
 
-# Preserve the flat, copyable enum carriers of adt-record-payload-v1.
-# Generic instances and types containing resources get no such exemption.
+# A checked application is Copy only if every substituted alternative
+# carries Copy data. Remember completed instances, never a pending cycle.
+fn ao_copy_members(source: Text, types: Text, name: Text, known: Text, depth: Int) -> Text {
+    if copy_type(name) { return known }
+    if name == "" || depth > 16 { return "" }
+    if contains(known, "|" + name + "|") { return known }
+    let row = adt_pattern_row(types, "type|" + name)
+    if row == "" { return "" }
+    if enum_payload_record_flat(source, name) { return known + name + "|" }
+    if hir_field(row, 0, 3) != "adt" { return "" }
+    let base = const_type_base(name)
+    let mut ctor = hir_record_start(types, "ctor|" + base, 0)
+    if ctor < 0 { return "" }
+    let mut verified = known
+    while ctor >= 0 {
+        if hir_field(types, ctor, 4) != "" {
+            let payload = adt_payload_type(source, name, hir_field(types, ctor, 2))
+            verified = ao_copy_members(source, types, payload, verified, depth + 1)
+            if verified == "" { return "" }
+        }
+        ctor = hir_record_start(types, "ctor|" + base, ctor + 1)
+    }
+    return verified + name + "|"
+}
+
 fn ao_copy(source: Text, types: Text, id: Text) -> Bool {
     let name = hir_field(adt_pattern_row(types, "id|" + id), 0, 2)
-    if copy_type(name) { return true }
-    if name == "" || contains(name, "[") { return false }
-    if enum_payload_record_flat(source, name) { return true }
-    let mut ctor = hir_record_start(types, "ctor|" + name, 0)
-    if ctor < 0 { return false }
-    while ctor >= 0 {
-        let payload = hir_field(types, ctor, 4)
-        if payload != "" && payload != "Int" && !enum_payload_record_flat(source, payload) {
-            return false
-        }
-        ctor = hir_record_start(types, "ctor|" + name, ctor + 1)
-    }
-    return true
+    return ao_copy_members(source, types, name, "|", 0) != ""
 }
 
 fn ao_refuse(reason: Text, at: Int) -> Text {

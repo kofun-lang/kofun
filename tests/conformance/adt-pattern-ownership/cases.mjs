@@ -30,6 +30,7 @@ function candidate(name, body, options = {}) {
     const first = pattern + (guard ? " if " + guard : "") + " => " +
         (value ? body : "{ " + body + " }") + ", ";
     const tail = result === "Text" ? 'return ""' : result === "Packet" ? "return Empty"
+        : result.startsWith("Opt[") ? "return None"
         : result.startsWith("Result[") ? "return attempt()" : "return 0";
     const arms = first + fallback;
     const params = (mode ? mode + " v: " + type : "") + (options.extra ?? "");
@@ -49,8 +50,12 @@ function pass(name, body, path, options = {}) {
     assert.equal(item.source, item.marked);
     const last = options.take === false ? "return" : terminal;
     const events = options.events ?? [path, last];
-    return { ...item, events, cli: options.cli, flat: options.flat };
+    return { ...item, events, cli: options.cli, copyType: options.copyType };
 }
+
+const innerOpt = leaf => ({ type: "Opt[Opt[" + leaf + "]]", take: false,
+    result: "Opt[" + leaf + "]", fallback: "None => { return None }," });
+const mixedChoice = { declarations: opt + "\ntype Choice[L, R] = | Left(left: L) | Right(right: R)", take: false };
 
 const guarded = { guard: "len(x) > 0", fallback:
     "Some(y) => { return len(y) }, None => { return 0 },",
@@ -61,7 +66,7 @@ const inner = { ...nested, pattern: "More(x)" };
 const takeInner = "match take x { Some(y) => { let q = 0 }, _ => { let q = 0 }, }";
 const select = "reserve fork transfer else transfer merge";
 const copyInner = { declarations: "type Tag = | A | B\ntype Wrap = | Done | More(inner: Tag)",
-    type: "Wrap", pattern: "More(x)", flat: ["Tag", "adt"] };
+    type: "Wrap", pattern: "More(x)", copyType: ["Tag", "adt"] };
 const ownedBranch = { before: "if n > 0 { ", extra: ", n: Int", pattern: "_", fallback: "" };
 const copyBranch = { ...ownedBranch, declarations: "type Packet = | Empty | Full(n: Int)", type: "Packet" };
 const siblingTake = "} else { match take v { _ => { let b = 0 }, } } ";
@@ -131,6 +136,12 @@ export function positive() {
         pass("shadow-local", "let x = 1 return x", terminal),
         pass("local", "return len(x)", "read drop return", { mode: "", before: 'let v: Opt[Text] = Some("x") ' }),
         pass("copy", "return x + x", "copy copy drop return", { type: "Opt[Int]" }),
+        pass("copy-option", "return x", "copy return", { ...innerOpt("Int"),
+            copyType: ["Opt", "adt", "Int"], cli: "ok" }),
+        pass("copy-reversed", "return x", "copy return", { ...innerOpt("Bool"),
+            copyType: ["Opt", "adt", "Bool"], cli: "ok", order: true }),
+        pass("copy-both", "let a = x return 0", "copy return", { ...mixedChoice,
+            type: "Opt[Choice[Int, Bool]]", copyType: ["Choice", "adt", "Int", "Bool"] }),
         pass("copy-read", "return x", "copy return", { type: "Opt[Int]", ...read }),
         pass("copy-bool", "if x { return 1 } return 0", "copy fork drop return else merge drop return",
             { type: "Opt[Bool]" }),
@@ -177,10 +188,10 @@ export function positive() {
                 declarations: opt + "\nfn attempt() -> Result[Fixed[2], DecimalError] { return Fixed.from_decimal(1.25, Floor) }" }),
         pass("flat-record", "return x.count", "copy return", { ...read, declarations:
             "type Detail = { count: Int, valid: Bool }\ntype Packet = | Empty | Full(d: Detail)",
-            type: "Packet", pattern: "Full(x)", flat: ["Detail", "record"] }),
+            type: "Packet", pattern: "Full(x)", copyType: ["Detail", "record"] }),
         pass("flat-enum", "return x", "copy return", { ...read,
             declarations: "type Packet = | Empty | Full(n: Int)", type: "Packet", pattern: "x",
-            result: "Packet", fallback: "", events: ["copy return"], flat: ["Packet", "adt"] }),
+            result: "Packet", fallback: "", events: ["copy return"], copyType: ["Packet", "adt"] }),
         pass("owner-sibling", "let a = 0", "", { ...ownedBranch, events: ["drop end"],
             after: "} else { return inspect(v) } ", cli: "bounded" }),
         pass("owner-copy-sibling", "return 1", "", { ...copyBranch, events: [terminal],
@@ -244,6 +255,12 @@ export function negative() {
     const owner = "§take v";
     const arm = "return 0";
     const all = [
+        reject("owned-option", borrow, "return §x", innerOpt("Text")),
+        reject("owned-nested-option", borrow, "return §x", innerOpt("Opt[Text]")),
+        reject("owned-right", "cannot alias a non-Copy pattern binding", "let a = §x return 0",
+            { ...mixedChoice, type: "Opt[Choice[Int, Text]]" }),
+        reject("owned-left", "cannot alias a non-Copy pattern binding", "let a = §x return 0",
+            { ...mixedChoice, type: "Opt[Choice[Text, Int]]", order: true }),
         reject("owner-partial", join, "let a = 1",
             { ...ownedBranch, before: "§if n > 0 { ", after: "} " }),
         reject("owner-loop", join, "let a = 1",

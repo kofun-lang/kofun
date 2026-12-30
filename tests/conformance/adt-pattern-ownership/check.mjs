@@ -104,7 +104,7 @@ function checkIdentity(sample, trace) {
 }
 
 function check(sample) {
-    const { name, source, diagnostic, events, flat } = sample;
+    const { name, source, diagnostic, events, copyType } = sample;
     const input = bytes(source);
     let first;
     for (const relocated of [false, true]) {
@@ -120,7 +120,7 @@ function check(sample) {
             if (expected !== undefined) assert.equal(trace, expected, name + " " + engine);
             expected = trace;
             if (events) {
-                assert.deepEqual(verify(hir, trace, flat), events, name);
+                assert.deepEqual(verify(hir, trace, copyType), events, name);
                 checkIdentity(sample, trace);
                 if (name === "guard" || name === "nested-guards") proveModel(hir, trace);
             }

@@ -15,7 +15,10 @@ redundancy are checked first. A successful query returns
 - A `snapshot` identifies the match, mode and resolved subject. Each `arm`
   records its alternative count. All alternatives share the arm's binding
   role. A `binding` retains its type, constructor/field path, access mode and
-  byte range, and records whether the value can be copied.
+  byte range, and records whether the value can be copied. For a concrete
+  enum, check every payload after substituting its arguments. A borrowed
+  `Opt[Int]` may be copied. A single `Text` alternative prevents copying
+  even when the other alternatives contain only scalars.
 - A `guard` permits reads of the pending payload. The `rollback` edge leaves
   the subject available to the following arm. Only `select` grants the
   selected arm its borrow or its single whole-payload cleanup obligation.

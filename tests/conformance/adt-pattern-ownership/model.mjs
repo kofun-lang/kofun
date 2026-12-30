@@ -1,16 +1,21 @@
 // #1285. Reconstruct the obligations from typed arms before looking at the
 // ownership trace. No compiler routines supply the transition rules.
 import assert from "node:assert/strict";
-import { declarationTypeId, primitiveTypeId } from "../../../spec/generic-adt-hir-v1/model.mjs";
+import { constructedTypeId, declarationTypeId, primitiveTypeId } from "../../../spec/generic-adt-hir-v1/model.mjs";
 
 const primitives = ["Int", "Bool", "Unit"].map(primitiveTypeId);
 function rows(text) {
     assert.ok(text.endsWith("\n"));
     return text.slice(0, -1).split("\n").map(line => line.split("|"));
 }
-function patterns(hir, flat) {
+function patterns(hir, copyType) {
     const copies = new Set(primitives);
-    if (flat) copies.add(declarationTypeId("unit.kofun", ...flat));
+    if (copyType) {
+        const [name, kind, ...parameters] = copyType;
+        const owner = declarationTypeId("unit.kofun", name, kind);
+        const args = parameters.map(type => ({ tag: "primitive", id: primitiveTypeId(type) }));
+        copies.add(args.length ? constructedTypeId(owner, args) : owner);
+    }
     const [version, file, ...lines] = rows(hir);
     assert.deepEqual(version, ["kofun-adt-pattern-hir/v1"]);
     const matches = [];
@@ -162,8 +167,8 @@ function replay(arm, mode, next, peek, events, starts) {
     assert.deepEqual(uses, []);
 }
 
-export function verify(hir, trace, flat) {
-    const { file, matches } = patterns(hir, flat);
+export function verify(hir, trace, copyType) {
+    const { file, matches } = patterns(hir, copyType);
     const input = rows(trace);
     const peek = (index = 0) => input[index] ?? [];
     const starts = new Map(matches.map(match => [match.snapshot[5], match]));

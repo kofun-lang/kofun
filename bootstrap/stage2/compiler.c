@@ -53647,6 +53647,46 @@ static const char *ao_payload(CheckedPlaceArena *arena, const ApUnit *unit, cons
     return "";
 }
 
+/* Memoize a concrete instance only after every alternative has been
+ * checked. A second instance of the same declaration may own resources. */
+static bool ao_copy_members(const ApUnit *unit, const char *name, Buffer *known, int depth) {
+    if (copy_type(name)) return true;
+    if (!*name || depth > 16) return false;
+    bool adt = false;
+    char *id = NULL;
+    char *error = ap_type(unit, name, 0, false, &id, &adt);
+    if (error) { free(error); return false; }
+    bool found = false;
+    Buffer key;
+    buffer_init(&key);
+    buffer_format(&key, "|%s|", name);
+    if (strstr(known->data, key.data)) {
+        free(key.data);
+        free(id);
+        return true;
+    }
+    free(key.data);
+    const ApInstance *instance = ap_instance(unit, name);
+    const char *owner = instance ? instance->owner : id;
+    if (!adt) {
+        found = enum_payload_record_flat(unit->source, name);
+    } else {
+        for (size_t i = 0; i < unit->count; ++i) {
+            const ApConstructor *ctor = &unit->constructors[i];
+            if (strcmp(ctor->owner, owner)) continue;
+            found = true;
+            if (!ctor->payload) continue;
+            char *payload = adt_payload_type(unit->source, name, ctor->name);
+            bool copy = ao_copy_members(unit, payload, known, depth + 1);
+            free(payload);
+            if (!copy) { found = false; break; }
+        }
+    }
+    free(id);
+    if (found) buffer_format(known, "%s|", name);
+    return found;
+}
+
 static bool ao_copy(const ApUnit *unit, const char *id, const char *name) {
     const char *names[] = {"Int", "Bool", "Unit", "Float"};
     for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
@@ -53655,17 +53695,12 @@ static bool ao_copy(const ApUnit *unit, const char *id, const char *name) {
         free(type);
         if (same) return true;
     }
-    /* Only the existing flat record and concrete enum carriers also
-     * qualify. In particular a concrete generic application is distinct. */
-    bool found = false;
-    for (size_t i = 0; i < unit->count; ++i) {
-        const ApConstructor *ctor = &unit->constructors[i];
-        if (strcmp(ctor->owner, id)) continue;
-        if (ctor->generic || (ctor->payload && strcmp(ctor->payload, "Int") &&
-            !enum_payload_record_flat(unit->source, ctor->payload))) return false;
-        found = true;
-    }
-    return found || (*name && !strchr(name, '[') && enum_payload_record_flat(unit->source, name));
+    Buffer known;
+    buffer_init(&known);
+    buffer_append(&known, "|");
+    bool copy = ao_copy_members(unit, name, &known, 0);
+    free(known.data);
+    return copy;
 }
 
 static char *ao_refuse(const char *reason, int64_t at) {
