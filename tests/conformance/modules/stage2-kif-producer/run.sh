@@ -262,3 +262,6 @@ NOMINAL=$(mktemp -d "$WORK/nominal.XXXXXX")
 KOFUN_STAGE2_KIF_BUILD_DIR="$WORK/cli-build" \
     node "$ROOT/tests/conformance/modules/kif-generics-nominal-producer/check.mjs" \
     "$NOMINAL" "$PRODUCER" "$KIF_TOOL" "$WORK/validator" "$ROOT/bin/kofun"
+
+READER=$(mktemp -d "$WORK/reader.XXXXXX")
+sh "$ROOT/tests/conformance/modules/kif-generics-nominal-reader/check.sh" "$READER" "$PRODUCER"

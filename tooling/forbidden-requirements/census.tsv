@@ -206,6 +206,7 @@ cc	invoke	1	required-today	required	tests/conformance/modules/confusable-visible
 cc	invoke	6	required-today	required	tests/conformance/modules/import-aliases/run.sh
 cc	invoke	6	required-today	required	tests/conformance/modules/imports-qualified/run.sh
 cc	invoke	5	required-today	optional	tests/conformance/modules/imports-selective/run.sh
+cc	invoke	2	required-today	required	tests/conformance/modules/kif-generics-nominal-reader/check.sh
 cc	invoke	5	required-today	required	tests/conformance/modules/kif-v1/run.sh
 cc	invoke	3	required-today	required	tests/conformance/modules/lexical-scopes/run.sh
 cc	invoke	1	required-today	required	tests/conformance/modules/raw-imports/run.sh
@@ -387,6 +388,7 @@ node	invoke	2	required-today	required	tests/conformance/http-client-origin/run.s
 node	invoke	3	required-today	required	tests/conformance/http-client-request/run.sh
 node	invoke	3	required-today	required	tests/conformance/http-client-response/run.sh
 node	invoke	4	required-today	required	tests/conformance/int-bits/run.sh
+node	invoke	2	required-today	required	tests/conformance/modules/kif-generics-nominal-reader/check.sh
 node	invoke	1	required-today	required	tests/conformance/modules/stage2-kif-producer/run.sh
 node	invoke	1	required-today	required	tests/conformance/move-call-crossings/run.sh
 node	invoke	3	required-today	required	tests/conformance/optional-construction/run.sh
@@ -596,6 +598,10 @@ node	source	1	required-today	required	tests/conformance/int-bits/wrapped-diagnos
 node	source	1	required-today	required	tests/conformance/modules/kif-generics-nominal-producer/check.mjs
 node	source	1	required-today	required	tests/conformance/modules/kif-generics-nominal-producer/oracle.mjs
 node	source	1	required-today	required	tests/conformance/modules/kif-generics-nominal-producer/refusals.mjs
+node	source	1	required-today	required	tests/conformance/modules/kif-generics-nominal-reader/check.mjs
+node	source	1	required-today	required	tests/conformance/modules/kif-generics-nominal-reader/controls.mjs
+node	source	1	required-today	required	tests/conformance/modules/kif-generics-nominal-reader/fixtures.mjs
+node	source	1	required-today	required	tests/conformance/modules/kif-generics-nominal-reader/invalid.mjs
 node	source	1	required-today	required	tests/conformance/move-call-crossings/check.mjs
 node	source	1	required-today	required	tests/conformance/record-bytes-fields/pair.mjs
 node	source	1	required-today	required	tests/conformance/record-list/pair.mjs
@@ -873,6 +879,7 @@ shell-build-driver	source	1	required-today	required	tests/conformance/modules/co
 shell-build-driver	source	1	required-today	required	tests/conformance/modules/import-aliases/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/modules/imports-qualified/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/modules/imports-selective/run.sh
+shell-build-driver	source	1	required-today	required	tests/conformance/modules/kif-generics-nominal-reader/check.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/modules/kif-v1/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/modules/lexical-scopes/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/modules/raw-imports/run.sh
