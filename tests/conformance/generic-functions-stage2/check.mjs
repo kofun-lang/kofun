@@ -25,17 +25,29 @@ function run(command, args, status = 0, stderr = "") {
     return result.stdout;
 }
 
-let compileHosted;
+const scopeComment = "# 宣言\n";
+let compileHosted, scopeHosted;
 if (tools.includes("--hosted")) {
     const { bytes, loadCompiler, text } = await import("../../../bootstrap/stage2/host-driver.mjs");
     let message = "";
     const hosted = loadCompiler({
         print: line => { message += text(line) + "\n"; },
         validate(source) {
-            assert.doesNotMatch(source, /[^\x00-\x7f]/, "the focused corpus is ASCII");
+            // Only the byte-offset control has a fixed UTF-8 comment.
+            const comment = bytes(scopeComment);
+            const body = source.startsWith(comment) ? source.slice(comment.length) : source;
+            assert.doesNotMatch(body, /[^\x00-\x7f]/, "unexpected non-ASCII fixture");
             return "";
         },
     });
+    scopeHosted = (args, status) => {
+        message = "";
+        const ok = args.length === 2
+            ? hosted.emit_scope_hir_file(...args.map(bytes))
+            : hosted.emit_scope_hir_v2_file(...args.map(bytes));
+        assert.equal(ok ? 0 : 1, status, args[0] + " hosted\n" + message);
+        return message;
+    };
     compileHosted = (args, status) => {
         message = "";
         const code = Number(hosted.compile_file(...args.map(bytes)));
@@ -70,6 +82,71 @@ function compare(file, diagnostic) {
     }
     return outputs[0];
 }
+
+// A raw query uses offsets in the input file. A successful C specialization
+// cannot supply those offsets for a generic function declaration.
+function checkScopeHeads() {
+    const main = "fn main() -> Int { return 0 }";
+    const id = "fn id[T](x: T) -> T { return x }";
+    const after = main + " " + id;
+    const call = id + " fn main() -> Int { return id[Int](7) }";
+    const malformed = at => "error[E2S03]: malformed function at byte " + at;
+    const generic = at => "error[E2S175]: scope HIR cannot project generic function declarations at byte " + at;
+    const same = "error[E2S35]: scope-HIR input and output must be distinct";
+    const cases = [
+        ["plain", main, ""],
+        ["comment", "# " + id + "\n" + main, ""],
+        ["string", 'fn main() { print("fn id[T]") }', ""],
+        ["first", id + " " + main, generic(5), malformed(0)],
+        ["later", after, generic(35), malformed(30)],
+        ["unicode", scopeComment + after, generic(44), malformed(39)],
+        ["visible", "pub " + id + " " + main, generic(9), malformed(4)],
+        ["call", call, generic(5), malformed(0)],
+        ["same", id, same],
+        ["unclosed", "fn broken(x: Int", malformed(0)],
+        ["missing", main + " fn broken -> Int { return 1 }", malformed(30)],
+        ["not-fn", "unknown id[T](x: T) -> T { return x }", malformed(0)],
+        ["syntax", id + ' fn main() { print("no end) }', "error[E2S01]: unterminated string at byte 51"],
+        ["pattern", id + " fn main() { match true { value .. other => { print(1) }, _ => { print(2) }, } }",
+            "error[E2S58]: invalid pattern (unsupported-range-pattern) at bytes 58..73"],
+    ];
+    for (const [name, source, first, second = first] of cases) {
+        for (const prior of [false, true]) {
+            const input = local("scope-" + name + (prior ? "-again" : "") + ".kofun");
+            fs.writeFileSync(input, source + "\n");
+            if (["plain", "first", "later", "call"].includes(name)) compare(input);
+            for (const [flag, diagnostic] of [["--emit-scope-hir", first], ["--emit-scope-hir-v2", second]]) {
+                const output = name === "same" ? input : input + ".hir";
+                const args = [input, output];
+                if (flag.endsWith("-v2")) args.push("src/input.kofun");
+                let baseline;
+                for (const tool of tools) {
+                    if (output !== input) {
+                        if (prior) fs.writeFileSync(output, "prior HIR\n");
+                        else fs.rmSync(output, { force: true });
+                    }
+                    const status = diagnostic ? 1 : 0;
+                    const message = tool === "--hosted"
+                        ? scopeHosted(args, status) : run(tool, [flag, ...args], status);
+                    const label = [name, flag, tool].join(" ");
+                    assert.equal(message, diagnostic ? diagnostic + "\n" : "", label);
+                    if (!diagnostic) {
+                        const hir = read(output);
+                        assert.ok(hir && hir !== "prior HIR\n", label);
+                        baseline ??= hir;
+                        assert.equal(hir, baseline, label);
+                    } else if (output !== input) {
+                        if (prior) assert.equal(read(output), "prior HIR\n", label);
+                        else assert.ok(!fs.existsSync(output), label);
+                    }
+                    assert.equal(read(input), source + "\n", label);
+                }
+            }
+        }
+    }
+    console.log("PASS: raw and scoped HIR agree across compilers on " + cases.length + " function heads and prior outputs");
+}
+checkScopeHeads();
 
 const cc = process.env.CC || "cc";
 const analyzer = spawnSync(cc, ["-std=c11", "-fanalyzer", "-x", "c", "-c", "-",

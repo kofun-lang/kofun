@@ -17871,9 +17871,19 @@ fn build_scope_hir_candidates(
     let mut function_start = next_function_start(source, 0)
     while function_start < len(source) {
         let function_close = function_end(source, function_start)
-        if scoped_analysis && (function_close < 0 ||
-            len(function_name(source, function_start)) == 0 ||
-            parameter_count(source, function_start) < 0) {
+        # #1924. A raw generic head has no ordinary parameter opening.
+        # Specializing it here would put generated offsets in the scope HIR.
+        if function_close < 0 && !scoped_analysis &&
+           token_text(source, function_start) == "fn" {
+            let binder = generic_binder_open(source, function_start)
+            if binder >= 0 {
+                return "error[E2S175]: scope HIR cannot project generic function declarations at byte " +
+                to_text(binder)
+            }
+        }
+        if function_close < 0 || (scoped_analysis &&
+            (len(function_name(source, function_start)) == 0 ||
+             parameter_count(source, function_start) < 0)) {
             return "error[E2S03]: malformed function at byte " + to_text(function_start)
         }
         let parameters = parameter_open(source, function_start)
