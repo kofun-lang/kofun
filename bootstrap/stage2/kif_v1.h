@@ -160,6 +160,12 @@ typedef struct {
 
 KofunKifLimits kofun_kif_default_limits(void);
 
+/* Atomic file publication shared by the checked v2 and v3 producers.
+ * Callers are responsible for validation and cancellation before commit. */
+KofunKifStatus kofun_kif_commit_envelope(
+    const char *destination, const uint8_t *bytes, size_t length
+);
+
 KifWriteResult kofun_kif_write(
     const KofunKifInterface *interface,
     const char *destination

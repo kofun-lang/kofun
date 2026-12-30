@@ -40103,7 +40103,7 @@ fn generic_adt_field(row: Text, index: Int) -> Text {
 }
 
 # The declaration table is "" for no declarations, otherwise one
-# "\nname\tkind\tstart\tbinders\ttypeid" row per record or ADT declaration in
+# "\nname\tkind\tstart\tbinders\ttypeid\tvisibility" row per record or ADT declaration in
 # source order, each led by its own newline so a name is found as "\nname\t".
 fn generic_adt_row(table: Text, name: Text) -> Text {
     let at = find(table, "\n" + name + "\t")
@@ -40201,15 +40201,26 @@ fn generic_adt_binder_names(source: Text, decl: Int, kind: Text) -> Text {
     return names
 }
 
+fn generic_adt_reserved_binder(names: Text) -> Bool {
+    let comma = find(names, ",")
+    if comma < 0 { return reserved_type_name(names) }
+    return reserved_type_name(text_slice(names, 0, comma)) ||
+    reserved_type_name(text_slice(names, comma + 1, len(names)))
+}
+
 # The declaration table, or an `error[...]`. Every record and ADT declaration is
 # read, listed or not, so the 64-declaration bound applies to all of them.
-fn generic_adt_table(source: Text, path: Text) -> Text {
+fn generic_adt_table_for(source: Text, path: Text, nominal: Bool) -> Text {
     let mut out = ""
     let mut count = 0
-    let mut cursor = after_optional_module_header(source, 0)
+    let mut cursor = skip_trivia(source, 0)
+    if !nominal { cursor = after_optional_module_header(source, 0) }
     while cursor < len(source) {
         let start = type_declaration_start(source, cursor)
         let kind = generic_adt_kind(source, start)
+        if nominal && len(kind) == 0 {
+            return generic_record_refusal("E2S213", "expected a generic record or ADT", cursor)
+        }
         if len(kind) > 0 {
             let name = type_name(source, start)
             if len(name) > 65535 {
@@ -40219,6 +40230,11 @@ fn generic_adt_table(source: Text, path: Text) -> Text {
             if starts_with(binders, "error[") {
                 return binders
             }
+            if nominal && (len(binders) == 0 || reserved_type_name(name) ||
+                delimiter_fault(source, type_parameter_open(source, start), "]") >= 0 ||
+                generic_adt_reserved_binder(binders)) {
+                return generic_record_refusal("E2S213", "unsupported nominal declaration", start)
+            }
             if len(generic_adt_row(out, name)) > 0 {
                 return generic_record_refusal("E2S215", "duplicate type declaration `" + name + "`", start)
             }
@@ -40227,7 +40243,7 @@ fn generic_adt_table(source: Text, path: Text) -> Text {
                 return generic_record_refusal("E2S217", "more than 64 record and ADT declarations", start)
             }
             out = out + "\n" + name + "\t" + kind + "\t" + to_text(start) + "\t" + binders +
-            "\t" + generic_adt_type_id(path, name, kind)
+            "\t" + generic_adt_type_id(path, name, kind) + "\t" + visibility_level(source, cursor)
         }
         let end = top_level_end(source, cursor)
         if end == -2 {
@@ -40239,6 +40255,10 @@ fn generic_adt_table(source: Text, path: Text) -> Text {
         cursor = skip_trivia(source, end)
     }
     return out
+}
+
+fn generic_adt_table(source: Text, path: Text) -> Text {
+    return generic_adt_table_for(source, path, false)
 }
 
 # The names that carry a type binder, one per line, in source order.
@@ -40262,7 +40282,7 @@ fn generic_adt_listed(table: Text) -> Text {
 # A TypeRef as "json\nhex", or "error[...]". `args_json`/`args_hex` are the
 # newline rows of a substituting application; empty means no substitution, so a
 # parameter leaf becomes its own TypeParameterId.
-fn generic_adt_type(
+fn generic_adt_type_for(
     source: Text,
     table: Text,
     at: Int,
@@ -40271,7 +40291,8 @@ fn generic_adt_type(
     owner: Text,
     args_json: Text,
     args_hex: Text,
-    depth: Int
+    depth: Int,
+    view: Text
 ) -> Text {
     if depth > 8 {
         return generic_record_refusal("E2S209", "constructed TypeRef depth above eight", at)
@@ -40280,6 +40301,11 @@ fn generic_adt_type(
         return generic_record_refusal("E2S213", "unsupported payload or field type", at)
     }
     let token = token_text(source, at)
+    let after = skip_trivia(source, token_end(source, at))
+    if len(view) > 0 && after < limit && token_text(source, after) == "[" &&
+       (generic_record_primitive(token) || generic_record_has_binder(names, token)) {
+        return generic_record_refusal("E2S213", "type does not take arguments", at)
+    }
     if generic_record_primitive(token) {
         let id = generic_record_primitive_id(token)
         return "{\"id\":\"" + id + "\",\"tag\":\"primitive\"}\n" + "01" + id
@@ -40293,8 +40319,13 @@ fn generic_adt_type(
         let id = generic_record_parameter_id(owner, ordinal)
         return "{\"id\":\"" + id + "\",\"tag\":\"parameter\"}\n" + "02" + id
     }
-    let after = skip_trivia(source, token_end(source, at))
     let row = generic_adt_row(table, token)
+    if len(view) > 0 && len(row) > 0 && view != "private" {
+        let visibility = generic_adt_field(row, 5)
+        if visibility == "private" || (view == "public" && visibility != "public") {
+            return generic_record_refusal("E2S213", "nominal reference crosses a visibility boundary", at)
+        }
+    }
     if token_kind(source, at) == "identifier" &&
        after < limit && token_text(source, after) == "[" {
         if len(row) == 0 {
@@ -40304,13 +40335,16 @@ fn generic_adt_type(
         if close < 0 {
             return generic_record_refusal("E2S213", "unterminated type arguments", after)
         }
+        if len(view) > 0 && delimiter_fault(source, after, "]") >= 0 {
+            return generic_record_refusal("E2S213", "empty type argument", after)
+        }
         let child_limit = close - 1
         let mut cursor = skip_trivia(source, token_end(source, after))
         let mut jsons = ""
         let mut hexes = ""
         let mut count = 0
         while cursor < child_limit && token_text(source, cursor) != "]" {
-            let child = generic_adt_type(
+            let child = generic_adt_type_for(
                 source,
                 table,
                 cursor,
@@ -40319,7 +40353,8 @@ fn generic_adt_type(
                 owner,
                 args_json,
                 args_hex,
-                depth + 1
+                depth + 1,
+                view
             )
             if starts_with(child, "error[") {
                 return child
@@ -40338,6 +40373,8 @@ fn generic_adt_type(
             cursor = skip_trivia(source, stop)
             if cursor < child_limit && token_text(source, cursor) == "," {
                 cursor = skip_trivia(source, token_end(source, cursor))
+            } else if len(view) > 0 && cursor < child_limit {
+                return generic_record_refusal("E2S213", "expected comma between arguments", cursor)
             }
         }
         let wanted = generic_record_comma_count(generic_adt_field(row, 3))
@@ -40372,12 +40409,27 @@ fn generic_adt_type(
     return generic_record_refusal("E2S213", "unsupported payload or field type", at)
 }
 
-fn generic_adt_fields_json(
+fn generic_adt_type(
+    source: Text,
+    table: Text,
+    at: Int,
+    limit: Int,
+    names: Text,
+    owner: Text,
+    args_json: Text,
+    args_hex: Text,
+    depth: Int
+) -> Text {
+    return generic_adt_type_for(source, table, at, limit, names, owner, args_json, args_hex, depth, "")
+}
+
+fn generic_adt_fields_for(
     source: Text,
     table: Text,
     decl: Int,
     args_json: Text,
-    args_hex: Text
+    args_hex: Text,
+    view: Text
 ) -> Text {
     let equals = type_equals_token(source, decl)
     let open = skip_trivia(source, token_end(source, equals))
@@ -40405,17 +40457,20 @@ fn generic_adt_fields_json(
         if count >= 256 {
             return generic_record_refusal("E2S217", "a record declares more than 256 fields", type_at)
         }
-        let ref = generic_adt_type(
-            source, table, type_at, limit, names, owner, args_json, args_hex, 0
+        let ref = generic_adt_type_for(
+            source, table, type_at, limit, names, owner, args_json, args_hex, 0, view
         )
         if starts_with(ref, "error[") {
             return ref
         }
-        if count > 0 {
-            out = out + ","
+        if len(view) > 0 {
+            if count > 0 { out = out + "\n" }
+            out = out + field + "\t" + generic_record_line(ref, 1)
+        } else {
+            if count > 0 { out = out + "," }
+            out = out + "{\"name\":\"" + field + "\",\"type\":" +
+            generic_record_line(ref, 0) + "}"
         }
-        out = out + "{\"name\":\"" + field + "\",\"type\":" +
-        generic_record_line(ref, 0) + "}"
         count = count + 1
         let stop = generic_adt_type_stop(source, type_at, limit)
         if stop < 0 {
@@ -40424,8 +40479,11 @@ fn generic_adt_fields_json(
         cursor = skip_trivia(source, stop)
         if cursor < limit && token_text(source, cursor) == "," {
             cursor = skip_trivia(source, token_end(source, cursor))
+        } else if len(view) > 0 && cursor < limit {
+            return generic_record_refusal("E2S213", "expected comma between fields", cursor)
         }
     }
+    if len(view) > 0 { return out }
     return "[" + out + "]"
 }
 
@@ -40505,12 +40563,13 @@ fn generic_adt_shape(source: Text, decl: Int) -> Text {
     return ""
 }
 
-fn generic_adt_constructors_json(
+fn generic_adt_constructors_for(
     source: Text,
     table: Text,
     decl: Int,
     args_json: Text,
-    args_hex: Text
+    args_hex: Text,
+    view: Text
 ) -> Text {
     let row = generic_adt_row(table, type_name(source, decl))
     let names = generic_adt_field(row, 3)
@@ -40526,28 +40585,39 @@ fn generic_adt_constructors_json(
         let mut next_pipe = after
         if after < len(source) && token_text(source, after) == "(" {
             let close = balanced_end(source, after, "(", ")")
+            if len(view) > 0 && delimiter_fault(source, after, ")") >= 0 {
+                return generic_record_refusal("E2S216", "empty payload field", after)
+            }
             let limit = close - 1
             let field = skip_trivia(source, token_end(source, after))
             let colon = skip_trivia(source, token_end(source, field))
             let type_at = skip_trivia(source, token_end(source, colon))
-            let ref = generic_adt_type(
-                source, table, type_at, limit, names, owner, args_json, args_hex, 0
+            let ref = generic_adt_type_for(
+                source, table, type_at, limit, names, owner, args_json, args_hex, 0, view
             )
             if starts_with(ref, "error[") {
                 return ref
             }
-            payload = "{\"name\":\"" + token_text(source, field) + "\",\"type\":" +
-            generic_record_line(ref, 0) + "}"
+            if len(view) > 0 {
+                payload = generic_record_line(ref, 1)
+            } else {
+                payload = "{\"name\":\"" + token_text(source, field) + "\",\"type\":" +
+                generic_record_line(ref, 0) + "}"
+            }
             next_pipe = skip_trivia(source, close)
         }
-        if ordinal > 0 {
-            out = out + ","
+        if len(view) > 0 {
+            if ordinal > 0 { out = out + "\n" }
+            out = out + token_text(source, constructor) + "\t" + payload
+        } else {
+            if ordinal > 0 { out = out + "," }
+            out = out + "{\"name\":\"" + token_text(source, constructor) +
+            "\",\"ordinal\":" + to_text(ordinal) + ",\"payload\":[" + payload + "]}"
         }
-        out = out + "{\"name\":\"" + token_text(source, constructor) +
-        "\",\"ordinal\":" + to_text(ordinal) + ",\"payload\":[" + payload + "]}"
         ordinal = ordinal + 1
         pipe = next_pipe
     }
+    if len(view) > 0 { return out }
     return "[" + out + "]"
 }
 
@@ -40570,13 +40640,13 @@ fn generic_adt_members_json(
     args_hex: Text
 ) -> Text {
     if kind == "record" {
-        return generic_adt_fields_json(source, table, decl, args_json, args_hex)
+        return generic_adt_fields_for(source, table, decl, args_json, args_hex, "")
     }
     let shape = generic_adt_shape(source, decl)
     if len(shape) > 0 {
         return shape
     }
-    return generic_adt_constructors_json(source, table, decl, args_json, args_hex)
+    return generic_adt_constructors_for(source, table, decl, args_json, args_hex, "")
 }
 
 fn generic_adt_binders_json(table: Text, name: Text) -> Text {
@@ -40932,6 +41002,201 @@ fn generic_adt_cycle(source: Text, table: Text) -> Text {
         index = index + 1
     }
     return ""
+}
+
+# #1927. Consume the canonical TypeRef column of the checked nominal
+# members. A negative end encodes an open application as -(end + 1).
+fn kif_ref_end(ref: Text, start: Int) -> Int {
+    let tag = text_slice(ref, start, start + 2)
+    if tag == "02" { return 0 - (start + 67) }
+    if tag != "03" { return start + 66 }
+    let mut children = scoped_hir_hex_byte(ref, start + 68)
+    let mut at = start + 70
+    let mut closed = true
+    while children > 0 {
+        at = kif_ref_end(ref, at)
+        if at < 0 {
+            closed = false
+            at = 0 - at - 1
+        }
+        children = children - 1
+    }
+    if !closed { return 0 - at - 1 }
+    return at
+}
+
+# Charge closed applications, including nested arguments, once per identity.
+fn kif_instances(seen: Text, ref: Text) -> Text {
+    let mut result = seen
+    let mut at = 0
+    while at < len(ref) {
+        if text_slice(ref, at, at + 2) == "03" {
+            let end = kif_ref_end(ref, at)
+            if end > 0 {
+                let item = "|" + text_slice(ref, at + 2, end) + "|"
+                if !contains(result, item) {
+                    let prefix = text_slice(item, 0, 65)
+                    let mut rest = result
+                    let mut count = 0
+                    while contains(rest, prefix) {
+                        count = count + 1
+                        rest = text_slice(rest, find(rest, prefix) + 65, len(rest))
+                    }
+                    if count >= 8 { return "error[EKI02]: instantiation limit" }
+                    result = result + item
+                }
+            }
+            at = at + 70
+        } else {
+            at = at + 66
+        }
+    }
+    return result
+}
+
+fn kif_field(tag: Text, hex: Text) -> Text {
+    return tag + scoped_hir_hex(len(hex) // 2, 8) + hex
+}
+
+# The last key digit ranks public uses before internal uses of the
+# same record, so a shared closed application appears only in public.
+fn kif_record(view: Text, id: Text, kind: Text, body: Text) -> Text {
+    if view == "private" { return "" }
+    let mut rank = "1"
+    if view == "public" { rank = "0" }
+    return "r|" + id + kind + rank + "|" + kif_field(kind, id + body) + "\n"
+}
+
+fn kif_nominal_rows(source: Text, table: Text) -> Text {
+    let mut instances = ""
+    let mut constructors = ""
+    let mut rows = ""
+    let mut index = 0
+    while index < generic_adt_count(table) {
+        let row = generic_record_line(table, index + 1)
+        let decl = generic_adt_number(generic_adt_field(row, 2))
+        let view = generic_adt_field(row, 5)
+        let owner = generic_adt_field(row, 4)
+        let adt = generic_adt_field(row, 1) == "adt"
+        let mut members = ""
+        if adt {
+            let problem = generic_adt_shape(source, decl)
+            if len(problem) > 0 { return problem }
+            members = generic_adt_constructors_for(source, table, decl, "", "", view)
+        } else {
+            members = generic_adt_fields_for(source, table, decl, "", "", view)
+        }
+        if starts_with(members, "error[") { return members }
+        let count = generic_record_lines(members)
+        if count == 0 { return "error[EKI02]: empty nominal shape" }
+        let arity = generic_record_comma_count(generic_adt_field(row, 3))
+        let mut body = "01"
+        if view == "public" { body = "02" }
+        body = body + scoped_hir_hex(arity, 4)
+        let mut ordinal = 0
+        while ordinal < arity {
+            let binder = generic_record_parameter_id(owner, ordinal)
+            rows = rows + kif_record(view, binder, "0101", owner + "01" + scoped_hir_hex(ordinal, 4))
+            body = body + binder
+            ordinal = ordinal + 1
+        }
+        if adt { body = body + "02" } else { body = body + "01" }
+        body = body + scoped_hir_hex(count, 4)
+        let mut names = ""
+        if adt { names = constructors }
+        let mut member = 0
+        while member < count {
+            let item = generic_record_line(members, member)
+            let name = generic_adt_field(item, 0)
+            let ref = generic_adt_field(item, 1)
+            if (adt && name == "_") || contains(names, "|" + name + "|") {
+                return "error[EKI02]: reserved or duplicate member"
+            }
+            names = names + "|" + name + "|"
+            body = body + scoped_hir_hex(len(name), 4) + scoped_hir_text_hex(name)
+            if adt {
+                if len(ref) > 0 { body = body + "0001" } else { body = body + "0000" }
+            }
+            if len(ref) > 0 {
+                instances = kif_instances(instances, ref)
+                if starts_with(instances, "error[") { return instances }
+                body = body + "01"
+                if starts_with(ref, "03") {
+                    let application = text_slice(ref, 2, len(ref))
+                    let id = scoped_hir_hash_frame("kofun.id.constructed-type/v3", application, "", "", "")
+                    rows = rows + kif_record(view, id, "0102", application)
+                    body = body + "04" + id
+                } else {
+                    body = body + ref
+                }
+            }
+            member = member + 1
+        }
+        if adt { constructors = names }
+        if view == "public" { body = body + "01" } else { body = body + "02" }
+        rows = rows + kif_record(view, owner, "0103", body)
+        if len(rows) > 1048576 { return "error[EKI02]: nominal facts limit" }
+        index = index + 1
+    }
+    return rows
+}
+
+fn kif_nominal_envelope(path: Text, rows: Text) -> Text {
+    let sorted = capture_sort(rows)
+    let mut last = ""
+    let mut external = ""
+    let mut internal_records = ""
+    let mut public_count = 0
+    let mut internal_count = 0
+    let mut at = 0
+    while at < len(sorted) {
+        let key = hir_field(sorted, at, 1)
+        let identity = text_slice(key, 0, 68)
+        if identity != last {
+            if text_slice(key, 68, 69) == "0" {
+                public_count = public_count + 1
+                external = external + hir_field(sorted, at, 2)
+            } else {
+                internal_count = internal_count + 1
+                internal_records = internal_records + hir_field(sorted, at, 2)
+            }
+            last = identity
+        }
+        at = capture_line_end(sorted, at) + 1
+    }
+    let package_payload = "kofun.package-id/v1\nkind=anonymous-single-file\nlogical-source=" + path + "\n"
+    let module_payload = "kofun.module-id-input/v1\npackage-payload-begin\n" + package_payload +
+    "package-payload-end\nkind=synthetic-root\n"
+    let package_id = scoped_hir_hash_frame("kofun.id.package/v1", scoped_hir_text_hex(package_payload), "", "", "")
+    let module_id = scoped_hir_hash_frame("kofun.id.module/v1", scoped_hir_text_hex(module_payload), "", "", "")
+    let published = kif_field("8001", scoped_hir_text_hex("kofun.kif/generics-v3")) +
+    kif_field("8002", scoped_hir_text_hex("kofun-2026")) +
+    kif_field("8003", scoped_hir_text_hex("semantic-compatibility-3")) +
+    kif_field("8004", package_id) + kif_field("8005", module_id) +
+    kif_field("8006", scoped_hir_hex(public_count, 8) + external)
+    let combined = published + kif_field("8007", scoped_hir_hex(internal_count, 8) + internal_records)
+    let payload = combined +
+    kif_field("8008", scoped_hir_hash_frame("kofun.digest.public-semantic/v3", published, "", "", "")) +
+    kif_field("8009", scoped_hir_hash_frame("kofun.digest.package-internal/v3", combined, "", "", ""))
+    return kif_field("4b49460000030000", payload)
+}
+
+# Return hex so the two halves compare the complete envelope, including
+# embedded zero bytes. The KIF publication adapter owns the binary write.
+fn kif_nominal_document(source: Text, path: Text) -> Text {
+    if !scoped_hir_logical_path(path) || len(source) > 65536 {
+        return "error[EKI02]: unsupported provider input"
+    }
+    let tokens = lex(source)
+    if starts_with(tokens, "error[") { return tokens }
+    let table = generic_adt_table_for(source, path, true)
+    if starts_with(table, "error[") { return table }
+    if len(table) == 0 { return "error[EKI02]: no nominal declarations" }
+    let rows = kif_nominal_rows(source, table)
+    if starts_with(rows, "error[") { return rows }
+    let cycle = generic_adt_cycle(source, table)
+    if len(cycle) > 0 { return cycle }
+    return kif_nominal_envelope(path, rows)
 }
 
 fn generic_adt_limits_json() -> Text {

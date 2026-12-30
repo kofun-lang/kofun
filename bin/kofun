@@ -99,6 +99,7 @@ usage:
                             --generation UNSIGNED_INTEGER [--typed-sidecar-version 1|3]
       The sidecar is non-authoritative tooling data.
   kofun check INPUT.kofun --emit-kif OUTPUT.kif
+  kofun check INPUT.kofun --emit-kif-v3 OUTPUT.kif
       KIF is an authoritative, source-free Stage 2 interface.
   kofun test [PATH]
   kofun unittest [PATH ...] [--filter SUBSTRING] [--list] [--watch]
@@ -558,6 +559,10 @@ check_with_kif() (
     validate_kif_destination "$input" "$output"
     logical_path=$(sidecar_logical_path "$input")
     ensure_stage2_kif_compiler
+    if test "$3" = --emit-kif-v3; then
+        exec "$STAGE2_KIF_COMPILER" --generics-v3 \
+            "$input" "$logical_path" "$output" 2026
+    fi
     exec "$STAGE2_KIF_COMPILER" \
         "$input" "$logical_path" "$output" 2026
 )
@@ -1310,9 +1315,9 @@ case ${1-} in
         exec sh "$PACKAGE_MANAGER" "$@"
         ;;
     check)
-        if test "$#" -eq 4 && test "$3" = --emit-kif; then
+        if test "$#" -eq 4 && { test "$3" = --emit-kif || test "$3" = --emit-kif-v3; }; then
             require_source "$2"
-            check_with_kif "$2" "$4"
+            check_with_kif "$2" "$4" "$3"
             exit $?
         fi
         if test "$#" -ne 2; then

@@ -1216,6 +1216,23 @@ static void test_exact_dependencies(const char *path) {
     free(source);
 }
 
+/* Same source length, different token boundaries. A producer invoked
+ * twice must not reuse lexer offsets when its allocation is recycled. */
+static void check_nominal_sequence(void) {
+    static const char a[] = "pub type Box[T] = { v:T }";
+    static const char b[] = "pub type B[T] = { val:T }";
+    size_t first_length = 0, second_length = 0;
+    CHECK(sizeof(a) == sizeof(b));
+    uint8_t *first = kofun_stage2_nominal_envelope(
+        (const uint8_t *)a, sizeof(a) - 1, "provider.kofun", &first_length);
+    uint8_t *second = kofun_stage2_nominal_envelope(
+        (const uint8_t *)b, sizeof(b) - 1, "provider.kofun", &second_length);
+    CHECK(first != NULL && second != NULL);
+    CHECK(second_length == first_length + 2);
+    free(first);
+    free(second);
+}
+
 int main(int argc, char **argv) {
     static const char *valid_paths[] = {
         "src/main.kofun",
@@ -1241,6 +1258,7 @@ int main(int argc, char **argv) {
     size_t path_index;
     unsigned phase;
     CHECK(argc == 10);
+    check_nominal_sequence();
     valid_source = read_file(argv[1], &valid_length);
     invalid_source = read_file(argv[2], &invalid_length);
 
