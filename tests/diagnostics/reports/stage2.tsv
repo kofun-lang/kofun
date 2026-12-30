@@ -80,6 +80,7 @@ E352	stage2	stdout	1	required	not-applicable	forbidden
 E353	stage2	stdout	1	required	not-applicable	forbidden
 E354	stage2	stdout	1	required	required	forbidden
 E355	stage2	stdout	1	required	required	forbidden
+E362	stage2	stdout	1	required	not-applicable	forbidden
 E407	stage2	stdout	1	required	required	forbidden
 E408	stage2	stdout	1	required	not-applicable	forbidden
 E409	stage2	stdout	1	required	not-applicable	forbidden

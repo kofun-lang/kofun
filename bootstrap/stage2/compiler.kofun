@@ -2293,22 +2293,11 @@ fn payload_member_type_token(source: Text, member: Int, close: Int) -> Int {
     return member
 }
 
-# #1465. Whether a constructor payload may name this type.
-#
-# Measured before writing it, because the rule had to be wide enough not to
-# refuse anything the compiler accepts today. Across every tracked `.kofun`
-# there are 366 payload type occurrences. All of them are a builtin, a
-# `List[...]`, or a type declared in the same source -- except four files whose
-# payloads name a type from another module, and Stage 2 already refuses all
-# four for unrelated reasons. So this refuses `NotAType` and nothing that
-# compiles.
+# #1465. Non-list payload types. List elements are resolved separately
+# because they must also meet the Managed requirement of K-LIST.
 fn admissible_payload_type_token(source: Text, index: Int, close: Int) -> Bool {
-    if admissible_composite_member_token(source, index) {
-        return true
-    }
-    if parameter_list_type_end(source, index, close) >= 0 {
-        return true
-    }
+    if index < 0 || index >= close { return false }
+    if admissible_composite_member_token(source, index) { return true }
     let text = token_text(source, index)
     if record_declaration_start(source, text) >= 0 {
         return !record_has_fixed_field(source, text)
@@ -3286,86 +3275,143 @@ fn authority_type_is_owned(name: Text) -> Bool {
     return name == "RootAuthority" || name == "EnvironmentAuthority"
 }
 
-# #1243. The RFC-0004 causal path from a nominal record or ADT to the first
-# Owned component it can contain, rendered in RFC-0004's name notation
-# (`Type.field -> Next.field -> RootAuthority`), or "" when the type is
-# Managed. `visited` is `|T|U|` of the types already on the path, so the D2.2
-# rule -- the first Owned component that does not re-enter a type already on
-# the path -- terminates on cycles.
-fn composite_owned_path(source: Text, type_name: Text, visited: Text) -> Text {
-    if len(type_name) == 0 || contains(visited, "|" + type_name + "|") {
-        return ""
+# Return the next field or the closing boundary. Type arguments have their
+# own commas. A second suffix or a missing comma is a malformed member.
+fn next_payload_member(source: Text, typed: Int, close: Int) -> Int {
+    if typed < 0 || typed >= close { return -1 }
+    let mut at = skip_trivia(source, token_end(source, typed))
+    if at < close && token_text(source, at) == "[" {
+        let end = balanced_end(source, at, "[", "]")
+        if end < 0 || end >= close { return -1 }
+        at = skip_trivia(source, end)
     }
-    let on_path = visited + "|" + type_name + "|"
-    let fields = record_field_count(source, type_name)
-    if fields >= 0 {
-        let mut index = 0
-        while index < fields {
-            let field = record_field_text(source, type_name, index, false)
-            let field_type = record_field_text(source, type_name, index, true)
-            if authority_type_is_owned(field_type) {
-                return type_name + "." + field + " -> " + field_type
-            }
-            let nested = composite_owned_path(source, field_type, on_path)
-            if len(nested) > 0 {
-                return type_name + "." + field + " -> " + nested
-            }
-            index = index + 1
+    if at < close && token_text(source, at) == "?" {
+        at = skip_trivia(source, token_end(source, at))
+    }
+    if at >= close { return -1 }
+    if token_text(source, at) == ")" { return close }
+    if token_text(source, at) == "," { return skip_trivia(source, token_end(source, at)) }
+    return -1
+}
+
+# #1243, #1923. Depth-first traversal in declaration order. A successful
+# search returns the first path to an Owned leaf. Otherwise it returns the
+# set of visited names (always prefixed by "|") for the next sibling. This
+# also visits a shared Managed subgraph only once per query.
+fn walk_owned_type(source: Text, name: Text, seen: Text) -> Text {
+    if len(name) == 0 || contains(seen, "|" + name + "|") { return seen }
+    if authority_type_is_owned(name) { return name }
+    let mut visited = seen + name + "|"
+    let fields = record_field_count(source, name)
+    if fields < 0 { return enum_owned_path(source, name, visited) }
+    let mut index = 0
+    while index < fields {
+        let field_type = record_field_text(source, name, index, true)
+        let nested = walk_owned_type(source, field_type, visited)
+        if !starts_with(nested, "|") {
+            return name + "." + record_field_text(source, name, index, false) +
+            " -> " + nested
         }
-        return ""
+        visited = nested
+        index = index + 1
     }
-    return enum_owned_path(source, type_name, on_path)
+    return visited
 }
 
-# The payload type name of a constructor payload `(name: Type)`, or "".
-fn enum_payload_type_name(source: Text, open: Int) -> Text {
-    let field = skip_trivia(source, token_end(source, open))
-    let colon = skip_trivia(source, token_end(source, field))
-    if colon >= len(source) || token_text(source, colon) != ":" {
-        return ""
-    }
-    let type_at = skip_trivia(source, token_end(source, colon))
-    if type_at >= len(source) || token_kind(source, type_at) != "identifier" {
-        return ""
-    }
-    return token_text(source, type_at)
+fn owned_component_path(source: Text, name: Text, visited: Text) -> Text {
+    let path = walk_owned_type(source, name, "|" + visited)
+    if starts_with(path, "|") { return "" }
+    return path
 }
 
-# The first Owned payload of an ADT, in declaration order; a payload-free
-# constructor is skipped, so K-ANY's `type Loop = | More(value: Loop) | Stop`
-# stays Managed.
-fn enum_owned_path(source: Text, enum_type: Text, on_path: Text) -> Text {
+# Direct authority parameters keep their existing diagnostic owner.
+fn composite_owned_path(source: Text, type_name: Text, visited: Text) -> Text {
+    if authority_type_is_owned(type_name) { return "" }
+    return owned_component_path(source, type_name, visited)
+}
+
+fn constructor_owned_path(
+    source: Text, constructor: Int, open: Int, seen: Text
+) -> Text {
+    let close = balanced_end(source, open, "(", ")")
+    let mut member = skip_trivia(source, token_end(source, open))
+    let mut ordinal = 1
+    let mut visited = seen
+    while member < close && token_text(source, member) != ")" {
+        let typed = payload_member_type_token(source, member, close)
+        let next = next_payload_member(source, typed, close)
+        if next < 0 { return visited }
+        let nested = walk_owned_type(source, token_text(source, typed), visited)
+        if !starts_with(nested, "|") {
+            let mut field = "#" + to_text(ordinal)
+            if member != typed { field = "." + token_text(source, member) }
+            return token_text(source, constructor) + field + " -> " + nested
+        }
+        visited = nested
+        member = next
+        ordinal = ordinal + 1
+    }
+    return visited
+}
+
+fn enum_owned_path(source: Text, enum_type: Text, seen: Text) -> Text {
     let declaration = enum_declaration_start(source, enum_type)
-    if declaration < 0 {
-        return ""
-    }
-    let name = skip_trivia(source, token_end(source, declaration))
-    let equals = skip_trivia(source, token_end(source, name))
+    if declaration < 0 || type_parameter_open(source, declaration) >= 0 { return seen }
+    let equals = type_equals_token(source, declaration)
     let mut pipe = skip_trivia(source, token_end(source, equals))
     let end = type_declaration_end(source, declaration)
+    let mut visited = seen
     while pipe < end && token_text(source, pipe) == "|" {
         let constructor = skip_trivia(source, token_end(source, pipe))
         let open = skip_trivia(source, token_end(source, constructor))
         if open < end && token_text(source, open) == "(" {
-            let payload = enum_payload_type_name(source, open)
-            if authority_type_is_owned(payload) {
-                return enum_type + "." + token_text(source, constructor) +
-                ".value -> " + payload
-            }
-            let nested = composite_owned_path(source, payload, on_path)
-            if len(nested) > 0 {
-                return enum_type + "." + token_text(source, constructor) +
-                ".value -> " + nested
-            }
+            let nested = constructor_owned_path(source, constructor, open, visited)
+            if !starts_with(nested, "|") { return enum_type + "." + nested }
+            visited = nested
         }
-        pipe = skip_trivia(
-            source,
-            enum_constructor_token_end(source, constructor)
-        )
+        pipe = skip_trivia(source, enum_constructor_token_end(source, constructor))
     }
-    return ""
+    return visited
+}
+# #1923. List syntax alone does not resolve its element. The payload
+# accepts a bare nominal, including a forward or recursive reference, but
+# a type constructor without its arguments is not an element type.
+fn payload_list_element_declared(source: Text, element: Text) -> Bool {
+    if reserved_type_name(element) {
+        return element != "_" && element != "List" && element != "Fixed"
+    }
+    let mut declaration = record_declaration_start(source, element)
+    if declaration < 0 { declaration = enum_declaration_start(source, element) }
+    return declaration >= 0 && type_parameter_open(source, declaration) < 0
 }
 
+fn payload_member_error(
+    source: Text, member: Int, close: Int, constructor: Text, ordinal: Int
+) -> Text {
+    let typed = payload_member_type_token(source, member, close)
+    if typed < 0 {
+        return "error[E2S31]: enum constructor `" + constructor + "` payload " +
+        to_text(ordinal) + " is malformed at byte " + to_text(member)
+    }
+    let mut at = typed
+    if parameter_list_type_end(source, typed, close) >= 0 {
+        let open = skip_trivia(source, token_end(source, typed))
+        at = skip_trivia(source, token_end(source, open))
+        let element = token_text(source, at)
+        if payload_list_element_declared(source, element) {
+            let path = owned_component_path(source, element, "")
+            if len(path) == 0 { return "" }
+            return "error[E362]: List[" + element + "]#1 -> " + path +
+            " is owned. v1 has no deterministic element cleanup " +
+            "(section 10 forbids relying on finalizers) at byte " + to_text(at)
+        }
+    } else if admissible_payload_type_token(source, typed, close) {
+        return ""
+    }
+    return "error[E2S31]: enum constructor `" + constructor + "` payload " +
+    to_text(ordinal) + " has undeclared type `" + token_text(source, at) +
+    "` at byte " + to_text(at)
+}
 # A word in a parameter head, which is an identifier *or* a keyword. `in` is a
 # keyword here, so counting only identifiers made the contract's own headline
 # example `fn replace(in text: Text, ...)` read as one word: no refusal fired
@@ -4152,61 +4198,16 @@ fn parse_program(source: Text) -> Text {
                     )
                     let mut ordinal = 0
                     # The ADT HIR pass validates binder scope and nested payload references.
-                    let mut scanning = payload_close > 0 && !executable_adt_generic(source, type_start)
-                    while scanning {
-                        if member >= payload_close {
-                            scanning = false
-                        } else if token_text(source, member) == ")" {
-                            scanning = false
-                        } else {
-                            let typed = payload_member_type_token(
-                                source,
-                                member,
-                                payload_close
+                    if payload_close > 0 && !executable_adt_generic(source, type_start) {
+                        while member < payload_close && token_text(source, member) != ")" {
+                            let typed = payload_member_type_token(source, member, payload_close)
+                            let next = next_payload_member(source, typed, payload_close)
+                            let error = payload_member_error(
+                                source, member, next, constructor_name, ordinal
                             )
-                            if typed < 0 {
-                                return "error[E2S31]: enum constructor `" +
-                                constructor_name + "` payload " +
-                                to_text(ordinal) + " has no type at byte " +
-                                to_text(member)
-                            }
-                            if admissible_payload_type_token(
-                                source,
-                                typed,
-                                payload_close
-                            ) == false {
-                                return "error[E2S31]: enum constructor `" +
-                                constructor_name + "` payload " +
-                                to_text(ordinal) + " has undeclared type `" +
-                                token_text(source, typed) + "` at byte " +
-                                to_text(typed)
-                            }
-                            let mut after = skip_trivia(
-                                source,
-                                token_end(source, typed)
-                            )
-                            let mut seeking = true
-                            while seeking {
-                                if after >= payload_close {
-                                    seeking = false
-                                } else if token_text(source, after) == "," {
-                                    seeking = false
-                                } else {
-                                    after = skip_trivia(
-                                        source,
-                                        token_end(source, after)
-                                    )
-                                }
-                            }
-                            if after >= payload_close {
-                                scanning = false
-                            } else {
-                                member = skip_trivia(
-                                    source,
-                                    token_end(source, after)
-                                )
-                                ordinal = ordinal + 1
-                            }
+                            if len(error) > 0 { return error }
+                            member = next
+                            ordinal = ordinal + 1
                         }
                     }
                     let payload_name = skip_trivia(

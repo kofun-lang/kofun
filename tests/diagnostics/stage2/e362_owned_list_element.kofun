@@ -1,0 +1,9 @@
+# diagnostic-mode: compile
+# expect-code: E362
+# expect-span: byte 147
+type Job = { root: RootAuthority }
+type Queue = | Empty | Batch(items: List[Job])
+
+fn main() -> Int {
+    return 0
+}

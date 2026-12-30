@@ -3168,22 +3168,8 @@ static int64_t payload_member_type_token(
     return member;
 }
 
-/*
- * #1465. Whether a constructor payload may name this type.
- *
- * Measured before writing it, because the rule had to be wide enough not to
- * refuse anything the compiler accepts today. Across every tracked `.kofun`
- * there are 366 payload type occurrences. All of them are a builtin, a
- * `List[...]`, or a type declared in the same source — except four files whose
- * payloads name a type from another module, and Stage 2 already refuses all
- * four for unrelated reasons (`E2S02` at their top level, `E2S148` on a type
- * parameter). So this refuses `NotAType` and nothing that compiles.
- *
- * A cross-module payload type is therefore *not* admitted here, and that is
- * a boundary rather than an oversight: nothing that reaches this compiler has
- * one yet, and admitting a name this source cannot see would be the same
- * unexamined position the check exists to close.
- */
+/* #1465. Non-list payloads must denote a builtin or a type declared
+ * in this source. List element checking also enforces K-LIST. */
 static bool record_has_fixed_field(const char *source, const char *record_type);
 
 static bool admissible_payload_type_token(
@@ -3191,8 +3177,8 @@ static bool admissible_payload_type_token(
     int64_t index,
     int64_t close
 ) {
+    if (index < 0 || index >= close) return false;
     if (admissible_composite_member_token(source, index)) return true;
-    if (parameter_list_type_end(source, index, close) >= 0) return true;
     char *text = token_copy(source, index);
     bool declared = (record_declaration_start(source, text) >= 0 && !record_has_fixed_field(source, text)) ||
                     enum_declaration_start(source, text) >= 0;
@@ -3988,158 +3974,131 @@ static bool authority_type_is_owned(const char *name) {
            strcmp(name, "EnvironmentAuthority") == 0;
 }
 
-/* #1243. The RFC-0004 causal path from a nominal record or ADT to the first
- * Owned component it can contain, rendered in RFC-0004's name notation, or ""
- * when the type is Managed. `visited` is "|T|U|" of the types already on the
- * path, so the D2.2 rule terminates on cycles. */
-static char *composite_owned_path(
-    const char *source,
-    const char *type_name,
-    const char *visited
-);
-
-static char *enum_payload_type_name(const char *source, int64_t open) {
-    int64_t field = skip_trivia(source, token_end(source, open));
-    int64_t colon = skip_trivia(source, token_end(source, field));
-    if (!token_equal(source, colon, ":")) return owned_text("");
-    int64_t type_at = skip_trivia(source, token_end(source, colon));
-    if (strcmp(token_kind(source, type_at), "identifier") != 0) {
-        return owned_text("");
+/* Return the next member or the closing boundary. A type argument list
+ * can contain commas of its own. Consume only a single type per member. */
+static int64_t next_payload_member(const char *source, int64_t typed, int64_t close) {
+    if (typed < 0 || typed >= close) return -1;
+    int64_t at = skip_trivia(source, token_end(source, typed));
+    if (at < close && token_equal(source, at, "[")) {
+        int64_t end = balanced_end(source, at, "[", "]");
+        if (end < 0 || end >= close) return -1;
+        at = skip_trivia(source, end);
     }
-    return token_copy(source, type_at);
+    if (at < close && token_equal(source, at, "?")) {
+        at = skip_trivia(source, token_end(source, at));
+    }
+    if (at >= close) return -1;
+    if (token_equal(source, at, ")")) return close;
+    if (token_equal(source, at, ",")) return skip_trivia(source, token_end(source, at));
+    return -1;
 }
 
-/* The first Owned payload of an ADT, in declaration order; a payload-free
- * constructor is skipped, so K-ANY's `type Loop = | More(value: Loop) | Stop`
- * stays Managed. */
-static char *enum_owned_path(
-    const char *source,
-    const char *enum_type,
-    const char *visited
+/* #1243, #1923. Look for the first Owned leaf in declaration order.
+ * A single visited set per search handles cycles and avoids exploring
+ * shared Managed subgraphs once per path. */
+static char *walk_owned_type(const char *source, const char *name, Buffer *seen);
+
+static char *constructor_owned_path(
+    const char *source, int64_t constructor, int64_t open, Buffer *seen
 ) {
+    int64_t close = balanced_end(source, open, "(", ")");
+    int64_t member = skip_trivia(source, token_end(source, open));
+    int64_t ordinal = 1;
+    while (member < close && !token_equal(source, member, ")")) {
+        int64_t typed = payload_member_type_token(source, member, close);
+        int64_t next = next_payload_member(source, typed, close);
+        if (next < 0) break;
+        char *type = token_copy(source, typed);
+        char *nested = walk_owned_type(source, type, seen);
+        free(type);
+        if (nested) {
+            Buffer result;
+            buffer_init(&result);
+            char *name = token_copy(source, constructor);
+            if (member == typed) {
+                buffer_format(&result, "%s#%" PRId64 " -> %s", name, ordinal, nested);
+            } else {
+                char *field = token_copy(source, member);
+                buffer_format(&result, "%s.%s -> %s", name, field, nested);
+                free(field);
+            }
+            free(name);
+            free(nested);
+            return result.data;
+        }
+        member = next;
+        ++ordinal;
+    }
+    return NULL;
+}
+
+static char *enum_owned_path(const char *source, const char *enum_type, Buffer *seen) {
     int64_t declaration = enum_declaration_start(source, enum_type);
-    if (declaration < 0) return owned_text("");
-    int64_t name = skip_trivia(source, token_end(source, declaration));
-    int64_t equals = skip_trivia(source, token_end(source, name));
+    if (declaration < 0 || type_parameter_open(source, declaration) >= 0) return NULL;
+    int64_t equals = type_equals_token(source, declaration);
     int64_t pipe = skip_trivia(source, token_end(source, equals));
     int64_t end = type_declaration_end(source, declaration);
     while (pipe < end && token_equal(source, pipe, "|")) {
         int64_t constructor = skip_trivia(source, token_end(source, pipe));
         int64_t open = skip_trivia(source, token_end(source, constructor));
         if (open < end && token_equal(source, open, "(")) {
-            char *payload = enum_payload_type_name(source, open);
-            char *constructor_name = token_copy(source, constructor);
-            if (authority_type_is_owned(payload)) {
+            char *nested = constructor_owned_path(source, constructor, open, seen);
+            if (nested) {
                 Buffer result;
                 buffer_init(&result);
-                buffer_format(
-                    &result,
-                    "%s.%s.value -> %s",
-                    enum_type,
-                    constructor_name,
-                    payload
-                );
-                free(payload);
-                free(constructor_name);
-                return result.data;
-            }
-            char *nested = composite_owned_path(source, payload, visited);
-            if (nested[0] != '\0') {
-                Buffer result;
-                buffer_init(&result);
-                buffer_format(
-                    &result,
-                    "%s.%s.value -> %s",
-                    enum_type,
-                    constructor_name,
-                    nested
-                );
-                free(payload);
-                free(constructor_name);
+                buffer_format(&result, "%s.%s", enum_type, nested);
                 free(nested);
                 return result.data;
             }
-            free(nested);
-            free(payload);
-            free(constructor_name);
         }
-        pipe = skip_trivia(
-            source,
-            enum_constructor_token_end(source, constructor)
-        );
+        pipe = skip_trivia(source, enum_constructor_token_end(source, constructor));
     }
-    return owned_text("");
+    return NULL;
 }
 
-static char *composite_owned_path(
-    const char *source,
-    const char *type_name,
-    const char *visited
-) {
-    if (type_name == NULL || type_name[0] == '\0') return owned_text("");
+static char *walk_owned_type(const char *source, const char *name, Buffer *seen) {
+    if (!name || !*name) return NULL;
+    if (authority_type_is_owned(name)) return owned_text(name);
     Buffer needle;
     buffer_init(&needle);
-    buffer_format(&needle, "|%s|", type_name);
-    bool seen = strstr(visited, needle.data) != NULL;
+    buffer_format(&needle, "|%s|", name);
+    bool visited = strstr(seen->data, needle.data) != NULL;
     free(needle.data);
-    if (seen) return owned_text("");
-    Buffer on_path;
-    buffer_init(&on_path);
-    buffer_format(&on_path, "%s|%s|", visited, type_name);
-    int64_t fields = record_field_count(source, type_name);
-    if (fields >= 0) {
-        for (int64_t index = 0; index < fields; ++index) {
-            char *field = record_field_text(source, type_name, index, false);
-            char *field_type = record_field_text(
-                source,
-                type_name,
-                index,
-                true
-            );
-            if (authority_type_is_owned(field_type)) {
-                Buffer result;
-                buffer_init(&result);
-                buffer_format(
-                    &result,
-                    "%s.%s -> %s",
-                    type_name,
-                    field,
-                    field_type
-                );
-                free(field);
-                free(field_type);
-                free(on_path.data);
-                return result.data;
-            }
-            char *nested = composite_owned_path(source, field_type, on_path.data);
-            if (nested[0] != '\0') {
-                Buffer result;
-                buffer_init(&result);
-                buffer_format(
-                    &result,
-                    "%s.%s -> %s",
-                    type_name,
-                    field,
-                    nested
-                );
-                free(field);
-                free(field_type);
-                free(nested);
-                free(on_path.data);
-                return result.data;
-            }
+    if (visited) return NULL;
+    buffer_format(seen, "%s|", name);
+    int64_t fields = record_field_count(source, name);
+    if (fields < 0) return enum_owned_path(source, name, seen);
+    for (int64_t index = 0; index < fields; ++index) {
+        char *type = record_field_text(source, name, index, true);
+        char *nested = walk_owned_type(source, type, seen);
+        free(type);
+        if (nested) {
+            Buffer result;
+            buffer_init(&result);
+            char *field = record_field_text(source, name, index, false);
+            buffer_format(&result, "%s.%s -> %s", name, field, nested);
             free(nested);
             free(field);
-            free(field_type);
+            return result.data;
         }
-        free(on_path.data);
-        return owned_text("");
     }
-    char *result = enum_owned_path(source, type_name, on_path.data);
-    free(on_path.data);
-    return result;
+    return NULL;
 }
 
+static char *owned_component_path(const char *source, const char *name, const char *visited) {
+    Buffer seen;
+    buffer_init(&seen);
+    buffer_format(&seen, "|%s", visited);
+    char *path = walk_owned_type(source, name, &seen);
+    free(seen.data);
+    return path ? path : owned_text("");
+}
+
+/* Preserve the separate diagnostic owner for direct authority parameters. */
+static char *composite_owned_path(const char *source, const char *name, const char *visited) {
+    if (!name || authority_type_is_owned(name)) return owned_text("");
+    return owned_component_path(source, name, visited);
+}
 /*
  * #1243. The authority names are reserved for the same reason `Int` is:
  * they are built-in nominal types and a declaration that reuses the name
@@ -4159,6 +4118,72 @@ static bool reserved_type_name(const char *name) {
            authority_type_name(name);
 }
 
+/* #1923. Apply K-LIST here, before any value exists. List signature
+ * lowering has a narrower set of executable types and cannot resolve
+ * recursive ADTs or distinguish Managed from Owned elements. */
+static bool payload_list_element_declared(const char *source, const char *element) {
+    if (reserved_type_name(element)) {
+        return strcmp(element, "_") && strcmp(element, "List") && strcmp(element, "Fixed");
+    }
+    int64_t declaration = record_declaration_start(source, element);
+    if (declaration < 0) declaration = enum_declaration_start(source, element);
+    return declaration >= 0 && type_parameter_open(source, declaration) < 0;
+}
+
+static char *payload_member_error(
+    const char *source, int64_t member, int64_t close, const char *constructor, int64_t ordinal
+) {
+    int64_t typed = close < 0 ? -1 : payload_member_type_token(source, member, close);
+    int64_t at = typed < 0 ? member : typed;
+    Buffer error;
+    if (typed < 0) {
+        buffer_init(&error);
+        buffer_format(
+            &error, "error[E2S31]: enum constructor `%s` payload %" PRId64
+            " is malformed at byte %" PRId64, constructor, ordinal, member
+        );
+    } else {
+        if (parameter_list_type_end(source, typed, close) >= 0) {
+            int64_t open = skip_trivia(source, token_end(source, typed));
+            at = skip_trivia(source, token_end(source, open));
+            char *element = token_copy(source, at);
+            if (payload_list_element_declared(source, element)) {
+                char *path = owned_component_path(source, element, "");
+                if (!*path) {
+                    free(element);
+                    free(path);
+                    return NULL;
+                }
+                buffer_init(&error);
+                buffer_format(
+                    &error, "error[E362]: List[%s]#1 -> %s"
+                    " is owned. v1 has no deterministic element cleanup "
+                    "(section 10 forbids relying on finalizers) at byte %" PRId64,
+                    element, path, at
+                );
+                stage2_diagnostic_set("E362", at, token_end(source, at), true, error.data);
+                free(element);
+                free(path);
+                return error.data;
+            }
+            free(element);
+        } else if (admissible_payload_type_token(source, typed, close)) {
+            return NULL;
+        }
+        buffer_init(&error);
+        char *spelling = token_copy(source, at);
+        buffer_format(
+            &error, "error[E2S31]: enum constructor `%s` payload %" PRId64
+            " has undeclared type `%s` at byte %" PRId64, constructor, ordinal, spelling, at
+        );
+        free(spelling);
+    }
+    /* Keep the existing point location for a non-list payload. A failed
+     * list element has its own token range within the brackets. */
+    int64_t end = typed >= 0 && at != typed ? token_end(source, at) : at;
+    stage2_diagnostic_set("E2S31", at, end, true, error.data);
+    return error.data;
+}
 static char *function_return_type(const char *source, const char *wanted);
 static const char *builtin_return_type(const char *name);
 static char *function_return_type_containing(
@@ -5427,25 +5452,8 @@ static char *parse_program(const char *source) {
                 int64_t payload_count =
                     payload_open < end && token_equal(source, payload_open, "(") ?
                         1 : 0;
-                /*
-                 * #1465. Check every payload member's type. Until this, no
-                 * payload type was examined at all: `Some(value: NotAType)`
-                 * and `Some(NotAType)` both compiled, exactly as
-                 * `Some(value: Int)` did. So an authority in a payload was not
-                 * admitted, it was unread — which is why #1243's criterion
-                 * about ADT payloads had no subject to classify.
-                 *
-                 * The position is reported as an ordinal, not a spelling,
-                 * because #1243's causal paths are specified in those terms
-                 * and will be built on whatever this emits.
-                 *
-                 * Keep the message short. `Stage2StructuredDiagnostic.fallback`
-                 * is `char[160]`, and the producer pipeline renders from that
-                 * buffer while `compile_file` returns the full string. A longer
-                 * message makes the two pipelines disagree by truncation
-                 * rather than by logic -- which is how the first version of
-                 * this failed `task stage2-events`, at char 160 exactly.
-                 */
+                /* #1465, #1923. Check every concrete member, including
+                 * elements of lists in variants that are never constructed. */
                 /* Generic payloads are checked with their binders by ga_document. */
                 if (payload_count != 0 && !ga_executable_decl(source, type_start)) {
                     int64_t payload_close =
@@ -5459,64 +5467,20 @@ static char *parse_program(const char *source) {
                         payload_close > 0 && member < payload_close &&
                         !token_equal(source, member, ")")
                     ) {
-                        int64_t typed = payload_member_type_token(
-                            source,
-                            member,
-                            payload_close
+                        int64_t typed = payload_member_type_token(source, member, payload_close);
+                        int64_t next = next_payload_member(source, typed, payload_close);
+                        char *error = payload_member_error(
+                            source, member, next, constructor_name, ordinal
                         );
-                        if (
-                            typed < 0 ||
-                            !admissible_payload_type_token(
-                                source,
-                                typed,
-                                payload_close
-                            )
-                        ) {
-                            Buffer error;
-                            buffer_init(&error);
-                            char *spelling = typed < 0
-                                ? owned_text("")
-                                : token_copy(source, typed);
-                            buffer_format(
-                                &error,
-                                "error[E2S31]: enum constructor `%s` payload "
-                                "%" PRId64 " has undeclared type `%s` at byte "
-                                "%" PRId64,
-                                constructor_name,
-                                ordinal,
-                                spelling,
-                                typed < 0 ? member : typed
-                            );
-                            stage2_diagnostic_set(
-                                "E2S31",
-                                typed < 0 ? member : typed,
-                                token_end(source, typed < 0 ? member : typed),
-                                true,
-                                error.data
-                            );
-                            free(spelling);
+                        if (error) {
                             free(constructor_name);
                             free(name);
                             free(declared_types.data);
                             free(declared_constructors.data);
                             free(ir.data);
-                            return const_generic_refusal(&error);
+                            return error;
                         }
-                        int64_t after = skip_trivia(
-                            source,
-                            token_end(source, typed)
-                        );
-                        while (
-                            after < payload_close &&
-                            !token_equal(source, after, ",")
-                        ) {
-                            after = skip_trivia(
-                                source,
-                                token_end(source, after)
-                            );
-                        }
-                        if (after >= payload_close) break;
-                        member = skip_trivia(source, token_end(source, after));
+                        member = next;
                         ++ordinal;
                     }
                 }
