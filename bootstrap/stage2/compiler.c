@@ -24185,15 +24185,25 @@ static char *build_scope_hir_candidates(
     int64_t function_start = next_function_start(source, 0);
     while (function_start < length) {
         int64_t function_close = function_end(source, function_start);
-        if (scoped_analysis) {
+        bool malformed = function_close < 0;
+        if (scoped_analysis && !malformed) {
             char *name = function_name(source, function_start);
-            bool malformed = function_close < 0 || name[0] == '\0' ||
-                parameter_count(source, function_start) < 0;
+            malformed = name[0] == '\0' || parameter_count(source, function_start) < 0;
             free(name);
-            if (malformed) {
-                free(hir.data);
-                return lower_error("E2S03", "malformed function", function_start);
+        }
+        if (malformed) {
+            free(hir.data);
+            /* #1924. Specializing a generic head here would put generated
+             * offsets in the scope HIR. Keep the v2 malformed-head result. */
+            if (!scoped_analysis && token_equal(source, function_start, "fn")) {
+                int64_t binder = generic_binder_open(source, function_start);
+                if (binder >= 0) {
+                    return lower_error(
+                        "E2S175", "scope HIR cannot project generic function declarations", binder
+                    );
+                }
             }
+            return lower_error("E2S03", "malformed function", function_start);
         }
         int64_t parameters = parameter_open(source, function_start);
         int64_t parameters_close = balanced_end(
