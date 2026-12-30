@@ -1553,6 +1553,11 @@ tasks:
     cmds:
       - "sh tests/conformance/authority-structural-kind/run.sh"
 
+  environment-authority-operations:
+    desc: "Check nominal environment operations, affine transfers, key membership and E350/E351"
+    cmds:
+      - "sh tests/conformance/environment-authority-operations/run.sh"
+
   authority-entrypoint:
     desc: "Check the exact root-aware main, its affine input and the pre-ABI refusal"
     cmds:
@@ -1801,6 +1806,7 @@ tasks:
             records \
             move-call-crossings \
             authority-structural-kind \
+            environment-authority-operations \
             authority-entrypoint \
             authority-affine-state \
             aggregate-bridge \

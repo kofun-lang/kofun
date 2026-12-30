@@ -20598,6 +20598,8 @@ static int64_t block_depth_at(
  * token of the pattern would turn that final x into a lambda parameter.
  * Walking the arm boundaries leaves lambdas inside the body alone.
  */
+static const char *arm_index_source;
+
 static int64_t match_arm_pattern_start(const char *source, int64_t target) {
     /*
      * The answer depends only on the source, and every identifier resolution
@@ -20606,13 +20608,12 @@ static int64_t match_arm_pattern_start(const char *source, int64_t target) {
      * quadratic on a real file: `lambda_scope_open` already consults
      * `lambda_parameters_end` for every token of every function.
      */
-    static const char *cached_source = NULL;
     static int64_t cached_length = -1;
     typedef struct { int64_t start, arrow; } ArmHead;
     static ArmHead *starts = NULL;
     static int64_t start_count = 0;
     int64_t length = source_length(source);
-    if (source != cached_source || length != cached_length) {
+    if (source != arm_index_source || length != cached_length) {
         free(starts);
         starts = NULL;
         start_count = 0;
@@ -20657,7 +20658,7 @@ static int64_t match_arm_pattern_start(const char *source, int64_t target) {
             }
             cursor = skip_trivia(source, token_end(source, cursor));
         }
-        cached_source = source;
+        arm_index_source = source;
         cached_length = length;
     }
     for (int64_t index = 0; index < start_count; ++index) {
@@ -21469,6 +21470,17 @@ static void hir_index_invalidate(void) {
     hir_index_key_buffer.data = NULL;
     hir_index_key_buffer.length = 0;
     hir_index_key_buffer.capacity = 0;
+}
+
+/* Each entry point accepts a fresh source, even when the caller reuses
+ * the same storage. A pointer or a matching length cannot distinguish
+ * successive revisions. Keep memoization within the current pass. */
+static void stage2_reset_source_caches(void) {
+    source_length_text = NULL;
+    token_end_memo_source = NULL;
+    optional_int_source_known = false;
+    arm_index_source = NULL;
+    hir_index_invalidate();
 }
 
 static uint64_t hir_index_hash(const char *key) {
@@ -24309,24 +24321,31 @@ static bool enum_value_position(
     return same || adt_payload_position(source, cursor);
 }
 
-static char *build_scope_hir_candidates(const char *, bool, bool, bool);
+typedef enum {
+    SCOPE_ORDINARY, SCOPE_CANDIDATES, SCOPE_PATTERNS, SCOPE_ENVIRONMENT
+} ScopeCandidates;
+
+static char *build_scope_hir_candidates(const char *, ScopeCandidates, bool);
 
 static char *build_scope_hir_analysis_mode(
     const char *source,
     bool preserve_pattern_candidates,
     bool scoped_analysis
 ) {
-    return build_scope_hir_candidates(source, preserve_pattern_candidates, scoped_analysis, false);
+    return build_scope_hir_candidates(source,
+        preserve_pattern_candidates ? SCOPE_CANDIDATES : SCOPE_ORDINARY, scoped_analysis);
 }
 
 /* Ordinary HIR defers unresolved call heads to call lowering. Pattern HIR
  * must check names in guards and arms before that lowering exists. */
 static char *build_scope_hir_candidates(
     const char *source,
-    bool preserve_pattern_candidates,
-    bool scoped_analysis,
-    bool check_pattern_calls
+    ScopeCandidates mode,
+    bool scoped_analysis
 ) {
+    bool check_pattern_calls = mode == SCOPE_PATTERNS;
+    bool preserve_pattern_candidates = mode != SCOPE_ORDINARY;
+    bool declare_patterns = mode == SCOPE_ORDINARY || mode == SCOPE_ENVIRONMENT;
     hir_index_invalidate();
     int64_t length = source_length(source);
     /* The removed callable notation is rejected before any binding is
@@ -25224,13 +25243,12 @@ static char *build_scope_hir_candidates(
              * the loop body.  Arm bodies are skipped whole, so a nested match
              * is reached by its own `match` token and no arm is visited twice.
              *
-             * Not in candidate-preserving mode: there the resolved ADT
-             * adapter owns pattern bindings and expects the payload name to
-             * arrive unresolved as a `candidate-use`.  Declaring it here would
-             * resolve the name first and take that input away from it.
+             * The ADT adapter resolves candidates itself. The environment
+             * checker needs unresolved operation names too, but an ordinary
+             * payload still shadows an outer parameter in guards and bodies.
              */
             if (
-                !preserve_pattern_candidates && token_equal(source, cursor, "match") &&
+                declare_patterns && token_equal(source, cursor, "match") &&
                 fixed_let_match_end(source, function_open, cursor) < 0
             ) {
                 int64_t arms_open = pattern_match_open(source, cursor);
@@ -34698,7 +34716,15 @@ static char *authority_read_type(
     int64_t start
 ) {
     int64_t length = source_length(source);
+    bool environment = !strncmp(hir, "environment-check\n", 18);
     int64_t cursor = skip_trivia(source, start);
+    if (environment && token_equal(source, cursor, "(")) {
+        int64_t end = primary_end(source, cursor);
+        if (end <= cursor) return owned_text("");
+        int64_t stop = optional_int_coalescing_transparent_bound(source, cursor, end, false);
+        cursor = optional_int_coalescing_transparent_bound(source, cursor, end, true);
+        if (primary_end(source, cursor) != stop) return owned_text("");
+    }
     while (cursor < length && token_equal(source, cursor, "(")) {
         cursor = skip_trivia(source, token_end(source, cursor));
     }
@@ -34708,12 +34734,18 @@ static char *authority_read_type(
     ) {
         return owned_text("");
     }
-    char *name = token_copy(source, cursor);
-    int64_t scope_open = parent_block_open(source, function_open, cursor);
-    char *scope_id = hir_scope_id_for_open(hir, scope_open);
-    char *binding_id = hir_resolve_binding(hir, scope_id, cursor, name);
-    free(scope_id);
-    free(name);
+    /* A guard belongs to the arm's scope before its opening brace. */
+    char *binding_id;
+    if (environment) {
+        binding_id = hir_use_binding_id(hir, cursor);
+    } else {
+        char *name = token_copy(source, cursor);
+        int64_t scope_open = parent_block_open(source, function_open, cursor);
+        char *scope_id = hir_scope_id_for_open(hir, scope_open);
+        binding_id = hir_resolve_binding(hir, scope_id, cursor, name);
+        free(scope_id);
+        free(name);
+    }
     if (binding_id[0] == '\0') return binding_id;
     char *binding_type = hir_binding_field(hir, binding_id, 5);
     int64_t dot = skip_trivia(source, token_end(source, cursor));
@@ -34734,9 +34766,11 @@ static char *authority_read_type(
         free(field_type);
         return owned_text("");
     }
-    bool local =
-        authority_type_name(binding_type) &&
-        hir_binding_declaration_start(hir, binding_id) > function_open;
+    /* Operation checking defers the parameter carrier. A key remains
+     * an opaque name through that private check. */
+    bool local = authority_type_name(binding_type) &&
+        (hir_binding_declaration_start(hir, binding_id) > function_open ||
+         (environment && !strcmp(binding_type, "EnvironmentKey")));
     free(binding_id);
     if (local) return binding_type;
     free(binding_type);
@@ -34781,7 +34815,8 @@ static char *authority_read_type(
  * `print(value.slot + 1)` the operator is what is wrong, and it is reported.
  */
 static char *validate_authority_reads(const char *source, const char *hir) {
-    if (!source_declares_authority_member(source)) return owned_text("ok");
+    bool environment = !strncmp(hir, "environment-check\n", 18);
+    if (!environment && !source_declares_authority_member(source)) return owned_text("ok");
     int64_t length = source_length(source);
     int64_t function_start = next_function_start(source, 0);
     while (function_start < length) {
@@ -34847,7 +34882,8 @@ static char *validate_authority_reads(const char *source, const char *hir) {
                     }
                     free(authority);
                 }
-                if (arithmetic_operator_at(source, cursor)) {
+                if (arithmetic_operator_at(source, cursor) ||
+                    (environment && comparison_operator(source, cursor))) {
                     char *authority = authority_read_type(
                         source,
                         hir,
@@ -34942,7 +34978,8 @@ static char *validate_authority_reads(const char *source, const char *hir) {
                         int64_t operator_at = skip_trivia(source, end);
                         if (
                             operator_at < function_close &&
-                            arithmetic_operator_at(source, operator_at)
+                            (arithmetic_operator_at(source, operator_at) ||
+                             (environment && comparison_operator(source, operator_at)))
                         ) {
                             char *authority = authority_read_type(
                                 source,
@@ -38439,7 +38476,9 @@ static char *lower_c_body(
         return authority_read_check;
     }
     free(authority_read_check);
-    char *type_check = validate_core_types(source, hir, root_input >= 0);
+    bool environment = !strncmp(hir, "environment-check\n", 18);
+    bool checking_entry = root_input >= 0 || environment;
+    char *type_check = validate_core_types(source, hir, checking_entry);
     if (strncmp(type_check, "error[", 6) == 0) return type_check;
     free(type_check);
     /* Immediately before the call validators, and no earlier. A pipeline that
@@ -38449,7 +38488,6 @@ static char *lower_c_body(
     char *pipeline_check = validate_pipeline_calls(source, hir);
     if (strncmp(pipeline_check, "error[", 6) == 0) return pipeline_check;
     free(pipeline_check);
-    bool checking_entry = root_input >= 0;
     int64_t carrier_at = -1;
     if (checking_entry) {
         workspace->entry_view = authority_entry_view(source, hir);
@@ -38794,6 +38832,16 @@ static char *lower_c_body(
         free(name);
         free(c_name);
         cursor = next_function_start(source, function_end(source, cursor));
+    }
+    /* The private operation query also checks helper-only units. Return
+     * the first deferred carrier site; never publish the checking view. */
+    if (environment) {
+        free(prototypes.data);
+        free(bodies.data);
+        Buffer site;
+        buffer_init(&site);
+        if (carrier_at >= 0) buffer_format(&site, "%" PRId64, carrier_at);
+        return site.data;
     }
     if (main_count != 1) {
         free(prototypes.data);
@@ -41035,9 +41083,10 @@ static char *discarded_pure_call_error(
     }
 }
 
+static char *environment_diagnostic(const char *source);
 static char *authority_flow_query(const char *source, const char *hir);
 
-static char *validate_authority_uses(const char *source) {
+static char *validate_authority_bindings(const char *source) {
     int64_t function_start = next_function_start(source, 0);
     int64_t length = (int64_t)strlen(source);
     bool direct = false;
@@ -41148,7 +41197,13 @@ static char *validate_authority_uses(const char *source) {
         }
         function_start = next_function_start(source, function_close);
     }
-    if (!direct) return owned_text("ok");
+    return owned_text(direct ? "direct" : "ok");
+}
+
+static char *validate_authority_uses(const char *source) {
+    char *bindings = validate_authority_bindings(source);
+    if (strcmp(bindings, "direct")) return bindings;
+    free(bindings);
 
     /* Only the eventual scope checkpoint publishes prefix facts. On a
      * scope error defer to that path for the normal fallback and exit. */
@@ -41239,6 +41294,7 @@ static bool stage2_compile_outcome(
     Stage2AuthorityContext *context,
     Stage2AuthorityResult *result
 ) {
+    stage2_reset_source_caches();
     Stage2AuthorityContext *previous_context =
         stage2_active_authority_context;
     char **previous_parse_prefix_output =
@@ -41320,6 +41376,14 @@ static bool stage2_compile_outcome(
     free(result->parse_prefix_ir);
     result->parse_prefix_ir = NULL;
     result->parse_committed = true;
+
+    char *environment = environment_diagnostic(source);
+    if (*environment) {
+        result->diagnostic = environment;
+        result->exit_class = unsupported_lowering_error(environment) ? 3u : 1u;
+        goto done;
+    }
+    free(environment);
 
     /* #1242. The same check as in `compile_file`, and it has to be in both.
      * This function is the second compile pipeline in this file: it is behind
@@ -41436,6 +41500,7 @@ static bool stage2_ownership_outcome(
     Stage2AuthorityContext *context,
     Stage2AuthorityResult *result
 ) {
+    stage2_reset_source_caches();
     Stage2AuthorityContext *previous_context =
         stage2_active_authority_context;
     char **previous_parse_prefix_output =
@@ -42453,6 +42518,7 @@ static int compile_file_with_bundle(
     const char *ir_output,
     const char *tokens_output
 ) {
+    stage2_reset_source_caches();
     /* Check every destination before the first IR/token write: a safe C path
      * cannot authorize truncating the input through an auxiliary artifact. */
     const char *outputs[] = {output, ir_output, tokens_output};
@@ -42540,6 +42606,14 @@ static int compile_file_with_bundle(
         return status;
     }
     if (ends_with(output, ".c")) {
+        char *environment = environment_diagnostic(source);
+        if (*environment) {
+            int status = unsupported_lowering_error(environment) ? 3 : 1;
+            puts(environment);
+            free(environment); free(ir); free(tokens); free(source);
+            return status;
+        }
+        free(environment);
         /* #1242. Before the pattern check, because an authority misuse is a
          * fact about the program and the pattern check is a fact about this
          * lowering slice; #1241 orders E351-E355 ahead of the codegen answer.
@@ -53542,7 +53616,7 @@ static char *ap_document(const char *source, const char *logical_path, bool cove
     if (!error) error = ap_instances(&unit);
     char *hir = NULL;
     if (!error) {
-        hir = build_scope_hir_candidates(source, true, false, true);
+        hir = build_scope_hir_candidates(source, SCOPE_PATTERNS, false);
         if (strncmp(hir, "error[", 6) == 0) {
             error = hir;
             hir = NULL;
@@ -53684,6 +53758,7 @@ typedef struct {
     int64_t count;
 } AuthorityFlow;
 
+static void environment_action(const AuthorityFlow *fn, Buffer *rows, int64_t at);
 static char *af_unsupported(const AuthorityFlow *fn, int64_t at);
 static char *af_sequence(const AuthorityFlow *fn, Buffer *rows, const char *shadow,
                          int64_t previous, int64_t start, int64_t limit);
@@ -54032,6 +54107,7 @@ static char *af_sequence(const AuthorityFlow *fn, Buffer *rows, const char *shad
     int64_t at = start;
     while (at < limit) {
         int64_t next = fixed_match_next(source, at);
+        if (!strncmp(fn->hir, "environment-check\n", 18)) environment_action(fn, rows, at);
         if (token_equal(source, at, "return")) {
             int64_t end;
             if (token_equal(source, next, "match")) {
@@ -54153,6 +54229,13 @@ static char *af_reuse(const AuthorityParam *param, bool take,
                       AuthorityMove site, AuthorityMove cause) {
     Buffer error;
     buffer_init(&error);
+    if (!strcmp(param->mode, "match")) {
+        move_reuse_message(&error, param->name, "by `take`", "by `take`",
+                           site.start, site.end, cause.start, cause.end);
+        stage2_diagnostic_set("E2S123", site.start, site.end, true, error.data);
+        stage2_diagnostic_related(cause.start, cause.end, "first moved by `take`");
+        return error.data;
+    }
     buffer_format(&error, "error[E354]: `%s` is an environment authority already transferred by `take` at bytes ",
                   param->name);
     if (take)
@@ -54411,6 +54494,22 @@ static char *authority_checked_entrypoint(const char *source, const char *hir, i
     return row.data;
 }
 
+static char *af_run_program(AuthorityFlow *fn, Buffer *ops, Buffer *out, int64_t close) {
+    buffer_format(ops, "leave|%" PRId64 "\n", close);
+    int64_t blocks = 1;
+    for (const char *row = ops->data; *row; row = strchr(row, '\n') + 1)
+        if (!strncmp(row, "arm|", 4) || !strncmp(row, "loop|", 5)) ++blocks;
+    AuthorityWalk walk = { .fn = fn, .program = ops->data, .output = out, .bound = 1 + fn->count * blocks };
+    AuthorityPaths paths = { .count = 1, .capacity = 1 };
+    paths.rows = allocate(sizeof(*paths.rows));
+    size_t width = (size_t)fn->count * sizeof(AuthorityMove);
+    paths.rows[0] = allocate(width);
+    memset(paths.rows[0], 0, width);
+    char *error = af_walk(&walk, &paths, ops->data, ops->data + ops->length);
+    af_clear(&paths);
+    return error;
+}
+
 static char *af_function(AuthorityFlow *fn, const char *facts, Buffer *out) {
     const char *source = fn->source, *hir = fn->hir;
     char *scope = pattern_record_field(facts, 3);
@@ -54438,20 +54537,7 @@ static char *af_function(AuthorityFlow *fn, const char *facts, Buffer *out) {
     Buffer ops;
     buffer_init(&ops);
     char *error = af_sequence(fn, &ops, "", open, fixed_match_next(source, open), close);
-    if (!error) {
-        buffer_format(&ops, "leave|%" PRId64 "\n", close);
-        int64_t blocks = 1;
-        for (const char *row = ops.data; *row; row = strchr(row, '\n') + 1)
-            if (!strncmp(row, "arm|", 4) || !strncmp(row, "loop|", 5)) ++blocks;
-        AuthorityWalk walk = { .fn = fn, .program = ops.data, .output = out, .bound = 1 + fn->count * blocks };
-        AuthorityPaths paths = { .count = 1, .capacity = 1 };
-        paths.rows = allocate(sizeof(*paths.rows));
-        size_t width = (size_t)fn->count * sizeof(AuthorityMove);
-        paths.rows[0] = allocate(width);
-        memset(paths.rows[0], 0, width);
-        error = af_walk(&walk, &paths, ops.data, ops.data + ops.length);
-        af_clear(&paths);
-    }
+    if (!error) error = af_run_program(fn, &ops, out, close);
     free(ops.data);
     return error;
 }
@@ -54526,6 +54612,934 @@ static char *authority_flow_query(const char *source, const char *hir) {
     }
     if (error) { free(out.data); return error; }
     return out.data;
+}
+
+/* #1922. A fact is "?" for a dynamic set, "-" for no value, or
+ * comma-separated portable keys. Only the last form proves membership. */
+static bool environment_key_valid(const char *key) {
+    size_t n = strlen(key);
+    if (!n || n > 255) return false;
+    for (size_t i = 0; i < n; ++i) {
+        char c = key[i];
+        if (c != '_' && (c < 'A' || c > 'Z') && (!i || c < '0' || c > '9')) return false;
+    }
+    return true;
+}
+
+static bool environment_has(const char *set, const char *key) {
+    size_t n = strlen(key);
+    for (const char *p = set; *p; ) {
+        size_t width = strcspn(p, ",");
+        if (n == width && !memcmp(p, key, width)) return true;
+        p += width;
+        if (*p) ++p;
+    }
+    return false;
+}
+
+static int environment_before(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static char *environment_keys(const char *input, int64_t count) {
+    if (count > 256) return owned_text("limit");
+    char *copy = owned_text(input);
+    char **keys = allocate(256 * sizeof(*keys));
+    bool dynamic = false;
+    size_t n = 0;
+    for (char *at = copy, *next; *at; at = next) {
+        next = at + strcspn(at, ",");
+        if (*next) *next++ = '\0';
+        if (!strcmp(at, "?")) dynamic = true;
+        else if (n < 256) keys[n++] = at;
+        else { free(keys); free(copy); return owned_text("limit"); }
+    }
+    qsort(keys, n, sizeof(*keys), environment_before);
+    Buffer out;
+    buffer_init(&out);
+    for (size_t i = 0; i < n; ++i) {
+        if (i && !strcmp(keys[i], keys[i - 1])) {
+            free(out.data); free(keys); free(copy);
+            return owned_text("duplicate");
+        }
+        if (i) buffer_append(&out, ",");
+        buffer_append(&out, keys[i]);
+    }
+    free(keys); free(copy);
+    if (dynamic) { free(out.data); return owned_text("?"); }
+    return out.data;
+}
+
+static char *environment_difference(const char *parent, const char *subset) {
+    if (!strcmp(parent, "?") || !strcmp(subset, "?")) return owned_text("?");
+    Buffer out;
+    buffer_init(&out);
+    char *copy = owned_text(parent);
+    for (char *at = copy, *next; *at; at = next) {
+        next = at + strcspn(at, ",");
+        if (*next) *next++ = '\0';
+        if (!environment_has(subset, at)) {
+            if (out.length) buffer_append(&out, ",");
+            buffer_append(&out, at);
+        }
+    }
+    free(copy);
+    return out.data;
+}
+
+/* Requested fact, outcome, successful grant, remainder, returned parent.
+ * For parse, count < 0 marks a dynamic expression, distinct from any Text. */
+static char *environment_decision(const char *op, const char *parent,
+                                   const char *input, int64_t count) {
+    Buffer out;
+    buffer_init(&out);
+    if (!strcmp(op, "parse")) {
+        if (count < 0) buffer_append(&out, "?|dynamic|?|-|-");
+        else if (!environment_key_valid(input)) buffer_append(&out, "-|InvalidEnvironmentKey|-|-|-");
+        else buffer_format(&out, "%s|ok|%s|-|-", input, input);
+    } else if (!strcmp(op, "get")) {
+        const char *state = !strcmp(parent, "?") || !strcmp(input, "?") ? "dynamic" :
+                            environment_has(parent, input) ? "member" : "outside";
+        buffer_format(&out, "%s|%s|-|-|-", input, state);
+    } else {
+        char *keys = environment_keys(input, count);
+        if (!strcmp(keys, "limit"))
+            buffer_format(&out, "-|EnvironmentAuthorityKeyLimitExceeded|-|-|%s", parent);
+        else if (!strcmp(keys, "duplicate"))
+            buffer_format(&out, "-|DuplicateEnvironmentKey|-|-|%s", parent);
+        else {
+            bool grant = !strcmp(op, "authorize");
+            char *extra = grant ? NULL : environment_difference(keys, parent);
+            bool dynamic = grant ? !strcmp(keys, "?") : !strcmp(extra, "?");
+            if (extra && *extra && !dynamic) buffer_format(&out, "%s|widen|-|-|-", keys);
+            else {
+                char *rest = !strcmp(op, "partition") ? environment_difference(parent, keys) : NULL;
+                buffer_format(&out, "%s|%s|%s|%s|%s", keys, dynamic ? "dynamic" : "ok",
+                              keys, rest ? rest : "-", dynamic && !grant ? parent : "-");
+                free(rest);
+            }
+            free(extra);
+        }
+        free(keys);
+    }
+    return out.data;
+}
+
+/* #1922. Resolve only the five nominal operations. Scope and byte
+ * positions refer to the original unit. No host values enter the query. */
+static const char *environment_profile(void) {
+    return "kofun.environment-authority/compiler-v1";
+}
+
+/* Qualified name, modes, input types and the two Result variants. */
+static const char *environment_signature(const char *op) {
+    if (!strcmp(op, "parse")) return "EnvironmentKey.parse|read|Text|-|-|EnvironmentKey|InvalidEnvironmentKey";
+    if (!strcmp(op, "authorize")) return "Environment.authorize|edit|RootAuthority|read|List[EnvironmentKey]|"
+        "EnvironmentAuthority|EnvironmentGrantError";
+    if (!strcmp(op, "restrict")) return "Environment.restrict|take|EnvironmentAuthority|read|List[EnvironmentKey]|"
+        "EnvironmentAuthority|EnvironmentAttenuationFailure";
+    if (!strcmp(op, "partition")) return "Environment.partition|take|EnvironmentAuthority|read|List[EnvironmentKey]|"
+        "EnvironmentPartition|EnvironmentAttenuationFailure";
+    if (!strcmp(op, "get")) return "Environment.get|read|EnvironmentAuthority|read|EnvironmentKey|Option[Text]|EnvironmentReadError";
+    return "";
+}
+
+static const char *environment_head(const char *source, int64_t at) {
+    bool key = token_equal(source, at, "EnvironmentKey");
+    if (!key && !token_equal(source, at, "Environment")) return "";
+    int64_t dot = fixed_match_next(source, at);
+    if (!token_equal(source, dot, ".")) return "";
+    int64_t member = fixed_match_next(source, dot);
+    if (!token_equal(source, fixed_match_next(source, member), "(")) return "";
+    if (key) return token_equal(source, member, "parse") ? "parse" : "";
+    if (token_equal(source, member, "authorize")) return "authorize";
+    if (token_equal(source, member, "restrict")) return "restrict";
+    if (token_equal(source, member, "partition")) return "partition";
+    if (token_equal(source, member, "get")) return "get";
+    return "";
+}
+
+static bool environment_has_calls(const char *source) {
+    if (!strstr(source, "Environment")) return false;
+    for (int64_t at = skip_trivia(source, 0); source[at]; at = fixed_match_next(source, at))
+        if (*environment_head(source, at)) return true;
+    return false;
+}
+
+/* A constructor is a value declaration, including one from a generic
+ * ADT. A user value cannot identify the builtin qualifier or Result arm. */
+static bool environment_user_value(const char *source, const char *name) {
+    if (constant_is_declared(source, name) || function_start_named(source, name) >= 0) return true;
+    char *owner = enum_constructor_owner(source, name);
+    bool declared = *owner != '\0';
+    free(owner);
+    return declared;
+}
+
+static bool environment_user_name(const char *source, const char *name) {
+    return environment_user_value(source, name) || record_declaration_start(source, name) >= 0 ||
+        enum_declaration_start(source, name) >= 0;
+}
+
+typedef struct {
+    const char *source, *hir;
+    Buffer rows;
+    char **items;
+    size_t count, capacity;
+} EnvironmentCheck;
+
+/* Fields returned from the ordinary HIR readers are owned by one query.
+ * Keep their storage separate from the growable output table. */
+static const char *environment_keep(EnvironmentCheck *check, char *value) {
+    if (check->count == check->capacity) {
+        size_t size = check->capacity ? 2 * check->capacity : 32;
+        char **items = realloc(check->items, size * sizeof(*items));
+        if (!items) fail("stage2 seed: out of memory");
+        check->items = items;
+        check->capacity = size;
+    }
+    check->items[check->count++] = value;
+    return value;
+}
+
+static const char *environment_field(EnvironmentCheck *check, const char *line, int index) {
+    return environment_keep(check, hir_field(line, 0, index));
+}
+
+static const char *environment_id(EnvironmentCheck *check, const char *ty) {
+    return environment_keep(check, gr_primitive_id(ty));
+}
+
+static int64_t environment_record(const char *rows, const char *kind, int64_t site) {
+    Buffer key;
+    buffer_init(&key);
+    buffer_format(&key, "%s|%" PRId64, kind, site);
+    int64_t found = hir_record_start(rows, key.data, 0);
+    free(key.data);
+    return found;
+}
+
+static int64_t environment_separator(const char *source, int64_t at, int64_t close) {
+    while (at < close && !token_equal(source, at, ",")) {
+        int64_t end = token_end(source, at);
+        if (token_equal(source, at, "(")) end = balanced_end(source, at, "(", ")");
+        if (token_equal(source, at, "[")) end = balanced_end(source, at, "[", "]");
+        if (end <= at || end > close) return -1;
+        at = skip_trivia(source, end);
+    }
+    return at;
+}
+
+static int64_t environment_mode(const char *source, int64_t at, const char *expected) {
+    if (token_equal(source, at, expected)) return fixed_match_next(source, at);
+    if (!strcmp(expected, "read") && !token_equal(source, at, "take") &&
+        !token_equal(source, at, "edit")) return at;
+    return -1;
+}
+
+static char *environment_type_error(const char *wanted, int64_t at) {
+    Buffer message;
+    buffer_init(&message);
+    buffer_format(&message, "environment operation expects %s", wanted);
+    char *error = lower_error("E2S15", message.data, at);
+    free(message.data);
+    return error;
+}
+
+/* A checked Result supplies the operation type at its own declaration.
+ * A later declaration in an ordinary arm or local scope shadows it. */
+static int64_t environment_payload(const EnvironmentCheck *check, int64_t at, int64_t declared) {
+    const char *source = check->source, *rows = check->rows.data;
+    if (token_equal(source, at, "_")) return -1;
+    int64_t chosen = -1;
+    char *name = token_copy(source, at);
+    for (int64_t row = hir_record_start(rows, "payload", 0); row >= 0;
+         row = hir_record_start(rows, "payload", row + 1)) {
+        int64_t pos = af_number(rows + row, 1);
+        if (pos >= declared && af_number(rows + row, 2) <= at && at < af_number(rows + row, 3) &&
+            token_equal(source, pos, name)) {
+            declared = pos;
+            chosen = row;
+        }
+    }
+    free(name);
+    return chosen;
+}
+
+typedef struct {
+    const char *fact, *from, *until;
+    int64_t declared, end;
+} EnvironmentValue;
+
+static char *environment_value(EnvironmentCheck *check, int64_t at, int64_t boundary,
+                               const char *wanted, const char *mode, int64_t site, EnvironmentValue *out) {
+    const char *source = check->source, *hir = check->hir, *rows = check->rows.data;
+    if (strcmp(token_kind(source, at), "identifier")) return environment_type_error(wanted, at);
+    const char *id = environment_keep(check, hir_use_binding_id(hir, at));
+    int64_t declared = *id ? decimal_value(environment_keep(check, hir_binding_field(hir, id, 8))) : -1;
+    int64_t payload = environment_payload(check, at, declared);
+    int64_t end = token_end(source, at);
+    const char *ty, *actual = "take", *fact = "?", *from = "-", *until = "-";
+    if (payload >= 0) {
+        const char *line = rows + payload;
+        declared = af_number(line, 1);
+        ty = environment_field(check, line, 4);
+        fact = environment_field(check, line, 5);
+        from = environment_field(check, line, 7);
+        until = environment_field(check, line, 8);
+        int64_t dot = skip_trivia(source, end);
+        if (token_equal(source, dot, ".")) {
+            int64_t field = fixed_match_next(source, dot);
+            const char *part = environment_keep(check, token_copy(source, field));
+            if ((!strcmp(ty, "EnvironmentPartition") &&
+                 (!strcmp(part, "delegated") || !strcmp(part, "remainder"))) ||
+                (!strcmp(ty, "EnvironmentAttenuationFailure") && !strcmp(part, "authority"))) {
+                ty = "EnvironmentAuthority";
+                if (!strcmp(part, "remainder")) fact = environment_field(check, line, 6);
+                end = token_end(source, field);
+                if (!strcmp(mode, "take")) {
+                    Buffer error;
+                    buffer_init(&error);
+                    buffer_format(&error, "error[E2S122]: partial move `take value.%s` is rejected "
+                                  "in v1; move the whole record instead at bytes %" PRId64 "..%" PRId64,
+                                  part, site, end);
+                    stage2_diagnostic_set("E2S122", site, end, true, error.data);
+                    return error.data;
+                }
+            }
+        }
+    } else {
+        if (!*id) return unknown_lexical_binding(source, at);
+        ty = environment_keep(check, hir_binding_field(hir, id, 5));
+        actual = environment_keep(check, hir_binding_field(hir, id, 6));
+        if (environment_record(rows, "stored", declared) >= 0) ty = "Result";
+    }
+    if (strcmp(ty, wanted) || skip_trivia(source, end) != boundary) return environment_type_error(wanted, at);
+    if ((!strcmp(mode, "take") && strcmp(actual, "take")) ||
+        (!strcmp(mode, "edit") && !strcmp(actual, "read"))) {
+        return environment_type_error(!strcmp(mode, "take") ? "take EnvironmentAuthority" : "edit RootAuthority", at);
+    }
+    *out = (EnvironmentValue){!strcmp(fact, "-") ? "?" : fact, from, until, declared, end};
+    return NULL;
+}
+
+static char *environment_list(EnvironmentCheck *check, int64_t at, int64_t stop, int64_t call,
+                              Buffer *uses, const char **input, int64_t *count, int64_t *last) {
+    const char *source = check->source;
+    if (!token_equal(source, at, "[")) return environment_type_error("List[EnvironmentKey]", at);
+    int64_t close = balanced_end(source, at, "[", "]") - 1;
+    if (close <= at || skip_trivia(source, close + 1) != stop)
+        return environment_type_error("List[EnvironmentKey]", at);
+    Buffer keys;
+    buffer_init(&keys);
+    *count = 0;
+    *last = close + 1;
+    for (int64_t pos = fixed_match_next(source, at); pos < close; ) {
+        int64_t end = environment_separator(source, pos, close);
+        if (end <= pos) {
+            free(keys.data);
+            return environment_type_error("EnvironmentKey", pos);
+        }
+        EnvironmentValue item;
+        char *error = environment_value(check, pos, end, "EnvironmentKey", "read", pos, &item);
+        if (error) { free(keys.data); return error; }
+        if (*count) buffer_append(&keys, ",");
+        buffer_append(&keys, item.fact);
+        buffer_format(uses, "key-use|%" PRId64 "|%" PRId64 "|%" PRId64 "|%" PRId64 "|%" PRId64 "\n",
+                      call, *count, pos, item.end, item.declared);
+        ++*count;
+        pos = fixed_match_next(source, end);
+    }
+    *input = environment_keep(check, keys.data);
+    return NULL;
+}
+
+static void environment_operand(EnvironmentCheck *check, Buffer *uses, int64_t call,
+                                 int index, const char *mode, const char *type,
+                                 int64_t start, int64_t stop, int64_t declaration) {
+    buffer_format(uses, "operand|%" PRId64 "|%d|%s|%s|%" PRId64 "|%" PRId64 "|",
+                  call, index, mode, environment_id(check, type), start, stop);
+    if (declaration >= 0) buffer_format(uses, "%" PRId64, declaration);
+    else buffer_append(uses, "-");
+    buffer_append(uses, "\n");
+}
+
+static void environment_operation(EnvironmentCheck *check, const char *owner, int64_t call,
+                                   int64_t end, const char *op, const char *sig,
+                                   const EnvironmentValue *auth, const char *parent,
+                                   const char *decision, Buffer *uses) {
+    const char *state = environment_field(check, decision, 1);
+    const char *ok = environment_field(check, sig, 5), *err = environment_field(check, sig, 6);
+    const char *profile = environment_keep(check, scoped_hir_text_hex(environment_profile()));
+    const char *signature = environment_keep(check, scoped_hir_text_hex(sig));
+    const char *id = environment_keep(check, scoped_hir_hash_frame("kofun.environment-authority/operation-v1",
+                                      profile, signature, "", ""));
+    if (!strcmp(state, "outside") || !strcmp(state, "widen")) {
+        buffer_format(uses, "denied|%" PRId64 "|%" PRId64 "|%s|%s\n", call, end, auth->from, auth->until);
+    } else if (!strcmp(state, "missing")) {
+        buffer_format(uses, "missing|%" PRId64 "|%" PRId64 "\n", call, end);
+    } else if (!strcmp(op, "get")) {
+        buffer_format(uses, "io|%s|%s|%" PRId64 "|%" PRId64 "\n", id, owner, call, end);
+    }
+    Buffer result;
+    buffer_init(&result);
+    buffer_format(&result, "Result[%s,%s]", ok, err);
+    const char *type = environment_id(check, result.data);
+    const char *ok_type = environment_id(check, ok);
+    const char *err_type = environment_id(check, err);
+    free(result.data);
+    buffer_format(&check->rows, "operation|%" PRId64 "|%" PRId64 "|%s|%s|%s|%s|%s|%s|%s|%s\n",
+                  call, end, id, owner, op, type, ok_type, err_type, parent, decision);
+    buffer_append(&check->rows, uses->data);
+}
+
+/* Private Result propagation cannot execute in this Core. Keep the
+ * ordinary diagnostic with its question mark and operand spans. */
+static char *environment_propagation(EnvironmentCheck *check, int64_t at, int64_t end, int64_t question) {
+    const char *source = check->source;
+    const char *sig = environment_signature(environment_head(source, at));
+    const char *enclosing = environment_keep(check, function_return_type_containing(source, question));
+    if (!strncmp(enclosing, "Result[", 7)) {
+        AuthorityFlow scope = {.source = source};
+        return af_unsupported(&scope, question);
+    }
+    Buffer error;
+    buffer_init(&error);
+    buffer_format(&error, "error[E2S221]: `?` propagates `Result[%s, %s]` but this function returns "
+                  "`%s`; use `match` at byte %" PRId64 "; operand at byte %" PRId64,
+                  environment_field(check, sig, 5), environment_field(check, sig, 6), enclosing, question, at);
+    stage2_diagnostic_set("E2S221", question, token_end(source, question), true, error.data);
+    stage2_diagnostic_related(at, end, "operand");
+    return error.data;
+}
+
+static char *environment_call(EnvironmentCheck *check, const char *owner, int64_t at,
+                               int64_t site, int64_t *stop, bool *missing) {
+    const char *source = check->source, *op = environment_head(source, at);
+    const char *sig = environment_signature(op);
+    const char *ns = environment_keep(check, token_copy(source, at));
+    if (!*sig || environment_record(check->hir, "candidate-use", at) < 0 ||
+        environment_user_name(source, ns) || environment_payload(check, at, -1) >= 0)
+        return unknown_lexical_binding(source, at);
+    int64_t open = fixed_match_next(source, fixed_match_next(source, fixed_match_next(source, at)));
+    int64_t close = balanced_end(source, open, "(", ")") - 1;
+    if (close <= open) return environment_type_error("a complete argument list", open);
+    *stop = close + 1;
+    int64_t first = fixed_match_next(source, open), separator = close, count = 0;
+    for (int64_t cursor = first; cursor < close; ) {
+        int64_t next = environment_separator(source, cursor, close);
+        if (next <= cursor) return environment_type_error("an argument", cursor);
+        if (count++ == 0) separator = next;
+        cursor = fixed_match_next(source, next);
+    }
+    bool parse = !strcmp(op, "parse"), get = !strcmp(op, "get");
+    int arity = parse ? 1 : 2;
+    *missing = get && count == 1;
+    if (count != arity && !*missing) {
+        Buffer message;
+        buffer_init(&message);
+        buffer_format(&message, "Core function `%s` expects %d arguments, got %" PRId64,
+                      environment_field(check, sig, 0), arity, count);
+        char *error = lower_error("E2S17", message.data, at);
+        free(message.data);
+        return error;
+    }
+    const char *parent = "-";
+    EnvironmentValue auth = {.from = "-", .until = "-"};
+    int64_t arg = first;
+    Buffer uses;
+    buffer_init(&uses);
+    char *error = NULL;
+    if (!parse && !*missing) {
+        const char *mode = environment_field(check, sig, 1), *ty = environment_field(check, sig, 2);
+        int64_t target = environment_mode(source, first, mode);
+        if (target < 0) {
+            Buffer arg_type;
+            buffer_init(&arg_type);
+            buffer_format(&arg_type, "%s %s", mode, ty);
+            error = environment_type_error(arg_type.data, first);
+            free(arg_type.data);
+            goto done;
+        }
+        error = environment_value(check, target, separator, ty, mode, first, &auth);
+        if (error) goto done;
+        if (strcmp(op, "authorize")) parent = auth.fact;
+        environment_operand(check, &uses, at, 0, mode, ty, first, auth.end, auth.declared);
+        buffer_format(&uses, "environment-action|%" PRId64 "|%" PRId64 "|%s|%" PRId64 "|%" PRId64
+                      "|%" PRId64 "|%" PRId64 "\n", site, auth.declared, mode, first, auth.end, *stop, target);
+        arg = fixed_match_next(source, separator);
+    }
+    int64_t start = environment_mode(source, arg, "read");
+    if (start < 0) { error = environment_type_error("a read argument", arg); goto done; }
+    int64_t boundary = environment_separator(source, arg, close);
+    int64_t amount = 1;
+    const char *input = "";
+    if (parse) {
+        int64_t name = -1;
+        if (!strcmp(token_kind(source, start), "string")) {
+            if (skip_trivia(source, token_end(source, start)) != boundary) {
+                error = environment_type_error("Text", start);
+                goto done;
+            }
+            input = environment_keep(check, source_slice(source, start + 1, token_end(source, start) - 1));
+        } else {
+            EnvironmentValue value;
+            error = environment_value(check, start, boundary, "Text", "read", arg, &value);
+            if (error) goto done;
+            name = value.declared;
+            amount = -1;
+        }
+        environment_operand(check, &uses, at, 0, "read", "Text", arg, token_end(source, start), name);
+    } else if (get) {
+        if (!strcmp(environment_head(source, start), "parse")) {
+            /* The nested RFC example still requires an explicit authority.
+             * Check the parse and the projection before classifying it. */
+            size_t mark = check->rows.length;
+            int64_t end;
+            bool inner_missing;
+            error = environment_call(check, owner, start, start, &end, &inner_missing);
+            if (error) goto done;
+            check->rows.data[check->rows.length = mark] = '\0';
+            int64_t projection = skip_trivia(source, end);
+            if (!token_equal(source, projection, "?") || fixed_match_next(source, projection) != boundary) {
+                error = environment_type_error("EnvironmentKey", start);
+                goto done;
+            }
+            if (!*missing) {
+                error = environment_propagation(check, start, end, projection);
+                goto done;
+            }
+        } else {
+            EnvironmentValue value;
+            error = environment_value(check, start, boundary, "EnvironmentKey", "read", arg, &value);
+            if (error) goto done;
+            input = value.fact;
+            environment_operand(check, &uses, at, 1, "read", "EnvironmentKey", arg, value.end, value.declared);
+        }
+    } else {
+        Buffer items;
+        buffer_init(&items);
+        int64_t end = -1;
+        error = environment_list(check, start, boundary, at, &items, &input, &amount, &end);
+        if (!error) {
+            environment_operand(check, &uses, at, 1, "read", "List[EnvironmentKey]", arg, end, -1);
+            buffer_append(&uses, items.data);
+        }
+        free(items.data);
+        if (error) goto done;
+    }
+    const char *decision = *missing ? "-|missing|-|-|-" :
+        environment_keep(check, environment_decision(op, parent, input, amount));
+    environment_operation(check, owner, at, *stop, op, sig, &auth, parent, decision, &uses);
+done:
+    free(uses.data);
+    return error;
+}
+
+static char *environment_unsupported(const char *source, int64_t at) {
+    AuthorityFlow scope = {.source = source};
+    return af_unsupported(&scope, at);
+}
+
+static void environment_cover(Buffer *rows, int64_t start, int64_t end, const char *token) {
+    buffer_format(rows, "cover|%" PRId64 "|%" PRId64 "|%s\n", start, end, token);
+}
+
+/* Match only a consuming statement with both Result variants. Validate
+ * the arm heads and carry payload facts only over their own blocks. */
+static char *environment_arms(EnvironmentCheck *check, int64_t site, int64_t call, int64_t open) {
+    const char *source = check->source;
+    if (!token_equal(source, open, "{")) return environment_unsupported(source, site);
+    int64_t close = balanced_end(source, open, "{", "}") - 1;
+    int64_t op = environment_record(check->rows.data, "operation", call);
+    if (op < 0 || close <= open) return environment_unsupported(source, site);
+    const char *sig = environment_signature(environment_field(check, check->rows.data + op, 5));
+    int64_t end = af_number(check->rows.data + op, 2);
+    int64_t cursor = fixed_match_next(source, open), cut = site;
+    bool first_ok = false;
+    for (int i = 0; i < 2; ++i) {
+        if (cursor >= close) return environment_unsupported(source, cursor);
+        bool ok = token_equal(source, cursor, "Ok");
+        int64_t head = fixed_match_next(source, cursor), name = fixed_match_next(source, head);
+        int64_t paren = fixed_match_next(source, name), arrow = fixed_match_next(source, paren);
+        int64_t block = fixed_match_next(source, arrow);
+        if ((!ok && !token_equal(source, cursor, "Err")) || (i && first_ok == ok) ||
+            !token_equal(source, head, "(") || strcmp(token_kind(source, name), "identifier") ||
+            !token_equal(source, paren, ")") || !token_equal(source, arrow, "=>") ||
+            !token_equal(source, block, "{")) return environment_unsupported(source, cursor);
+        if (environment_user_value(source, ok ? "Ok" : "Err"))
+            return environment_type_error("a built-in Result variant", cursor);
+        int64_t stop = balanced_end(source, block, "{", "}");
+        if (stop <= block || stop > close) return environment_unsupported(source, cursor);
+        environment_cover(&check->rows, cut, block, i ? "else" : "if true");
+        const char *ty = environment_field(check, sig, ok ? 5 : 6);
+        const char *fact = environment_field(check, check->rows.data + op, ok ? 12 : 14);
+        const char *rest = ok ? environment_field(check, check->rows.data + op, 13) : "-";
+        buffer_format(&check->rows, "payload|%" PRId64 "|%" PRId64 "|%" PRId64 "|%s|%s|%s|%" PRId64
+                      "|%" PRId64 "\n", name, block, stop, ty, fact, rest, call, end);
+        if (!strcmp(ty, "EnvironmentAuthority") || !strcmp(ty, "EnvironmentPartition") ||
+            !strcmp(ty, "EnvironmentAttenuationFailure"))
+            buffer_format(&check->rows, "environment-slot|%" PRId64 "|%" PRId64 "|%" PRId64 "|%s|take\n",
+                          name, block, stop, ty);
+        first_ok = ok;
+        cut = stop;
+        cursor = skip_trivia(source, stop);
+        if (token_equal(source, cursor, ",")) cursor = fixed_match_next(source, cursor);
+        else if (i == 0) return environment_unsupported(source, cursor);
+    }
+    if (cursor != close) return environment_unsupported(source, cursor);
+    environment_cover(&check->rows, cut, close + 1, "");
+    return NULL;
+}
+
+/* Core sees only the ordinary expressions and the original offsets.
+ * This checking view is never executable or exported. */
+static char *environment_view(const char *source, const char *rows) {
+    char *view = owned_text(source);
+    int64_t length = source_length(source);
+    for (int64_t row = hir_record_start(rows, "cover", 0); row >= 0;
+         row = hir_record_start(rows, "cover", row + 1)) {
+        int64_t start = af_number(rows + row, 1), end = af_number(rows + row, 2);
+        char *token = hir_field(rows, row, 3);
+        if (start < 0 || end > length || end < start || (size_t)(end - start) < strlen(token)) {
+            free(token); free(view);
+            return environment_unsupported(source, start);
+        }
+        memset(view + start, ' ', (size_t)(end - start));
+        memcpy(view + start, token, strlen(token));
+        free(token);
+    }
+    return view;
+}
+
+static int64_t environment_stored(EnvironmentCheck *check, int64_t at) {
+    char *binding = hir_use_binding_id(check->hir, at);
+    if (!*binding) { free(binding); return -1; }
+    char *name = hir_binding_field(check->hir, binding, 8);
+    int64_t declaration = decimal_value(name);
+    free(name); free(binding);
+    if (environment_payload(check, at, declaration) >= 0) return -1;
+    return environment_record(check->rows.data, "stored", declaration);
+}
+
+static char *environment_problem(EnvironmentCheck *check) {
+    const char *rows = check->rows.data;
+    int64_t denied = hir_record_start(rows, "denied", 0);
+    int64_t missing = hir_record_start(rows, "missing", 0);
+    if (denied < 0 && missing < 0) return NULL;
+    Buffer message;
+    buffer_init(&message);
+    if (denied >= 0) {
+        int64_t at = af_number(rows + denied, 1), end = af_number(rows + denied, 2);
+        int64_t from = af_number(rows + denied, 3), until = af_number(rows + denied, 4);
+        const char *call = rows + environment_record(rows, "operation", at);
+        const char *keys = environment_field(check, call, 10), *parent = environment_field(check, call, 9);
+        if (!strcmp(environment_field(check, call, 11), "outside"))
+            buffer_format(&message, "error[E351]: environment authority {%s} does not grant read access to %s",
+                          parent, keys);
+        else
+            buffer_format(&message, "error[E351]: environment authority cannot widen from {%s} to {%s}",
+                          parent, keys);
+        buffer_format(&message, " at bytes %" PRId64 "..%" PRId64 "; authority derived at bytes %" PRId64
+                      "..%" PRId64, at, end, from, until);
+        stage2_diagnostic_set("E351", at, end, true, message.data);
+        stage2_diagnostic_related(from, until, "authority derived here");
+    } else {
+        int64_t at = af_number(rows + missing, 1), end = af_number(rows + missing, 2);
+        buffer_format(&message, "error[E350]: environment read requires an EnvironmentAuthority argument; "
+                      "io permission does not grant authority; `Environment.get` at bytes %" PRId64 "..%" PRId64, at, end);
+        stage2_diagnostic_set("E350", at, end, true, message.data);
+    }
+    return message.data;
+}
+
+/* Feed the resolved use, keyed by declaration, through the same actions
+ * and control-flow joins as #1244. An arm can shadow a parameter. */
+static void environment_action(const AuthorityFlow *fn, Buffer *rows, int64_t at) {
+    int64_t row = environment_record(fn->hir, "environment-action", at);
+    if (row < 0) return;
+    const char *line = fn->hir + row;
+    int64_t declaration = af_number(line, 2);
+    for (int64_t i = 0; i < fn->count; ++i) {
+        if (fn->params[i].start != declaration) continue;
+        char *action = hir_field(line, 0, 3);
+        buffer_format(rows, "op|%" PRId64 "|%s|%" PRId64 "|%" PRId64 "|%" PRId64 "|%" PRId64 "\n",
+                      fn->params[i].id, action, af_number(line, 4), af_number(line, 5),
+                      af_number(line, 6), af_number(line, 7));
+        free(action);
+        return;
+    }
+}
+
+/* A stored Result may be consumed in disjoint branches or over a back
+ * edge. Plain matches use the same paths without an authority obligation. */
+static char *environment_payload_flow(const char *source, const char *view, const char *rows, Buffer *traces) {
+    Buffer facts;
+    buffer_init(&facts);
+    buffer_append(&facts, "environment-check\n");
+    buffer_append(&facts, rows);
+    char *error = NULL;
+    for (int64_t row = hir_record_start(rows, "environment-slot", 0); row >= 0 && !error;
+         row = hir_record_start(rows, "environment-slot", row + 1)) {
+        char *ty = hir_field(rows, row, 4);
+        int64_t name = af_number(rows + row, 1), block = af_number(rows + row, 2);
+        int64_t stop = af_number(rows + row, 3) - 1;
+        char *mode = hir_field(rows, row, 5);
+        AuthorityParam slot = {0, name, token_end(source, name), token_copy(source, name), ty, mode};
+        AuthorityFlow fn = {view, facts.data, &slot, 1};
+        Buffer ops, private_trace;
+        buffer_init(&ops);
+        buffer_init(&private_trace);
+        Buffer *output = !strcmp(mode, "match") ? &private_trace : traces;
+        buffer_format(output, "payload-flow|%" PRId64 "\n", name);
+        error = af_sequence(&fn, &ops, "", block, fixed_match_next(view, block), stop);
+        if (!error) error = af_run_program(&fn, &ops, output, stop);
+        free(private_trace.data); free(mode);
+        free(ops.data); free(slot.name); free(ty);
+    }
+    free(facts.data);
+    return error;
+}
+
+
+/* Check residual uses before the private Core view removes the
+ * consuming Result patterns. Ordinary arms keep their own bindings. */
+static char *environment_residual(EnvironmentCheck *check, int64_t at, int64_t previous) {
+    const char *source = check->source, *hir = check->hir;
+    const char *id = environment_keep(check, hir_use_binding_id(hir, at));
+    if (!*id && environment_record(hir, "candidate-use", at) < 0) return NULL;
+    int64_t decl = *id ? decimal_value(environment_keep(check, hir_binding_field(hir, id, 8))) : -1;
+    int64_t payload = environment_payload(check, at, decl);
+    if (payload < 0) {
+        if (!*id && token_equal(source, fixed_match_next(source, at), "."))
+            return unknown_lexical_binding(source, at);
+        if (environment_stored(check, at) >= 0)
+            return environment_type_error("a consuming Result match", at);
+        return NULL;
+    }
+    const char *ty = environment_field(check, check->rows.data + payload, 4);
+    int64_t next = fixed_match_next(source, at);
+    if (!strcmp(ty, "EnvironmentAuthority") || !strcmp(ty, "EnvironmentPartition") ||
+        !strcmp(ty, "EnvironmentAttenuationFailure")) {
+        bool compared = token_equal(source, next, "==") || token_equal(source, next, "!=") ||
+                        token_equal(source, previous, "==") || token_equal(source, previous, "!=");
+        if (compared || token_equal(source, previous, "=")) {
+            Buffer message;
+            buffer_init(&message);
+            buffer_format(&message, "%s is an Owned authority and %s", ty,
+                compared ? "has no equality; compare the capability you derived from it instead" :
+                    "cannot be copied; pass it with `take`, or borrow it with `read` or `edit`");
+            char *error = lower_error("E353", message.data, at);
+            free(message.data);
+            return error;
+        }
+    }
+    return environment_unsupported(source, at);
+}
+
+static char *environment_rows(EnvironmentCheck *check) {
+    const char *source = check->source, *hir = check->hir;
+    buffer_format(&check->rows, "\nprofile|%s\n", environment_profile());
+    for (int64_t fn = hir_record_start(hir, "hir-function", 0); fn >= 0;
+         fn = hir_record_start(hir, "hir-function", fn + 1)) {
+        const char *name = environment_keep(check, function_name(source, af_number(hir + fn, 1)));
+        const char *hex = environment_keep(check, scoped_hir_text_hex(name));
+        const char *owner = environment_keep(check, scoped_hir_hash_frame("kofun.stage2.authority-owner/v1",
+                                                                         hex, "", "", ""));
+        const char *body = environment_field(check, hir + fn, 3);
+        int64_t open = decimal_value(environment_keep(check, hir_scope_field(hir, body, 4)));
+        int64_t close = decimal_value(environment_keep(check, hir_scope_field(hir, body, 5))) - 1;
+        int64_t previous = open;
+        for (int64_t cursor = fixed_match_next(source, open); cursor < close; ) {
+            int64_t prior = previous;
+            previous = cursor;
+            int64_t next = fixed_match_next(source, cursor), at = cursor, local = -1;
+            bool matched = false;
+            if (token_equal(source, cursor, "let")) {
+                int64_t equal = fixed_match_next(source, next);
+                if (token_equal(source, equal, "=")) {
+                    at = fixed_match_next(source, equal);
+                    local = next;
+                }
+            } else if (token_equal(source, cursor, "match") && token_equal(source, next, "take")) {
+                at = fixed_match_next(source, next);
+                matched = true;
+            } else if (token_equal(source, cursor, "return")) at = next;
+            int64_t saved = matched ? environment_stored(check, at) : -1;
+            if (saved >= 0) {
+                int64_t binding = af_number(check->rows.data + saved, 1);
+                int64_t through = token_end(source, at);
+                buffer_format(&check->rows, "environment-action|%" PRId64 "|%" PRId64 "|take|%" PRId64
+                              "|%" PRId64 "|%" PRId64 "|%" PRId64 "\n",
+                              cursor, binding, next, through, through, at);
+                int64_t stored = af_number(check->rows.data + saved, 2);
+                char *error = environment_arms(check, cursor, stored, fixed_match_next(source, at));
+                if (error) return error;
+                cursor = fixed_match_next(source, at);
+            } else if (*environment_head(source, at)) {
+                int64_t site = matched ? cursor : at, end;
+                bool missing;
+                char *error = environment_call(check, owner, at, site, &end, &missing);
+                if (error) return error;
+                if (end <= at || end > close) return environment_unsupported(source, at);
+                cursor = skip_trivia(source, end);
+                if (matched) {
+                    error = environment_arms(check, site, at, cursor);
+                    if (error) return error;
+                } else {
+                    if (token_equal(source, cursor, "?") && missing) {
+                        end = token_end(source, cursor);
+                        cursor = skip_trivia(source, end);
+                    } else if (token_equal(source, cursor, "?")) {
+                        return environment_propagation(check, at, end, cursor);
+                    }
+                    const char *following = environment_keep(check, token_copy(source, cursor));
+                    if (authority_return_continues(following) || arithmetic_operator_at(source, cursor) ||
+                        !strcmp(following, "..") || !strcmp(following, "|>") || !strcmp(following, "??"))
+                        return environment_type_error("a complete Result expression", cursor);
+                    if (local >= 0) {
+                        const char *id = environment_keep(check, hir_definition_id_at(hir, local));
+                        if (!*id) return environment_unsupported(source, local);
+                        const char *op = environment_head(source, at);
+                        const char *mode = !strcmp(op, "parse") || !strcmp(op, "get") ? "match" : "take";
+                        const char *scope = environment_keep(check, hir_binding_field(hir, id, 2));
+                        const char *limit = environment_keep(check, hir_scope_field(hir, scope, 5));
+                        buffer_format(&check->rows, "environment-slot|%" PRId64 "|%" PRId64 "|%s|Result|%s\n",
+                                      local, at, limit, mode);
+                        buffer_format(&check->rows, "stored|%" PRId64 "|%" PRId64 "\n", local, at);
+                    } else if (!missing) {
+                        return environment_type_error("a Result binding or consuming match", at);
+                    }
+                    const char *replacement = "0";
+                    if (local < 0) {
+                        const char *result = environment_keep(check, function_return_type_containing(source, at));
+                        if (!strcmp(result, "Text")) replacement = "\"\"";
+                        if (!strcmp(result, "Bool")) replacement = "false";
+                    }
+                    environment_cover(&check->rows, at, end, replacement);
+                }
+            } else {
+                if (!strcmp(token_kind(source, cursor), "identifier")) {
+                    char *error = environment_residual(check, cursor, prior);
+                    if (error) return error;
+                }
+                cursor = next;
+            }
+        }
+    }
+    return NULL;
+}
+
+static char *environment_check(EnvironmentCheck *, const char *, const char *);
+
+static char *environment_query(const char *source) {
+    if (!environment_has_calls(source)) return owned_text("");
+    char *list = validate_list_int_annotations(source);
+    if (!strncmp(list, "error[", 6)) return list;
+    free(list);
+    char *hir = build_scope_hir_candidates(source, SCOPE_ENVIRONMENT, false);
+    if (!strncmp(hir, "error[", 6)) return hir;
+    EnvironmentCheck check = {.source = source, .hir = hir};
+    buffer_init(&check.rows);
+    char *error = environment_rows(&check);
+    char *view = NULL, *checked = NULL;
+    if (!error) {
+        view = environment_view(source, check.rows.data);
+        if (!strncmp(view, "error[", 6)) { error = view; view = NULL; }
+    }
+    if (!error) {
+        checked = build_scope_hir(view);
+        if (!strncmp(checked, "error[", 6)) { error = checked; checked = NULL; }
+    }
+    if (!error) error = environment_check(&check, view, checked);
+    hir_index_invalidate();
+    free(view); free(checked); free(hir);
+    for (size_t i = 0; i < check.count; ++i) free(check.items[i]);
+    free(check.items);
+    if (error) { free(check.rows.data); return error; }
+    return check.rows.data;
+}
+
+/* Check both arms with the ordinary validators and the existing affine
+ * state machine. Suppress all effect origins on a losing operation. */
+static char *environment_check(EnvironmentCheck *check, const char *view, const char *checked) {
+    char *bindings = validate_authority_bindings(view);
+    if (!strncmp(bindings, "error[", 6)) return bindings;
+    free(bindings);
+    Buffer facts;
+    buffer_init(&facts);
+    buffer_append(&facts, "environment-check\n");
+    buffer_append(&facts, checked);
+    size_t boundary = facts.length;
+    buffer_append(&facts, check->rows.data);
+    char *flow = authority_flow_query(view, facts.data);
+#ifdef KOFUN_AUTHORITY_FLOW_OBSERVE
+    KOFUN_AUTHORITY_FLOW_OBSERVE(view, facts.data, flow);
+#endif
+    hir_index_invalidate();
+    if (!strncmp(flow, "error[", 6)) { free(facts.data); return flow; }
+    environment_keep(check, flow);
+    Buffer payloads;
+    buffer_init(&payloads);
+    char *error = environment_payload_flow(check->source, view, check->rows.data, &payloads);
+    environment_keep(check, payloads.data);
+    if (error) { free(facts.data); return error; }
+    facts.data[boundary] = '\0';
+    char *carrier = lower_c_for_entry(view, facts.data, -1);
+    hir_index_invalidate();
+    free(facts.data);
+    if (!strncmp(carrier, "error[", 6)) return carrier;
+    environment_keep(check, carrier);
+    error = environment_problem(check);
+    if (error) return error;
+    char *pure = validate_pure_annotations(view);
+    if (!strncmp(pure, "error[", 6)) return pure;
+    free(pure);
+    buffer_append(&check->rows, flow);
+    buffer_append(&check->rows, payloads.data);
+    int64_t entry = hir_record_start(flow, "entry-candidate", 0);
+    if (entry >= 0) {
+        char *transfer = authority_checked_entrypoint(check->source, checked, af_number(flow + entry, 1));
+        if (!strncmp(transfer, "error[", 6)) return transfer;
+#ifdef KOFUN_AUTHORITY_ENTRY_OBSERVE
+        KOFUN_AUTHORITY_ENTRY_OBSERVE(transfer);
+#endif
+        buffer_append(&check->rows, transfer);
+        free(transfer);
+    }
+    buffer_format(&check->rows, "carrier|%s\n", carrier);
+    return NULL;
+}
+
+static char *environment_diagnostic(const char *source) {
+    /* Prefix HIR is public. Neither the candidate scope nor the internal
+     * checking view is a public scope checkpoint. */
+    char **saved = stage2_active_scope_prefix_output;
+    stage2_active_scope_prefix_output = NULL;
+    char *rows = environment_query(source);
+    stage2_active_scope_prefix_output = saved;
+    if (!*rows || !strncmp(rows, "error[", 6)) return rows;
+#ifdef KOFUN_ENVIRONMENT_OBSERVE
+    KOFUN_ENVIRONMENT_OBSERVE(rows);
+#endif
+    char *carrier = hir_field(rows, hir_record_start(rows, "carrier", 0), 1);
+    char *result;
+    if (*carrier) result = authority_carrier_error(source, decimal_value(carrier));
+    else {
+        int64_t at = hir_record_start(rows, "operation", 0);
+        if (at < 0) result = environment_unsupported(source, 0);
+        else {
+            char *op = hir_field(rows, at, 5);
+            char *name = hir_field(environment_signature(op), 0, 0);
+            Buffer message;
+            buffer_init(&message);
+            buffer_format(&message, "unsupported Core builtin call `%s`", name);
+            result = lower_error("E2S10", message.data, af_number(rows + at, 1));
+            free(message.data); free(name); free(op);
+        }
+    }
+    free(carrier); free(rows);
+    return result;
 }
 
 /* #1272. The anonymous single-file package and synthetic module use the

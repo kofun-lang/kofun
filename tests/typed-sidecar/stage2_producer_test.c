@@ -917,6 +917,37 @@ static void test_authority_diagnostics(void) {
     test_dual_sink(borrowed, sizeof(borrowed) - 1u, "src/escape.kofun", &returned);
 }
 
+/* #1922. Check the exact resolved call, including the derivation site,
+ * in the direct diagnostic and after replay of the public stream. */
+static void test_environment_diagnostics(void) {
+    static const uint8_t missing[] =
+        "pure fn load() -> Text { return Environment.get(EnvironmentKey.parse(\"API_TOKEN\")?)? }\n";
+    static const uint8_t outside[] =
+        "fn main(take root: RootAuthority) -> Int {\n"
+        "    match take EnvironmentKey.parse(\"DB_URL\") {\n"
+        "        Ok(key) => {\n"
+        "            match take Environment.authorize(edit root, []) {\n"
+        "                Ok(grant) => { let value = Environment.get(grant, key) },\n"
+        "                Err(e) => { return 2 },\n"
+        "            }\n"
+        "        },\n"
+        "        Err(bad) => { return 1 },\n"
+        "    }\n"
+        "    return 0\n}\n";
+    uint32_t first = source_offset(missing, "Environment.get(");
+    uint32_t next = source_offset(missing, "?)? }");
+    uint32_t call = source_offset(outside, "Environment.get(grant, key)");
+    uint32_t origin = source_offset(outside, "Environment.authorize(edit root, [])");
+    const ExpectedDiagnostic required = {
+        "E350", {first, next + 2u}, {0u, 0u}, NULL
+    };
+    const ExpectedDiagnostic denied = {
+        "E351", {call, call + 27u}, {origin, origin + 36u}, "authority derived here"
+    };
+    test_dual_sink(missing, sizeof(missing) - 1u, "src/missing.kofun", &required);
+    test_dual_sink(outside, sizeof(outside) - 1u, "src/outside.kofun", &denied);
+}
+
 static void reject_phase_preserves_language(
     const uint8_t *source,
     size_t source_length,
@@ -1302,6 +1333,7 @@ int main(int argc, char **argv) {
     test_dual_sink(
         invalid_source, invalid_length, "src/invalid.kofun", NULL
     );
+    test_environment_diagnostics();
     test_authority_diagnostics();
     test_trait_purity_diagnostic();
     test_mixed_generic_diagnostics();

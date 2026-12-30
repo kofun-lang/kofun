@@ -1746,6 +1746,8 @@ tests/diagnostics/stage2/e2s95_unparenthesised_lambda_annotation.kofun
 tests/diagnostics/stage2/e2s96_capturing_lambda_argument.kofun
 tests/diagnostics/stage2/e2s97_removed_callable_notation.kofun
 tests/diagnostics/stage2/e2s98_malformed_numeric_literal.kofun
+tests/diagnostics/stage2/e350_missing_authority.kofun
+tests/diagnostics/stage2/e351_outside_grant.kofun
 tests/diagnostics/stage2/e352_authority_creation.kofun
 tests/diagnostics/stage2/e353_authority_copy.kofun
 tests/diagnostics/stage2/e353_authority_equality.kofun
