@@ -571,10 +571,15 @@ tasks:
     cmds:
       - "sh tests/conformance/modules/stage2-kif-producer/run.sh"
 
+  kif-generics-nominal-reader:
+    desc: "Resolve nominal KIF v3 members with the provider source removed"
+    cmds:
+      - task: kif-generics-nominal-producer
+
   stage2-kif-producer:
     desc: "Verify committed Stage 2 declarations publish KIF"
     cmds:
-      - task: kif-generics-nominal-producer
+      - task: kif-generics-nominal-reader
 
   visibility-filtering:
     desc: "Verify compiler-produced public and package-internal KIF views"

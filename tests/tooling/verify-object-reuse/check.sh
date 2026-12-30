@@ -181,6 +181,7 @@ printf '%s\n' \
     re-exports/export-binding-reference \
     re-exports/reader \
     re-exports/resolver \
+    stage2-kif-producer/nominal-reader \
     stage2-kif-producer/producer \
     stage2-kif-producer/reader \
     top-level-declarations/analyzed \
@@ -194,7 +195,7 @@ while IFS= read -r consumer; do
 done | LC_ALL=C sort >"$actual_common_sites"
 cmp "$expected_common_sites" "$actual_common_sites"
 assert_num 'closed common site identity count' \
-    "$(wc -l <"$actual_common_sites" | tr -d ' ')" -eq 22
+    "$(wc -l <"$actual_common_sites" | tr -d ' ')" -eq 23
 
 for common_role_var in \
     KOFUN_STAGE2_COMMON_KIF_V1_INPUT \
@@ -212,11 +213,11 @@ common_var_census() {
     done | awk '{ n += $1 } END { print n + 0 }'
 }
 assert_num 'selected common KIF input occurrence census' \
-    "$(common_var_census KOFUN_STAGE2_COMMON_KIF_V1_INPUT)" -eq 16
+    "$(common_var_census KOFUN_STAGE2_COMMON_KIF_V1_INPUT)" -eq 17
 assert_num 'selected common Unicode input occurrence census' \
-    "$(common_var_census KOFUN_STAGE2_COMMON_UNICODE_INPUT)" -eq 13
+    "$(common_var_census KOFUN_STAGE2_COMMON_UNICODE_INPUT)" -eq 14
 assert_num 'selected common SHA-256 input occurrence census' \
-    "$(common_var_census KOFUN_STAGE2_COMMON_SHA256_INPUT)" -eq 17
+    "$(common_var_census KOFUN_STAGE2_COMMON_SHA256_INPUT)" -eq 18
 assert_num 'selected common visibility input occurrence census' \
     "$(common_var_census KOFUN_STAGE2_COMMON_VISIBILITY_INPUT)" -eq 3
 
@@ -799,6 +800,7 @@ common_census_error_count() {
             expected["kif-v1/codec-test"] = scope == "aggregate" ? 3 : 2
             expected["artifact-qualification/kif-tool"] = 1
             expected["artifact-qualification/kif-measure"] = 1
+            expected["stage2-kif-producer/nominal-reader"] = 1
             expected["stage2-kif-producer/producer"] = 1
             expected["stage2-kif-producer/reader"] = 1
             expected["incremental/graph"] = 1
@@ -813,7 +815,7 @@ common_census_error_count() {
             expected["re-exports/reader"] = scope == "aggregate" ? 2 : 1
             expected["re-exports/export-binding-reference"] = \
                 scope == "aggregate" ? 2 : 1
-            expected_links = scope == "aggregate" ? 24 : 19
+            expected_links = scope == "aggregate" ? 25 : 20
             # The analysed sites (#1449), kept in their own map so that an
             # analysed link landing on an O2 site -- or the reverse -- is an
             # unknown site rather than a satisfied expectation.
@@ -1044,11 +1046,11 @@ if test "${KOFUN_STAGE2_SEMANTIC_OBJECT_DIR+x}" = x; then
     fi
     assert_num 'full verify producer compiler failures' \
         "$failed_producer_count" -eq 0
-    # The eight owner tasks execute 19 links. Aggregate verify intentionally
+    # The eight owner tasks execute 20 links. Aggregate verify intentionally
     # executes re-exports once more through the diagnostic adapter; that gate
     # also runs its nested KIF prerequisite, adding exactly five executions.
     assert_num 'full verify selected common object-link executions' \
-        "$(census_count "$build_log" common-object-link)" -eq 24
+        "$(census_count "$build_log" common-object-link)" -eq 25
     assert_num 'full verify exact-family common source links' \
         "$(census_count "$build_log" common-source-link)" -eq 0
     analyzed_link_count=$(census_count "$build_log" common-analyzer-object-link)
@@ -1093,7 +1095,7 @@ if test "${KOFUN_STAGE2_SEMANTIC_OBJECT_DIR+x}" = x; then
                     seen[field["site"]] = 1
             }
             END { for (site in seen) count++; print count + 0 }
-        ' "$build_log")" -eq 17
+        ' "$build_log")" -eq 18
     assert_num 'full verify distinct analysed common site identities' \
         "$(awk -F '\t' '
             {
@@ -1826,6 +1828,24 @@ KOFUN_VERIFY_CC_LOG=$common_wrapper_log \
     "$bundle/kif-v1-common-o2.o" \
     "$bundle/sha256-common-o2.o" \
     -o "$link_contract/kofun-stage2-kif"
+# The new reader consumes both the production implementation and one
+# driver, beside exactly the same three objects as the v1 reader.
+nominal_driver="$ROOT/tests/conformance/modules/kif-generics-nominal-reader/driver.c"
+nominal_wrapper_probe() {
+    KOFUN_STAGE2_COMMON_LINK_ID=stage2-kif-producer/nominal-reader \
+    KOFUN_VERIFY_REAL_CC=$stand_in_true \
+    KOFUN_VERIFY_CC_LOG=$common_wrapper_log \
+        "$wrapper" $common_wrapper_base_args \
+        -I"$ROOT/bootstrap/stage2" \
+        "$ROOT/bootstrap/stage2/kif_nominal.c" "$@" \
+        "$bundle/kif-v1-common-o2.o" \
+        "$bundle/kofun-unicode-common-o2.o" \
+        "$bundle/sha256-common-o2.o" \
+        -o "$link_contract/reader-O2"
+}
+nominal_wrapper_probe "$nominal_driver"
+nominal_wrapper_probe
+nominal_wrapper_probe "$nominal_driver" "$nominal_driver"
 KOFUN_STAGE2_COMMON_LINK_ID=incremental/graph \
 KOFUN_VERIFY_REAL_CC=$stand_in_true \
 KOFUN_VERIFY_REAL_CC_PATH=/wrong/compiler \
@@ -1840,13 +1860,13 @@ KOFUN_VERIFY_CC_LOG=$common_wrapper_log \
     "$bundle/visibility-access-common-o2.o" \
     -o "$link_contract/kofun-incremental-graph"
 assert_num 'wrapper accepts exact common object links including producer semantic roles' \
-    "$(census_count "$common_wrapper_log" common-object-link)" -eq 2
+    "$(census_count "$common_wrapper_log" common-object-link)" -eq 3
 assert_num 'wrapper accepts one exact standalone common source link' \
     "$(census_count "$common_wrapper_log" common-source-link)" -eq 1
 assert_num 'wrapper rejects mixes, role drift, semantic extras, and compiler drift' \
-    "$(census_count "$common_wrapper_log" unexpected-common)" -eq 11
+    "$(census_count "$common_wrapper_log" unexpected-common)" -eq 13
 assert_num 'wrapper common shape mutation count' \
-    "$(wc -l <"$common_wrapper_log" | tr -d ' ')" -eq 14
+    "$(wc -l <"$common_wrapper_log" | tr -d ' ')" -eq 17
 assert_num 'wrapper common rows preserve lossless complete argv' \
     "$(awk -F '\t' '
         {
@@ -2181,8 +2201,8 @@ object_wall_ns=$(census_wall_ns "$object_log" all)
 printf '%s\n' \
     "MEASURE: bundle producer_compiles=2 compiler_wall_ns=$bundle_wall_ns" \
     "MEASURE: common bundle compiles=4 compiler_wall_ns=$common_bundle_wall_ns selected_object_link_wall_ns=$common_object_link_wall_ns" \
-    'MEASURE: audited direct-owner common source baseline links=19 KIF=18 Unicode=15 no-g-SHA256=16 visibility=3 total=52' \
-    'MEASURE: audited aggregate-verify common source baseline links=24 KIF=22 Unicode=19 no-g-SHA256=21 visibility=4 total=66; shared compile count=4' \
+    'MEASURE: audited direct-owner common source baseline links=20 KIF=19 Unicode=16 no-g-SHA256=17 visibility=3 total=55' \
+    'MEASURE: audited aggregate-verify common source baseline links=25 KIF=23 Unicode=20 no-g-SHA256=22 visibility=4 total=69; shared compile count=4' \
     "MEASURE: source paths producer_compiles=$source_compile_count compiler_wall_ns=$source_wall_ns" \
     "MEASURE: object paths producer_compiles=$object_compile_count compiler_wall_ns=$object_wall_ns" \
     'PASS: main events, diagnostics, and library KIF are byte-identical through source and object paths'
@@ -3027,7 +3047,7 @@ assert_absent 'runner leaves no persistent KIF cache' \
 printf '%s\n' \
     "PASS: $legacy_standard_stanzas standard producer build stanzas select two published profiles" \
     'PASS: semantic bundle v2 publishes eight closed roles and exact per-role source closures' \
-    'PASS: 17 common site identities cover 19 owner links and 24 aggregate-verify links' \
+    'PASS: 18 common site identities cover 20 owner links and 25 aggregate-verify links' \
     'PASS: standalone and shared KIF paths preserve bytes, diagnostics, and transactional failure' \
     'PASS: task verify census enforces exact profiles, rejects mixed argv, and classifies sanitizer/PIC separately' \
     'PASS: helper-produced manifests bind the complete source closure and detect bundle drift or corruption' \

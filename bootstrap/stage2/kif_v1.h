@@ -158,6 +158,15 @@ typedef struct {
     KofunKifInterface *interface;
 } KifReadResult;
 
+/* Common identity framing for KIF readers. The domain is a protocol
+ * constant. The caller supplies a bounded payload and a canonical name. */
+void kofun_kif_framed_hash(
+    const char *domain, const uint8_t *payload, uint32_t length, uint8_t digest[32]
+);
+void kofun_kif_type_symbol_id(
+    const uint8_t module[32], bool adt, const char *name, uint16_t length, uint8_t digest[32]
+);
+
 KofunKifLimits kofun_kif_default_limits(void);
 
 /* Atomic file publication shared by the checked v2 and v3 producers.

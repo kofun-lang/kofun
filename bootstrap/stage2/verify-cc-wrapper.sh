@@ -90,6 +90,7 @@ output_name=none
 expect_output=0
 primary=none
 primary_count=0
+nominal_driver_count=0
 argument_count=0
 
 for argument in "$@"; do
@@ -203,6 +204,13 @@ for argument in "$@"; do
         */tests/artifact-qualification/kif_measure.c)
             primary=artifact-kif-measure
             primary_count=$((primary_count + 1))
+            ;;
+        */bootstrap/stage2/kif_nominal.c)
+            primary=kif-nominal
+            primary_count=$((primary_count + 1))
+            ;;
+        */tests/conformance/modules/kif-generics-nominal-reader/driver.c)
+            nominal_driver_count=$((nominal_driver_count + 1))
             ;;
         */bootstrap/stage2/stage2_kif_producer.c)
             primary=stage2-kif-producer
@@ -323,6 +331,7 @@ expected_unicode=0
 expected_sha=0
 expected_visibility=0
 expected_primary=none
+expected_nominal_driver=0
 expected_output=none
 expected_library=0
 expected_diagnostic_faults=0
@@ -420,6 +429,15 @@ case $common_site in
         expected_sha=1
         expected_primary=artifact-kif-measure
         expected_output=kif-measure
+        ;;
+    stage2-kif-producer/nominal-reader)
+        site_known=1
+        expected_kif=1
+        expected_unicode=1
+        expected_sha=1
+        expected_primary=kif-nominal
+        expected_nominal_driver=1
+        expected_output=reader-O2
         ;;
     stage2-kif-producer/producer)
         site_known=1
@@ -532,6 +550,12 @@ case $common_site in
         ;;
     none) ;;
 esac
+
+# The nominal reader has a separate test translation unit. No other
+# compile or link profile admits that input, even once.
+if test "$nominal_driver_count" -ne "$expected_nominal_driver"; then
+    profile_extra=$((profile_extra + 1))
+fi
 
 # The census concerns only the reusable semantic inputs. Preserve the exact
 # compiler process shape for unrelated verify builds; do not spawn two timing
