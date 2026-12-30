@@ -213,7 +213,7 @@ cc	invoke	1	required-today	required	tests/conformance/modules/raw-imports/run.sh
 cc	invoke	1	required-today	required	tests/conformance/modules/raw-re-exports/run.sh
 cc	invoke	7	required-today	optional	tests/conformance/modules/re-exports/run.sh
 cc	invoke	1	required-today	required	tests/conformance/modules/shadowing/run.sh
-cc	invoke	3	required-today	required	tests/conformance/modules/stage2-kif-producer/run.sh
+cc	invoke	4	required-today	required	tests/conformance/modules/stage2-kif-producer/run.sh
 cc	invoke	2	required-today	required	tests/conformance/modules/top-level-declarations/run.sh
 cc	invoke	1	required-today	required	tests/conformance/modules/visibility-access/run.sh
 cc	invoke	1	required-today	required	tests/conformance/modules/visibility-syntax/run.sh
