@@ -33,6 +33,7 @@ for level in 0 2; do
         -I"$root/bootstrap/stage2" "$cases/flow-driver.c" -o "$work/driver-O$level"
 done
 node "$cases/check.mjs" "$work"
+node "$root/tests/conformance/authority-structural-kind/list-payloads.mjs" "$work" adapters
 
 for source in "$cases/read_return.kofun" "$cases/edit_return.kofun" \
     "$cases/expression_use.kofun" "$cases/take_return.kofun" "$@"; do

@@ -21,6 +21,7 @@ ASSERT_CONTEXT='authority structural kind'
 . "$root/tests/assertions/assert.sh"
 
 KOFUN="$root/bin/kofun"
+node "$cases/list-payloads.mjs" "$work" structural
 
 refusals='
 owned_record_copy
