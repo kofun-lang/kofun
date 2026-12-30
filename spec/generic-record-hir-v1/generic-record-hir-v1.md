@@ -172,6 +172,7 @@ allocation).
 
 | Code | Refusal |
 | --- | --- |
+| `E2S182` | empty member in a type declaration or application at the offending comma |
 | `E2S192` | more than two type parameters on a record |
 | `E2S193` | duplicate type parameter in a declaration |
 | `E2S194` | unbound type parameter in a field |
@@ -183,6 +184,15 @@ allocation).
 | `E2S200` | mutual by-value record cycle (`A` holds `B`, `B` holds `A`) |
 | `E2S201` | unsupported field form (a function TypeRef) |
 | `E2S202` | unsupported binder kind on a record (a const/value binder) |
+
+The parser checks the original separators before validating the binders
+of each declaration (#1930). The rule covers type parameter lists and
+type arguments.
+One trailing comma after a member leaves the document unchanged. Two
+trailing commas produce `E2S182` at the second comma, even across
+comments. The same rule applies to a resolved nominal application in a
+parameter, result, local annotation or record constructor. The projection
+checks the original separators before checking arity or replacing binders.
 
 A reference held behind no indirection is by value; this slice has no
 indirection form, so every field reference is by value and both cycles refuse.

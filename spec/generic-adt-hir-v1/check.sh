@@ -42,6 +42,10 @@ KOFUN_GENERIC_ADT_STAGE2_O0="$WORK/kofun-stage2-o0" \
 KOFUN_GENERIC_ADT_WORK="$WORK" \
     node "$HERE/check.mjs"
 
+# The generic nominal entries share the declaration delimiter rule (#1930).
+node "$ROOT/spec/generic-adt-hir-v1/nominal-delimiters.mjs" adt \
+    "$WORK" "$WORK/kofun-stage2-o0" "$WORK/kofun-stage2"
+
 # Check the independent layout oracle against its reference and mutations.
 # The generic-adts-stage2 gate runs the same probe on emitted C.
 KOFUN_STAGE2_COMPILER="$WORK/kofun-stage2" \

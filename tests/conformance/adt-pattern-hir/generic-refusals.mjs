@@ -54,8 +54,9 @@ export function genericRefusals() {
     add("free-payload", "unbound", inspect("Empty", undefined, wrap.replace("Choice[B, A]", "Choice[B, §T]")));
     add("payload-arity", "type-arity", inspect("Empty", undefined, wrap.replace("Choice[B, A]", "§Choice[B]")));
 
-    add("doubled-comma", "syntax", inspect("None", "Opt[Int,§,]", opt));
-    add("payload-comma", "syntax", inspect("Empty", "Flat",
+    add("unsupported-argument", "syntax", inspect("None", "Opt[Int,§+]", opt));
+    add("doubled-comma", "application", inspect("None", "Opt[Int,§,]", opt));
+    add("payload-comma", "declaration", inspect("Empty", "Flat",
         opt + "\ntype Flat = | Empty | Full(value: Opt[Int,§,])"));
     add("payload-free", "unbound", inspect("Empty", "Flat",
         opt + "\ntype Flat = | Empty | Full(value: Opt[§T])"));
@@ -139,7 +140,9 @@ export function genericDiagnostic({ name, kind, at }) {
         "unknown-nominal": "E2S207]: unknown nominal type `Missing`",
         "applied-primitive": "E2S233]: invalid constructed pattern type",
         primitive: "E2S233]: pattern type redeclares a primitive",
-        syntax: "E2S213]: malformed type argument",
+        syntax: "E2S213]: unsupported payload or field type",
+        application: "E2S182]: empty member in type application",
+        declaration: "E2S182]: empty member in type declaration",
         cycle: "E2S210]: `Loop` holds itself by value",
         mutual: "E2S211]: mutual by-value ADT cycle through `Two` and `One`",
         mixed: "E2S212]: mixed record/ADT by-value cycle through `Item` and `Slot`",

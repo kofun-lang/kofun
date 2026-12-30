@@ -300,6 +300,7 @@ allocates from **`E2S203`** (#1673's "from `E2S189`" predates both allocations).
 
 | Code | Refusal |
 | --- | --- |
+| `E2S182` | empty member in a type declaration or application at the offending comma |
 | `E2S203` | more than two type parameters on a declaration |
 | `E2S204` | duplicate type parameter in a declaration |
 | `E2S205` | unbound type parameter in a field or payload: a bare name that is neither a binder nor a declaration |
@@ -315,6 +316,15 @@ allocates from **`E2S203`** (#1673's "from `E2S189`" predates both allocations).
 | `E2S215` | duplicate type declaration (a record and an ADT share one namespace) |
 | `E2S216` | constructor shape: duplicate constructor, fewer than two, or more than one payload field |
 | `E2S217` | a bound is exceeded: declarations, constructors, fields, a name, the document, or an entry argument |
+
+The parser checks the original separators before validating the binders
+of each declaration (#1930). The rule covers type parameter lists, type
+arguments and constructor payloads.
+One trailing comma after a member leaves the document unchanged. Two
+trailing commas produce `E2S182` at the second comma, even across
+comments. The same rule applies to a resolved nominal application in a
+parameter, result, local annotation or record constructor. The projection
+checks the original separators before checking arity or replacing binders.
 
 A record-only cycle in this document is `E2S199`/`E2S200`.
 

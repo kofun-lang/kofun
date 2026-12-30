@@ -3891,6 +3891,26 @@ fn delimiter_fault(source: Text, open: Int, close: Text) -> Int {
     return -1
 }
 
+# #1930. Walk nested lists once, preserving the lexical comma tokens.
+# Top-level record fields retain the record grammar's own diagnostics.
+fn nominal_empty_member(source: Text, start: Int, end: Int) -> Int {
+    if end <= start || !contains(text_slice(source, start, end), ",") { return -1 }
+    let mut depth = 0
+    let mut empty = false
+    let mut at = start
+    while at < end {
+        let ch = text_slice(source, at, at + 1)
+        if ch == "," && depth > 0 && empty { return at }
+        if ch == "[" || ch == "(" { depth = depth + 1 }
+        if ch == "]" || ch == ")" { depth = depth - 1 }
+        empty = ch == "," || ch == "[" || ch == "("
+        let next = token_end(source, at)
+        if next <= at { return -1 }
+        at = skip_lexical_trivia(source, next)
+    }
+    return -1
+}
+
 fn validate_delimiter_surface(source: Text) -> Text {
     # Almost every source has a comma, so this guard rarely saves the walk; it
     # exists so a comma-free source pays nothing at all.
@@ -3900,9 +3920,20 @@ fn validate_delimiter_surface(source: Text) -> Text {
     let mut cursor = skip_trivia(source, 0)
     let mut previous = ""
     let mut previous_kind = ""
+    let mut braces = 0
     while cursor < len(source) {
         let kind = token_kind(source, cursor)
-        if token_text(source, cursor) == "[" {
+        let current = token_text(source, cursor)
+        if current == "{" { braces = braces + 1 }
+        if current == "}" && braces > 0 { braces = braces - 1 }
+        if braces == 0 && current == "type" {
+            let end = type_declaration_end(source, cursor)
+            let comma = nominal_empty_member(source, cursor, end)
+            if comma >= 0 {
+                return delimiter_refusal("empty member in type declaration", comma)
+            }
+        }
+        if current == "[" {
             # A literal, not an index or a type argument: nothing that could be
             # indexed or parameterised stands before it.
             let literal = previous_kind != "identifier" &&
@@ -3918,6 +3949,17 @@ fn validate_delimiter_surface(source: Text) -> Text {
             }
         } else if kind == "identifier" {
             let open = skip_trivia(source, token_end(source, cursor))
+            if open < len(source) && token_text(source, open) == "[" &&
+               previous != "fn" && previous != "type" && previous != "." {
+                let end = balanced_end(source, open, "[", "]")
+                let comma = nominal_empty_member(source, open, end)
+                # Resolve only a malformed nominal application. Indexing
+                # and generic calls keep their existing diagnostics.
+                if comma >= 0 && (executable_record_application_end(source, cursor) >= 0 ||
+                                  executable_adt_application_end(source, cursor) >= 0) {
+                    return delimiter_refusal("empty member in type application", comma)
+                }
+            }
             if open < len(source) && token_text(source, open) == "(" {
                 if previous == "fn" {
                     let fault = delimiter_fault(source, open, ")")
@@ -3950,7 +3992,7 @@ fn validate_delimiter_surface(source: Text) -> Text {
                 }
             }
         }
-        previous = token_text(source, cursor)
+        previous = current
         previous_kind = kind
         cursor = skip_trivia(source, token_end(source, cursor))
     }
@@ -39385,7 +39427,12 @@ fn generic_record_declarations(source: Text) -> Text {
     let mut cursor = after_optional_module_header(source, 0)
     while cursor < len(source) {
         let start = type_declaration_start(source, cursor)
+        let end = top_level_end(source, cursor)
         if start >= 0 && record_declaration_at(source, start) {
+            let comma = nominal_empty_member(source, start, end)
+            if comma >= 0 {
+                return delimiter_refusal("empty member in type declaration", comma)
+            }
             let names = generic_record_binder_names(source, start)
             if starts_with(names, "error[") {
                 return names
@@ -39397,7 +39444,6 @@ fn generic_record_declarations(source: Text) -> Text {
                 out = out + type_name(source, start)
             }
         }
-        let end = top_level_end(source, cursor)
         if end <= cursor {
             return generic_record_refusal("E2S201", "malformed source", cursor)
         }
@@ -39720,6 +39766,10 @@ fn generic_record_applications(source: Text, path: Text) -> Text {
                    generic_record_comma_count(names) > 0 {
                     let close = balanced_end(source, after, "[", "]")
                     if close >= 0 {
+                        let comma = nominal_empty_member(source, after, close)
+                        if comma >= 0 {
+                            return delimiter_refusal("empty member in type application", comma)
+                        }
                         let app = generic_record_application(
                             source, token, decl, token_end(source, after),
                             close - 1, path, rows
@@ -40221,7 +40271,12 @@ fn generic_adt_table_for(source: Text, path: Text, nominal: Bool) -> Text {
         if nominal && len(kind) == 0 {
             return generic_record_refusal("E2S213", "expected a generic record or ADT", cursor)
         }
+        let end = top_level_end(source, cursor)
         if len(kind) > 0 {
+            let comma = nominal_empty_member(source, start, end)
+            if comma >= 0 {
+                return delimiter_refusal("empty member in type declaration", comma)
+            }
             let name = type_name(source, start)
             if len(name) > 65535 {
                 return generic_record_refusal("E2S217", "a declaration name exceeds 65535 bytes", start)
@@ -40231,7 +40286,6 @@ fn generic_adt_table_for(source: Text, path: Text, nominal: Bool) -> Text {
                 return binders
             }
             if nominal && (len(binders) == 0 || reserved_type_name(name) ||
-                delimiter_fault(source, type_parameter_open(source, start), "]") >= 0 ||
                 generic_adt_reserved_binder(binders)) {
                 return generic_record_refusal("E2S213", "unsupported nominal declaration", start)
             }
@@ -40245,7 +40299,6 @@ fn generic_adt_table_for(source: Text, path: Text, nominal: Bool) -> Text {
             out = out + "\n" + name + "\t" + kind + "\t" + to_text(start) + "\t" + binders +
             "\t" + generic_adt_type_id(path, name, kind) + "\t" + visibility_level(source, cursor)
         }
-        let end = top_level_end(source, cursor)
         if end == -2 {
             return generic_record_refusal("E2S217", "an ADT declares more than 64 constructors", cursor)
         }
@@ -40334,9 +40387,6 @@ fn generic_adt_type_for(
         let close = balanced_end(source, after, "[", "]")
         if close < 0 {
             return generic_record_refusal("E2S213", "unterminated type arguments", after)
-        }
-        if len(view) > 0 && delimiter_fault(source, after, "]") >= 0 {
-            return generic_record_refusal("E2S213", "empty type argument", after)
         }
         let child_limit = close - 1
         let mut cursor = skip_trivia(source, token_end(source, after))
@@ -40585,9 +40635,6 @@ fn generic_adt_constructors_for(
         let mut next_pipe = after
         if after < len(source) && token_text(source, after) == "(" {
             let close = balanced_end(source, after, "(", ")")
-            if len(view) > 0 && delimiter_fault(source, after, ")") >= 0 {
-                return generic_record_refusal("E2S216", "empty payload field", after)
-            }
             let limit = close - 1
             let field = skip_trivia(source, token_end(source, after))
             let colon = skip_trivia(source, token_end(source, field))
@@ -40763,6 +40810,10 @@ fn generic_adt_applications_of(source: Text, table: Text, name: Text) -> Text {
            after < len(source) && token_text(source, after) == "[" {
             let close = balanced_end(source, after, "[", "]")
             if close >= 0 && (cursor >= declaration_end || !generic_adt_bound_use(source, cursor, close, binders)) {
+                let comma = nominal_empty_member(source, after, close)
+                if comma >= 0 {
+                    return delimiter_refusal("empty member in type application", comma)
+                }
                 let app = generic_adt_application(
                     source, table, name, decl, token_end(source, after), close - 1
                 )
