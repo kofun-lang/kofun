@@ -28,6 +28,8 @@ static char *read_source(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 6 && strcmp(argv[1], "--compile-outcome") == 0)
+        return kofun_stage2_call_arguments_embedded_main(argc, argv);
     Stage2AuthorityContext context;
     Stage2AuthorityResult result;
     char *source;

@@ -11,7 +11,7 @@ mkdir -p "$temporary"
 
 compiler=${CC:-cc}
 
-"$compiler" -std=c11 -O2 -Wall -Wextra -Werror \
+"$compiler" -std=c11 -O0 -Wall -Wextra -Werror -pedantic \
     "$cases/observer_test.c" -o "$temporary/observer"
 
 fail() {
@@ -115,11 +115,10 @@ test -z "$positional" ||
 # temporaries as written before the ABI-ordered call runs.
 kofun_stage2_build "$root" "$temporary/stage2"
 
-# #1944. Compare an unoptimized compiler with the shared Stage 2 seed.
-"$compiler" -std=c11 -O0 -Wall -Wextra -Werror -pedantic \
-    "$root/bootstrap/stage2/compiler.c" -o "$temporary/stage2-O0"
+# The observer embeds the unoptimized compiler. Use it for both the
+# structured span and CLI checks alongside the shared optimized seed.
 node "$root/tests/conformance/call-arguments/int-slots/check.mjs" \
-    "$temporary/int-slots" "$temporary/observer" "$temporary/stage2-O0" "$temporary/stage2"
+    "$temporary/int-slots" "$temporary/observer" "$temporary/observer" "$temporary/stage2"
 
 # Lower one case and run it against its golden. `stem` names the fixture and
 # the artifacts, so a second case cannot silently assert against the first

@@ -167,7 +167,7 @@ cc	invoke	2	required-today	required	tests/conformance/bytes-read-file/run.sh
 cc	invoke	1	required-today	required	tests/conformance/bytes-read-stream/run.sh
 cc	invoke	5	required-today	required	tests/conformance/bytes-text/run.sh
 cc	invoke	1	required-today	required	tests/conformance/call-arguments/int-slots/runner.mjs
-cc	invoke	3	required-today	required	tests/conformance/call-arguments/run.sh
+cc	invoke	2	required-today	required	tests/conformance/call-arguments/run.sh
 cc	invoke	3	required-today	required	tests/conformance/callable-purity/arity/check.mjs
 cc	invoke	2	required-today	required	tests/conformance/callable-purity/run.sh
 cc	invoke	5	required-today	required	tests/conformance/codegen/dense-enum-dispatch/run.sh
