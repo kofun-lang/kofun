@@ -11,11 +11,43 @@
 
 #define main kofun_stage2_embedded_seed_main
 #define KOFUN_STAGE2_AUTHORITY_API 1
+#define KOFUN_STAGE2_NOMINAL_API 1
 #include "compiler.c"
+#undef KOFUN_STAGE2_NOMINAL_API
 #undef KOFUN_STAGE2_AUTHORITY_API
 #undef main
 
 #include <errno.h>
+
+/* A checked nominal provider has no main or function body. Reuse the
+ * declaration projection directly and never parse an emitted artifact. */
+uint8_t *kofun_stage2_nominal_envelope(
+    const uint8_t *source, size_t source_length,
+    const char *logical_path, size_t *length
+) {
+    if (!source || !logical_path || !length || source_length > 65536u ||
+        memchr(source, 0, source_length)) return NULL;
+    char *input = allocate(source_length + 1);
+    memcpy(input, source, source_length);
+    input[source_length] = '\0';
+    /* Both lexer memos use the address of one immutable input as their
+     * key. Consecutive providers may reuse that address and length. */
+    source_length_text = NULL;
+    token_end_memo_source = NULL;
+    char *hex = kif_nominal_document(input, logical_path);
+    source_length_text = NULL;
+    token_end_memo_source = NULL;
+    free(input);
+    if (cp_error_p(hex)) {
+        free(hex);
+        return NULL;
+    }
+    *length = strlen(hex) / 2;
+    uint8_t *envelope = (uint8_t *)hex;
+    for (size_t at = 0; at < *length; ++at)
+        envelope[at] = (uint8_t)scoped_hir_hex_byte(hex, (int64_t)(2 * at));
+    return envelope;
+}
 
 enum {
     PRODUCER_MAX_NODES = 512,

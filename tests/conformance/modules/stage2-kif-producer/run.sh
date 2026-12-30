@@ -254,3 +254,11 @@ printf '%s\n' \
     'PASS: failures, unsupported signatures, and cancellation preserve prior or cold no KIF' \
     'PASS: source order/path remap bytes and source-free resolution are deterministic' \
     'PASS: external labels survive source-free KIF readback and invalidate only their semantic digest views'
+
+# Share the production binary, old reader and CLI build across both schemas.
+"$CC" -std=c11 -O0 -Wall -Wextra -Werror -pedantic \
+    "$ROOT/tests/concurrency/captures-direct/driver.c" -o "$WORK/validator"
+NOMINAL=$(mktemp -d "$WORK/nominal.XXXXXX")
+KOFUN_STAGE2_KIF_BUILD_DIR="$WORK/cli-build" \
+    node "$ROOT/tests/conformance/modules/kif-generics-nominal-producer/check.mjs" \
+    "$NOMINAL" "$PRODUCER" "$KIF_TOOL" "$WORK/validator" "$ROOT/bin/kofun"

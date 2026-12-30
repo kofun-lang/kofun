@@ -50763,7 +50763,7 @@ static char *ga_field(const char *row, int64_t index) {
 }
 
 /* The declaration table is "" for no declarations, otherwise one
- * "\nname\tkind\tstart\tbinders\ttypeid" row per record or ADT declaration in
+ * "\nname\tkind\tstart\tbinders\ttypeid\tvisibility" row per record or ADT declaration in
  * source order, each led by its own newline so a name is found as "\nname\t".
  * The row for `name`, or "". */
 static char *ga_row(const char *table, const char *name) {
@@ -50889,16 +50889,30 @@ static char *ga_binder_names(const char *source, int64_t decl, const char *kind)
     return names.data;
 }
 
+/* At most two binders, already checked by ga_binder_names. */
+static bool ga_reserved_binder(const char *names) {
+    const char *comma = strchr(names, ',');
+    if (!comma) return reserved_type_name(names);
+    char *first = source_slice(names, 0, comma - names);
+    bool reserved = reserved_type_name(first) || reserved_type_name(comma + 1);
+    free(first);
+    return reserved;
+}
+
 /* The declaration table, or an `error[...]`. Every record and ADT declaration
  * is read, listed or not, so the 64-declaration bound applies to all of them. */
-static char *ga_table(const char *source, const char *path) {
+static char *ga_table_for(const char *source, const char *path, bool nominal) {
     Buffer out;
     buffer_init(&out);
     int64_t length = source_length(source), count = 0;
-    int64_t cursor = after_optional_module_header(source, 0);
+    int64_t cursor = nominal ? skip_trivia(source, 0) : after_optional_module_header(source, 0);
     while (cursor < length) {
         int64_t start = type_declaration_start(source, cursor);
         const char *kind = ga_kind(source, start);
+        if (nominal && kind[0] == '\0') {
+            free(out.data);
+            return gr_refusal("E2S213", "expected a generic record or ADT", cursor);
+        }
         if (kind[0] != '\0') {
             char *name = type_name(source, start);
             if (strlen(name) > 65535) {
@@ -50909,6 +50923,12 @@ static char *ga_table(const char *source, const char *path) {
             if (strncmp(binders, "error[", 6) == 0) {
                 free(name); free(out.data);
                 return binders;
+            }
+            if (nominal && (!*binders || reserved_type_name(name) ||
+                delimiter_fault(source, type_parameter_open(source, start), "]") >= 0 ||
+                ga_reserved_binder(binders))) {
+                free(name); free(binders); free(out.data);
+                return gr_refusal("E2S213", "unsupported nominal declaration", start);
             }
             char *existing = ga_row(out.data, name);
             bool duplicate = existing[0] != '\0';
@@ -50927,7 +50947,8 @@ static char *ga_table(const char *source, const char *path) {
                 return gr_refusal("E2S217", "more than 64 record and ADT declarations", start);
             }
             char *type_id = ga_type_id(path, name, kind);
-            buffer_format(&out, "\n%s\t%s\t%" PRId64 "\t%s\t%s", name, kind, start, binders, type_id);
+            buffer_format(&out, "\n%s\t%s\t%" PRId64 "\t%s\t%s\t%s",
+                name, kind, start, binders, type_id, visibility_level(source, cursor));
             free(type_id); free(binders); free(name);
         }
         int64_t end = top_level_end(source, cursor);
@@ -50942,6 +50963,10 @@ static char *ga_table(const char *source, const char *path) {
         cursor = skip_trivia(source, end);
     }
     return out.data;
+}
+
+static char *ga_table(const char *source, const char *path) {
+    return ga_table_for(source, path, false);
 }
 
 /* The names that carry a type binder, one per line, in source order. */
@@ -50964,12 +50989,18 @@ static char *ga_listed(const char *table) {
     return out.data;
 }
 
-static char *ga_type(const char *source, const char *table, int64_t at, int64_t limit,
+static char *ga_type_for(const char *source, const char *table, int64_t at, int64_t limit,
                      const char *names, const char *owner, const char *args_json,
-                     const char *args_hex, int64_t depth) {
+                     const char *args_hex, int64_t depth, const char *view) {
     if (depth > 8) return gr_refusal("E2S209", "constructed TypeRef depth above eight", at);
     if (at < 0 || at >= limit) return gr_refusal("E2S213", "unsupported payload or field type", at);
     char *token = token_copy(source, at);
+    int64_t after = skip_trivia(source, token_end(source, at));
+    if (*view && after < limit && token_equal(source, after, "[") &&
+        (gr_primitive(token) || gr_has_binder(names, token))) {
+        free(token);
+        return gr_refusal("E2S213", "type does not take arguments", at);
+    }
     if (gr_primitive(token)) {
         char *id = gr_primitive_id(token);
         Buffer out;
@@ -50997,8 +51028,17 @@ static char *ga_type(const char *source, const char *table, int64_t at, int64_t 
         free(token);
         return out.data;
     }
-    int64_t after = skip_trivia(source, token_end(source, at));
     char *row = ga_row(table, token);
+    if (*view && *row && strcmp(view, "private")) {
+        char *visibility = ga_field(row, 5);
+        bool hidden = !strcmp(visibility, "private") ||
+            (!strcmp(view, "public") && strcmp(visibility, "public"));
+        free(visibility);
+        if (hidden) {
+            free(row); free(token);
+            return gr_refusal("E2S213", "nominal reference crosses a visibility boundary", at);
+        }
+    }
     if (strcmp(token_kind(source, at), "identifier") == 0 &&
         after < limit && token_equal(source, after, "[")) {
         if (row[0] == '\0') {
@@ -51014,6 +51054,10 @@ static char *ga_type(const char *source, const char *table, int64_t at, int64_t 
             free(row); free(token);
             return gr_refusal("E2S213", "unterminated type arguments", after);
         }
+        if (*view && delimiter_fault(source, after, "]") >= 0) {
+            free(row); free(token);
+            return gr_refusal("E2S213", "empty type argument", after);
+        }
         int64_t child_limit = close - 1;
         int64_t cursor = skip_trivia(source, token_end(source, after));
         Buffer jsons, hexes;
@@ -51021,8 +51065,8 @@ static char *ga_type(const char *source, const char *table, int64_t at, int64_t 
         buffer_init(&hexes);
         int64_t count = 0;
         while (cursor < child_limit && !token_equal(source, cursor, "]")) {
-            char *child = ga_type(source, table, cursor, child_limit, names, owner,
-                args_json, args_hex, depth + 1);
+            char *child = ga_type_for(source, table, cursor, child_limit, names, owner,
+                args_json, args_hex, depth + 1, view);
             if (strncmp(child, "error[", 6) == 0) {
                 free(jsons.data); free(hexes.data); free(row); free(token);
                 return child;
@@ -51041,6 +51085,9 @@ static char *ga_type(const char *source, const char *table, int64_t at, int64_t 
             cursor = skip_trivia(source, stop);
             if (cursor < child_limit && token_equal(source, cursor, ",")) {
                 cursor = skip_trivia(source, token_end(source, cursor));
+            } else if (*view && cursor < child_limit) {
+                free(jsons.data); free(hexes.data); free(row); free(token);
+                return gr_refusal("E2S213", "expected comma between arguments", cursor);
             }
         }
         char *binders = ga_field(row, 3);
@@ -51104,8 +51151,14 @@ static char *ga_type(const char *source, const char *table, int64_t at, int64_t 
     return gr_refusal("E2S213", "unsupported payload or field type", at);
 }
 
-static char *ga_fields_json(const char *source, const char *table, int64_t decl,
-                            const char *args_json, const char *args_hex) {
+static char *ga_type(const char *source, const char *table, int64_t at, int64_t limit,
+                     const char *names, const char *owner, const char *args_json,
+                     const char *args_hex, int64_t depth) {
+    return ga_type_for(source, table, at, limit, names, owner, args_json, args_hex, depth, "");
+}
+
+static char *ga_fields_for(const char *source, const char *table, int64_t decl,
+                            const char *args_json, const char *args_hex, const char *view) {
     int64_t equals = type_equals_token(source, decl);
     int64_t open = skip_trivia(source, token_end(source, equals));
     int64_t close = balanced_end(source, open, "{", "}");
@@ -51118,7 +51171,7 @@ static char *ga_fields_json(const char *source, const char *table, int64_t decl,
     int64_t limit = close - 1;
     Buffer out;
     buffer_init(&out);
-    buffer_append(&out, "[");
+    if (!*view) buffer_append(&out, "[");
     int64_t count = 0;
     int64_t cursor = skip_trivia(source, token_end(source, open));
     while (cursor < limit) {
@@ -51141,15 +51194,16 @@ static char *ga_fields_json(const char *source, const char *table, int64_t decl,
             free(field); free(names); free(owner); free(out.data);
             return gr_refusal("E2S217", "a record declares more than 256 fields", type_at);
         }
-        char *ref = ga_type(source, table, type_at, limit, names, owner, args_json, args_hex, 0);
+        char *ref = ga_type_for(source, table, type_at, limit, names, owner, args_json, args_hex, 0, view);
         if (strncmp(ref, "error[", 6) == 0) {
             free(field); free(names); free(owner); free(out.data);
             return ref;
         }
-        if (count > 0) buffer_append(&out, ",");
-        char *json = gr_line(ref, 0);
-        buffer_format(&out, "{\"name\":\"%s\",\"type\":%s}", field, json);
-        free(json); free(ref); free(field);
+        if (count > 0) buffer_append(&out, *view ? "\n" : ",");
+        char *type = gr_line(ref, *view ? 1 : 0);
+        if (*view) buffer_format(&out, "%s\t%s", field, type);
+        else buffer_format(&out, "{\"name\":\"%s\",\"type\":%s}", field, type);
+        free(type); free(ref); free(field);
         ++count;
         int64_t stop = ga_type_stop(source, type_at, limit);
         if (stop < 0) {
@@ -51159,9 +51213,12 @@ static char *ga_fields_json(const char *source, const char *table, int64_t decl,
         cursor = skip_trivia(source, stop);
         if (cursor < limit && token_equal(source, cursor, ",")) {
             cursor = skip_trivia(source, token_end(source, cursor));
+        } else if (*view && cursor < limit) {
+            free(names); free(owner); free(out.data);
+            return gr_refusal("E2S213", "expected comma between fields", cursor);
         }
     }
-    buffer_append(&out, "]");
+    if (!*view) buffer_append(&out, "]");
     free(names);
     free(owner);
     return out.data;
@@ -51266,8 +51323,8 @@ static char *ga_shape(const char *source, int64_t decl) {
     return owned_text("");
 }
 
-static char *ga_constructors_json(const char *source, const char *table, int64_t decl,
-                                  const char *args_json, const char *args_hex) {
+static char *ga_constructors_for(const char *source, const char *table, int64_t decl,
+                                  const char *args_json, const char *args_hex, const char *view) {
     int64_t length = source_length(source);
     char *decl_name = type_name(source, decl);
     char *row = ga_row(table, decl_name);
@@ -51279,7 +51336,7 @@ static char *ga_constructors_json(const char *source, const char *table, int64_t
     int64_t pipe = skip_trivia(source, token_end(source, equals));
     Buffer out;
     buffer_init(&out);
-    buffer_append(&out, "[");
+    if (!*view) buffer_append(&out, "[");
     int64_t ordinal = 0;
     while (pipe < length && token_equal(source, pipe, "|")) {
         int64_t constructor = skip_trivia(source, token_end(source, pipe));
@@ -51289,32 +51346,44 @@ static char *ga_constructors_json(const char *source, const char *table, int64_t
         int64_t next_pipe = after;
         if (after < length && token_equal(source, after, "(")) {
             int64_t close = balanced_end(source, after, "(", ")");
+            if (*view && delimiter_fault(source, after, ")") >= 0) {
+                free(payload.data); free(names); free(owner); free(out.data);
+                return gr_refusal("E2S216", "empty payload field", after);
+            }
             int64_t limit = close - 1;
             int64_t field = skip_trivia(source, token_end(source, after));
             int64_t colon = skip_trivia(source, token_end(source, field));
             int64_t type_at = skip_trivia(source, token_end(source, colon));
-            char *ref = ga_type(source, table, type_at, limit, names, owner,
-                args_json, args_hex, 0);
+            char *ref = ga_type_for(source, table, type_at, limit, names, owner,
+                args_json, args_hex, 0, view);
             if (strncmp(ref, "error[", 6) == 0) {
                 free(payload.data); free(names); free(owner); free(out.data);
                 return ref;
             }
-            char *field_name = token_copy(source, field);
-            char *json = gr_line(ref, 0);
-            buffer_format(&payload, "{\"name\":\"%s\",\"type\":%s}", field_name, json);
-            free(field_name); free(json); free(ref);
+            if (*view) {
+                char *hex = gr_line(ref, 1);
+                buffer_append(&payload, hex);
+                free(hex);
+            } else {
+                char *field_name = token_copy(source, field);
+                char *json = gr_line(ref, 0);
+                buffer_format(&payload, "{\"name\":\"%s\",\"type\":%s}", field_name, json);
+                free(field_name); free(json);
+            }
+            free(ref);
             next_pipe = skip_trivia(source, close);
         }
-        if (ordinal > 0) buffer_append(&out, ",");
+        if (ordinal > 0) buffer_append(&out, *view ? "\n" : ",");
         char *constructor_name = token_copy(source, constructor);
-        buffer_format(&out, "{\"name\":\"%s\",\"ordinal\":%" PRId64 ",\"payload\":[%s]}",
+        if (*view) buffer_format(&out, "%s\t%s", constructor_name, payload.data);
+        else buffer_format(&out, "{\"name\":\"%s\",\"ordinal\":%" PRId64 ",\"payload\":[%s]}",
             constructor_name, ordinal, payload.data);
         free(constructor_name);
         free(payload.data);
         ++ordinal;
         pipe = next_pipe;
     }
-    buffer_append(&out, "]");
+    if (!*view) buffer_append(&out, "]");
     free(names);
     free(owner);
     return out.data;
@@ -51329,11 +51398,11 @@ static const char *ga_member_key(const char *kind) {
  * argument rows are non-empty, or an `error[...]`. */
 static char *ga_members_json(const char *source, const char *table, int64_t decl,
                              const char *kind, const char *args_json, const char *args_hex) {
-    if (strcmp(kind, "record") == 0) return ga_fields_json(source, table, decl, args_json, args_hex);
+    if (strcmp(kind, "record") == 0) return ga_fields_for(source, table, decl, args_json, args_hex, "");
     char *shape = ga_shape(source, decl);
     if (shape[0] != '\0') return shape;
     free(shape);
-    return ga_constructors_json(source, table, decl, args_json, args_hex);
+    return ga_constructors_for(source, table, decl, args_json, args_hex, "");
 }
 
 static char *ga_binders_json(const char *table, const char *name) {
@@ -51726,6 +51795,206 @@ static char *ga_cycle(const char *source, const char *table) {
     free(done);
     return owned_text("");
 }
+
+#ifdef KOFUN_STAGE2_NOMINAL_API
+/* #1927. Private projection of the nominal HIR. All values here are
+ * canonical hex or checked member rows, never HIR JSON or CLI output. */
+typedef struct {
+    CheckedPlaceArena arena;
+    Buffer instances;
+    Buffer constructors;
+    Buffer rows;
+} NominalInterface;
+
+/* The checked prefix TypeRef is self-delimiting. Account for each closed
+ * application, including nested arguments, under its declaration's budget.
+ * A parameter anywhere below this node keeps the application open. */
+static int64_t kn_ref_end(const char *ref, int64_t at, bool *closed) {
+    if (ref[at + 1] == '2') *closed = false;
+    if (ref[at + 1] != '3') return at + 66;
+    int64_t children = scoped_hir_hex_byte(ref, at + 68);
+    at += 70;
+    while (children-- > 0) at = kn_ref_end(ref, at, closed);
+    return at;
+}
+
+static bool kn_instances(NominalInterface *k, const char *ref) {
+    int64_t at = 0;
+    while (ref[at]) {
+        if (ref[at + 1] != '3') { at += 66; continue; }
+        bool closed = true;
+        int64_t end = kn_ref_end(ref, at, &closed);
+        if (closed) {
+            char *item = cp_format(&k->arena, "|%.*s|", (int)(end - at - 2), ref + at + 2);
+            if (!strstr(k->instances.data, item)) {
+                int count = 0;
+                char *prefix = cp_format(&k->arena, "%.65s", item);
+                const char *next = k->instances.data;
+                while ((next = strstr(next, prefix)) != NULL) { ++count; next += 65; }
+                if (count >= 8) return false;
+                buffer_append(&k->instances, item);
+            }
+        }
+        at += 70;
+    }
+    return true;
+}
+
+/* The third part of the sort key puts public uses ahead of internal
+ * uses of the same application. The record identity is just (id, kind). */
+static void kn_record(NominalInterface *k, const char *view, const char *id,
+                      const char *kind, const char *body) {
+    if (!strcmp(view, "private")) return;
+    buffer_format(&k->rows, "r|%s%s%d|%s%08zx%s%s\n", id, kind,
+        !strcmp(view, "public") ? 0 : 1, kind, 32 + strlen(body) / 2, id, body);
+}
+
+static const char *kn_declaration(NominalInterface *k, const char *source,
+                                  const char *table, const char *row) {
+    CheckedPlaceArena *a = &k->arena;
+    int64_t decl = ga_number(row, 2);
+    const char *view = cp_keep(a, ga_field(row, 5));
+    const char *owner = cp_keep(a, ga_field(row, 4));
+    bool adt = !strcmp(cp_keep(a, ga_field(row, 1)), "adt");
+    bool exported = !strcmp(view, "public");
+    if (adt) {
+        const char *error = cp_keep(a, ga_shape(source, decl));
+        if (*error) return error;
+    }
+    const char *members = cp_keep(a, adt
+        ? ga_constructors_for(source, table, decl, "", "", view)
+        : ga_fields_for(source, table, decl, "", "", view));
+    if (cp_error_p(members)) return members;
+    int64_t count = gr_lines(members);
+    if (!count) return "error[EKI02]: empty nominal shape";
+    int arity = (int)gr_comma_count(cp_keep(a, ga_field(row, 3)));
+    Buffer body, names;
+    buffer_init(&body);
+    buffer_init(&names);
+    buffer_format(&body, "%s%04x", exported ? "02" : "01", (unsigned)arity);
+    for (int i = 0; i < arity; ++i) {
+        char *id = cp_keep(a, gr_parameter_id(owner, i));
+        kn_record(k, view, id, "0101", cp_format(a, "%s01%04x", owner, (unsigned)i));
+        buffer_append(&body, id);
+    }
+    buffer_format(&body, "%s%04x", adt ? "02" : "01", (unsigned)count);
+    const char *error = "";
+    for (int64_t i = 0; i < count; ++i) {
+        char *member = cp_keep(a, gr_line(members, i));
+        char *name = cp_keep(a, ga_field(member, 0));
+        const char *ref = cp_keep(a, ga_field(member, 1));
+        /* Constructors share the module value scope. Field names are local. */
+        Buffer *scope = adt ? &k->constructors : &names;
+        if ((adt && !strcmp(name, "_")) || ga_has_bar(scope->data, name)) {
+            error = "error[EKI02]: reserved or duplicate member";
+            break;
+        }
+        buffer_format(scope, "|%s|", name);
+        buffer_format(&body, "%04zx%s", strlen(name), cp_keep(a, scoped_hir_text_hex(name)));
+        if (adt) buffer_append(&body, *ref ? "0001" : "0000");
+        if (!*ref) continue;
+        if (!kn_instances(k, ref)) { error = "error[EKI02]: instantiation limit"; break; }
+        buffer_append(&body, "01");
+        if (!strncmp(ref, "03", 2)) {
+            char *id = cp_keep(a, scoped_hir_hash_frame(
+                "kofun.id.constructed-type/v3", ref + 2, "", "", ""));
+            kn_record(k, view, id, "0102", ref + 2);
+            buffer_format(&body, "04%s", id);
+        } else {
+            buffer_append(&body, ref);
+        }
+    }
+    if (!*error) {
+        buffer_append(&body, exported ? "01" : "02");
+        kn_record(k, view, owner, "0103", body.data);
+    }
+    free(names.data);
+    free(body.data);
+    return error;
+}
+
+static const char *kn_field(CheckedPlaceArena *a, const char *tag, const char *hex) {
+    return cp_format(a, "%s%08zx%s", tag, strlen(hex) / 2, hex);
+}
+
+static const char *kn_envelope(CheckedPlaceArena *a, const char *path, const char *rows) {
+    const char *sorted = *rows ? capture_sort(a, rows) : "";
+    Buffer vectors[2];
+    int totals[2] = {0, 0};
+    buffer_init(&vectors[0]);
+    buffer_init(&vectors[1]);
+    const char *last = "";
+    for (int64_t at = 0; sorted[at]; at = capture_line_end(a, sorted, at) + 1) {
+        const char *key = cp_field(a, sorted, at, 1);
+        if (!strncmp(key, last, 68)) continue;
+        int view = key[68] - '0';
+        ++totals[view];
+        buffer_append(&vectors[view], cp_field(a, sorted, at, 2));
+        last = key;
+    }
+    const char *package = cp_format(a,
+        "kofun.package-id/v1\nkind=anonymous-single-file\nlogical-source=%s\n", path);
+    const char *module = cp_format(a,
+        "kofun.module-id-input/v1\npackage-payload-begin\n%spackage-payload-end\nkind=synthetic-root\n", package);
+    const char *package_id = cp_keep(a, scoped_hir_hash_frame(
+        "kofun.id.package/v1", cp_keep(a, scoped_hir_text_hex(package)), "", "", ""));
+    const char *module_id = cp_keep(a, scoped_hir_hash_frame(
+        "kofun.id.module/v1", cp_keep(a, scoped_hir_text_hex(module)), "", "", ""));
+    const char *external = cp_format(a, "%s%s%s%s%s%s",
+        kn_field(a, "8001", cp_keep(a, scoped_hir_text_hex("kofun.kif/generics-v3"))),
+        kn_field(a, "8002", cp_keep(a, scoped_hir_text_hex("kofun-2026"))),
+        kn_field(a, "8003", cp_keep(a, scoped_hir_text_hex("semantic-compatibility-3"))),
+        kn_field(a, "8004", package_id), kn_field(a, "8005", module_id),
+        kn_field(a, "8006", cp_format(a, "%08x%s", (unsigned)totals[0], vectors[0].data)));
+    const char *internal = cp_format(a, "%s%s", external,
+        kn_field(a, "8007", cp_format(a, "%08x%s", (unsigned)totals[1], vectors[1].data)));
+    free(vectors[0].data);
+    free(vectors[1].data);
+    const char *payload = cp_format(a, "%s%s%s", internal,
+        kn_field(a, "8008", cp_keep(a, scoped_hir_hash_frame(
+            "kofun.digest.public-semantic/v3", external, "", "", ""))),
+        kn_field(a, "8009", cp_keep(a, scoped_hir_hash_frame(
+            "kofun.digest.package-internal/v3", internal, "", "", ""))));
+    return kn_field(a, "4b49460000030000", payload);
+}
+
+static const char *kn_document(NominalInterface *k, const char *source, const char *path) {
+    if (!scoped_hir_logical_path(path) || strlen(source) > 65536)
+        return "error[EKI02]: unsupported provider input";
+    CheckedPlaceArena *a = &k->arena;
+    const char *tokens = cp_keep(a, lex_source(source));
+    if (cp_error_p(tokens)) return tokens;
+    const char *table = cp_keep(a, ga_table_for(source, path, true));
+    if (cp_error_p(table)) return table;
+    if (!*table) return "error[EKI02]: no nominal declarations";
+    int64_t count = ga_count(table);
+    for (int64_t i = 0; i < count; ++i) {
+        CheckedPlaceText *mark = a->texts;
+        const char *row = cp_keep(a, ga_row_at(table, i));
+        if (!*row) return "error[EKI02]: missing nominal declaration";
+        const char *error = kn_declaration(k, source, table, row);
+        if (*error) return error;
+        capture_release(a, mark);
+        if (k->rows.length > 1048576) return "error[EKI02]: nominal facts limit";
+    }
+    const char *cycle = cp_keep(a, ga_cycle(source, table));
+    if (*cycle) return cycle;
+    return kn_envelope(a, path, k->rows.data);
+}
+
+static char *kif_nominal_document(const char *source, const char *path) {
+    NominalInterface k = {0};
+    buffer_init(&k.instances);
+    buffer_init(&k.constructors);
+    buffer_init(&k.rows);
+    char *result = owned_text(kn_document(&k, source, path));
+    free(k.instances.data);
+    free(k.constructors.data);
+    free(k.rows.data);
+    capture_release(&k.arena, NULL);
+    return result;
+}
+#endif
 
 static char *ga_limits_json(void) {
     return owned_text(

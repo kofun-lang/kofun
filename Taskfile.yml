@@ -566,10 +566,15 @@ tasks:
     cmds:
       - "sh spec/kif-generics-v1/check.sh"
 
+  kif-generics-nominal-producer:
+    desc: "Check the nominal KIF v3 producer together with v2 and the old reader"
+    cmds:
+      - "sh tests/conformance/modules/stage2-kif-producer/run.sh"
+
   stage2-kif-producer:
     desc: "Verify committed Stage 2 declarations publish KIF"
     cmds:
-      - "sh tests/conformance/modules/stage2-kif-producer/run.sh"
+      - task: kif-generics-nominal-producer
 
   visibility-filtering:
     desc: "Verify compiler-produced public and package-internal KIF views"

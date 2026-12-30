@@ -210,7 +210,7 @@ cc	invoke	1	required-today	required	tests/conformance/modules/raw-imports/run.sh
 cc	invoke	1	required-today	required	tests/conformance/modules/raw-re-exports/run.sh
 cc	invoke	7	required-today	optional	tests/conformance/modules/re-exports/run.sh
 cc	invoke	1	required-today	required	tests/conformance/modules/shadowing/run.sh
-cc	invoke	2	required-today	required	tests/conformance/modules/stage2-kif-producer/run.sh
+cc	invoke	3	required-today	required	tests/conformance/modules/stage2-kif-producer/run.sh
 cc	invoke	2	required-today	required	tests/conformance/modules/top-level-declarations/run.sh
 cc	invoke	1	required-today	required	tests/conformance/modules/visibility-access/run.sh
 cc	invoke	1	required-today	required	tests/conformance/modules/visibility-syntax/run.sh
@@ -383,6 +383,7 @@ node	invoke	2	required-today	required	tests/conformance/http-client-origin/run.s
 node	invoke	3	required-today	required	tests/conformance/http-client-request/run.sh
 node	invoke	3	required-today	required	tests/conformance/http-client-response/run.sh
 node	invoke	4	required-today	required	tests/conformance/int-bits/run.sh
+node	invoke	1	required-today	required	tests/conformance/modules/stage2-kif-producer/run.sh
 node	invoke	1	required-today	required	tests/conformance/move-call-crossings/run.sh
 node	invoke	3	required-today	required	tests/conformance/optional-construction/run.sh
 node	invoke	2	required-today	required	tests/conformance/record-bytes-fields/run.sh
@@ -579,6 +580,9 @@ node	source	1	required-today	required	tests/conformance/http-client-request/chec
 node	source	1	required-today	required	tests/conformance/http-client-response/check.mjs
 node	source	1	required-today	required	tests/conformance/int-bits/check-pair.mjs
 node	source	1	required-today	required	tests/conformance/int-bits/wrapped-diagnostics.mjs
+node	source	1	required-today	required	tests/conformance/modules/kif-generics-nominal-producer/check.mjs
+node	source	1	required-today	required	tests/conformance/modules/kif-generics-nominal-producer/oracle.mjs
+node	source	1	required-today	required	tests/conformance/modules/kif-generics-nominal-producer/refusals.mjs
 node	source	1	required-today	required	tests/conformance/move-call-crossings/check.mjs
 node	source	1	required-today	required	tests/conformance/record-bytes-fields/pair.mjs
 node	source	1	required-today	required	tests/conformance/record-list/pair.mjs

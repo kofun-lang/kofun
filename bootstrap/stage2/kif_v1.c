@@ -1860,7 +1860,7 @@ static bool write_all(int descriptor, const uint8_t *bytes, size_t length) {
     return true;
 }
 
-static KofunKifStatus commit_atomic(
+KofunKifStatus kofun_kif_commit_envelope(
     const char *destination,
     const uint8_t *bytes,
     size_t length
@@ -1941,7 +1941,7 @@ KifWriteResult kofun_kif_write(
         goto done;
     }
     kofun_kif_destroy(self_read.interface);
-    status = commit_atomic(destination, envelope.bytes, envelope.length);
+    status = kofun_kif_commit_envelope(destination, envelope.bytes, envelope.length);
 done:
     buffer_destroy(&envelope);
     result.status = status;

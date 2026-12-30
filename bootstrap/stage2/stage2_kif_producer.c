@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "file_publish.h"
 
 static KofunKifVisibility kif_visibility(
     KofunStage2InterfaceVisibility visibility
@@ -224,13 +225,16 @@ int main(int argc, char **argv) {
     size_t source_length;
     bool cancel = false;
     int offset = 1;
-    if (argc == 6 && strcmp(argv[1], "--cancel-after-commit") == 0) {
+    if (argc > 5 && strcmp(argv[offset], "--cancel-after-commit") == 0) {
         cancel = true;
-        offset = 2;
-    } else if (argc != 5) {
+        ++offset;
+    }
+    bool nominal = argc - offset == 5 && strcmp(argv[offset], "--generics-v3") == 0;
+    if (nominal) ++offset;
+    if (argc - offset != 4) {
         fputs(
             "usage: kofun-stage2-kif [--cancel-after-commit] "
-            "INPUT LOGICAL-PATH OUTPUT EDITION\n",
+            "[--generics-v3] INPUT LOGICAL-PATH OUTPUT EDITION\n",
             stderr
         );
         return 2;
@@ -239,6 +243,36 @@ int main(int argc, char **argv) {
     if (source == NULL) {
         fputs("EKI01: cannot read Stage 2 source\n", stderr);
         return 3;
+    }
+    if (nominal) {
+        const char *destination = argv[offset + 2];
+        if (strcmp(argv[offset + 3], "2026") ||
+            kofun_file_destination(destination) != 0 ||
+            kofun_file_alias(argv[offset], destination) != 0) {
+            fputs("EKI01: invalid KIF v3 destination or edition\n", stderr);
+            free(source);
+            return 2;
+        }
+        size_t length = 0;
+        uint8_t *envelope = kofun_stage2_nominal_envelope(
+            source, source_length, argv[offset + 1], &length);
+        free(source);
+        if (!envelope) {
+            fputs("EKI02: expected a checked generic nominal provider\n", stderr);
+            return 3;
+        }
+        if (cancel) {
+            free(envelope);
+            return 1;
+        }
+        KofunKifStatus status = kofun_kif_commit_envelope(destination, envelope, length);
+        free(envelope);
+        if (status != KOFUN_KIF_OK) {
+            fputs("EKI01: cannot commit nominal KIF v3\n", stderr);
+            return 3;
+        }
+        (void)printf("ok: %s (nominal KIF v3)\n", argv[offset]);
+        return 0;
     }
     memset(&input, 0, sizeof(input));
     input.source = source;

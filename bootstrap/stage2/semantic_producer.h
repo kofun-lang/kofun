@@ -158,6 +158,13 @@ bool kofun_stage2_produce_semantic_events(
     KofunStage2SemanticResult *result
 );
 
+/* Caller owns the returned bytes. NULL means the input is outside
+ * the checked single-provider nominal profile. */
+uint8_t *kofun_stage2_nominal_envelope(
+    const uint8_t *source, size_t source_length,
+    const char *logical_path, size_t *length
+);
+
 bool kofun_stage2_compile_interface(
     const KofunStage2SemanticInput *input,
     KofunSemanticBytes edition,
