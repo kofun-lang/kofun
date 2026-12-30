@@ -27614,13 +27614,16 @@ fn io_functions_round(source: Text, known: Text, roots: Text) -> Text {
     return found
 }
 
-# Keep argument refusals and the declaration boundary on the same summary.
-fn inferred_io_functions(source: Text, roots: Text) -> Text {
-    let bound = source_function_count(source)
+# #1757. Share the least fixed point. In a trait unit the checked edges
+# use declaration identities, since two owners can share a method name.
+fn inferred_io_summary(source: Text, roots: Text, bound: Int, edges: Text) -> Text {
     let mut known = "|"
+    if edges != "" { known = roots }
     let mut round = 0
     while round <= bound {
-        let next = io_functions_round(source, known, roots)
+        let mut next = ""
+        if edges == "" { next = io_functions_round(source, known, roots) }
+        else { next = th_io_round(edges, known) }
         if next == known {
             return known
         }
@@ -27628,6 +27631,10 @@ fn inferred_io_functions(source: Text, roots: Text) -> Text {
         round = round + 1
     }
     return known
+}
+
+fn inferred_io_functions(source: Text, roots: Text) -> Text {
+    return inferred_io_summary(source, roots, source_function_count(source), "")
 }
 
 # #1831. The first root, in table order, that some call in this range carries.
@@ -41821,6 +41828,16 @@ fn th_get(rows: Text, key: Text) -> Text {
     return text_slice(rows, at, capture_line_end(rows, at))
 }
 
+# An explicit read is the existing borrowed parameter mode. Keep the
+# spelling read followed by a colon available as an ordinary name.
+fn th_parameter_name(source: Text, at: Int) -> Int {
+    if token_text(source, at) == "read" {
+        let next = th_next(source, at)
+        if token_text(source, next) != ":" { return next }
+    }
+    return at
+}
+
 fn th_signature(source: Text, start: Int, owner: Text, requirement: Bool, remaining: Int) -> Text {
     let name_at = th_next(source, start)
     if token_kind(source, name_at) != "identifier" { return th_syntax(source, name_at, "function name") }
@@ -41877,6 +41894,7 @@ fn th_signature(source: Text, start: Int, owner: Text, requirement: Bool, remain
     let mut types = ""
     let mut quota = remaining
     while token_text(source, cursor) != ")" {
+        cursor = th_parameter_name(source, cursor)
         if token_kind(source, cursor) != "identifier" { return th_syntax(source, cursor, "parameter name") }
         let name_start = cursor
         let label = token_text(source, cursor)
@@ -42023,7 +42041,13 @@ fn th_collect(source: Text) -> Text {
             cursor = th_next(source, cursor)
             let mut count = 0
             let mut members = ""
-            while token_text(source, cursor) == "fn" {
+            while token_text(source, cursor) == "fn" || (requirement && token_text(source, cursor) == "pure") {
+                let mut pure_at = 0
+                if token_text(source, cursor) == "pure" {
+                    pure_at = cursor
+                    cursor = th_next(source, cursor)
+                    if token_text(source, cursor) != "fn" { return th_syntax(source, cursor, "fn after pure") }
+                }
                 let sig = th_signature(source, cursor, name, requirement, 512 - parameters)
                 if starts_with(sig, "error[") { return sig }
                 let end = decimal_value(hir_field(sig, 0, 2))
@@ -42036,7 +42060,8 @@ fn th_collect(source: Text) -> Text {
                     if methods > 128 { return th_limit(source, cursor, "implementation methods") }
                 }
                 parameters = parameters + generic_record_comma_count(hir_field(sig, 0, 3))
-                members = members + "member|" + to_text(at) + "|" + to_text(count) + "|" + sig + "\n"
+                members = members + "member|" + to_text(at) + "|" + to_text(count) + "|" + sig +
+                    "|" + to_text(pure_at) + "\n"
                 count = count + 1
                 cursor = skip_trivia(source, end)
             }
@@ -42124,10 +42149,11 @@ fn th_parameter_at(source: Text, open: Int, index: Int) -> Int {
     let mut name = th_next(source, open)
     let mut slot = 0
     while slot < index {
+        name = th_parameter_name(source, name)
         name = th_next(source, th_next(source, th_next(source, th_next(source, name))))
         slot = slot + 1
     }
-    return th_next(source, th_next(source, name))
+    return th_next(source, th_next(source, th_parameter_name(source, name)))
 }
 
 fn th_signature_refs(
@@ -42480,7 +42506,9 @@ fn th_expression(
         return th_fail(source, at, "E2S238", "unknown value `" + word + "`")
     }
     if depth >= 16 { return th_limit(source, at, "nested calls") }
-    if caller_id == "" { return th_fail(source, at, "E2S242", "implementation bodies require a literal or parameter") }
+    if caller_id == "" && op != "(" {
+        return th_fail(source, at, "E2S242", "expected a literal, parameter or direct helper call")
+    }
     let mut open = next
     let mut target = ""
     let mut callee = ""
@@ -42489,7 +42517,16 @@ fn th_expression(
     let mut concrete = ""
     let mut prefix = ""
     let mut suffix = ""
-    if op == "." {
+    let plain = op == "("
+    if plain {
+        target = th_get(raw, "function|" + word)
+        if target == "" && word != "print" {
+            return th_fail(source, at, "E2S239", "unknown function `" + word + "`")
+        }
+        if th_f(target, 10) != "" {
+            return th_fail(source, at, "E2S242", "expected a bounded function with one explicit type argument")
+        }
+    } else if op == "." {
         if th_f(caller, 11) != word {
             return th_fail(source, at, "E2S239", "no bound provides trait `" + word + "`")
         }
@@ -42531,7 +42568,10 @@ fn th_expression(
     if token_text(source, open) != "(" { return th_syntax(source, open, "argument list") }
     let fault = delimiter_fault(source, open, ")")
     if fault >= 0 { return delimiter_refusal("argument list has an empty argument at this comma", fault) }
-    let refs = th_signature_refs(source, raw, path, target, parameter, argument)
+    # An unshadowed print accepts a single printable primitive. A
+    # declaration named print uses its own signature like any other call.
+    let mut refs = "*|" + tc_primitive("Unit")
+    if target != "" { refs = th_signature_refs(source, raw, path, target, parameter, argument) }
     if starts_with(refs, "error[") { return refs }
     let expected = th_f(refs, 0)
     let result = th_f(refs, 1)
@@ -42543,7 +42583,12 @@ fn th_expression(
         let item = th_expression(source, path, raw, instances, caller, caller_id, locals, cursor, depth + 1)
         if starts_with(item, "error[") { return item }
         let end = th_int(item, 0)
-        if count < generic_record_comma_count(expected) && gf_item(expected, count) != th_f(item, 1) {
+        let mut wrong = count < generic_record_comma_count(expected) && gf_item(expected, count) != th_f(item, 1)
+        if expected == "*" && count == 0 {
+            let actual = th_f(item, 1)
+            wrong = actual != tc_primitive("Int") && actual != tc_primitive("Bool") && actual != tc_primitive("Text")
+        }
+        if wrong {
             return th_error("E2S238", "wrong argument type at slot " + to_text(count), cursor, end)
         }
         args = args + text_slice(item, capture_line_end(item, 0) + 1, len(item))
@@ -42554,6 +42599,11 @@ fn th_expression(
     }
     let end = token_end(source, cursor)
     if count != generic_record_comma_count(expected) { return th_error("E2S238", "wrong argument count", at, end) }
+    if plain {
+        let mut id = "print"
+        if target != "" { id = th_f(target, 2) }
+        return to_text(end) + "|" + result + "\n" + args + "tc-use|" + id + "|" + word + "|" + to_text(at) + "\n"
+    }
     if callee != "" {
         let bound = th_f(callee, 11)
         let owner = th_trait_id(path, th_get(raw, "trait|" + bound))
@@ -42593,20 +42643,33 @@ fn th_bodies(source: Text, path: Text, raw: Text) -> Text {
             }
             let refs = th_signature_refs(source, raw, path, decl, binder, argument)
             if starts_with(refs, "error[") { return refs }
-            let head = th_next(source, th_int(decl, 7 + offset))
-            if token_text(source, head) != "return" { return th_syntax(source, head, "one return expression") }
-            let value = th_next(source, head)
-            let result = th_expression(source, path, raw, instances, decl, owner, th_f(refs, 0), value, 0)
-            if starts_with(result, "error[") { return result }
-            let end = th_int(result, 0)
-            let close = skip_trivia(source, end)
-            if close != th_int(decl, 3 + offset) - 1 { return th_syntax(source, close, "end of function body") }
-            if th_f(result, 1) != th_f(refs, 1) { return th_error("E2S238", "wrong return type", value, end) }
             let mut enclosing = ""
             if kind == "member" { enclosing = th_f(decl, 1) }
             out = out + "tc-body|" + th_f(decl, 2 + offset) + "|" + th_f(decl, 3 + offset) +
-                "|" + th_f(decl, 1 + offset) + "|" + owner + "|" + refs + "|" + enclosing +
-                "\n" + text_slice(result, capture_line_end(result, 0) + 1, len(result))
+                "|" + th_f(decl, 1 + offset) + "|" + owner + "|" + refs + "|" + enclosing + "\n"
+            let mut head = th_next(source, th_int(decl, 7 + offset))
+            let mut statements = false
+            while token_text(source, head) != "return" && token_kind(source, head) == "identifier" &&
+                  token_text(source, th_next(source, head)) == "(" {
+                let call = th_expression(source, path, raw, instances, decl, owner, th_f(refs, 0), head, 0)
+                if starts_with(call, "error[") { return call }
+                out = out + text_slice(call, capture_line_end(call, 0) + 1, len(call))
+                statements = true
+                head = skip_trivia(source, th_int(call, 0))
+            }
+            if token_text(source, head) == "return" {
+                let value = th_next(source, head)
+                let result = th_expression(source, path, raw, instances, decl, owner, th_f(refs, 0), value, 0)
+                if starts_with(result, "error[") { return result }
+                let end = th_int(result, 0)
+                let close = skip_trivia(source, end)
+                if close != th_int(decl, 3 + offset) - 1 { return th_syntax(source, close, "end of function body") }
+                if th_f(result, 1) != th_f(refs, 1) { return th_error("E2S238", "wrong return type", value, end) }
+                out = out + text_slice(result, capture_line_end(result, 0) + 1, len(result))
+            } else if !statements || head != th_int(decl, 3 + offset) - 1 ||
+                      th_f(refs, 1) != tc_primitive("Unit") {
+                return th_syntax(source, head, "one return expression")
+            }
         }
         row = capture_line_end(raw, row) + 1
     }
@@ -42652,6 +42715,104 @@ fn th_start(source: Text) -> Int {
     return -1
 }
 
+# #1757. Edges contain resolved declaration positions (or the host root),
+# spelling and call position. Parameter values never create call edges.
+fn th_io_round(edges: Text, known: Text) -> Text {
+    let mut found = known
+    let mut row = 1
+    while row < len(edges) {
+        let edge = th_at(edges, row)
+        let caller = th_f(edge, 1)
+        if contains(found, "|" + th_f(edge, 2) + "|") && !contains(found, "|" + caller + "|") {
+            found = found + caller + "|"
+        }
+        row = capture_line_end(edges, row) + 1
+    }
+    return found
+}
+
+fn th_effect_edges(hir: Text) -> Text {
+    let mut out = ""
+    let mut caller = ""
+    let mut count = 0
+    let mut row = 0
+    while row < len(hir) {
+        let item = th_at(hir, row)
+        let kind = th_f(item, 0)
+        if kind == "tc-body" {
+            caller = th_f(item, 1)
+            count = count + 1
+        } else if kind == "tc-use" {
+            out = out + "edge|" + caller + "|" + th_f(item, 1) + "|" + th_f(item, 2) + "|" + th_f(item, 3) + "\n"
+        } else if kind == "call" {
+            # RFC-0017 charges the selected methods at dictionary creation.
+            # An unrelated implementation or a slot use adds no such edge.
+            let target = th_get(hir, "function|" + th_f(item, 2))
+            let site = "|" + th_f(target, 2) + "|" + th_f(item, 9) + "\n"
+            out = out + "edge|" + caller + "|" + th_f(target, 6) + site
+            let mut slot = 0
+            while slot < 2 {
+                let entry = th_get(hir, "dictionary-entry|" + th_f(item, 7) + "|" + to_text(slot))
+                if entry != "" { out = out + "edge|" + caller + "|" + th_f(entry, 7) + site }
+                slot = slot + 1
+            }
+        }
+        row = capture_line_end(hir, row) + 1
+    }
+    return to_text(count) + "\n" + out
+}
+
+# Only print is a host operation in this grammar. Prefer a direct root,
+# then the first call carrying it in source order, as in E2S176. Nested
+# calls precede their callers in the postorder stream.
+fn th_first_effect(edges: Text, io: Text, id: Text) -> Text {
+    let mut first = ""
+    let mut row = th_row(edges, "edge|" + id, 0)
+    while row >= 0 {
+        let edge = th_at(edges, row)
+        let target = th_f(edge, 2)
+        if target == "print" { return "directly" }
+        if contains(io, "|" + target + "|") && (first == "" || th_int(edge, 4) < th_int(first, 4)) {
+            first = edge
+        }
+        row = th_row(edges, "edge|" + id, row + 1)
+    }
+    return "through `" + th_f(first, 3) + "`"
+}
+
+fn th_requirements(source: Text, raw: Text, program: Text) -> Text {
+    if !contains(program, "\ntc-use|print|") { return program }
+    let summary = th_effect_edges(program)
+    let split = capture_line_end(summary, 0)
+    let edges = text_slice(summary, split, len(summary))
+    let io = inferred_io_summary(source, "|print|", decimal_value(text_slice(summary, 0, split)), edges)
+    # Visit bodies in implementation order, which may differ from the
+    # order of slots in the trait.
+    let mut implementation = ""
+    let mut row = 1
+    while row < len(raw) {
+        let member = th_at(raw, row)
+        let kind = th_f(member, 0)
+        if kind == "impl" { implementation = member }
+        if kind == "member" && th_int(member, 9) != 0 && contains(io, "|" + th_f(member, 4) + "|") {
+            let owner = th_f(implementation, 1)
+            let decl = th_get(raw, "trait|" + owner)
+            let name = th_f(member, 3)
+            let required = th_find_member(raw, th_f(decl, 3), name, th_int(decl, 6))
+            let at = th_int(required, 12)
+            if at != 0 {
+                let how = th_first_effect(edges, io, th_f(member, 4))
+                let reason = "method `" + name + "` of `impl " + owner + "[" + th_f(implementation, 4) +
+                    "]` reaches `print` " + how + ", trait `" + owner + "` declares it `pure` (bytes " +
+                    diagnostic_span(at, token_end(source, at)) + ")"
+                return th_error("E2S220", reason, th_int(member, 4), th_int(member, 5))
+            }
+        }
+        row = capture_line_end(raw, row) + 1
+    }
+    return program
+}
+
 fn th_program(source: Text, path: Text) -> Text {
     if len(source) > 1048576 { return th_error("E2S243", "trait HIR limit exceeded for source bytes", 1048576, 1048577) }
     let mut at = skip_lexical_trivia(source, 0)
@@ -42668,7 +42829,9 @@ fn th_program(source: Text, path: Text) -> Text {
     if hir_record_start(raw, "trait", 0) < 0 && hir_record_start(raw, "impl", 0) < 0 {
         return th_syntax(source, skip_trivia(source, 0), "trait or implementation")
     }
-    return th_bodies(source, path, raw)
+    let program = th_bodies(source, path, raw)
+    if starts_with(program, "error[") { return program }
+    return th_requirements(source, raw, program)
 }
 
 # #1273. The return expressions live beside the public postorder calls. Their
@@ -43157,6 +43320,7 @@ fn tc_emit_dictionary(hir: Text, types: Text, id: Text, start: Int, end: Int) ->
 fn tc_lower(hir: Text, start: Int, end: Int) -> Text {
     let plan = tc_plan(hir, start, end)
     if starts_with(plan, "error[") { return plan }
+    if contains(hir, "\ntc-use|") { return tc_unsupported(start, end) }
     let types = tc_types()
     let mut dictionaries = "/* Generated by the Kofun-written Stage 2 Core lowerer. */\n#include <stdbool.h>\n#include <stdint.h>\n\n"
     let mut prototypes = ""

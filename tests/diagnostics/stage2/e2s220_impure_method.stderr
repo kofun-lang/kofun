@@ -1,0 +1,1 @@
+error[E2S220]: method `same` of `impl Same[Int]` reaches `print` through `log`, trait `Same` declares it `pure` (bytes 99..103) at bytes 180..261

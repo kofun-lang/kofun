@@ -845,6 +845,23 @@ static void test_dual_sink(
     kofun_semantic_stream_destroy(stream);
 }
 
+/* #1757. The method implementation must point back to the pure requirement. */
+static void test_trait_purity_diagnostic(void) {
+    static const uint8_t source[] =
+        "trait Same[T] { pure fn same(read x: T) -> Int }\n"
+        "impl Same[Int] for Int {\n"
+        "    fn same(read x: Int) -> Int { return log(x) }\n"
+        "}\n"
+        "fn log(read x: Int) -> Int { print(x) return x }\n";
+    uint32_t method = source_offset(source, "fn same(read x: Int)");
+    uint32_t end = source_offset(source, "\n}\n");
+    uint32_t pure = source_offset(source, "pure fn");
+    const ExpectedDiagnostic expected = {
+        "E2S220", {method, end}, {pure, pure + 4u}, "pure requirement declared here"
+    };
+    test_dual_sink(source, sizeof(source) - 1u, "src/method.kofun", &expected);
+}
+
 /* #1244. Both the live sink and the replayed stream must point at the
  * returned identifier and the transfer or parameter that explains it. */
 static void test_authority_diagnostics(void) {
@@ -1238,6 +1255,7 @@ int main(int argc, char **argv) {
         invalid_source, invalid_length, "src/invalid.kofun", NULL
     );
     test_authority_diagnostics();
+    test_trait_purity_diagnostic();
     for (phase = AUDIT_BEGIN; phase <= AUDIT_END; phase += 1u) {
         if (phase == AUDIT_DIAGNOSTIC) continue;
         reject_phase_preserves_language(

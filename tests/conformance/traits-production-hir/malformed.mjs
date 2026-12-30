@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 // Independent half-open UTF-8 spans. «...» marks the offending source and
 // ‹...› marks an earlier declaration or the requirement being checked.
 // RFC-0005 assigns the three closed-scope diagnostics.
-function example(name, kind, marked, extra = {}) {
+export function example(name, kind, marked, extra = {}) {
     const result = { name, kind, ...extra };
     let source = "", pos = 0;
     for (const token of marked.matchAll(/«([^»]*)»|‹([^›]*)›/gu)) {
