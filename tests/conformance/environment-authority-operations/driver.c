@@ -29,7 +29,8 @@ static char *checked_getenv(const char *name) {
 }
 
 static void check_private(const char *data) {
-    if (data && (strstr(data, "environment-action|") || strstr(data, "environment-check\n") ||
+    if (data && (strstr(data, "environment-io|") || strstr(data, "environment-action|") ||
+                 strstr(data, "environment-check\n") ||
                  strstr(data, "profile|kofun.environment-authority/") || strstr(data, "entry-candidate|")))
         fail("private operation escaped");
 }

@@ -12,10 +12,14 @@ for level in 0 2; do
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic "-O$level" \
         -I"$root/bootstrap/stage2" "$cases/driver.c" -o "$work/driver-O$level"
 done
-node "$cases/check.mjs" "$work"
+node "$cases/check.mjs" "$work" "$@"
 
 # The CLI preserves diagnostics and does not run any partial program.
-for name in e350_missing_authority e351_outside_grant; do
+fixtures="e350_missing_authority e351_outside_grant"
+if test "${1-}" = --compiler; then
+    fixtures="$fixtures e356_pure_environment_read"
+fi
+for name in $fixtures; do
     src="$root/tests/diagnostics/stage2/$name"
     printf 'saved executable\n' >"$work/program"
     printf 'saved C\n' >"$work/program.c"
@@ -32,4 +36,4 @@ for name in e350_missing_authority e351_outside_grant; do
         printf 'saved C\n' | cmp - "$work/program.c" || fail "C overwritten"
     done
 done
-echo 'PASS: check, build and run preserve E350/E351 and both destinations'
+echo 'PASS: check, build and run preserve environment diagnostics and both destinations'

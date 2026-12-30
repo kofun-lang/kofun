@@ -30,7 +30,8 @@ this profile. The affine walk still rejects break and continue with E2S236.
 - `facts.mjs` checks nominal argument, operation, owner and result identities,
   byte spans, binding declarations, transfers and read effects. Mutations
   remove identities and moves, confuse unknown with empty and inject an
-  unauthorized read. E356 remains the responsibility of #1246.
+  unauthorized read. The [integrated gate](../environment-authority-compiler/README.md)
+  checks E356 and cross-owner precedence with the same adapters.
 - `check.mjs` compares the hosted compiler and both native adapters at O0
   and O2. The driver checks repeated requests, including mixed successes
   and failures in one process and different inputs at the same address.

@@ -1,0 +1,11 @@
+# diagnostic-mode: compile
+# expect-code: E356
+# expect-span: bytes 214..216
+fn fetch(read of a: EnvironmentAuthority, read key k: EnvironmentKey) -> Int {
+    let value = Environment.get(a, k)
+    return 1
+}
+pure fn guard(read of a: EnvironmentAuthority, read key k: EnvironmentKey) -> Int {
+    return fetch(of: a, key: k)
+}
+fn main() -> Int { return 0 }

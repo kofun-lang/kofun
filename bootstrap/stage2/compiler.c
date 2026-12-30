@@ -40814,10 +40814,13 @@ static bool has_pure_callable_requirement(const char *source) {
  * of the fixed point over there is exactly the duplicated inference the
  * criterion forbids.
  */
-static char *pure_boundary_violation(
+static char *environment_effect_error(const char *, const char *, int64_t);
+
+static char *pure_boundary_checked(
     const char *source,
     const char *roots,
-    const char *code
+    const char *code,
+    const char *effects
 ) {
     char *annotated = annotated_pure_declarations(source);
     int64_t length;
@@ -40828,7 +40831,8 @@ static char *pure_boundary_violation(
         return owned_text("ok");
     }
     length = source_length(source);
-    char *io_set = inferred_io_functions(source, roots);
+    char *io_set = effects ? copy_span(effects, 0, (int64_t)strcspn(effects, "\n")) :
+                             inferred_io_functions(source, roots);
     function_start = next_function_start(source, 0);
     while (function_start < length) {
         int64_t function_close = function_end(source, function_start);
@@ -40849,6 +40853,14 @@ static char *pure_boundary_violation(
         annotated_here = strstr(annotated, declaration.data) != NULL;
         free(declaration.data);
         if (annotated_here && strstr(io_set, key.data) != NULL) {
+            if (effects) {
+                char *problem = environment_effect_error(effects, name, function_start);
+                free(key.data);
+                free(name);
+                free(io_set);
+                free(annotated);
+                return problem;
+            }
             /*
              * Name the first forcing thing, not merely that it is io: the root
              * when the body reaches it directly, otherwise a root the body
@@ -40898,6 +40910,10 @@ static char *pure_boundary_violation(
     free(io_set);
     free(annotated);
     return owned_text("ok");
+}
+
+static char *pure_boundary_violation(const char *source, const char *roots, const char *code) {
+    return pure_boundary_checked(source, roots, code, NULL);
 }
 
 /*
@@ -41063,6 +41079,19 @@ static char *discarded_pure_call_error(
     io_set = inferred_io_functions(source, roots);
     {
         Buffer key;
+        int64_t environment = authority_entry_checking(hir)
+            ? hir_record_start(hir, "environment-io", 0) : -1;
+        if (environment >= 0) {
+            const char *row = hir + environment + strlen("environment-io");
+            char *line = copy_span(row, 0, (int64_t)strcspn(row, "\n"));
+            Buffer combined;
+            buffer_init(&combined);
+            buffer_append(&combined, io_set);
+            buffer_append(&combined, line);
+            free(line);
+            free(io_set);
+            io_set = combined.data;
+        }
         buffer_init(&key);
         buffer_format(&key, "|%s|", name);
         refused = strstr(io_set, key.data) == NULL;
@@ -56054,15 +56083,19 @@ static char *environment_residual(EnvironmentCheck *check, int64_t at, int64_t p
     return environment_unsupported(source, at);
 }
 
+static const char *environment_owner(EnvironmentCheck *check, const char *name) {
+    const char *hex = environment_keep(check, scoped_hir_text_hex(name));
+    return environment_keep(check, scoped_hir_hash_frame("kofun.stage2.authority-owner/v1",
+                                                         hex, "", "", ""));
+}
+
 static char *environment_rows(EnvironmentCheck *check) {
     const char *source = check->source, *hir = check->hir;
     buffer_format(&check->rows, "\nprofile|%s\n", environment_profile());
     for (int64_t fn = hir_record_start(hir, "hir-function", 0); fn >= 0;
          fn = hir_record_start(hir, "hir-function", fn + 1)) {
         const char *name = environment_keep(check, function_name(source, af_number(hir + fn, 1)));
-        const char *hex = environment_keep(check, scoped_hir_text_hex(name));
-        const char *owner = environment_keep(check, scoped_hir_hash_frame("kofun.stage2.authority-owner/v1",
-                                                                         hex, "", "", ""));
+        const char *owner = environment_owner(check, name);
         const char *body = environment_field(check, hir + fn, 3);
         int64_t open = decimal_value(environment_keep(check, hir_scope_field(hir, body, 4)));
         int64_t close = decimal_value(environment_keep(check, hir_scope_field(hir, body, 5))) - 1;
@@ -56147,6 +56180,7 @@ static char *environment_rows(EnvironmentCheck *check) {
     return NULL;
 }
 
+static char *environment_effects(EnvironmentCheck *, const char *, const char *);
 static char *environment_check(EnvironmentCheck *, const char *, const char *);
 
 static char *environment_query(const char *source) {
@@ -56201,7 +56235,14 @@ static char *environment_check(EnvironmentCheck *check, const char *view, const 
     char *error = environment_payload_flow(check->source, view, check->rows.data, &payloads);
     environment_keep(check, payloads.data);
     if (error) { free(facts.data); return error; }
+    const char *effects = environment_keep(check, environment_effects(check, view, checked));
+    facts.length = boundary;
     facts.data[boundary] = '\0';
+    if (*effects) {
+        char *names = copy_span(effects, 0, (int64_t)strcspn(effects, "\n"));
+        buffer_format(&facts, "environment-io%s\n", names);
+        free(names);
+    }
     char *carrier = lower_c_for_entry(view, facts.data, -1);
     hir_index_invalidate();
     free(facts.data);
@@ -56212,6 +56253,11 @@ static char *environment_check(EnvironmentCheck *check, const char *view, const 
     char *pure = validate_pure_annotations(view);
     if (!strncmp(pure, "error[", 6)) return pure;
     free(pure);
+    if (*effects) {
+        char *problem = pure_boundary_checked(view, "", "E356", effects);
+        if (!strncmp(problem, "error[", 6)) return problem;
+        free(problem);
+    }
     buffer_append(&check->rows, flow);
     buffer_append(&check->rows, payloads.data);
     int64_t entry = hir_record_start(flow, "entry-candidate", 0);
@@ -57722,6 +57768,140 @@ static char *th_io_round(const ThTable *edges, const char *known) {
             buffer_format(&found, "%s|", edge->f[1]);
     }
     return found.data;
+}
+
+/* The environment operation query has already authorized and resolved
+ * each io row. Key the same fixed point used by the trait checker by
+ * declaration positions in the byte-preserving Core view. */
+static void environment_call_edges(const char *source, const char *hir, const char *entry,
+                                   Buffer *edges) {
+    int64_t caller = af_number(entry, 1);
+    char *body = hir_field(entry, 0, 3);
+    char *left = hir_scope_field(hir, body, 4);
+    char *right = hir_scope_field(hir, body, 5);
+    int64_t open = decimal_value(left), end = decimal_value(right) - 1;
+    free(right);
+    free(left);
+    free(body);
+    int64_t previous = open;
+    for (int64_t pos = fixed_match_next(source, open); pos < end; ) {
+        int64_t next = fixed_match_next(source, pos);
+        if (!token_equal(source, previous, "fn") && !token_equal(source, previous, ".") &&
+            !strcmp(token_kind(source, pos), "identifier")) {
+            char *name = token_copy(source, pos);
+            int64_t target = function_start_named(source, name);
+            if (target >= 0) {
+                char *binding = hir_use_binding_id(hir, pos);
+                if (!*binding && (token_equal(source, next, "(") || names_function_value(source, pos)) &&
+                    !enum_match_pattern_token(source, open, pos) &&
+                    !enum_initializer_constructor_token(source, open, pos) &&
+                    !record_initializer_constructor_token(source, open, pos))
+                    buffer_format(edges, "edge|%" PRId64 "|%" PRId64 "|%s|%" PRId64 "\n", caller, target, name, pos);
+                free(binding);
+            }
+            free(name);
+        }
+        previous = pos;
+        pos = next;
+    }
+}
+
+static char *environment_effects(EnvironmentCheck *check, const char *source, const char *hir) {
+    const char *rows = check->rows.data;
+    const char *first = strstr(rows, "\nio|");
+    if (!first) return owned_text("");
+    Buffer roots, sites, edges, names;
+    buffer_init(&roots);
+    buffer_init(&sites);
+    buffer_init(&edges);
+    buffer_init(&names);
+    buffer_append(&roots, "|");
+    buffer_append(&edges, "\n");
+    buffer_append(&names, "|");
+    int64_t count = 0;
+    for (int64_t fn = hir_record_start(hir, "hir-function", 0); fn >= 0;
+         fn = hir_record_start(hir, "hir-function", fn + 1)) {
+        int64_t at = af_number(hir + fn, 1);
+        const char *name = environment_keep(check, function_name(source, at));
+        const char *owner = environment_owner(check, name);
+        for (const char *io = first; io; io = strstr(io + 1, "\nio|")) {
+            char *id = hir_field(io + 1, 0, 2);
+            bool same = !strcmp(id, owner);
+            free(id);
+            if (!same) continue;
+            buffer_format(&roots, "%" PRId64 "|", at);
+            buffer_format(&sites, "site|%" PRId64 "|%s|%" PRId64 "|%" PRId64 "\n",
+                          at, name, af_number(io + 1, 3), af_number(io + 1, 4));
+            break;
+        }
+        environment_call_edges(source, hir, hir + fn, &edges);
+        ++count;
+    }
+    ThTable calls = th_table(edges.data);
+    char *known = inferred_io_summary(source, roots.data, count, &calls);
+    th_table_free(&calls);
+    free(roots.data);
+    for (int64_t fn = hir_record_start(hir, "hir-function", 0); fn >= 0;
+         fn = hir_record_start(hir, "hir-function", fn + 1)) {
+        const char *at = environment_field(check, hir + fn, 1);
+        if (th_reaches(known, at))
+            buffer_format(&names, "%s|", environment_keep(check, function_name(source, decimal_value(at))));
+    }
+    free(known);
+    /* Discarded calls need just the callee set with lexical exclusions.
+     * Site and edge rows stay private to the boundary diagnostic. */
+    char *resolved = effect_roots_resolved(source, hir, names.data);
+    free(names.data);
+    Buffer result;
+    buffer_init(&result);
+    buffer_format(&result, "%s\n%s%s", resolved, sites.data, edges.data);
+    free(resolved);
+    free(sites.data);
+    free(edges.data);
+    return result.data;
+}
+
+/* The fixed point has established the violation. Prefer a direct read
+ * and otherwise visit callees in lexical order. Expanding each owner
+ * once bounds the stack by the number of edges even through cycles. */
+static char *environment_effect_error(const char *effects, const char *name, int64_t start) {
+    ThTable table = th_table(strchr(effects, '\n') + 1);
+    const char **pending = allocate((table.count + 1) * sizeof(*pending));
+    char key[32];
+    snprintf(key, sizeof(key), "%" PRId64, start);
+    size_t count = 0;
+    pending[count++] = key;
+    Buffer seen;
+    buffer_init(&seen);
+    buffer_append(&seen, "|");
+    char *error = NULL;
+    while (count) {
+        const char *caller = pending[--count];
+        if (th_reaches(seen.data, caller)) continue;
+        buffer_format(&seen, "%s|", caller);
+        const ThRow *site = th_get(&table, "site", caller);
+        if (site) {
+            int64_t at = th_int(site, 3), end = th_int(site, 4);
+            Buffer message;
+            buffer_init(&message);
+            buffer_format(&message, "error[E356]: environment read is impure; this boundary does not admit io; "
+                          "`pure fn %s` at bytes %" PRId64 "..%" PRId64 "; `Environment.get` in `%s` at bytes %"
+                          PRId64 "..%" PRId64, name, start, start + 2, site->f[2], at, end);
+            stage2_diagnostic_set("E356", start, start + 2, true, message.data);
+            stage2_diagnostic_related(at, end, "environment read here");
+            error = message.data;
+            break;
+        }
+        for (size_t i = table.count; i > 0; --i) {
+            const ThRow *edge = &table.rows[i - 1];
+            if (!strcmp(edge->f[0], "edge") && !strcmp(edge->f[1], caller))
+                pending[count++] = edge->f[2];
+        }
+    }
+    free(pending);
+    free(seen.data);
+    th_table_free(&table);
+    return error ? error : lower_error("E2S236", "unsupported authority flow shape", start);
 }
 
 static ThTable th_effect_edges(const ThTable *hir, int64_t *count) {

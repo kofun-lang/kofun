@@ -31,7 +31,7 @@ export function readOrigin({ owner, span }) {
 
 function binding(doc, at, name) {
     const before = doc.slice(0, at);
-    const positions = ["Ok(", "Err(", "A(", "take ", "read ", "edit "].map(token => {
+    const positions = ["Ok(", "Err(", "A(", "take ", "read ", "edit ", "read of ", "read key "].map(token => {
         const at = before.lastIndexOf(token + name + (token.endsWith("(") ? ")" : ":"));
         return at < 0 ? -1 : at + token.length;
     });

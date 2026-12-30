@@ -5,12 +5,15 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { bytes, loadCompiler, text } from "../../../bootstrap/stage2/host-driver.mjs";
-import { cases } from "./cases.mjs";
+import { cases as operations } from "./cases.mjs";
 import { checkFacts, proveChecks, readOrigin } from "./facts.mjs";
 import { checkKeys } from "./profile.mjs";
 
-const [work] = process.argv.slice(2);
-assert.ok(work, "usage: node check.mjs WORK");
+const [work, mode] = process.argv.slice(2);
+assert.ok(work && (!mode || mode === "--compiler"), "usage: node check.mjs WORK [--compiler]");
+const integration = mode && await import("../environment-authority-compiler/cases.mjs");
+const cases = integration ? integration.cases : operations;
+assert.equal(new Set(cases.map(item => item.name)).size, cases.length);
 const directory = fs.mkdtempSync(path.resolve(work, "sources-"));
 function native(level, args, populated = false) {
     const env = { ...process.env };
@@ -51,6 +54,7 @@ const hosted = loadCompiler({
 const effects = value => value.split("\n").filter(line => line.startsWith("io|"));
 function verifyEffects(item, rows, value) {
     // Observe the actual inputs before a losing operation is discarded.
+    if (item.origins) assert.deepEqual(rows, item.origins.map(readOrigin), item.name);
     if (item.noEffects) assert.deepEqual(rows, [], item.name);
     if (item.code === "E350" || item.code === "E351") {
         const expected = item.eligible ? [readOrigin(item.eligible)] : [];
@@ -83,6 +87,10 @@ function parse(item, result) {
     verifyEffects(item, lines, data);
     checkFacts(item, data);
     proveChecks(item, data);
+    if (name === "pure-read") {
+        assert.throws(() => verifyEffects(item, lines.slice(1), data), assert.AssertionError);
+        assert.throws(() => verifyEffects(item, lines.toReversed(), data), assert.AssertionError);
+    }
     if (name === "outside-pure") {
         assert.throws(() => verifyEffects(item, ["io|unapproved"], data), assert.AssertionError);
     }
@@ -109,7 +117,10 @@ for (const [index, item] of cases.entries()) {
             for (const entry of ["cli", "api"]) {
                 const { status, stdout, stderr } = native(level, [entry, ...args], pass);
                 const report = { status, stdout, stderr };
-                if (!baseline) baseline = { report, ...parse(item, report) };
+                if (!baseline) {
+                    baseline = { report, ...parse(item, report) };
+                    if (integration) integration.proveBoundary(item, report, parse);
+                }
                 assert.deepEqual(report, baseline.report, item.name + " " + entry + " O" + level);
                 preserved();
             }
@@ -129,8 +140,11 @@ for (const [index, item] of cases.entries()) {
 }
 
 const sequence = ["two-reads", "direct-pure", "reused-parent", "outside-pure", "read-unknown", "two-reads"];
-for (const names of [sequence, sequence.slice().reverse(), ["same-a", "same-b", "direct-pure"],
-    ["owners-fetch-first", "owners-lookup-first", "owners-noise-first", "owners-noise-last"]]) {
+const mixed = integration ? integration.mixed : [
+    sequence, sequence.slice().reverse(), ["same-a", "same-b", "direct-pure"],
+    ["owners-fetch-first", "owners-lookup-first", "owners-noise-first", "owners-noise-last"],
+];
+for (const names of mixed) {
     const records = names.map(name => batches.get(name));
     for (const level of [0, 2]) {
         for (const entry of ["cli", "api", "buffer"]) {
