@@ -1041,6 +1041,11 @@ tasks:
     cmds:
       - "sh tests/conformance/adt-pattern-hir/check.sh"
 
+  adt-usefulness-stage2:
+    desc: "Check typed ADT match coverage, redundancy, diagnostic spans and analysis limits"
+    cmds:
+      - "sh tests/conformance/adt-usefulness-stage2/check.sh"
+
   wasi-host-matrix-policy:
     desc: "Validate the pinned wasm32-wasi-command1 host matrix and its refusals"
     cmds:
@@ -1929,6 +1934,7 @@ tasks:
             wasi-command-memory \
             adt-match-v2-contract \
             adt-pattern-hir \
+            adt-usefulness-stage2 \
             wasi-host-matrix-policy \
             wasi-command-projection-contract \
             atomic-write-authority-contract \

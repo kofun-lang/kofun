@@ -507,7 +507,7 @@ do
 done
 assert_num 'manifest transitive repository source closure' \
     "$(awk -F '\t' '$1 == "source" { count++ } END { print count + 0 }' \
-        "$bundle/manifest-v1.tsv")" -eq 11
+        "$bundle/manifest-v1.tsv")" -eq 12
 assert_not_grep 'manifest source rows contain no checkout-specific path' \
     -F "source	$ROOT/" "$bundle/manifest-v1.tsv"
 
@@ -698,8 +698,8 @@ chmod 0755 "$root_mode"
 expect_invalid_bundle root-mode "$root_mode" \
     'object bundle directory is mutable (mode must be 0555)'
 
-# Content, not mtime, closes the source identity.  The probe carries the exact
-# eleven-file tree. Change a single input and restore its timestamp.
+# Copy the complete source tree and change one input at a time, preserving
+# its timestamp so the validator must detect the changed bytes.
 source_probe=$WORK/source-probe
 mkdir -p "$source_probe/bin"
 printf '%s\n' '#!/bin/sh' \
@@ -712,7 +712,8 @@ do
     mkdir -p "$source_probe/$(dirname -- "$source_path")"
     cp -p "$ROOT/$source_path" "$source_probe/$source_path"
 done
-for input in compiler.c scoped_c11.h scoped_program.h; do
+kofun_stage2_fuzz_sanitizer_objects_validate "$source_probe" "$bundle" "$real_cc"
+for input in compiler.c adt_usefulness_v2.c scoped_c11.h scoped_program.h; do
     cp -p "$source_probe/bootstrap/stage2/$input" \
         "$source_probe/compiler.reference"
     printf '\n' >>"$source_probe/bootstrap/stage2/$input"

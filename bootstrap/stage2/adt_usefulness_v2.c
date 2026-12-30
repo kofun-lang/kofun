@@ -1,11 +1,10 @@
 /*
  * Bounded recursive pattern-matrix usefulness oracle.
  *
- * This is independent analysis evidence, not production typing or lowering. It
- * reads one canonical, already-resolved model — nominal ADTs, ordered
- * constructors with typed fields, and resolved pattern trees — and answers the
- * two questions a match raises: is any alternative unreachable, and is the
- * match exhaustive.
+ * The CLI reads an independent, already-resolved model. Stage 2 provides
+ * the same input directly from typed pattern HIR. Both analyze nominal ADTs,
+ * ordered constructors with typed fields and resolved pattern trees to
+ * detect unreachable alternatives and non-exhaustive matches.
  *
  * It replaces a one-level model that could see a scrutinee column and at most
  * one payload column. Everything here is recursive, and for one reason: a
@@ -55,21 +54,44 @@
 #define NAME_LIMIT 64u
 #define LINE_LIMIT 4096u
 #define INPUT_LIMIT (UINT64_C(1024) * UINT64_C(1024))
+/* The standalone model tests products and its own file limits. The
+ * production profile is unary, with 64 declarations, eight concrete
+ * instances each, four primitive types, 64 constructors per enum and at
+ * most 512 pattern nodes (hence at most 512 distinct literal cases). */
+#ifdef KOFUN_USEFULNESS_EMBEDDED
+#define ADT_LIMIT (64u * 8u + 4u)
+#define CONSTRUCTOR_LIMIT (64u * 8u * 64u + 512u + 4u)
+#define FIELD_LIMIT 1u
+#define ROW_LIMIT (64u * 8u)
+/* Keep a tail slot for the shared product specializer. */
+#define COLUMN_LIMIT 2u
+#define NODE_LIMIT (ROW_LIMIT * 16u + 1u)
+#else
 #define ADT_LIMIT 16u
 #define CONSTRUCTOR_LIMIT 64u
 #define FIELD_LIMIT 4u
 #define TYPE_DEPTH_LIMIT 8u
-#define ARM_LIMIT 64u
-#define ALTERNATIVE_LIMIT 8u
+#define NODE_LIMIT 1024u
 #define ROW_LIMIT 128u
 #define COLUMN_LIMIT 32u
-#define NODE_LIMIT 1024u
+#endif
+#define ARM_LIMIT 64u
+#define ALTERNATIVE_LIMIT 8u
 #define ROLE_LIMIT 32u
 #define RECURSION_LIMIT 40u
 #define ARENA_ROWS ((size_t)(RECURSION_LIMIT + 2u) * (size_t)(ROW_LIMIT + 1u))
 #define PATH_LIMIT 64u
+#ifdef KOFUN_USEFULNESS_EMBEDDED
+/* One closed payload can extend a depth-sixteen path by a wildcard. */
+#define WITNESS_TEXT_LIMIT (18u * (NAME_LIMIT + 8u))
+#else
 #define WITNESS_TEXT_LIMIT 512u
+#endif
+#ifndef KOFUN_ADT_USEFULNESS_VISITS
 #define OPERATION_LIMIT UINT64_C(65536)
+#else
+#define OPERATION_LIMIT ((uint64_t)KOFUN_ADT_USEFULNESS_VISITS)
+#endif
 
 /*
  * The three diagnostics this oracle produces, and no others. E2S110 covers
@@ -96,13 +118,13 @@ typedef struct {
 } Constructor;
 
 typedef enum {
-    PATTERN_WILDCARD,
-    PATTERN_BINDING,
-    PATTERN_CONSTRUCTOR
-} PatternKind;
+    MATRIX_WILDCARD,
+    MATRIX_BINDING,
+    MATRIX_CONSTRUCTOR
+} MatrixPatternKind;
 
 typedef struct {
-    PatternKind kind;
+    MatrixPatternKind kind;
     size_t constructor;
     size_t role;
     size_t field_count;
@@ -193,11 +215,14 @@ typedef struct {
     size_t arena_used;
     uint64_t operations;
 
+    /* The consumer supplies its own source map for the rejected member. */
+    size_t rejected_member;
+    char witness[WITNESS_TEXT_LIMIT];
     char code[16];
     char message[2048];
 } Program;
 
-static bool fail(Program *program, const char *code, const char *message) {
+static bool matrix_fail(Program *program, const char *code, const char *message) {
     if (program->code[0] == '\0') {
         (void)snprintf(program->code, sizeof(program->code), "%s", code);
         (void)snprintf(program->message, sizeof(program->message), "%s", message);
@@ -205,6 +230,7 @@ static bool fail(Program *program, const char *code, const char *message) {
     return false;
 }
 
+#ifndef KOFUN_USEFULNESS_EMBEDDED
 static bool fail_line(
     Program *program,
     const char *code,
@@ -213,8 +239,9 @@ static bool fail_line(
 ) {
     char message[256];
     (void)snprintf(message, sizeof(message), "%s at line %zu", subject, line);
-    return fail(program, code, message);
+    return matrix_fail(program, code, message);
 }
+#endif
 
 /*
  * One checked visit. Every loop and every recursion that can grow with the
@@ -242,13 +269,14 @@ static bool step(Program *program) {
         "usefulness analysis exceeds %" PRIu64 " operations",
         OPERATION_LIMIT
     );
-    return fail(program, CODE_MODEL, message);
+    return matrix_fail(program, CODE_MODEL, message);
 }
 
 /* ------------------------------------------------------------------------ */
 /* Lexical helpers                                                           */
 /* ------------------------------------------------------------------------ */
 
+#ifndef KOFUN_USEFULNESS_EMBEDDED
 static bool valid_id(const char *value) {
     size_t index;
     if (strlen(value) != ID_LENGTH) return false;
@@ -325,6 +353,7 @@ static const char *ordered_value(const char *field, const char *key) {
     if (strncmp(field, key, length) != 0 || field[length] != '=') return NULL;
     return field + length + 1u;
 }
+#endif
 
 static int64_t adt_index(const Program *program, const char *id) {
     size_t index;
@@ -334,6 +363,7 @@ static int64_t adt_index(const Program *program, const char *id) {
     return -1;
 }
 
+#ifndef KOFUN_USEFULNESS_EMBEDDED
 static int64_t constructor_index(const Program *program, const char *id) {
     size_t index;
     for (index = 0u; index < program->constructor_count; index += 1u) {
@@ -343,6 +373,7 @@ static int64_t constructor_index(const Program *program, const char *id) {
     }
     return -1;
 }
+#endif
 
 static size_t owner_constructor_count(const Program *program, size_t adt) {
     size_t index;
@@ -372,6 +403,7 @@ static int64_t constructor_at_ordinal(
     return -1;
 }
 
+#ifndef KOFUN_USEFULNESS_EMBEDDED
 static bool intern_role(Program *program, const char *name, size_t *role) {
     size_t index;
     for (index = 0u; index < program->role_count; index += 1u) {
@@ -381,7 +413,7 @@ static bool intern_role(Program *program, const char *name, size_t *role) {
         }
     }
     if (program->role_count >= ROLE_LIMIT) {
-        return fail(
+        return matrix_fail(
             program, CODE_MODEL, "usefulness input exceeds 32 binding roles");
     }
     (void)snprintf(
@@ -408,7 +440,7 @@ static bool parse_adt(
         return fail_line(program, CODE_MODEL, "malformed ADT record", line);
     }
     if (program->adt_count >= ADT_LIMIT) {
-        return fail(program, CODE_MODEL, "usefulness input exceeds 16 ADTs");
+        return matrix_fail(program, CODE_MODEL, "usefulness input exceeds 16 ADTs");
     }
     if (!valid_id(id) || !valid_name(name)) {
         return fail_line(program, CODE_MODEL, "malformed ADT record", line);
@@ -439,7 +471,7 @@ static bool parse_constructor_fields(
                 program, CODE_MODEL, "malformed constructor field list", line);
         }
         if (constructor->field_count >= FIELD_LIMIT) {
-            return fail(
+            return matrix_fail(
                 program, CODE_MODEL, "usefulness constructor exceeds 4 fields");
         }
         memcpy(item, cursor, ID_LENGTH);
@@ -497,7 +529,7 @@ static bool parse_constructor(
             program, CODE_MODEL, "malformed constructor record", line);
     }
     if (program->constructor_count >= CONSTRUCTOR_LIMIT) {
-        return fail(
+        return matrix_fail(
             program, CODE_MODEL, "usefulness input exceeds 64 constructors");
     }
     constructor = &program->constructors[program->constructor_count];
@@ -530,14 +562,14 @@ static bool parse_target(
         return fail_line(program, CODE_MODEL, "malformed target record", line);
     }
     if (program->has_target) {
-        return fail(
+        return matrix_fail(
             program, CODE_MODEL, "usefulness input declares two targets");
     }
     /* Resolved here rather than in validation, because every pattern parsed
      * afterwards is typed against it. */
     resolved = adt_index(program, adt);
     if (resolved < 0) {
-        return fail(program, CODE_MODEL, "target ADT identity is absent");
+        return matrix_fail(program, CODE_MODEL, "target ADT identity is absent");
     }
     memcpy(program->target, adt, ID_LENGTH + 1u);
     program->target_adt = (size_t)resolved;
@@ -562,7 +594,7 @@ static bool parse_arm(
         return fail_line(program, CODE_MODEL, "malformed arm record", line);
     }
     if (program->arm_count >= ARM_LIMIT) {
-        return fail(program, CODE_MODEL, "usefulness input exceeds 64 arms");
+        return matrix_fail(program, CODE_MODEL, "usefulness input exceeds 64 arms");
     }
     if (!parse_size(index, &declared)) {
         return fail_line(program, CODE_MODEL, "malformed arm record", line);
@@ -590,10 +622,11 @@ static bool parse_arm(
     program->arm_count += 1u;
     return true;
 }
+#endif
 
 static bool take_node(Program *program, size_t *node) {
     if (program->node_count >= NODE_LIMIT) {
-        return fail(
+        return matrix_fail(
             program, CODE_MODEL, "usefulness input exceeds 1024 pattern nodes");
     }
     *node = program->node_count;
@@ -602,6 +635,7 @@ static bool take_node(Program *program, size_t *node) {
     return true;
 }
 
+#ifndef KOFUN_USEFULNESS_EMBEDDED
 static bool add_role(
     Program *program,
     Alternative *alternative,
@@ -616,7 +650,7 @@ static bool add_role(
         }
     }
     if (alternative->role_count >= ROLE_LIMIT) {
-        return fail(
+        return matrix_fail(
             program,
             CODE_MODEL,
             "usefulness alternative exceeds 32 bound roles"
@@ -657,13 +691,13 @@ static bool parse_pattern(
     size_t node = 0u;
     if (!step(program)) return false;
     if (depth > TYPE_DEPTH_LIMIT) {
-        return fail(program, CODE_MODEL, "usefulness pattern exceeds depth 8");
+        return matrix_fail(program, CODE_MODEL, "usefulness pattern exceeds depth 8");
     }
     if (!take_node(program, &node)) return false;
     *node_out = node;
 
     if (text[0] == '_') {
-        program->nodes[node].kind = PATTERN_WILDCARD;
+        program->nodes[node].kind = MATRIX_WILDCARD;
         *cursor = text + 1;
         return true;
     }
@@ -695,7 +729,7 @@ static bool parse_pattern(
         }
         if (!intern_role(program, name, &role)) return false;
         if (!add_role(program, alternative, role, line)) return false;
-        program->nodes[node].kind = PATTERN_BINDING;
+        program->nodes[node].kind = MATRIX_BINDING;
         program->nodes[node].role = role;
         *cursor = text + length;
         return true;
@@ -729,7 +763,7 @@ static bool parse_pattern(
                 line
             );
         }
-        program->nodes[node].kind = PATTERN_CONSTRUCTOR;
+        program->nodes[node].kind = MATRIX_CONSTRUCTOR;
         program->nodes[node].constructor = (size_t)resolved;
         program->nodes[node].field_count = constructor->field_count;
         text += ID_LENGTH;
@@ -838,11 +872,11 @@ static bool parse_alternative(
         );
     }
     if (arm->alternative_count >= ALTERNATIVE_LIMIT) {
-        return fail(
+        return matrix_fail(
             program, CODE_MODEL, "usefulness arm exceeds 8 alternatives");
     }
     if (program->alternative_count >= ROW_LIMIT) {
-        return fail(
+        return matrix_fail(
             program, CODE_MODEL, "usefulness input exceeds 128 alternatives");
     }
     alternative = &program->alternatives[program->alternative_count];
@@ -871,7 +905,7 @@ static bool read_input(Program *program, const char *path) {
     uint64_t consumed = 0u;
     bool saw_header = false;
     if (input == NULL) {
-        return fail(program, CODE_MODEL, "cannot open the usefulness model");
+        return matrix_fail(program, CODE_MODEL, "cannot open the usefulness model");
     }
     while (fgets(line, (int)sizeof(line), input) != NULL) {
         char *fields[8];
@@ -881,7 +915,7 @@ static bool read_input(Program *program, const char *path) {
         consumed += (uint64_t)length;
         if (consumed > INPUT_LIMIT) {
             (void)fclose(input);
-            return fail(program, CODE_MODEL, "usefulness input exceeds 1 MiB");
+            return matrix_fail(program, CODE_MODEL, "usefulness input exceeds 1 MiB");
         }
         if (length > 0u && line[length - 1u] == '\n') {
             line[--length] = '\0';
@@ -894,7 +928,7 @@ static bool read_input(Program *program, const char *path) {
         if (!saw_header) {
             if (strcmp(line, "kofun-adt-usefulness/v2") != 0) {
                 (void)fclose(input);
-                return fail(
+                return matrix_fail(
                     program, CODE_MODEL, "usefulness input has no v2 header");
             }
             saw_header = true;
@@ -924,12 +958,12 @@ static bool read_input(Program *program, const char *path) {
     }
     if (ferror(input)) {
         (void)fclose(input);
-        return fail(program, CODE_MODEL, "cannot read the usefulness model");
+        return matrix_fail(program, CODE_MODEL, "cannot read the usefulness model");
     }
     (void)fclose(input);
     if (program->code[0] != '\0') return false;
     if (!saw_header) {
-        return fail(program, CODE_MODEL, "usefulness input has no v2 header");
+        return matrix_fail(program, CODE_MODEL, "usefulness input has no v2 header");
     }
     return true;
 }
@@ -961,7 +995,7 @@ static bool type_depth(
         return true;
     }
     if (visiting[adt]) {
-        return fail(
+        return matrix_fail(
             program,
             CODE_MODEL,
             "usefulness ADT signatures form a cycle, so the domain is infinite"
@@ -1006,13 +1040,13 @@ static bool validate_model(Program *program) {
     memset(computed, 0, sizeof(computed));
 
     if (program->adt_count == 0u) {
-        return fail(program, CODE_MODEL, "usefulness input declares no ADT");
+        return matrix_fail(program, CODE_MODEL, "usefulness input declares no ADT");
     }
     for (index = 0u; index < program->adt_count; index += 1u) {
         size_t other;
         for (other = 0u; other < index; other += 1u) {
             if (strcmp(program->adts[index].id, program->adts[other].id) == 0) {
-                return fail(program, CODE_MODEL, "duplicate ADT identity");
+                return matrix_fail(program, CODE_MODEL, "duplicate ADT identity");
             }
         }
     }
@@ -1020,18 +1054,18 @@ static bool validate_model(Program *program) {
         const Constructor *constructor = &program->constructors[index];
         size_t other;
         if (adt_index(program, constructor->owner) < 0) {
-            return fail(
+            return matrix_fail(
                 program, CODE_MODEL, "constructor owner identity is absent");
         }
         for (other = 0u; other < index; other += 1u) {
             const Constructor *previous = &program->constructors[other];
             if (strcmp(constructor->id, previous->id) == 0) {
-                return fail(
+                return matrix_fail(
                     program, CODE_MODEL, "duplicate constructor identity");
             }
             if (strcmp(constructor->owner, previous->owner) == 0 &&
                 constructor->ordinal == previous->ordinal) {
-                return fail(
+                return matrix_fail(
                     program, CODE_MODEL, "duplicate constructor ordinal");
             }
         }
@@ -1040,7 +1074,7 @@ static bool validate_model(Program *program) {
         size_t ordinal;
         size_t count = owner_constructor_count(program, index);
         if (count < 1u) {
-            return fail(
+            return matrix_fail(
                 program,
                 CODE_MODEL,
                 "each ADT requires at least one constructor"
@@ -1048,7 +1082,7 @@ static bool validate_model(Program *program) {
         }
         for (ordinal = 0u; ordinal < count; ordinal += 1u) {
             if (constructor_at_ordinal(program, index, ordinal) < 0) {
-                return fail(
+                return matrix_fail(
                     program,
                     CODE_MODEL,
                     "constructor ordinals are not contiguous"
@@ -1057,7 +1091,7 @@ static bool validate_model(Program *program) {
         }
     }
     if (!program->has_target) {
-        return fail(program, CODE_MODEL, "usefulness input declares no target");
+        return matrix_fail(program, CODE_MODEL, "usefulness input declares no target");
     }
     if (!type_depth(
             program,
@@ -1069,17 +1103,17 @@ static bool validate_model(Program *program) {
         return false;
     }
     if (program->target_depth > TYPE_DEPTH_LIMIT) {
-        return fail(program, CODE_MODEL, "target ADT signature exceeds depth 8");
+        return matrix_fail(program, CODE_MODEL, "target ADT signature exceeds depth 8");
     }
     if (program->arm_count == 0u) {
-        return fail(program, CODE_MODEL, "usefulness input declares no arm");
+        return matrix_fail(program, CODE_MODEL, "usefulness input declares no arm");
     }
     for (index = 0u; index < program->arm_count; index += 1u) {
         const Arm *arm = &program->arms[index];
         const Alternative *first;
         size_t other;
         if (arm->alternative_count == 0u) {
-            return fail(program, CODE_MODEL, "arm declares no alternative");
+            return matrix_fail(program, CODE_MODEL, "arm declares no alternative");
         }
         first = &program->alternatives[arm->first_alternative];
         for (other = 1u; other < arm->alternative_count; other += 1u) {
@@ -1099,12 +1133,13 @@ static bool validate_model(Program *program) {
                     arm->start,
                     arm->end
                 );
-                return fail(program, CODE_MODEL, message);
+                return matrix_fail(program, CODE_MODEL, message);
             }
         }
     }
     return true;
 }
+#endif
 
 /* ------------------------------------------------------------------------ */
 /* The usefulness relation                                                   */
@@ -1112,7 +1147,7 @@ static bool validate_model(Program *program) {
 
 static bool arena_take(Program *program, size_t count, MatrixRow **rows) {
     if (count > ARENA_ROWS - program->arena_used) {
-        return fail(
+        return matrix_fail(
             program, CODE_MODEL, "usefulness working set exceeds its arena");
     }
     *rows = &program->arena[program->arena_used];
@@ -1122,7 +1157,7 @@ static bool arena_take(Program *program, size_t count, MatrixRow **rows) {
 
 static bool record_width(Program *program, size_t width) {
     if (width > COLUMN_LIMIT) {
-        return fail(program, CODE_MODEL, "usefulness matrix exceeds 32 columns");
+        return matrix_fail(program, CODE_MODEL, "usefulness matrix exceeds 32 columns");
     }
     if (width > program->widest_column) program->widest_column = width;
     return true;
@@ -1152,7 +1187,7 @@ static bool specialize(
         size_t width;
         if (!step(program)) return false;
         head = &program->nodes[row->columns[0]];
-        if (head->kind == PATTERN_CONSTRUCTOR &&
+        if (head->kind == MATRIX_CONSTRUCTOR &&
             head->constructor != constructor) {
             continue;
         }
@@ -1161,7 +1196,7 @@ static bool specialize(
         target = &rows[kept++];
         target->width = width;
         for (field = 0u; field < item->field_count; field += 1u) {
-            target->columns[field] = head->kind == PATTERN_CONSTRUCTOR
+            target->columns[field] = head->kind == MATRIX_CONSTRUCTOR
                 ? head->fields[field]
                 : program->wildcard_node;
         }
@@ -1188,7 +1223,7 @@ static bool defaulted(Program *program, const Matrix *input, Matrix *output) {
         size_t field;
         if (!step(program)) return false;
         head = &program->nodes[row->columns[0]];
-        if (head->kind == PATTERN_CONSTRUCTOR) continue;
+        if (head->kind == MATRIX_CONSTRUCTOR) continue;
         target = &rows[kept++];
         target->width = row->width - 1u;
         for (field = 1u; field < row->width; field += 1u) {
@@ -1243,7 +1278,9 @@ static bool column_complete(
     size_t adt,
     bool *complete
 ) {
-    bool seen[CONSTRUCTOR_LIMIT];
+    /* A column has one owner. Local ordinals also keep the stack frame
+     * independent of the total number of instantiated signatures. */
+    bool seen[ROW_LIMIT + 1u];
     size_t total = owner_constructor_count(program, adt);
     size_t distinct = 0u;
     size_t index;
@@ -1252,9 +1289,12 @@ static bool column_complete(
         const PatternNode *head;
         if (!step(program)) return false;
         head = &program->nodes[matrix->rows[index].columns[0]];
-        if (head->kind != PATTERN_CONSTRUCTOR) continue;
-        if (seen[head->constructor]) continue;
-        seen[head->constructor] = true;
+        if (head->kind != MATRIX_CONSTRUCTOR) continue;
+        size_t ordinal = program->constructors[head->constructor].ordinal;
+        if (ordinal > ROW_LIMIT)
+            return matrix_fail(program, CODE_MODEL, "constructor ordinal exceeds the column bound");
+        if (seen[ordinal]) continue;
+        seen[ordinal] = true;
         distinct += 1u;
     }
     *complete = distinct >= total;
@@ -1289,13 +1329,13 @@ static bool first_absent_constructor(
         size_t index;
         bool named = false;
         if (constructor < 0) {
-            return fail(program, CODE_MODEL, "constructor ordinal is absent");
+            return matrix_fail(program, CODE_MODEL, "constructor ordinal is absent");
         }
         for (index = 0u; index < matrix->count && !named; index += 1u) {
             const PatternNode *head;
             if (!step(program)) return false;
             head = &program->nodes[matrix->rows[index].columns[0]];
-            if (head->kind == PATTERN_CONSTRUCTOR &&
+            if (head->kind == MATRIX_CONSTRUCTOR &&
                 head->constructor == (size_t)constructor) {
                 named = true;
             }
@@ -1331,7 +1371,7 @@ static bool useful(
 
     if (!step(program)) return false;
     if (depth > RECURSION_LIMIT) {
-        return fail(
+        return matrix_fail(
             program,
             CODE_MODEL,
             "usefulness analysis exceeds 40 nested columns"
@@ -1346,7 +1386,7 @@ static bool useful(
     adt = types->adts[0];
     head = &program->nodes[candidate->columns[0]];
 
-    if (head->kind == PATTERN_CONSTRUCTOR) {
+    if (head->kind == MATRIX_CONSTRUCTOR) {
         Matrix specialized;
         MatrixRow *narrowed_row = NULL;
         ColumnTypes narrowed;
@@ -1404,7 +1444,7 @@ static bool useful(
             size_t field;
             bool answer = false;
             if (constructor < 0) {
-                return fail(program, CODE_MODEL, "constructor ordinal is absent");
+                return matrix_fail(program, CODE_MODEL, "constructor ordinal is absent");
             }
             item = &program->constructors[(size_t)constructor];
             if (!specialize(
@@ -1505,7 +1545,7 @@ static bool render_witness(
     size_t field;
     if (!step(program)) return false;
     if (*used + NAME_LIMIT + 8u >= capacity) {
-        return fail(
+        return matrix_fail(
             program, CODE_MODEL, "usefulness witness exceeds its display bound");
     }
     if (*cursor >= path->length) {
@@ -1520,7 +1560,7 @@ static bool render_witness(
     }
     constructor = &program->constructors[(size_t)choice.constructor];
     if (strcmp(constructor->owner, program->adts[adt].id) != 0) {
-        return fail(program, CODE_MODEL, "witness constructor left its column");
+        return matrix_fail(program, CODE_MODEL, "witness constructor left its column");
     }
     *used += (size_t)snprintf(
         output + *used, capacity - *used, "%s", constructor->name);
@@ -1581,7 +1621,7 @@ static bool analyze(Program *program) {
     size_t arm_index;
 
     if (!take_node(program, &program->wildcard_node)) return false;
-    program->nodes[program->wildcard_node].kind = PATTERN_WILDCARD;
+    program->nodes[program->wildcard_node].kind = MATRIX_WILDCARD;
     program->widest_column = 1u;
 
     for (arm_index = 0u; arm_index < program->arm_count; arm_index += 1u) {
@@ -1613,11 +1653,11 @@ static bool analyze(Program *program) {
              */
             for (previous = 0u; previous < member; previous += 1u) {
                 const Alternative *item = &program->alternatives[previous];
-                if (!step(program)) return false;
                 if (item->arm != arm_index &&
                     program->arms[item->arm].guarded) {
                     continue;
                 }
+                if (!step(program)) return false;
                 preceding[count++] = previous;
             }
             if (!build_matrix(program, preceding, count, &above) ||
@@ -1636,6 +1676,7 @@ static bool analyze(Program *program) {
             program->arena_used = mark;
             if (answer) continue;
 
+            program->rejected_member = member;
             redundant += 1u;
             if (arm->alternative_count > 1u) {
                 char message[512];
@@ -1647,7 +1688,7 @@ static bool analyze(Program *program) {
                     arm->start,
                     arm->end
                 );
-                return fail(program, CODE_REDUNDANT, message);
+                return matrix_fail(program, CODE_REDUNDANT, message);
             }
         }
         if (redundant == arm->alternative_count) {
@@ -1659,7 +1700,7 @@ static bool analyze(Program *program) {
                 arm->start,
                 arm->end
             );
-            return fail(program, CODE_REDUNDANT, message);
+            return matrix_fail(program, CODE_REDUNDANT, message);
         }
         if (arm->guarded) continue;
         for (alternative_index = 0u;
@@ -1691,12 +1732,12 @@ static bool analyze(Program *program) {
         }
         program->arena_used = mark;
         if (answer) {
-            char rendered[WITNESS_TEXT_LIMIT];
-            char message[1024];
+            char *rendered = program->witness;
+            char message[2048];
             size_t cursor = 0u;
             size_t used = 0u;
             if (path.overflowed) {
-                return fail(
+                return matrix_fail(
                     program,
                     CODE_MODEL,
                     "usefulness witness exceeds 64 recorded positions"
@@ -1709,7 +1750,7 @@ static bool analyze(Program *program) {
                     &cursor,
                     program->target_adt,
                     rendered,
-                    sizeof(rendered),
+                    sizeof(program->witness),
                     &used)) {
                 return false;
             }
@@ -1720,7 +1761,7 @@ static bool analyze(Program *program) {
                 program->adts[program->target_adt].name,
                 rendered
             );
-            return fail(program, CODE_NON_EXHAUSTIVE, message);
+            return matrix_fail(program, CODE_NON_EXHAUSTIVE, message);
         }
     }
     return true;
@@ -1730,6 +1771,7 @@ static bool analyze(Program *program) {
 /* Publication                                                               */
 /* ------------------------------------------------------------------------ */
 
+#ifndef KOFUN_USEFULNESS_EMBEDDED
 static bool paths_alias(const char *input, const char *output) {
     struct stat input_stat;
     struct stat output_stat;
@@ -1752,13 +1794,13 @@ static bool publish(Program *program, const char *path) {
     size_t index;
     const Adt *target = &program->adts[program->target_adt];
     if (strlen(path) + 5u >= sizeof(temporary)) {
-        return fail(program, CODE_MODEL, "usefulness output path is too long");
+        return matrix_fail(program, CODE_MODEL, "usefulness output path is too long");
     }
     (void)snprintf(temporary, sizeof(temporary), "%s.tmp", path);
     (void)remove(temporary);
     output = fopen(temporary, "wb");
     if (output == NULL) {
-        return fail(program, CODE_MODEL, "cannot create usefulness transaction");
+        return matrix_fail(program, CODE_MODEL, "cannot create usefulness transaction");
     }
     fprintf(output, "kofun-adt-usefulness-result/v2\n");
     fprintf(
@@ -1820,7 +1862,7 @@ static bool publish(Program *program, const char *path) {
     if (fclose(output) != 0 || rename(temporary, path) != 0) {
         (void)remove(temporary);
         (void)remove(path);
-        return fail(program, CODE_MODEL, "cannot commit usefulness output");
+        return matrix_fail(program, CODE_MODEL, "cannot commit usefulness output");
     }
     return true;
 }
@@ -1859,3 +1901,4 @@ int main(int argc, char **argv) {
     }
     return 0;
 }
+#endif

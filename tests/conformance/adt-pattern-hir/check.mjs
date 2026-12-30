@@ -153,9 +153,15 @@ function ordinary(name, status, error = "") {
     }
 }
 ordinary("comment", 0);
-ordinary("nested", 3,
-    "error[E2S24]: general pattern syntax is parsed but not executable in Stage 2 Core at byte " +
-    nested.indexOf("Wrap(Present") + "\n");
+// Projection retains both alternatives. Ordinary checking now rejects the
+// second one even when the arm has a guard.
+function duplicate(name, source, alternative) {
+    const start = source.indexOf(alternative);
+    assert.ok(start >= 0);
+    ordinary(name, 1, "error[E2S26]: unreachable match alternative at bytes " +
+        start + ".." + (start + alternative.length) + "\n");
+}
+duplicate("nested", nested, "(Wrap(Present(item)))");
 
 // The original generic scrutinee now resolves to a concrete instance.
 const simple = records(compare({ name: "generic-subject", source: genericSubject() }));
@@ -185,8 +191,11 @@ for (const sample of genericCases()) {
     const document = compare(sample);
     checkGeneric(sample, document, genericDocument(name));
     if (name === "generic-swap") {
-        ordinary(name, 3, "error[E2S24]: general pattern syntax is parsed but not executable in Stage 2 Core at byte " +
-            source.indexOf("Hold(Right") + "\n");
+        duplicate(name, source, "(Hold(Right(n)))");
+        const complete = source.replace(" | (Hold(Right(n)))", "");
+        fs.writeFileSync(local("general.kofun"), complete);
+        ordinary("general", 3, "error[E2S24]: general pattern syntax is parsed but not executable in Stage 2 Core at byte " +
+            complete.indexOf("Hold(Right") + "\n");
     }
 }
 // Generic HIR lists written closed terms. Pattern resolution also counts

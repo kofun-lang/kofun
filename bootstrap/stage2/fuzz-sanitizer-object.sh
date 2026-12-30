@@ -15,6 +15,7 @@ kofun_stage2_fuzz_sanitizer_fail() {
 
 kofun_stage2_fuzz_sanitizer_source_paths() {
     printf '%s\n' \
+        bootstrap/stage2/adt_usefulness_v2.c \
         bootstrap/stage2/compiler.c \
         bootstrap/stage2/decimal_v1.c \
         bootstrap/stage2/decimal_v1.h \

@@ -1,0 +1,6 @@
+# code	adapter	channel	exit	primary-span	secondary-span	artifact
+E2S233	adt-usefulness-stage2	stdout	1	required	not-applicable	forbidden
+E2S234	adt-usefulness-stage2	stdout	1	required	not-applicable	forbidden
+E2S235	adt-usefulness-stage2	stdout	1	required	not-applicable	forbidden
+E2S25	adt-usefulness-stage2	stdout	1	required	not-applicable	forbidden
+E2S26	adt-usefulness-stage2	stdout	1	required	not-applicable	forbidden

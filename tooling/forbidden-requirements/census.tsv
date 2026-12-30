@@ -151,6 +151,7 @@ cc	invoke	1	required-today	required	tests/concurrency/hir/check.mjs
 cc	invoke	1	required-today	required	tests/concurrency/places/check.mjs
 cc	invoke	5	required-today	optional	tests/conformance/adt-exhaustiveness/run.sh
 cc	invoke	2	required-today	required	tests/conformance/adt-pattern-hir/check.sh
+cc	invoke	2	required-today	required	tests/conformance/adt-usefulness-stage2/check.sh
 cc	invoke	7	required-today	optional	tests/conformance/adt-usefulness-v2/run.sh
 cc	invoke	5	required-today	required	tests/conformance/adt/run.sh
 cc	invoke	1	required-today	required	tests/conformance/aggregate-bridge/run.sh
@@ -345,6 +346,7 @@ node	invoke	1	required-today	required	tests/backlog/check-stamps.sh
 node	invoke	1	required-today	required	tests/backlog/check.sh
 node	invoke	3	required-today	required	tests/backlog/self-test.sh
 node	invoke	1	required-today	required	tests/conformance/adt-pattern-hir/check.sh
+node	invoke	1	required-today	required	tests/conformance/adt-usefulness-stage2/check.sh
 node	invoke	2	required-today	required	tests/conformance/adt/run.sh
 node	invoke	7	required-today	required	tests/conformance/aggregate-bridge/run.sh
 node	invoke	3	required-today	required	tests/conformance/authority-affine-state/run.sh
@@ -532,6 +534,9 @@ node	source	1	required-today	required	tests/conformance/adt-pattern-hir/generic-
 node	source	1	required-today	required	tests/conformance/adt-pattern-hir/generic.mjs
 node	source	1	required-today	required	tests/conformance/adt-pattern-hir/limits.mjs
 node	source	1	required-today	required	tests/conformance/adt-pattern-hir/refusals.mjs
+node	source	1	required-today	required	tests/conformance/adt-usefulness-stage2/cases.mjs
+node	source	1	required-today	required	tests/conformance/adt-usefulness-stage2/check.mjs
+node	source	1	required-today	required	tests/conformance/adt-usefulness-stage2/families.mjs
 node	source	1	required-today	required	tests/conformance/aggregate-bridge/check-capability-truth.mjs
 node	source	1	required-today	required	tests/conformance/aggregate-bridge/check-layout.mjs
 node	source	1	required-today	required	tests/conformance/aggregate-bridge/check-production-field-access.mjs
@@ -786,6 +791,7 @@ shell-build-driver	source	1	required-today	required	tests/cli.sh
 shell-build-driver	source	1	required-today	required	tests/cli_stage2_outcomes.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt-exhaustiveness/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt-pattern-hir/check.sh
+shell-build-driver	source	1	required-today	required	tests/conformance/adt-usefulness-stage2/check.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt-usefulness-v2/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/aggregate-bridge/run.sh

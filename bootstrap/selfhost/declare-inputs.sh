@@ -95,6 +95,7 @@ mkdir -p "$work"
     # that runtime in turn includes the vendored utf8proc. A seed that cannot
     # be compiled is not an acquisition set, so the whole translation unit is
     # declared rather than only its entry file.
+    declare_file seed-unit bootstrap/stage2/adt_usefulness_v2.c
     declare_file seed-unit bootstrap/stage2/decimal_v1.c
     declare_file seed-unit bootstrap/stage2/decimal_v1.h
     declare_file seed-unit bootstrap/stage2/scoped_c11.h
