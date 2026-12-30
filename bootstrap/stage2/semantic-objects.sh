@@ -240,6 +240,7 @@ kofun_stage2_semantic_role_input_paths() {
     case $1 in
         producer-main|producer-library)
             printf '%s\n' \
+                bootstrap/stage2/adt_usefulness_v2.c \
                 bootstrap/stage2/compiler.c \
                 bootstrap/stage2/decimal_v1.c \
                 bootstrap/stage2/decimal_v1.h \

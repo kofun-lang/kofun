@@ -255,12 +255,15 @@ reject(ownedText, "owned-twice", consume, consume + "\n" + consume,
 
 // Constructor spellings can also be lexical names. Use each binding only
 // where visible and keep the exact application through a call or return.
+// Inside Some, the expected type is Opt[Int]. Some(None) now selects its
+// nullary constructor. Bind a fresh name here, retaining the parameter
+// and local named None. The nested pattern is covered by adt-usefulness-stage2.
 const shadowedValues = `type Opt[T] = | None | Some(value: T)
 fn keep(None: Opt[Int]) -> Opt[Int] { return None }
 fn forward(Some: Opt[Int]) -> Opt[Int] { return Some }
 fn inner(item: Opt[Opt[Int]]) -> Opt[Int] {
     match item {
-        Some(None) => { return None },
+        Some(part) => { return part },
         _ => { return None },
     }
     return None

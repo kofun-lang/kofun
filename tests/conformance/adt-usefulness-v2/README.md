@@ -1,8 +1,10 @@
 # Recursive ADT usefulness v2
 
-Independent analysis evidence for two questions a match raises: is any
-alternative unreachable, and is the match exhaustive. It is not production
-typing or lowering, and it reads a resolved model rather than Kofun source.
+The standalone oracle tests reachability of each alternative and
+exhaustiveness of the match. Its input is an independently constructed
+resolved model. The [Stage 2 gate](../adt-usefulness-stage2/README.md)
+uses the same recursive engine with production typed pattern HIR. Its
+unary grammar and source limits differ from the model-file limits below.
 
 ```sh
 task adt-usefulness-v2

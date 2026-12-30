@@ -3958,6 +3958,10 @@ fn validate_delimiter_surface(source: Text) -> Text {
 }
 
 fn parse_program(source: Text) -> Text {
+    return parse_program_for(source, false)
+}
+
+fn parse_program_for(source: Text, executable: Bool) -> Text {
     let trait_at = th_start(source)
     if trait_at >= 0 {
         return tc_boundary(source, trait_at)
@@ -4104,6 +4108,10 @@ fn parse_program(source: Text) -> Text {
                 cursor = skip_trivia(source, end)
             } else {
             if end == -2 {
+                if executable && starts_with(validate_executable_patterns(source), "error[E2S24]") {
+                    let checked = ac_projection(source)
+                    if checked != "" { return checked }
+                }
                 return "error[E2S31]: concrete enum constructor limit is 64 at byte " +
                 to_text(cursor)
             }
@@ -4135,6 +4143,10 @@ fn parse_program(source: Text) -> Text {
                 to_text(cursor)
             }
             if count > 64 {
+                if executable && starts_with(validate_executable_patterns(source), "error[E2S24]") {
+                    let checked = ac_projection(source)
+                    if checked != "" { return checked }
+                }
                 return "error[E2S31]: concrete enum constructor limit is 64 at byte " +
                 to_text(cursor)
             }
@@ -4331,6 +4343,14 @@ fn parse_program(source: Text) -> Text {
     let patterns = parse_pattern_trees(source)
     let pattern_error = pattern_first_error(patterns)
     if len(pattern_error) > 0 {
+        # The structural listing has a separate file-wide bound. Only
+        # general production matches use the per-match typed budget.
+        let first = hir_record_start(patterns, "pattern-diagnostic", 0)
+        if executable && first >= 0 && (hir_field(patterns, first, 2) == "node-limit" ||
+            hir_field(patterns, first, 2) == "depth-limit") {
+            let checked = ac_projection(source)
+            if checked != "" { return checked }
+        }
         return pattern_error
     }
     return ir + patterns
@@ -14232,7 +14252,7 @@ fn validate_value_if(source: Text, hir: Text, start: Int) -> Text {
         }
         then_end = value_if_end(source, then_start)
     } else if token_text(source, then_start) == "match" {
-        let nested_result = validate_value_match(source, hir, then_start)
+        let nested_result = validate_value_match(source, hir, then_start, true)
         if starts_with(nested_result, "error[") {
             return nested_result
         }
@@ -14279,7 +14299,7 @@ fn validate_value_if(source: Text, hir: Text, start: Int) -> Text {
         }
         else_end = value_if_end(source, else_start)
     } else if token_text(source, else_start) == "match" {
-        let nested_result = validate_value_match(source, hir, else_start)
+        let nested_result = validate_value_match(source, hir, else_start, true)
         if starts_with(nested_result, "error[") {
             return nested_result
         }
@@ -14340,7 +14360,7 @@ fn validate_value_arm(source: Text, hir: Text, arm_open: Int) -> Text {
         }
         arm_end = value_if_end(source, arm_start)
     } else if token_text(source, arm_start) == "match" {
-        let arm_result = validate_value_match(source, hir, arm_start)
+        let arm_result = validate_value_match(source, hir, arm_start, true)
         if starts_with(arm_result, "error[") {
             return arm_result
         }
@@ -14374,7 +14394,8 @@ fn validate_value_enum_match(
     source: Text,
     hir: Text,
     start: Int,
-    enum_type: Text
+    enum_type: Text,
+    values: Bool
 ) -> Text {
     let value_start = skip_trivia(source, token_end(source, start))
     let arms_open = skip_trivia(source, token_end(source, value_start))
@@ -14502,12 +14523,16 @@ fn validate_value_enum_match(
             return "error[E2S24]: bounded enum match arm must use a block at byte " +
             to_text(arm_open)
         }
-        let arm_result = validate_value_arm(source, hir, arm_open)
-        if starts_with(arm_result, "error[") {
-            return arm_result
+        let mut arm_close = -1
+        if values {
+            let arm_result = validate_value_arm(source, hir, arm_open)
+            if starts_with(arm_result, "error[") { return arm_result }
+            let arm_start = skip_trivia(source, token_end(source, arm_open))
+            arm_close = skip_trivia(source, value_end(source, arm_start))
+        } else {
+            arm_close = balanced_end(source, arm_open, "{", "}") - 1
+            if arm_close < 0 { return lower_error("E2S24", "missing match arm close", arm_open) }
         }
-        let arm_start = skip_trivia(source, token_end(source, arm_open))
-        let arm_close = skip_trivia(source, value_end(source, arm_start))
         if !guarded {
             if catchall {
                 seen_catchall = true
@@ -14538,7 +14563,9 @@ fn validate_value_enum_match(
     return "ok"
 }
 
-fn validate_value_match(source: Text, hir: Text, start: Int) -> Text {
+# Both positions have the same flat patterns and guards. Only a value
+# match requires its bodies to produce one final Int expression.
+fn validate_value_match(source: Text, hir: Text, start: Int, values: Bool) -> Text {
     let cursor = skip_trivia(source, start)
     if cursor >= len(source) || token_text(source, cursor) != "match" {
         return "error[E2S30]: expected value-position `match` at byte " +
@@ -14546,7 +14573,7 @@ fn validate_value_match(source: Text, hir: Text, start: Int) -> Text {
     }
     let enum_type = value_match_enum_type(source, hir, cursor)
     if len(enum_type) > 0 {
-        return validate_value_enum_match(source, hir, cursor, enum_type)
+        return validate_value_enum_match(source, hir, cursor, enum_type, values)
     }
     let value_start = skip_trivia(source, token_end(source, cursor))
     let value_close = condition_end(source, value_start)
@@ -14618,12 +14645,16 @@ fn validate_value_match(source: Text, hir: Text, start: Int) -> Text {
             return "error[E2S24]: bounded Bool match arm must use a block at byte " +
             to_text(arm_open)
         }
-        let arm_result = validate_value_arm(source, hir, arm_open)
-        if starts_with(arm_result, "error[") {
-            return arm_result
+        let mut arm_close = -1
+        if values {
+            let arm_result = validate_value_arm(source, hir, arm_open)
+            if starts_with(arm_result, "error[") { return arm_result }
+            let arm_start = skip_trivia(source, token_end(source, arm_open))
+            arm_close = skip_trivia(source, value_end(source, arm_start))
+        } else {
+            arm_close = balanced_end(source, arm_open, "{", "}") - 1
+            if arm_close < 0 { return lower_error("E2S24", "missing match arm close", arm_open) }
         }
-        let arm_start = skip_trivia(source, token_end(source, arm_open))
-        let arm_close = skip_trivia(source, value_end(source, arm_start))
         if !guarded {
             if pattern_true {
                 covered_true = true
@@ -14672,7 +14703,7 @@ fn validate_value_control(source: Text, hir: Text, start: Int) -> Text {
     if token_text(source, cursor) == "if" {
         return validate_value_if(source, hir, cursor)
     }
-    return validate_value_match(source, hir, cursor)
+    return validate_value_match(source, hir, cursor, true)
 }
 
 fn emit_value_into(
@@ -30754,6 +30785,11 @@ fn output_aliases_bundled_input(bundle_path: Text, input_path: Text, destination
     return stage2_same_file(bundle_path, destination)
 }
 
+fn write_parse_artifacts(ir_path: Text, ir: Text, tokens_path: Text, tokens: Text) -> Unit {
+    write_text(tokens_path, tokens)
+    write_text(ir_path, ir)
+}
+
 fn compile_file_outputs(
     bundle_supplied: Int, bundle_path: Text, input_path: Text,
     output_path: Text, ir_path: Text, tokens_path: Text
@@ -30793,7 +30829,7 @@ fn compile_file_outputs(
             return tc_compile(source, trait_at, output_path, ir_path, tokens_path, tokens)
         }
     }
-    let mut ir = parse_program(source)
+    let mut ir = parse_program_for(source, ends_with(output_path, ".c"))
     let mut generic_check = ""
     if starts_with(ir, "error[E2S175]") && ends_with(output_path, ".c") {
         source = gf_specialize(source)
@@ -30806,24 +30842,23 @@ fn compile_file_outputs(
             print(tokens)
             return 1
         }
-        ir = parse_program(source)
+        ir = parse_program_for(source, true)
         # This private marker is granted by checking the complete source,
         # never by a function name or by a user-authored declaration.
         generic_check = "generic-functions|checked\n"
     }
     if starts_with(ir, "error[") {
         print(ir)
-        if starts_with(ir, "error[E2S244]") { return 3 }
+        if starts_with(ir, "error[E2S244]") || starts_with(ir, "error[E2S24]") { return 3 }
         return 1
     }
-    write_text(tokens_path, tokens)
-    write_text(ir_path, ir)
     if ends_with(output_path, ".c") {
         # #1242. Before the pattern check, because an authority misuse is a
         # fact about the program and the pattern check is a fact about this
         # lowering slice; #1241 orders E351-E355 ahead of the codegen answer.
         let authority_check = validate_authority_uses(source)
         if starts_with(authority_check, "error[") {
+            write_parse_artifacts(ir_path, ir, tokens_path, tokens)
             print(authority_check)
             return 1
         }
@@ -30836,11 +30871,13 @@ fn compile_file_outputs(
         # `pure` function is both faults at once.
         let pure_check = validate_pure_annotations(source)
         if starts_with(pure_check, "error[") {
+            write_parse_artifacts(ir_path, ir, tokens_path, tokens)
             print(pure_check)
             return 1
         }
         let scoped = lower_scoped_program(source)
         if len(scoped) > 0 {
+            write_parse_artifacts(ir_path, ir, tokens_path, tokens)
             if starts_with(scoped, "error[") {
                 print(scoped)
                 return 1
@@ -30849,7 +30886,10 @@ fn compile_file_outputs(
             print(output_path)
             return 0
         }
-        let pattern_check = validate_executable_patterns(source)
+        let mut pattern_check = validate_executable_patterns(source)
+        let typed = ac_after_surface(source, pattern_check)
+        if typed != "" { pattern_check = typed }
+        else { write_parse_artifacts(ir_path, ir, tokens_path, tokens) }
         if starts_with(pattern_check, "error[") {
             print(pattern_check)
             if unsupported_lowering_error(pattern_check) {
@@ -30883,6 +30923,7 @@ fn compile_file_outputs(
         write_text(ir_path, ir + hir)
         write_text(output_path, c_source)
     } else {
+        write_parse_artifacts(ir_path, ir, tokens_path, tokens)
         write_text(output_path, emit_kofun(source, ir))
     }
     print(output_path)
@@ -41203,8 +41244,9 @@ fn adt_pattern_instances(source: Text, declarations: Text, types: Text) -> Text 
     return rows
 }
 
-fn adt_pattern_types(source: Text, declarations: Text) -> Text {
+fn adt_pattern_types(source: Text, declarations: Text, coverage: Bool) -> Text {
     let mut rows = "\n"
+    if coverage { rows = rows + "coverage|1\n" }
     let mut i = 0
     while i < 4 {
         let name = hir_field("Int|Bool|Text|Unit", 0, i)
@@ -41228,6 +41270,10 @@ fn adt_pattern_types(source: Text, declarations: Text) -> Text {
         if generic_adt_field(row, 1) == "adt" {
             let start = decimal_value(generic_adt_field(row, 2))
             let checked = generic_adt_shape(source, start)
+            if coverage && checked != "" {
+                i = i + 1
+                continue
+            }
             if checked != "" { return checked }
             let mut pipe = adt_pattern_next(source, type_equals_token(source, start))
             let mut ordinal = 0
@@ -41267,6 +41313,13 @@ fn adt_pattern_role_key(name: Text, type_id: Text, path: Text, mode: Text) -> Te
     return name + "|" + type_id + "|" + path + "|" + mode
 }
 
+# Preserve legacy flat owner and arity diagnostics. A failure inside
+# a payload is authoritative and cannot become an ordinary binding.
+fn adt_pattern_node_error(types: Text, depth: Int, reason: Text, at: Int) -> Text {
+    if depth == 1 && contains(types, "\ncoverage|1\n") { return "defer-flat" }
+    return adt_pattern_error(reason, at)
+}
+
 # Pattern numbers are postorder in the syntax tree. Walk its child lists
 # left to right to emit parents first and retain source alternative order.
 fn adt_pattern_nodes(
@@ -41302,13 +41355,13 @@ fn adt_pattern_nodes(
         children = hir_field(node, 0, 9)
     } else if form == "LiteralPattern" {
         if expected != "Int" || hir_field(node, 0, 5) != "Int" {
-            return adt_pattern_error("pattern does not match its expected type", at)
+            return adt_pattern_node_error(types, depth, "pattern does not match its expected type", at)
         }
         # Preserve the written spelling in syntax and use the checked value here.
         let literal = hir_field(node, 0, 6)
         display = checked_place_constant(literal, 0, len(literal))
         if display == "" || starts_with(display, "error[") {
-            return adt_pattern_error("pattern literal exceeds the Int range", at)
+            return adt_pattern_node_error(types, depth, "pattern literal exceeds the Int range", at)
         }
         kind = "int-literal"
     } else if form == "NamePattern" || form == "ConstructorPattern" {
@@ -41326,7 +41379,7 @@ fn adt_pattern_nodes(
                 children = hir_field(node, 0, 13)
             }
             if (payload == "" && arity != 0) || (payload != "" && arity != 1) {
-                return adt_pattern_error("wrong constructor payload arity", at)
+                return adt_pattern_node_error(types, depth, "wrong constructor payload arity", at)
             }
             if arity == 1 {
                 child_type = payload
@@ -41334,16 +41387,17 @@ fn adt_pattern_nodes(
                 child_path = ctor + ":0"
                 if path != "-" { child_path = path + "," + child_path }
             }
-        } else if adt_pattern_row(types, "flat-name|" + display) != "" ||
+        } else if (adt_pattern_row(types, "flat-name|" + display) != "" &&
+             !contains(types, "\ncoverage|1\n")) ||
             ((form == "ConstructorPattern" || hir_field(ty, 0, 3) == "adt") &&
              adt_pattern_row(types, "name|" + display) != "") {
             if hir_field(ty, 0, 3) != "adt" {
-                return adt_pattern_error("pattern does not match its expected type", at)
+                return adt_pattern_node_error(types, depth, "pattern does not match its expected type", at)
             }
-            return adt_pattern_error("constructor belongs to another ADT", at)
+            return adt_pattern_node_error(types, depth, "constructor belongs to another ADT", at)
         } else if form == "ConstructorPattern" ||
                   (hir_field(ty, 0, 3) == "adt" && !enum_binding_catchall_name(display)) {
-            return adt_pattern_error("unknown pattern constructor", at)
+            return adt_pattern_node_error(types, depth, "unknown pattern constructor", at)
         } else {
             kind = "binding"
             binding = arm + ".b0"
@@ -41583,7 +41637,9 @@ fn adt_pattern_match(
     let mut cells = 0
     let mut cursor = adt_pattern_next(source, open)
     while cursor < end - 1 {
-        if arm >= 64 { return adt_pattern_budget("arm count exceeds 64", at) }
+        if arm >= 64 && (!contains(types, "\ncoverage|1\n") || ac_general(rows)) {
+            return adt_pattern_budget("arm count exceeds 64", at)
+        }
         let id = match_id + ".a" + to_text(arm)
         # Restart the syntax numbers for every arm. With at most eight
         # unary paths of depth sixteen no admitted arm can reach 256 nodes.
@@ -41621,6 +41677,7 @@ fn adt_pattern_match(
         }
         if stop <= body || stop >= end { return adt_pattern_error("malformed match arm", cursor) }
         let facts = adt_pattern_nodes(source, types, tree, id, root, "-", name, "-", mode, 1, at)
+        if facts == "defer-flat" { return "defer-flat\n" + rows }
         if starts_with(facts, "error[") { return facts }
         let roles = adt_pattern_roles(facts, id, cursor, at)
         if starts_with(roles, "error[") { return roles }
@@ -41635,12 +41692,390 @@ fn adt_pattern_match(
         if token_text(source, cursor) == "," { cursor = adt_pattern_next(source, cursor) }
     }
     if arm == 0 { return adt_pattern_error("empty match", at) }
+    if arm > 64 && ac_general(rows) { return adt_pattern_budget("arm count exceeds 64", at) }
     return rows
 }
 
-fn adt_pattern_document(source: Text, logical_path: Text, cell_limit: Int) -> Text {
-    let tokens = lex(source)
-    if starts_with(tokens, "error[") { return tokens }
+# #1284. The unary specialization of the same matrix relation as
+# adt_usefulness_v2.c. A row contains the ConstructorIds of one path,
+# separated by |, ending either in a nullary case or a wildcard. A
+# literal uses its checked Int value. No constructor is looked up by
+# the spelling of a pattern.
+fn ac_display(name: Text) -> Text {
+    if len(name) > 64 { return "..." }
+    return name
+}
+
+fn ac_row(rows: Text, key: Text) -> Text {
+    let at = find(rows, "\n" + key + "|") + 1
+    if at == 0 { return "" }
+    let tail = text_slice(rows, at, len(rows))
+    return text_slice(tail, 0, find(tail, "\n"))
+}
+
+fn ac_line(rows: Text) -> Text {
+    return text_slice(rows, 0, find(rows, "\n"))
+}
+
+fn ac_first(row: Text) -> Text {
+    let end = find(row, "|")
+    if end < 0 { return row }
+    return text_slice(row, 0, end)
+}
+
+fn ac_rest(row: Text) -> Text {
+    let end = find(row, "|")
+    if end < 0 { return "" }
+    return text_slice(row, end + 1, len(row))
+}
+
+# The declaration identity is shared across instances. The column and
+# payload identities are specific to the application at the current node.
+fn ac_cases(types: Text, column: Text) -> Text {
+    let name = hir_field(ac_row(types, "id|" + column), 0, 2)
+    let base = const_type_base(name)
+    let owner = hir_field(ac_row(types, "type|" + base), 0, 2)
+    let mut cases = ""
+    let mut row = hir_record_start(types, "ctor|" + base, 0)
+    while row >= 0 {
+        let mut width = "0"
+        if hir_field(types, row, 4) != "" { width = "1" }
+        cases = cases + owner + ".c" + hir_field(types, row, 3) + "|" +
+            ac_display(hir_field(types, row, 2)) + "|" + width + "\n"
+        row = hir_record_start(types, "ctor|" + base, row + 1)
+    }
+    # An open column always has values left after testing literals.
+    if cases == "" { return "?|_|0\n" }
+    return cases
+}
+
+# Walk the checked parent chain once per alternative. The first or-node
+# encountered gives the innermost selectable alternative's complete span.
+fn ac_path(arm: Text, leaf: Text) -> Text {
+    let mut id = leaf
+    let mut lower = ""
+    let mut child = ""
+    let mut links = ""
+    let mut path = ""
+    let mut span = ""
+    let mut general = false
+    let mut depth = 0
+    while id != "-" {
+        let node = ac_row(arm, "node|" + id)
+        depth = depth + 1
+        if node == "" || depth > 16 { return "" }
+        let kind = hir_field(node, 0, 3)
+        if kind == "or" || kind == "parenthesized" {
+            general = true
+            if span == "" && kind == "or" {
+                span = hir_field(lower, 0, 10) + "|" + hir_field(lower, 0, 11)
+            }
+        } else {
+            let column = hir_field(node, 0, 4)
+            let mut key = "*"
+            if kind == "constructor" { key = hir_field(node, 0, 5) }
+            if kind == "int-literal" {
+                key = "i" + hir_field(node, 0, 9)
+                general = true
+            }
+            if child != "" {
+                if path != "*" { general = true }
+                links = links + "edge|" + column + "|" + key + "|" + child + "\n"
+                path = key + "|" + path
+            } else {
+                path = key
+            }
+            child = column
+        }
+        lower = node
+        id = hir_field(node, 0, 2)
+    }
+    if span == "" { span = "-|-" }
+    let mut flag = "0"
+    if general { flag = "1" }
+    return flag + "|" + span + "|" + path + "\n" + links
+}
+
+# Specializing drops nonmatching rows, unwraps matching constructors and
+# expands catch-alls to the arity of the selected constructor. A blank
+# row in a width-zero matrix still represents one surviving candidate.
+fn ac_specialize(rows: Text, key: Text, payload: Bool) -> Text {
+    let mut left = rows
+    let mut out = ""
+    let mut count = 0
+    while left != "" {
+        let item = ac_line(left)
+        left = capture_tail(left)
+        let head = ac_first(item)
+        if head == "*" || head == key {
+            let mut rest = ac_rest(item)
+            if head == "*" && payload { rest = "*" }
+            out = out + rest + "\n"
+            count = count + 1
+        }
+    }
+    return to_text(count) + "\n" + out
+}
+
+# Complete columns have explicit heads for every constructor. Pay for
+# the default pass and the same ordinal search as the native engine only
+# if incomplete. The first occurrence index is the cost of that search.
+fn ac_absent(cases: Text, rows: Text, size: Int) -> Text {
+    let mut left = rows
+    let mut seen = "\n"
+    let mut index = 0
+    while left != "" {
+        let head = ac_first(ac_line(left))
+        left = capture_tail(left)
+        index = index + 1
+        if head != "*" && !contains(seen, "\n" + head + "|") {
+            seen = seen + head + "|" + to_text(index) + "\n"
+        }
+    }
+    let mut rest = cases
+    let mut search = 0
+    while rest != "" {
+        let item = ac_line(rest)
+        rest = capture_tail(rest)
+        let found = ac_row(seen, ac_first(item))
+        if found == "" {
+            return to_text(search + size + size) + "|" + ac_rest(item)
+        }
+        search = search + decimal_value(ac_rest(found))
+    }
+    return ""
+}
+
+# Return remaining visits, usefulness, witness and its rendering cost.
+# The empty response is reserved for an exhausted visit budget. Charge
+# recursive entries and row probes before using the resulting matrix.
+fn ac_useful(
+    types: Text, edges: Text, column: Text, rows: Text, size: Int, candidate: Text, visits: Int
+) -> Text {
+    if visits < 1 { return "" }
+    let mut left = visits - 1
+    if candidate == "" {
+        if size == 0 { return to_text(left) + "|1||0" }
+        return to_text(left) + "|0||0"
+    }
+    if left < size { return "" }
+    left = left - size
+    let head = ac_first(candidate)
+    if head != "*" {
+        let tail = ac_rest(candidate)
+        let matrix = ac_specialize(rows, head, tail != "")
+        let edge = ac_row(edges, "edge|" + column + "|" + head)
+        return ac_useful(types, edges, hir_field(edge, 0, 3), capture_tail(matrix),
+            decimal_value(ac_line(matrix)), tail, left)
+    }
+    let mut cases = ac_cases(types, column)
+    let absent = ac_absent(cases, rows, size)
+    if absent != "" {
+        let cost = decimal_value(ac_first(absent))
+        if left < cost { return "" }
+        let matrix = ac_specialize(rows, "", false)
+        let answer = ac_useful(types, edges, "", capture_tail(matrix),
+            decimal_value(ac_line(matrix)), "", left - cost)
+        if answer == "" || hir_field(answer, 0, 1) == "0" { return answer }
+        let name = hir_field(absent, 0, 1)
+        if hir_field(absent, 0, 2) == "1" {
+            return ac_first(answer) + "|1|" + name + "(_)|2"
+        }
+        return ac_first(answer) + "|1|" + name + "|1"
+    }
+    while cases != "" {
+        let item = ac_line(cases)
+        cases = capture_tail(cases)
+        let key = ac_first(item)
+        let payload = hir_field(item, 0, 2) == "1"
+        if left < size { return "" }
+        left = left - size
+        let matrix = ac_specialize(rows, key, payload)
+        let mut tail = ""
+        if payload { tail = "*" }
+        let edge = ac_row(edges, "edge|" + column + "|" + key)
+        let answer = ac_useful(types, edges, hir_field(edge, 0, 3), capture_tail(matrix),
+            decimal_value(ac_line(matrix)), tail, left)
+        if answer == "" { return "" }
+        left = decimal_value(ac_first(answer))
+        if hir_field(answer, 0, 1) == "1" {
+            let mut witness = hir_field(item, 0, 1)
+            if payload { witness = witness + "(" + hir_field(answer, 0, 2) + ")" }
+            let steps = 1 + decimal_value(hir_field(answer, 0, 3))
+            return to_text(left) + "|1|" + witness + "|" + to_text(steps)
+        }
+    }
+    return to_text(left) + "|0||0"
+}
+
+# Format the existing flat errors from the matrix decision in a mixed
+# file. Keep the same declaration order, guard behavior and byte offsets.
+fn ac_flat_problem(types: Text, column: Text, above: Text, candidate: Text, position: Text) -> Text {
+    let mut cases = ac_cases(types, column)
+    let at = decimal_value(position)
+    if candidate != "" {
+        if contains("\n" + above, "\n*\n") {
+            return lower_error("E2S26", "pattern after catch-all is unreachable", at)
+        }
+        if candidate == "*" {
+            return lower_error("E2S26", "catch-all pattern is unreachable", at)
+        }
+        let item = ac_row("\n" + cases, ac_first(candidate))
+        return lower_error("E2S26", "duplicate enum constructor pattern `" +
+            hir_field(item, 0, 1) + "` is unreachable", at)
+    }
+    let mut covered = "\n"
+    let mut rest = above
+    while rest != "" {
+        covered = covered + ac_first(ac_line(rest)) + "\n"
+        rest = capture_tail(rest)
+    }
+    let mut missing = ""
+    while cases != "" {
+        let item = ac_line(cases)
+        cases = capture_tail(cases)
+        if !contains(covered, "\n" + ac_first(item) + "\n") {
+            if missing != "" { missing = missing + ", " }
+            missing = missing + "`" + hir_field(item, 0, 1) + "`"
+        }
+    }
+    let name = ac_display(hir_field(ac_row(types, "id|" + column), 0, 2))
+    return lower_error("E2S25", "non-exhaustive enum `" + name + "` match; missing constructors " + missing, at)
+}
+
+# A guarded arm sees earlier unguarded rows and its own earlier
+# alternatives. Only an unguarded arm contributes to the next matrix.
+fn ac_analyze(types: Text, rows: Text, limit: Int) -> Text {
+    let flat = !ac_general(rows)
+    let match_row = ac_line(rows)
+    let column = hir_field(match_row, 0, 2)
+    let start = hir_field(match_row, 0, 5)
+    let span = start + ".." + hir_field(match_row, 0, 6)
+    let exhausted = "usefulness analysis exceeds " + to_text(limit) + " operations"
+    let mut left = limit
+    let mut covering = ""
+    let mut count = 0
+    let mut edges = "\n"
+    let mut general = ""
+    let mut arms = text_slice(rows, len(match_row), len(rows))
+    while starts_with(arms, "\narm|") {
+        let next = find(text_slice(arms, 1, len(arms)), "\narm|") + 1
+        let mut end = next
+        if end == 0 { end = len(arms) - 1 }
+        let arm = text_slice(arms, 0, end + 1)
+        arms = text_slice(arms, end, len(arms))
+        let first = ac_line(capture_tail(arm))
+        let begin = hir_field(first, 0, 3)
+        let mut above = covering
+        let mut size = count
+        let mut alternatives = hir_record_start(arm, "alternative", 0)
+        while alternatives >= 0 {
+            let leaf = hir_field(arm, alternatives, 2)
+            let path = ac_path(arm, leaf)
+            if path == "" { return adt_pattern_budget("invalid typed pattern matrix", decimal_value(start)) }
+            let facts = ac_line(path)
+            if general == "" && ac_first(facts) == "1" { general = begin }
+            let candidate = ac_rest(ac_rest(ac_rest(facts)))
+            edges = edges + capture_tail(path)
+            if left < size { return adt_pattern_budget(exhausted, decimal_value(start)) }
+            let answer = ac_useful(types, edges, column, above, size, candidate, left - size)
+            if answer == "" { return adt_pattern_budget(exhausted, decimal_value(start)) }
+            left = decimal_value(ac_first(answer))
+            if hir_field(answer, 0, 1) == "0" {
+                if flat { return ac_flat_problem(types, column, above, candidate, begin) }
+                if hir_field(facts, 0, 1) != "-" {
+                    return "error[E2S26]: unreachable match alternative at bytes " +
+                        hir_field(facts, 0, 1) + ".." + hir_field(facts, 0, 2)
+                }
+                return "error[E2S26]: unreachable match arm at bytes " + begin + ".." + hir_field(first, 0, 4)
+            }
+            above = above + candidate + "\n"
+            size = size + 1
+            alternatives = hir_record_start(arm, "alternative", alternatives + 1)
+        }
+        if !contains(arm, "\nguard|") {
+            covering = above
+            count = size
+        }
+    }
+    let result = ac_useful(types, edges, column, covering, count, "*", left)
+    if result == "" || decimal_value(ac_first(result)) < decimal_value(hir_field(result, 0, 3)) {
+        return adt_pattern_budget(exhausted, decimal_value(start))
+    }
+    if hir_field(result, 0, 1) == "1" {
+        if flat { return ac_flat_problem(types, column, covering, "", start) }
+        let name = ac_display(hir_field(ac_row(types, "id|" + column), 0, 2))
+        return "error[E2S25]: non-exhaustive match on `" + name + "`; missing pattern `" +
+            hir_field(result, 0, 2) + "` at bytes " + span
+    }
+    return general
+}
+
+# Leave ordinary flat checks on their existing diagnostics. In particular
+# a NamePattern in a payload can be either a binding or a resolved case.
+fn ac_general(rows: Text) -> Bool {
+    let mut row = hir_record_start(rows, "node", 0)
+    while row >= 0 {
+        let kind = hir_field(rows, row, 3)
+        if kind == "or" || kind == "parenthesized" || kind == "int-literal" { return true }
+        if kind == "constructor" && hir_field(rows, row, 6) != "-" { return true }
+        row = hir_record_start(rows, "node", row + 1)
+    }
+    return false
+}
+
+fn ac_check(types: Text, rows: Text, limit: Int) -> Text {
+    if !ac_general(rows) { return "ok" }
+    let mut match_at = hir_record_start(rows, "match", 0)
+    let mut first = ""
+    while match_at >= 0 {
+        let next = hir_record_start(rows, "match", match_at + 1)
+        let mut end = next
+        if next < 0 { end = len(rows) }
+        let current = text_slice(rows, match_at, end)
+        let result = ac_analyze(types, current, limit)
+        if starts_with(result, "error[") { return result }
+        if first == "" { first = result }
+        match_at = next
+    }
+    if first != "" {
+        return lower_error("E2S24", "general pattern syntax is parsed but not executable in Stage 2 Core",
+            decimal_value(first))
+    }
+    return "ok"
+}
+
+# Bool expressions and invalid flat constructor heads may have no
+# typed matrix. Preserve their earlier diagnostics in a mixed unit.
+fn ac_preceding(source: Text, hir: Text, rows: Text) -> Text {
+    let mut row = 0
+    let mut function = hir_record_start(hir, "hir-function", 0)
+    while row < len(rows) {
+        let at = decimal_value(hir_field(rows, row, 1))
+        # Preserve the ordinary diagnostic and parse products for an
+        # earlier function whose signature the lowerer cannot enter.
+        while function >= 0 && decimal_value(hir_field(hir, function, 1)) < at {
+            let start = decimal_value(hir_field(hir, function, 1))
+            if core_body_open(source, hir, start, function_name(source, start) == "main") < 0 {
+                return "defer-flat"
+            }
+            function = hir_record_start(hir, "hir-function", function + 1)
+        }
+        let check = validate_value_match(source, hir, at, false)
+        if starts_with(check, "error[E2S25]") || starts_with(check, "error[E2S26]") ||
+           starts_with(check, "error[E2S29]") || starts_with(check, "error[E2S32]") { return check }
+        row = capture_line_end(rows, row) + 1
+    }
+    return ""
+}
+
+fn adt_pattern_projection(
+    source: Text, logical_path: Text, cell_limit: Int, coverage: Bool, visit_limit: Int
+) -> Text {
+    if !coverage {
+        let tokens = lex(source)
+        if starts_with(tokens, "error[") { return tokens }
+    }
     let unit = "unit.kofun"
     let declarations = generic_adt_table(source, unit)
     if starts_with(declarations, "error[") {
@@ -41649,13 +42084,16 @@ fn adt_pattern_document(source: Text, logical_path: Text, cell_limit: Int) -> Te
         }
         return declarations
     }
+    if coverage && declarations == "" { return "" }
     let cycle = generic_adt_cycle(source, declarations)
     if cycle != "" { return cycle }
-    let types = adt_pattern_types(source, declarations)
+    let types = adt_pattern_types(source, declarations, coverage)
     if starts_with(types, "error[") { return types }
     let hir = build_scope_hir_candidates(source, true, false, true)
     if starts_with(hir, "error[") { return hir }
     let mut raw = "kofun-adt-pattern-hir/v1\nfile|" + scoped_hir_file_id(logical_path) + "\n"
+    let mut preceding = ""
+    let mut general = false
     let mut scopes = "\n"
     let mut at = skip_lexical_trivia(source, 0)
     let mut current = -1
@@ -41663,6 +42101,8 @@ fn adt_pattern_document(source: Text, logical_path: Text, cell_limit: Int) -> Te
     let mut count = 0
     while at < len(source) {
         if token_text(source, at) == "match" {
+            let earlier = preceding
+            if coverage && !general { preceding = preceding + "flat|" + to_text(at) + "\n" }
             let function_at = enclosing_function_start(source, at)
             if function_at < 0 { return adt_pattern_error("match outside a function", at) }
             if current != function_at {
@@ -41681,6 +42121,11 @@ fn adt_pattern_document(source: Text, logical_path: Text, cell_limit: Int) -> Te
                 subject_at = adt_pattern_next(source, subject_at)
             }
             let open = adt_pattern_next(source, subject_at)
+            if coverage && (token_text(source, open) != "{" ||
+                    token_kind(source, subject_at) != "identifier") {
+                at = adt_pattern_next(source, at)
+                continue
+            }
             if token_text(source, open) != "{" &&
                (token_text(source, subject_at) == "edit" || token_text(source, subject_at) == "read") {
                 return adt_pattern_error("unsupported match access mode", subject_at)
@@ -41691,25 +42136,62 @@ fn adt_pattern_document(source: Text, logical_path: Text, cell_limit: Int) -> Te
             let end = balanced_end(source, open, "{", "}")
             if end < 0 { return adt_pattern_error("malformed match arm", at) }
             let subject = adt_pattern_subject(source, hir, scopes, types, owner, current, subject_at)
+            if coverage {
+                let ty = ac_row(types, "type|" + hir_field(subject, 0, 0))
+                if hir_field(ty, 0, 3) != "adt" {
+                    at = adt_pattern_next(source, at)
+                    continue
+                }
+            }
             if starts_with(subject, "error[") { return subject }
             let result = adt_pattern_match(source, types, owner + ".m" + to_text(count), at,
                 open, end, subject, mode, subject_at, cell_limit)
+            let deferred = starts_with(result, "defer-flat\n")
+            if coverage && !general && !deferred && (starts_with(result, "error[") || ac_general(result)) {
+                let prior = ac_preceding(source, hir, earlier)
+                if prior != "" { return prior }
+                general = true
+            }
             if starts_with(result, "error[") { return result }
             let mut anchor = hir_record_start(result, "arm-scope", 0)
             while anchor >= 0 {
                 scopes = scopes + text_slice(result, anchor, capture_line_end(result, anchor) + 1)
                 anchor = hir_record_start(result, "arm-scope", anchor + 1)
             }
-            raw = raw + result
+            if !deferred && (!coverage || !contains(result, "\narm|" + owner + ".m" + to_text(count) + ".a64|")) {
+                raw = raw + result
+            }
             count = count + 1
         }
         let next = adt_pattern_next(source, at)
         if next <= at { return adt_pattern_error("invalid pattern source", at) }
         at = next
     }
+    if coverage { return ac_check(types, raw, visit_limit) }
     let uses = adt_pattern_uses(source, hir, scopes, types)
     if starts_with(uses, "error[") { return uses }
     return adt_pattern_publish(raw, uses)
+}
+
+fn adt_pattern_document(source: Text, logical_path: Text, cell_limit: Int) -> Text {
+    return adt_pattern_projection(source, logical_path, cell_limit, false, 0)
+}
+
+fn ac_projection(source: Text) -> Text {
+    if !contains(source, "match") || !contains(source, "|") { return "" }
+    let check = adt_pattern_projection(source, "unit.kofun", 65536, true, 65536)
+    if starts_with(check, "error[E2S29]") || starts_with(check, "error[E2S32]") ||
+        starts_with(check, "error[E2S233]") || starts_with(check, "error[E2S234]") ||
+        starts_with(check, "error[E2S25]") || starts_with(check, "error[E2S26]") ||
+        starts_with(check, "error[E2S24]") || starts_with(check, "error[E2S235]") {
+        return check
+    }
+    return ""
+}
+
+fn ac_after_surface(source: Text, flat: Text) -> Text {
+    if starts_with(flat, "error[E2S47]") { return "" }
+    return ac_projection(source)
 }
 
 fn emit_adt_pattern_hir_file(input: Text, output: Text, logical_path: Text) -> Bool {

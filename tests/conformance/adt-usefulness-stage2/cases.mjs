@@ -1,0 +1,204 @@
+import { budget } from "../adt-pattern-hir/refusals.mjs";
+import { limitCases } from "../adt-pattern-hir/limits.mjs";
+
+const base = `type Inner = | Zero | One(value: Int)
+type Outer[T] = | None | Some(value: T)
+`;
+const none = "None => { return 0 }, ";
+const zero = "Some(Zero) => { return 1 }, ";
+const one = "Some(One(_)) => { return 2 }, ";
+const sourceOf = arms => base + `fn inspect(v: Outer[Inner]) -> Int {
+    match v { ${none}${arms}}
+    return 0
+}
+fn main() {}
+`;
+function missing(name, source, type, witness, anchor = "match ") {
+    const start = source.indexOf(anchor);
+    const end = source.indexOf(", }", start) + 3;
+    return { name, source, code: "E2S25", start, end, type, witness };
+}
+function repeated(name, source, pattern) {
+    const start = source.lastIndexOf(pattern);
+    return { name, source, code: "E2S26", part: "alternative", start, end: start + pattern.length };
+}
+function complete(name, source, pattern) {
+    const start = source.indexOf(pattern);
+    return { name, source, code: "E2S24", start, end: start };
+}
+
+export function examples() {
+    const type = "Outer[Inner]";
+    const witness = "Some(One(_))";
+    const colors = pattern => `type Color = | Red | Green
+fn test(v: Color) -> Int {
+    match v { ${pattern} if true => { return 0 }, _ => { return 1 }, }
+    return 0
+}
+fn main() {}
+`;
+    const opt = `type Opt[T] = | None | Some(value: T)
+fn read(v: Opt[Opt[Int]]) -> Int {
+    match v { None => { return 0 }, Some(None) => { return 1 }, }
+    return 0
+}
+fn main() {}
+`;
+    return [
+        complete("complete", sourceOf(zero + one), "Some(Zero)"),
+        missing("missing", sourceOf(zero), type, witness),
+        repeated("repeated", sourceOf("Some(Zero) | " + zero + one), "Some(Zero)"),
+        missing("guarded", sourceOf(zero + "Some(One(n)) if n > 0 => { return 2 }, "), type, witness),
+        missing("take", sourceOf(zero).replace("match v", "match take v"), type, witness),
+        missing("bare-inner", opt, "Opt[Opt[Int]]", "Some(Some(_))"),
+        repeated("guard-redundant", colors("Red | Red"), "Red"),
+        complete("guard-distinct", colors("Red | Green"), "Red | Green if"),
+    ];
+}
+
+export function mixed() {
+    // A is a constructor in F and a lexical binding at an Int position.
+    const types = "type F = | A | B\ntype E[T] = | Some(f: T) | None\n";
+    const inspect = `fn get(v: E[F]) -> Int {
+    match v { Some(A) => { return 1 }, None => { return 0 }, }
+    return 0
+}
+`;
+    const helper = `fn helper(v: E[Int]) -> Int {
+    match v { Some(A) => { return A }, None => { return 0 }, }
+    return 0
+}
+`;
+    const main = "fn main() {}\n";
+    const same = types + `fn main() {
+    let item: E[F] = Some(B)
+    match item { Some(A) => { print(1) }, None => { print(0) }, }
+    let other: E[Int] = Some(5)
+    match other { Some(A) => { print(A) }, None => { print(0) }, }
+}
+`;
+    const unknown = (types + inspect + main).replace("Some(A)", "Some(Wrong)");
+    const incompatible = sourceOf("Some(One(x)) | Some(One(y)) => { return 1 }, ");
+    const previous = `fn first(q: F) -> Int {
+    match q { A => { return 0 }, A => { return 1 }, }
+    return 2
+}
+`;
+    const bool = "fn yes(q: Int) -> Int { match q > 0 { true => { return 1 }, false => { return 0 }, } return 0 }\n";
+    const many = "fn choices(q: F) -> Int { match q { " + "A if false => { return 0 }, ".repeat(64) +
+        "_ => { return 1 }, } return 0 }\n";
+    const completeTail = inspect.replace("Some(A)", "Some(B) => { return 2 }, Some(A)");
+    const invalidGuard = "match guard must be Bool or an Int comparison";
+    const prefixCases = [];
+    for (const [suffix, tail] of [["missing", inspect], ["complete", completeTail]]) {
+        for (const [label, prior, code, reason, anchor] of [
+            ["bool", bool.replace("false", "true"),
+                "E2S26", "duplicate `true` pattern is unreachable", "true => { return 0"],
+            ["bool-missing", bool.replace("false => { return 0 }, ", ""),
+                "E2S25", "non-exhaustive Bool match; missing pattern `false`", "match q"],
+            ["guard", previous.replace("A => { return 0", "A if 1 => { return 0").replace("A => { return 1", "B => { return 1"),
+                "E2S29", invalidGuard, "1 =>"],
+            ["constructor", previous.replace("A =>", "Missing =>"),
+                "E2S32", "constructor `Missing` does not belong to enum `F`", "Missing =>"],
+        ]) {
+            const source = types + prior + tail + main;
+            prefixCases.push({ name: "prior-" + label + "-" + suffix, source, code, reason,
+                start: source.indexOf(anchor) });
+        }
+    }
+    const outer = types + `fn outer(q: E[E[F]]) -> Int {
+    match q {
+        Some(x) => { match x { Some(A) => { return 1 }, None => { return 2 }, } },
+        Wrong => { return 0 },
+    }
+    return 3
+}
+` + main;
+    const both = types + previous + inspect + main;
+    const duplicate = "duplicate enum constructor pattern `A` is unreachable";
+    const start = both.indexOf("A => { return 1 }");
+    return [
+        missing("lexical-after", types + inspect + helper + main, "E[F]", "Some(B)"),
+        missing("lexical-before", types + helper + inspect + main, "E[F]", "Some(B)", "match v { Some(A) => { return 1"),
+        missing("lexical-same-function", same, "E[F]", "Some(B)"),
+        missing("other-signature", types + inspect + "type Extra = | Old(o: Int?) | Fresh\n" + main,
+            "E[F]", "Some(B)"),
+        missing("with-bool", types + bool + inspect + main, "E[F]", "Some(B)", "match v"),
+        missing("with-many-flat-arms", types + many + inspect + main, "E[F]", "Some(B)", "match v"),
+        { name: "unknown", source: unknown, code: "E2S233", reason: "unknown pattern constructor",
+            start: unknown.indexOf("Wrong") },
+        { name: "roles", source: incompatible, code: "E2S234",
+            reason: "alternatives must bind the same name, type, field path and mode",
+            start: incompatible.indexOf("Some(One(x))") },
+        ...prefixCases,
+        { name: "prior-header", source: "fn extra() {}\n" + both, code: "E2S15", parseProducts: true,
+            output: "error[E2S15]: Core function `extra` requires Int or concrete enum parameters and return\n" },
+        { name: "prior-parameter", code: "E2S15", parseProducts: true,
+            source: types + "fn extra(x: Bool) -> Int { return 0 }\n" + previous + inspect + main,
+            start: types.length + "fn extra(".length,
+            reason: "Core parameters must have type Int, Text, a concrete enum, or a nominal record" },
+        { name: "deferred-outer", source: outer, code: "E2S32", start: outer.indexOf("Wrong"),
+            reason: "constructor `Wrong` does not belong to enum `E[E[F]]`" },
+        { name: "prior-duplicate", source: both, code: "E2S26", reason: duplicate, start },
+        { name: "prior-duplicate-complete", code: "E2S26", reason: duplicate, start,
+            source: both.replace("Some(A)", "Some(B) => { return 2 }, Some(A)") },
+        { name: "prior-missing", code: "E2S25", start: both.indexOf("match q"),
+            reason: "non-exhaustive enum `F` match; missing constructors `B`",
+            source: both.replace(" A => { return 1 },", "") },
+        { name: "lexical", source: types + helper + main, code: "" },
+        { name: "many-flat-arms", source: types + many + main, code: "" },
+    ];
+}
+
+// With n different integer literals under Value and a final catch-all,
+// each new literal costs 3(j+1) after j literals. The two wildcard queries
+// cost 4n+3 and 3n+6. For n=206 this is 65,414 visits. A guarded Empty
+// after 60 rows costs 122 more. A guarded Value(500) after 40 costs 123.
+// Both are far below the cell limit, with 27 or 28 groups of literals.
+function visits(over) {
+    const cut = over ? 40 : 60;
+    const patterns = [];
+    function range(start, end) {
+        for (let i = start; i < end; i += 8) {
+            const values = Array.from({ length: Math.min(8, end - i) }, (_, j) => i + j);
+            patterns.push("Value(" + values.join(" | ") + ")");
+        }
+    }
+    range(0, cut);
+    patterns.push((over ? "Value(500)" : "Empty") + " if true");
+    range(cut, 206);
+    patterns.push("_");
+    const source = `type Choice = | Value(value: Int) | Empty
+fn inspect(v: Choice) -> Int {
+    match v {
+        ${patterns.map(p => p + " => { return 1 },").join("\n        ")}
+    }
+    return 0
+}
+fn main() {}
+`;
+    if (!over) return complete("visits-65536", source, "Value(0");
+    return { name: "visits-65537", source, code: "E2S235", start: source.indexOf("match v"),
+        reason: "usefulness analysis exceeds 65536 operations" };
+}
+
+export function limits() {
+    const cases = limitCases().map(({ name, source, limit, at }) => {
+        // Keep the unchanged flat E2S31 boundary separate.
+        if (name.startsWith("constructors-")) source = source.replace("None =>", "(None) =>");
+        if (limit) return { name, source, code: "E2S235", output: budget(limit, at) };
+        const first = source.split("\n").find(line =>
+            /^        (?:\(|Some\(\d|Some\(\(|Choice|Wrap)/.test(line));
+        return complete(name, source, first.trim());
+    });
+    return [...cases, visits(false), visits(true)];
+}
+
+export function cellBoundary() {
+    const three = sourceOf(zero);
+    const four = sourceOf(one);
+    return [
+        missing("cells-3", three, "Outer[Inner]", "Some(One(_))"),
+        { name: "cells-4", source: four, code: "E2S235", output: budget("cells", four.indexOf("match v")) },
+    ];
+}

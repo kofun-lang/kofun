@@ -2056,6 +2056,8 @@ static char *pattern_duplicate_binding_error(
     return owned_text("");
 }
 
+static char *ac_after_surface(const char *source, const char *flat);
+
 static char *validate_executable_patterns(const char *source) {
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, 0);
@@ -4948,7 +4950,10 @@ static char *th_boundary(const char *source);
 static int tc_compile(const char *source, const char *output, const char *ir_output,
                       const char *tokens_output, const char *tokens);
 
-static char *parse_program(const char *source) {
+static char *ac_projection(const char *source);
+static char *ac_structural_limit(const char *source, bool constructors);
+
+static char *parse_program_for(const char *source, bool executable) {
     char *trait_result = th_boundary(source);
     if (trait_result) return trait_result;
     /* #882 owns attachment/lowering; refuse before ordinary call analysis can
@@ -5199,6 +5204,10 @@ static char *parse_program(const char *source) {
                     true,
                     ir.data
                 );
+                if (executable) {
+                    char *typed = ac_structural_limit(source, true);
+                    if (typed) { free(ir.data); return typed; }
+                }
                 return ir.data;
             }
             if (name[0] == '\0' || end < 0) {
@@ -5778,6 +5787,13 @@ static char *parse_program(const char *source) {
     char *patterns = parse_pattern_trees(source);
     char *pattern_error = pattern_first_error(patterns);
     if (pattern_error[0] != '\0') {
+        const char *first = strstr(patterns, "pattern-diagnostic|");
+        if (executable && first &&
+            (strstr(first, "pattern-diagnostic|E2S58|node-limit|") == first ||
+             strstr(first, "pattern-diagnostic|E2S58|depth-limit|") == first)) {
+            char *typed = ac_structural_limit(source, false);
+            if (typed) { free(pattern_error); pattern_error = typed; }
+        }
         free(patterns);
         free(ir.data);
         return pattern_error;
@@ -5786,6 +5802,10 @@ static char *parse_program(const char *source) {
     buffer_append(&ir, patterns);
     free(patterns);
     return ir.data;
+}
+
+static char *parse_program(const char *source) {
+    return parse_program_for(source, false);
 }
 
 static char *owned_text(const char *text) {
@@ -19436,7 +19456,8 @@ static char *parse_value_match(
     const char *source,
     const char *hir,
     int64_t start,
-    ValueMatchParts *parts
+    ValueMatchParts *parts,
+    bool values
 );
 
 static char *value_if_branch_end(
@@ -19463,7 +19484,7 @@ static char *value_if_branch_end(
     }
     if (token_equal(source, cursor, "match")) {
         ValueMatchParts nested;
-        char *result = parse_value_match(source, hir, cursor, &nested);
+        char *result = parse_value_match(source, hir, cursor, &nested, true);
         if (strncmp(result, "error[", 6) == 0) return result;
         free(result);
         *end = nested.end;
@@ -19641,7 +19662,8 @@ static char *parse_value_enum_match(
     const char *hir,
     int64_t start,
     const char *enum_type,
-    ValueMatchParts *parts
+    ValueMatchParts *parts,
+    bool values
 );
 
 static char *emit_value_enum_match_into(
@@ -19654,11 +19676,23 @@ static char *emit_value_enum_match_into(
     const char *enum_type
 );
 
+/* Statement and value arms share the flat pattern and guard rules.
+ * When checking only those rules, leave each body to its own consumer. */
+static char *parse_match_arm(const char *source, const char *hir, int64_t open,
+                            int64_t *close, bool values) {
+    if (values) return parse_value_arm(source, hir, open, close);
+    int64_t end = balanced_end(source, open, "{", "}");
+    if (end < 0) return lower_error("E2S24", "missing match arm close", open);
+    *close = end - 1;
+    return owned_text("ok");
+}
+
 static char *parse_value_match(
     const char *source,
     const char *hir,
     int64_t start,
-    ValueMatchParts *parts
+    ValueMatchParts *parts,
+    bool values
 ) {
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, start);
@@ -19677,7 +19711,8 @@ static char *parse_value_match(
             hir,
             cursor,
             enum_type,
-            parts
+            parts,
+            values
         );
         free(enum_type);
         return result;
@@ -19801,12 +19836,7 @@ static char *parse_value_match(
         }
 
         int64_t arm_close = -1;
-        char *arm_result = parse_value_arm(
-            source,
-            hir,
-            arm_open,
-            &arm_close
-        );
+        char *arm_result = parse_match_arm(source, hir, arm_open, &arm_close, values);
         if (strncmp(arm_result, "error[", 6) == 0) return arm_result;
         free(arm_result);
 
@@ -19871,6 +19901,7 @@ static char *parse_value_match(
         );
     }
     parts->end = token_end(source, arm_cursor);
+    if (!values) return owned_text("ok");
     stage2_semantic_observe(
         "control|match|%" PRId64 "|%" PRId64 "|Int|%" PRId64
         "|%" PRId64 "\n",
@@ -19902,7 +19933,7 @@ static char *parse_value_control(
         return result;
     }
     ValueMatchParts parts;
-    char *result = parse_value_match(source, hir, cursor, &parts);
+    char *result = parse_value_match(source, hir, cursor, &parts, true);
     if (strncmp(result, "error[", 6) == 0) return result;
     *end = parts.end;
     return result;
@@ -20048,7 +20079,7 @@ static char *emit_value_match_into(
     free(scrutinee_enum);
 
     ValueMatchParts parts;
-    char *result = parse_value_match(source, hir, start, &parts);
+    char *result = parse_value_match(source, hir, start, &parts, true);
     if (strncmp(result, "error[", 6) == 0) return result;
     free(result);
 
@@ -26957,7 +26988,7 @@ static char *parse_value_arm(
         arm_end = nested.end;
     } else if (token_equal(source, arm_start, "match")) {
         ValueMatchParts nested;
-        char *result = parse_value_match(source, hir, arm_start, &nested);
+        char *result = parse_value_match(source, hir, arm_start, &nested, true);
         if (strncmp(result, "error[", 6) == 0) return result;
         free(result);
         arm_end = nested.end;
@@ -27012,7 +27043,8 @@ static char *parse_value_enum_match(
     const char *hir,
     int64_t start,
     const char *enum_type,
-    ValueMatchParts *parts
+    ValueMatchParts *parts,
+    bool values
 ) {
     int64_t length = source_length(source);
     parts->value_start = skip_trivia(source, token_end(source, start));
@@ -27264,12 +27296,7 @@ static char *parse_value_enum_match(
             );
         }
         int64_t arm_close = -1;
-        char *arm_result = parse_value_arm(
-            source,
-            hir,
-            arm_open,
-            &arm_close
-        );
+        char *arm_result = parse_match_arm(source, hir, arm_open, &arm_close, values);
         if (strncmp(arm_result, "error[", 6) == 0) {
             free(pattern);
             free(covered.data);
@@ -27343,6 +27370,7 @@ static char *parse_value_enum_match(
 
     free(covered.data);
     parts->end = token_end(source, arm_cursor);
+    if (!values) return owned_text("ok");
     stage2_semantic_observe(
         "control|match|%" PRId64 "|%" PRId64 "|Int|%" PRId64
         "|%" PRId64 "\n",
@@ -41156,7 +41184,7 @@ static bool stage2_compile_outcome(
             "kofun-stage2-declarations/v1\n"
         );
         stage2_active_declaration_observer = &declarations;
-        result->program_ir = parse_program(source);
+        result->program_ir = parse_program_for(source, true);
         stage2_active_declaration_observer =
             previous_declaration_observer;
         /*
@@ -41194,7 +41222,8 @@ static bool stage2_compile_outcome(
         result->program_ir = result->parse_prefix_ir;
         result->parse_prefix_ir = NULL;
         result->parse_committed = result->program_ir != NULL;
-        result->exit_class = strncmp(result->diagnostic, "error[E2S244]", 13) == 0 ? 3u : 1u;
+        result->exit_class = !strncmp(result->diagnostic, "error[E2S244]", 13) ||
+            !strncmp(result->diagnostic, "error[E2S24]", 12) ? 3u : 1u;
         goto done;
     }
     free(result->parse_prefix_ir);
@@ -41247,6 +41276,8 @@ static bool stage2_compile_outcome(
     }
 
     pattern_check = validate_executable_patterns(source);
+    char *typed = ac_after_surface(source, pattern_check);
+    if (typed) { free(pattern_check); pattern_check = typed; }
     if (strncmp(pattern_check, "error[", 6) == 0) {
         result->diagnostic = pattern_check;
         result->exit_class =
@@ -42177,6 +42208,12 @@ static char *gf_specialize(const char *source) {
     return result;
 }
 
+static void write_parse_artifacts(const char *ir_output, const char *ir,
+                                  const char *tokens_output, const char *tokens) {
+    write_file(ir_output, ir);
+    write_file(tokens_output, tokens);
+}
+
 static int compile_file_with_bundle(
     const char *bundle_path,
     const char *input,
@@ -42238,7 +42275,7 @@ static int compile_file_with_bundle(
             return status;
         }
     }
-    char *ir = parse_program(source);
+    char *ir = parse_program_for(source, ends_with(output, ".c"));
     bool generics = ends_with(output, ".c") && strncmp(ir, "error[E2S175]", 13) == 0;
     if (generics) {
         char *instances = gf_specialize(source);
@@ -42260,18 +42297,16 @@ static int compile_file_with_bundle(
             free(source);
             return 1;
         }
-        ir = parse_program(source);
+        ir = parse_program_for(source, true);
     }
     if (strncmp(ir, "error[", 6) == 0) {
-        int status = strncmp(ir, "error[E2S244]", 13) == 0 ? 3 : 1;
+        int status = !strncmp(ir, "error[E2S244]", 13) || !strncmp(ir, "error[E2S24]", 12) ? 3 : 1;
         puts(ir);
         free(ir);
         free(tokens);
         free(source);
         return status;
     }
-    write_file(ir_output, ir);
-    write_file(tokens_output, tokens);
     if (ends_with(output, ".c")) {
         /* #1242. Before the pattern check, because an authority misuse is a
          * fact about the program and the pattern check is a fact about this
@@ -42282,6 +42317,7 @@ static int compile_file_with_bundle(
          * a call added there builds clean and never runs. */
         char *authority_check = validate_authority_uses(source);
         if (strncmp(authority_check, "error[", 6) == 0) {
+            write_parse_artifacts(ir_output, ir, tokens_output, tokens);
             puts(authority_check);
             free(authority_check);
             free(ir);
@@ -42300,6 +42336,7 @@ static int compile_file_with_bundle(
          * `pure` function is both faults at once. */
         char *pure_check = validate_pure_annotations(source);
         if (strncmp(pure_check, "error[", 6) == 0) {
+            write_parse_artifacts(ir_output, ir, tokens_output, tokens);
             puts(pure_check);
             free(pure_check);
             free(ir);
@@ -42310,6 +42347,7 @@ static int compile_file_with_bundle(
         free(pure_check);
         char *scoped = lower_scoped_program(source);
         if (scoped != NULL) {
+            write_parse_artifacts(ir_output, ir, tokens_output, tokens);
             int status = strncmp(scoped, "error[", 6) == 0 ? 1 : 0;
             if (status) puts(scoped);
             else {
@@ -42323,6 +42361,9 @@ static int compile_file_with_bundle(
             return status;
         }
         char *pattern_check = validate_executable_patterns(source);
+        char *typed = ac_after_surface(source, pattern_check);
+        if (typed) { free(pattern_check); pattern_check = typed; }
+        else write_parse_artifacts(ir_output, ir, tokens_output, tokens);
         if (strncmp(pattern_check, "error[", 6) == 0) {
             int status = unsupported_lowering_error(pattern_check) ? 3 : 1;
             puts(pattern_check);
@@ -42389,6 +42430,7 @@ static int compile_file_with_bundle(
         free(c_source);
         free(hir);
     } else {
+        write_parse_artifacts(ir_output, ir, tokens_output, tokens);
         write_file(output, source);
     }
     puts(output);
@@ -51812,6 +51854,8 @@ typedef struct {
 
 typedef struct {
     const char *source, *table, *hir;
+    bool coverage, general;
+    Buffer preceding;
     ApConstructor *constructors;
     size_t count;
     ApInstance *instances;
@@ -51826,10 +51870,11 @@ typedef struct ApArm {
     char *id, *name, *type_name, *type_id, *path;
     const char *mode;
     Buffer rows;
+    bool omit;
 } ApArm;
 
 typedef struct {
-    const ApUnit *unit;
+    ApUnit *unit;
     const char *owner;
     int64_t local_base;
     ApArm *first, *last;
@@ -51839,6 +51884,7 @@ typedef struct {
     const ApUnit *unit;
     int64_t start, nodes, cells;
     const char *mode;
+    bool general, defer_flat;
 } ApMatch;
 
 typedef struct {
@@ -51917,6 +51963,7 @@ static char *ap_constructors(ApUnit *unit) {
         free(kind);
         if (!adt) { free(row); continue; }
         char *shape = ga_shape(source, decl);
+        if (*shape && unit->coverage) { free(shape); free(row); continue; }
         if (*shape) { free(row); return shape; }
         free(shape);
         int64_t pipe = ap_next(source, type_equals_token(source, decl));
@@ -52194,6 +52241,301 @@ static char *ap_type(const ApUnit *unit, const char *name, int64_t start,
     return error;
 }
 
+/* #1284. The projection and the matrix share the resolved constructor
+ * table. A row is a path back from one alternative leaf to the arm root.
+ * Every admitted constructor has at most one payload. */
+#define KOFUN_USEFULNESS_EMBEDDED
+#include "adt_usefulness_v2.c"
+#undef KOFUN_USEFULNESS_EMBEDDED
+
+typedef struct {
+    Program matrix;
+    const char *nodes[PATTERN_NODE_LIMIT];
+    int64_t starts[ROW_LIMIT], ends[ROW_LIMIT];
+    bool general;
+    int64_t first_general;
+} ApCoverage;
+
+static void ac_display(char *out, const char *name) {
+    /* Keep names intact or use a bounded placeholder, never half a scalar. */
+    strcpy(out, strlen(name) <= NAME_LIMIT ? name : "...");
+}
+
+static Constructor *ac_case(Program *p, size_t column, size_t ordinal,
+                            const char *name, bool payload) {
+    if (p->constructor_count >= CONSTRUCTOR_LIMIT) return NULL;
+    Constructor *c = &p->constructors[p->constructor_count++];
+    strcpy(c->owner, p->adts[column].id);
+    ac_display(c->name, name);
+    c->ordinal = ordinal;
+    c->field_count = payload ? 1u : 0u;
+    c->field_adt[0] = SIZE_MAX;
+    return c;
+}
+
+/* Install each concrete signature once, including constructors no pattern
+ * mentioned. A constructor ID contains the declaration owner and ordinal;
+ * the column key additionally distinguishes applications of that owner. */
+static int64_t ac_column(Program *p, const ApUnit *unit, const char *id) {
+    int64_t existing = adt_index(p, id);
+    if (existing >= 0) return existing;
+    if (p->adt_count >= ADT_LIMIT || strlen(id) != ID_LENGTH) return -1;
+    size_t column = p->adt_count++;
+    Adt *domain = &p->adts[column];
+    strcpy(domain->id, id);
+    const char *owner = id;
+    for (size_t i = 0; i < unit->instance_count; ++i) {
+        const ApInstance *item = &unit->instances[i];
+        if (strcmp(item->id, id) != 0) continue;
+        owner = item->owner;
+        ac_display(domain->name, item->identity);
+        break;
+    }
+    size_t before = p->constructor_count;
+    for (size_t i = 0; i < unit->count; ++i) {
+        const ApConstructor *c = &unit->constructors[i];
+        if (strcmp(owner, c->owner) != 0) continue;
+        Constructor *slot = ac_case(p, column, (size_t)c->ordinal, c->name, c->payload != NULL);
+        if (!slot) return -1;
+        strcpy(slot->id, owner);
+    }
+    if (before == p->constructor_count) {
+        /* Open and opaque domains always have an unnamed remainder. Each
+         * resolved Int literal can still be tested for redundancy. */
+        if (!ac_case(p, column, 0, "_", false)) return -1;
+    } else if (!*domain->name) {
+        int64_t count = ga_count(unit->table);
+        for (int64_t i = 0; i < count; i++) {
+            char *decl = ga_row_at(unit->table, i);
+            char *tid = ga_field(decl, 4);
+            if (!strcmp(tid, id)) {
+                char *name = ga_field(decl, 0);
+                ac_display(domain->name, name);
+                free(name);
+            }
+            free(tid); free(decl);
+            if (*domain->name) break;
+        }
+    }
+    return (int64_t)column;
+}
+
+static int64_t ac_constructor(Program *p, size_t column, const char *record, bool literal) {
+    char *key = hir_field(record, 0, literal ? 9 : 5);
+    size_t ordinal = 0;
+    int64_t result = -1;
+    for (size_t i = 0; i < p->constructor_count; ++i) {
+        const Constructor *item = &p->constructors[i];
+        if (strcmp(item->owner, p->adts[column].id)) continue;
+        if (literal) {
+            if (!strcmp(key, item->name)) result = (int64_t)i;
+        } else {
+            char *id = ap_id(item->id, 'c', (int64_t)item->ordinal);
+            if (!strcmp(id, key)) result = (int64_t)i;
+            free(id);
+        }
+        if (result >= 0) break;
+        ordinal++;
+    }
+    if (literal && result < 0 && ac_case(p, column, ordinal, key, false))
+        result = (int64_t)p->constructor_count - 1;
+    free(key);
+    return result;
+}
+
+/* Node ordinals restart at every arm. Validate the complete nominal ID
+ * when following a parent, including for grouping nodes with no column. */
+static const char *ac_row(const ApCoverage *ac, const char *id) {
+    const char *suffix = strrchr(id, '.');
+    if (!suffix || suffix[1] != 'p') return NULL;
+    int64_t index = decimal_value(suffix + 2);
+    if (index < 0 || index >= PATTERN_NODE_LIMIT) return NULL;
+    const char *record = ac->nodes[index];
+    size_t length = strlen(id);
+    return record && !strncmp(record + 5, id, length) && record[5 + length] == '|'
+        ? record : NULL;
+}
+
+static bool ac_path(ApCoverage *ac, const ApUnit *unit, const char *leaf) {
+    Program *p = &ac->matrix;
+    if (!p->arm_count || p->alternative_count >= ROW_LIMIT) return false;
+    Arm *arm = &p->arms[p->arm_count - 1];
+    size_t member = p->alternative_count++;
+    Alternative *alt = &p->alternatives[member];
+    alt->arm = p->arm_count - 1;
+    alt->index = arm->alternative_count++;
+    const char *node = ac_row(ac, leaf);
+    const char *part = NULL;
+    bool localized = false;
+    size_t child = SIZE_MAX, type = SIZE_MAX;
+    unsigned depth = 0;
+    while (node) {
+        if (++depth > 16) return false;
+        char *parent = hir_field(node, 0, 2);
+        const char *up = !strcmp(parent, "-") ? NULL : ac_row(ac, parent);
+        bool broken = *parent != '-' && !up;
+        free(parent);
+        if (broken) return false;
+        char *kind = hir_field(node, 0, 3);
+        bool group = !strcmp(kind, "or") || !strcmp(kind, "parenthesized");
+        bool literal = !strcmp(kind, "int-literal");
+        bool ctor = !strcmp(kind, "constructor") || literal;
+        if (!localized && !strcmp(kind, "or") && part) {
+            ac->starts[member] = ap_number(part, 10);
+            ac->ends[member] = ap_number(part, 11);
+            localized = true;
+        }
+        free(kind);
+        if (group || literal || (ctor && child != SIZE_MAX &&
+                p->nodes[child].kind == MATRIX_CONSTRUCTOR)) {
+            if (!ac->general) ac->first_general = (int64_t)arm->start;
+            ac->general = true;
+        }
+        if (!group) {
+            char *id = hir_field(node, 0, 4);
+            int64_t column = ac_column(p, unit, id);
+            free(id);
+            size_t n;
+            if (column < 0 || !take_node(p, &n)) return false;
+            PatternNode *item = &p->nodes[n];
+            item->kind = ctor ? MATRIX_CONSTRUCTOR : MATRIX_WILDCARD;
+            if (ctor) {
+                int64_t slot = ac_constructor(p, (size_t)column, node, literal);
+                if (slot < 0) return false;
+                Constructor *head = &p->constructors[slot];
+                if ((child != SIZE_MAX) != (head->field_count == 1)) return false;
+                item->constructor = (size_t)slot;
+                if (child != SIZE_MAX) {
+                    /* The projected child already has the substituted
+                     * payload TypeId. Unseen cases are closed witnesses. */
+                    if (head->field_adt[0] != SIZE_MAX && head->field_adt[0] != type) return false;
+                    head->field_adt[0] = type;
+                    item->field_count = 1;
+                    item->fields[0] = child;
+                }
+            }
+            child = n;
+            type = (size_t)column;
+        }
+        part = node;
+        node = up;
+    }
+    alt->root = child;
+    return child != SIZE_MAX && type == p->target_adt;
+}
+
+/* A complete general match still has no executable backend. If an
+ * earlier flat match failed, report the flat diagnostic first. Only the
+ * formatting is specific to flat enums. The matrix chose the failure. */
+static char *ac_flat_problem(Program *p, int64_t start) {
+    Buffer message;
+    buffer_init(&message);
+    bool covered[64] = {false}, wildcard = false;
+    bool redundant = !strcmp(p->code, CODE_REDUNDANT);
+    size_t count = redundant ? p->rejected_member : p->alternative_count;
+    for (size_t i = 0; i < count; ++i) {
+        const Alternative *alt = &p->alternatives[i];
+        if (p->arms[alt->arm].guarded) continue;
+        const PatternNode *head = &p->nodes[alt->root];
+        if (head->kind == MATRIX_WILDCARD) wildcard = true;
+        else covered[p->constructors[head->constructor].ordinal] = true;
+    }
+    if (redundant) {
+        const Alternative *alt = &p->alternatives[count];
+        const PatternNode *head = &p->nodes[alt->root];
+        start = (int64_t)p->arms[alt->arm].start;
+        if (wildcard) buffer_append(&message, "pattern after catch-all is unreachable");
+        else if (head->kind == MATRIX_WILDCARD)
+            buffer_append(&message, "catch-all pattern is unreachable");
+        else
+            buffer_format(&message, "duplicate enum constructor pattern `%s` is unreachable",
+                          p->constructors[head->constructor].name);
+    } else {
+        buffer_format(&message, "non-exhaustive enum `%s` match; missing constructors ",
+                      p->adts[p->target_adt].name);
+        const char *separator = "";
+        size_t total = owner_constructor_count(p, p->target_adt);
+        for (size_t i = 0; i < total; ++i) {
+            int64_t index = constructor_at_ordinal(p, p->target_adt, i);
+            if (index >= 0 && !covered[i]) {
+                buffer_format(&message, "%s`%s`", separator, p->constructors[index].name);
+                separator = ", ";
+            }
+        }
+    }
+    char *error = lower_error(p->code, message.data, start);
+    free(message.data);
+    return error;
+}
+
+static char *ac_diagnostic(Program *p, const ApCoverage *ac, int64_t start, int64_t end) {
+    if (!ac->general && strcmp(p->code, CODE_MODEL)) return ac_flat_problem(p, start);
+    Buffer out;
+    buffer_init(&out);
+    if (!strcmp(p->code, CODE_REDUNDANT)) {
+        size_t member = p->rejected_member;
+        const Arm *arm = &p->arms[p->alternatives[member].arm];
+        bool part = arm->alternative_count > 1;
+        start = part ? ac->starts[member] : (int64_t)arm->start;
+        end = part ? ac->ends[member] : (int64_t)arm->end;
+        buffer_format(&out, "error[E2S26]: unreachable match %s at bytes %" PRId64 "..%" PRId64,
+                      part ? "alternative" : "arm", start, end);
+    } else if (!strcmp(p->code, CODE_NON_EXHAUSTIVE)) {
+        buffer_format(&out, "error[E2S25]: non-exhaustive match on `%s`; missing pattern `%s` at bytes %"
+            PRId64 "..%" PRId64, p->adts[p->target_adt].name, p->witness, start, end);
+    } else {
+        free(out.data);
+        return ap_budget(p->message, start);
+    }
+    stage2_diagnostic_set(p->code, start, end, true, out.data);
+    return out.data;
+}
+
+/* Read an already-checked arm sequence once, retaining the first
+ * unsupported arm until all the semantic checks have succeeded. */
+static char *ac_match(const ApUnit *unit, const char *rows, int64_t *unsupported) {
+    int64_t start = ap_number(rows, 5), end = ap_number(rows, 6);
+    ApCoverage *ac = calloc(1, sizeof(*ac));
+    if (!ac) return ap_budget("cannot allocate pattern matrix", start);
+    Program *p = &ac->matrix;
+    char *id = hir_field(rows, 0, 2);
+    int64_t column = ac_column(p, unit, id);
+    free(id);
+    p->target_adt = (size_t)column;
+    bool valid = column >= 0;
+    for (const char *at = strchr(rows, '\n'); valid && at && at[1]; at = strchr(at, '\n')) {
+        ++at;
+        if (!strncmp(at, "match|", 6)) break;
+        if (!strncmp(at, "arm|", 4)) {
+            if (p->arm_count == ARM_LIMIT) { valid = false; break; }
+            Arm *arm = &p->arms[p->arm_count++];
+            arm->start = (size_t)ap_number(at, 3);
+            arm->end = (size_t)ap_number(at, 4);
+            arm->first_alternative = p->alternative_count;
+            memset(ac->nodes, 0, sizeof(ac->nodes));
+        } else if (!strncmp(at, "node|", 5)) {
+            char *key = hir_field(at, 0, 1);
+            const char *tail = strrchr(key, '.');
+            int64_t number = tail && tail[1] == 'p' ? decimal_value(tail + 2) : -1;
+            free(key);
+            if (number < 0 || number >= PATTERN_NODE_LIMIT) { valid = false; break; }
+            ac->nodes[number] = at;
+        } else if (!strncmp(at, "alternative|", 12)) {
+            char *leaf = hir_field(at, 0, 2);
+            valid = ac_path(ac, unit, leaf);
+            free(leaf);
+        } else if (!strncmp(at, "guard|", 6) && p->arm_count) {
+            p->arms[p->arm_count - 1].guarded = true;
+        }
+    }
+    char *problem = NULL;
+    if (!valid) problem = ap_budget("invalid typed pattern matrix", start);
+    else if (!analyze(p)) problem = ac_diagnostic(p, ac, start, end);
+    else if (ac->general && *unsupported < 0) *unsupported = ac->first_general;
+    free(ac);
+    return problem;
+}
+
 static char *ap_leaf(ApTree *tree, const char *id, const char *name, const char *type,
                      const char *type_id, const char *path, int64_t start, int64_t end,
                      int64_t columns) {
@@ -52284,7 +52626,7 @@ static char *ap_node(ApTree *tree, int64_t number, const char *parent, const cha
                 error = ap_invalid("wrong constructor payload arity", start);
             else if (explicit_payload)
                 children = pattern_record_field(record, 13);
-        } else if (foreign) {
+        } else if (foreign && (!match->unit->coverage || adt || explicit_payload)) {
             error = ap_invalid(adt ? "constructor belongs to another ADT" :
                                "pattern does not match its expected type", start);
         } else if (explicit_payload || (adt && !enum_binding_catchall_name(display))) {
@@ -52294,7 +52636,12 @@ static char *ap_node(ApTree *tree, int64_t number, const char *parent, const cha
             binding = true;
         }
     }
+    if (error && depth == 1 && match->unit->coverage)
+        match->defer_flat = true;
     if (!error) {
+        if (children && !ctor) match->general = true;
+        if (ctor && strcmp(path, "-")) match->general = true;
+        if (!strcmp(kind, "int-literal")) match->general = true;
         buffer_format(&tree->arm->rows, "node|%s|%s|%s|%s|%s|%s|%s|%s|%s|%" PRId64 "|%" PRId64 "\n",
                       id, parent, kind, type_id, ctor_id ? ctor_id : "-", path, match->mode,
                       binding ? tree->arm->id : "-", display ? display : "-", start, end);
@@ -52483,9 +52830,9 @@ static char *ap_match(ApFunction *fn, int64_t start, int64_t index) {
     int64_t open = ap_next(source, subject);
     if (!token_equal(source, open, "{") &&
         (token_equal(source, subject, "edit") || token_equal(source, subject, "read")))
-        return ap_invalid("unsupported match access mode", subject);
+        return unit->coverage ? NULL : ap_invalid("unsupported match access mode", subject);
     if (strcmp(token_kind(source, subject), "identifier") != 0 || !token_equal(source, open, "{"))
-        return ap_invalid("match scrutinee must have an ADT type", subject);
+        return unit->coverage ? NULL : ap_invalid("match scrutinee must have an ADT type", subject);
     int64_t end = balanced_end(source, open, "{", "}");
     if (end < 0) return ap_invalid("malformed match arm", start);
     char *name = token_copy(source, subject);
@@ -52496,7 +52843,7 @@ static char *ap_match(ApFunction *fn, int64_t start, int64_t index) {
     free(name);
     if (!outer && local < 0) {
         free(binding);
-        return ap_invalid("unbound match scrutinee", subject);
+        return unit->coverage ? NULL : ap_invalid("unbound match scrutinee", subject);
     }
     char *type = outer ? owned_text(outer->type_name) : ap_local_type(fn, binding, local);
     char *subject_id = outer ? owned_text(outer->id) :
@@ -52505,11 +52852,19 @@ static char *ap_match(ApFunction *fn, int64_t start, int64_t index) {
     bool adt;
     char *type_id = NULL;
     char *error = ap_type(unit, type, subject, true, &type_id, &adt);
+    if (unit->coverage && error) {
+        free(subject_id); free(type); free(type_id); free(error);
+        return NULL;
+    }
+    ApArm *before = fn->last;
     char *id = ap_id(fn->owner, 'm', index);
     ApMatch match = { .unit = unit, .start = start, .mode = mode };
     int64_t cursor = ap_next(source, open), arms = 0;
     while (!error && cursor < end - 1) {
-        if (arms == 64) { error = ap_budget("arm count exceeds 64", start); break; }
+        if (arms >= 64 && (!unit->coverage || match.general)) {
+            error = ap_budget("arm count exceeds 64", start);
+            break;
+        }
         char *arm_id = ap_id(id, 'a', arms);
         ApArm *arm = ap_arm(fn, arm_id);
         if (arms == 0)
@@ -52523,6 +52878,15 @@ static char *ap_match(ApFunction *fn, int64_t start, int64_t index) {
         if (token_equal(source, cursor, ",")) cursor = ap_next(source, cursor);
     }
     if (!error && arms == 0) error = ap_invalid("empty match", start);
+    /* Retain the roles even when ordinary flat coverage owns this
+     * match. A nested scrutinee may refer to a payload of the outer one. */
+    if (match.defer_flat) { free(error); error = NULL; }
+    if (unit->coverage && match.general && !match.defer_flat) fn->unit->general = true;
+    if (match.defer_flat || (unit->coverage && !error && arms > 64)) {
+        if (!match.defer_flat && match.general) error = ap_budget("arm count exceeds 64", start);
+        for (ApArm *arm = before ? before->next : fn->first; arm; arm = arm->next)
+            arm->omit = true;
+    }
     free(subject_id); free(type); free(type_id); free(id);
     return error;
 }
@@ -52569,7 +52933,37 @@ static char *ap_uses(ApFunction *fn, const char *facts) {
     return NULL;
 }
 
-static char *ap_function(const ApUnit *unit, const char *facts, int64_t start,
+/* Some earlier matches have no matrix: Bool expressions, or invalid
+ * constructor heads deferred to the existing enum diagnostics. Check
+ * their heads in source order before selecting a later typed refusal. */
+static char *ac_preceding(const ApUnit *unit) {
+    Stage2AuthorityContext *context = stage2_active_authority_context;
+    int64_t function = hir_record_start(unit->hir, "hir-function", 0);
+    for (const char *row = unit->preceding.data; row && *row; row = strchr(row, '\n') + 1) {
+        Stage2StructuredDiagnostic prior = context ? context->diagnostic : (Stage2StructuredDiagnostic){0};
+        int64_t at = ap_number(row, 1);
+        /* A header the ordinary checker cannot enter still belongs to
+         * that checker, including its diagnostic and parse products. */
+        while (function >= 0 && ap_number(unit->hir + function, 1) < at) {
+            int64_t start = ap_number(unit->hir + function, 1);
+            char *name = function_name(unit->source, start);
+            int64_t open = core_body_open(unit->source, unit->hir, start, !strcmp(name, "main"));
+            free(name);
+            if (open < 0) return owned_text("defer-flat");
+            function = hir_record_start(unit->hir, "hir-function", function + 1);
+        }
+        ValueMatchParts parts;
+        char *check = parse_value_match(unit->source, unit->hir, at, &parts, false);
+        if (!strncmp(check, "error[E2S25]", 12) || !strncmp(check, "error[E2S26]", 12) ||
+            !strncmp(check, "error[E2S29]", 12) || !strncmp(check, "error[E2S32]", 12))
+            return check;
+        if (context) context->diagnostic = prior;
+        free(check);
+    }
+    return NULL;
+}
+
+static char *ap_function(ApUnit *unit, const char *facts, int64_t start,
                          Buffer *out, char **use_error) {
     const char *source = unit->source;
     int64_t end = function_end(source, start);
@@ -52588,17 +52982,24 @@ static char *ap_function(const ApUnit *unit, const char *facts, int64_t start,
                 error = ap_invalid("duplicate match owner", start);
                 break;
             }
+            bool preceding = unit->coverage && !unit->general;
             error = ap_match(&fn, at, index++);
+            if (preceding && (unit->general || error)) {
+                char *earlier = ac_preceding(unit);
+                if (earlier) { free(error); error = earlier; }
+            } else if (preceding) {
+                buffer_format(&unit->preceding, "flat|%" PRId64 "\n", at);
+            }
             if (error) break;
         }
     }
     /* Check all patterns before reporting the first unresolved use, even
      * when it belongs to an earlier function. */
-    if (!error && fn.first && !*use_error) *use_error = ap_uses(&fn, facts);
+    if (!unit->coverage && !error && fn.first && !*use_error) *use_error = ap_uses(&fn, facts);
     while (fn.first) {
         ApArm *arm = fn.first;
         fn.first = arm->next;
-        if (!error && !*use_error) buffer_append(out, arm->rows.data);
+        if (!error && !*use_error && !arm->omit) buffer_append(out, arm->rows.data);
         free(arm->rows.data); free(arm->id); free(arm->name); free(arm->type_name);
         free(arm->type_id); free(arm->path); free(arm);
     }
@@ -52606,10 +53007,12 @@ static char *ap_function(const ApUnit *unit, const char *facts, int64_t start,
     return error;
 }
 
-static char *adt_pattern_document(const char *source, const char *logical_path) {
-    char *tokens = lex_source(source);
-    if (strncmp(tokens, "error[", 6) == 0) return tokens;
-    free(tokens);
+static char *ap_document(const char *source, const char *logical_path, bool coverage) {
+    if (!coverage) {
+        char *tokens = lex_source(source);
+        if (strncmp(tokens, "error[", 6) == 0) return tokens;
+        free(tokens);
+    }
     char *table = ga_table(source, "unit.kofun");
     if (strncmp(table, "error[", 6) == 0) {
         int64_t excess = ap_excess_constructor(source);
@@ -52617,10 +53020,12 @@ static char *adt_pattern_document(const char *source, const char *logical_path) 
         free(table);
         return ap_budget("constructor count exceeds 64", excess);
     }
+    if (coverage && !*table) return table;
     char *cycle = ga_cycle(source, table);
     if (*cycle) { free(table); return cycle; }
     free(cycle);
-    ApUnit unit = { .source = source, .table = table };
+    ApUnit unit = { .source = source, .table = table, .coverage = coverage };
+    buffer_init(&unit.preceding);
     char *error = ap_constructors(&unit);
     if (!error) error = ap_instances(&unit);
     char *hir = NULL;
@@ -52649,11 +53054,20 @@ static char *adt_pattern_document(const char *source, const char *logical_path) 
         if (error) free(use_error);
         else error = use_error;
     }
+    if (unit.general && !error) {
+        int64_t unsupported = -1;
+        for (const char *at = strstr(out.data, "\nmatch|"); at && !error;
+             at = strstr(at + 1, "\nmatch|"))
+            error = ac_match(&unit, at + 1, &unsupported);
+        if (!error && unsupported >= 0)
+            error = lower_error("E2S24", "general pattern syntax is parsed but not executable in Stage 2 Core", unsupported);
+    }
     for (size_t i = 0; i < unit.count; ++i) {
         free(unit.constructors[i].name);
         free(unit.constructors[i].owner);
         free(unit.constructors[i].payload);
     }
+    free(unit.preceding.data);
     free(unit.constructors);
     for (size_t i = 0; i < unit.instance_count; i++) {
         free(unit.instances[i].identity);
@@ -52665,6 +53079,45 @@ static char *adt_pattern_document(const char *source, const char *logical_path) 
     free(hir); free(table);
     if (error) { free(out.data); return error; }
     return out.data;
+}
+
+static char *adt_pattern_document(const char *source, const char *logical_path) {
+    return ap_document(source, logical_path, false);
+}
+
+static char *ac_projection(const char *source) {
+    if (!strstr(source, "match") || !strchr(source, '|')) return NULL;
+    Stage2AuthorityContext *context = stage2_active_authority_context;
+    Stage2StructuredDiagnostic prior = context ? context->diagnostic : (Stage2StructuredDiagnostic){0};
+    char **prefix = stage2_active_scope_prefix_output;
+    stage2_active_scope_prefix_output = NULL;
+    char *check = ap_document(source, "unit.kofun", true);
+    stage2_active_scope_prefix_output = prefix;
+    if (!strncmp(check, "error[E2S29]", 12) || !strncmp(check, "error[E2S32]", 12) ||
+        !strncmp(check, "error[E2S233]", 13) || !strncmp(check, "error[E2S234]", 13) ||
+        !strncmp(check, "error[E2S25]", 12) || !strncmp(check, "error[E2S26]", 12) ||
+        !strncmp(check, "error[E2S24]", 12) || !strncmp(check, "error[E2S235]", 13)) {
+        return check;
+    }
+    if (context) context->diagnostic = prior;
+    free(check);
+    return NULL;
+}
+
+static char *ac_structural_limit(const char *source, bool constructors) {
+    if (constructors) {
+        /* The unchanged flat 64-constructor limit keeps E2S31. */
+        char *surface = validate_executable_patterns(source);
+        bool general = !strncmp(surface, "error[E2S24]", 12);
+        free(surface);
+        if (!general) return NULL;
+    }
+    return ac_projection(source);
+}
+
+static char *ac_after_surface(const char *source, const char *flat) {
+    if (!strncmp(flat, "error[E2S47]", 12)) return NULL;
+    return ac_projection(source);
 }
 
 static int emit_adt_pattern_hir_file(const char *input, const char *output, const char *logical_path) {

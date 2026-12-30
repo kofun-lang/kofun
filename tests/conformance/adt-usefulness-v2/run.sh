@@ -617,13 +617,13 @@ mutant_disagrees() {
 # rows that together cover four values, none of them alone — reports a case as
 # missing.
 mutate specialize \
-    's/^        if (head->kind == PATTERN_CONSTRUCTOR &&$/        if (head->kind != PATTERN_CONSTRUCTOR ||/'
+    's/^        if (head->kind == MATRIX_CONSTRUCTOR &&$/        if (head->kind != MATRIX_CONSTRUCTOR ||/'
 mutant_disagrees specialize product_overlapping
 
 # The default matrix keeps only the rows that admit every constructor. Keeping
 # the constructor rows too makes a leftover case look covered by a row that
 # names something else.
-mutate default 's/^        if (head->kind == PATTERN_CONSTRUCTOR) continue;$//'
+mutate default 's/^        if (head->kind == MATRIX_CONSTRUCTOR) continue;$//'
 mutant_disagrees default flat_missing
 
 # The guard rule is two rules, and each is mutated on its own.

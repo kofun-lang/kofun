@@ -1950,8 +1950,8 @@ assert_num 'semantic v2 manifest schema row count' \
 assert_num 'semantic v2 manifest trust row count' \
     "$(awk -F '\t' '$1 == "trust" { n++ } END { print n + 0 }' \
         "$bundle/manifest-v2.tsv")" -eq 1
-# file_publish.h is an input of semantic-events and both KIF roles.
-expected_manifest_inputs=72
+# Both producer roles include adt_usefulness_v2.c through compiler.c.
+expected_manifest_inputs=74
 assert_num 'semantic v2 manifest profile row count' \
     "$(awk -F '\t' '$1 == "profile" { n++ } END { print n + 0 }' \
         "$bundle/manifest-v2.tsv")" -eq 12
@@ -1965,7 +1965,7 @@ assert_num 'semantic v2 manifest marker row count' \
     "$(awk -F '\t' '$1 == "marker" { n++ } END { print n + 0 }' \
         "$bundle/manifest-v2.tsv")" -eq 1
 assert_num 'semantic v2 canonical manifest row count' \
-    "$(wc -l <"$bundle/manifest-v2.tsv" | tr -d ' ')" -eq 101
+    "$(wc -l <"$bundle/manifest-v2.tsv" | tr -d ' ')" -eq 103
 awk -v inputs="$expected_manifest_inputs" 'BEGIN {
     print "schema"
     print "trust"
@@ -2467,10 +2467,9 @@ while IFS= read -r input_manifest_role; do
         'bundle provenance manifest does not match current sources, compiler, members, roles, and profiles'
 done <"$WORK/manifest-roles.expected"
 
-# The per-role mutation above covers each primary source.  These independent
-# rows hold the rest of the physical dependency contract: headers and the
-# generated Unicode table must be provenance inputs too, not merely whatever
-# the implementation happens to enumerate first.
+# The per-role mutation covers the first input in each sorted list. Both
+# producer lists now begin with adt_usefulness_v2.c. Keep exercising compiler.c
+# explicitly, along with headers and the generated Unicode table.
 while IFS='|' read -r input_manifest_label input_manifest_role \
     input_manifest_path
 do
@@ -2495,6 +2494,8 @@ do
         "$input_manifest" \
         'bundle provenance manifest does not match current sources, compiler, members, roles, and profiles'
 done <<'EOF_NONPRIMARY_INPUT_MUTATIONS'
+compiler-main|producer-main|bootstrap/stage2/compiler.c
+compiler-library|producer-library|bootstrap/stage2/compiler.c
 scoped-c11|producer-main|bootstrap/stage2/scoped_c11.h
 scoped-program|producer-library|bootstrap/stage2/scoped_program.h
 kif-header|common-kif-v1-o2|bootstrap/stage2/kif_v1.h
@@ -2574,6 +2575,33 @@ chmod 0444 "$swapped_common_bundle/kif-v1-common-o2.o" \
 seal_bundle "$swapped_common_bundle"
 expect_refusal swapped-common-role "$swapped_common_bundle" \
     'bundle provenance manifest does not match current sources, compiler, members, roles, and profiles'
+
+# Validate the unchanged bundle against an identical source tree, then
+# change only the included usefulness implementation and restore its mtime.
+(
+    source_probe=$WORK/semantic-source-probe
+    mkdir -p "$source_probe/bin"
+    printf '%s\n' '#!/bin/sh' \
+        "exec \"$ROOT/bin/kofun\" \"\$@\"" >"$source_probe/bin/kofun"
+    chmod 0755 "$source_probe/bin/kofun"
+    kofun_stage2_semantic_source_paths |
+    while IFS= read -r source_path; do
+        mkdir -p "$source_probe/$(dirname -- "$source_path")"
+        cp -p "$ROOT/$source_path" "$source_probe/$source_path"
+    done
+    kofun_stage2_semantic_objects_validate "$source_probe" "$bundle"
+    input=bootstrap/stage2/adt_usefulness_v2.c
+    printf '\n' >>"$source_probe/$input"
+    touch -r "$ROOT/$input" "$source_probe/$input"
+    if kofun_stage2_semantic_objects_validate "$source_probe" "$bundle" \
+        2>"$WORK/equal-mtime-source.stderr"
+    then
+        assert_fail "equal-mtime change to $input reused the semantic bundle"
+    fi
+    assert_grep 'equal-mtime usefulness source mutation diagnostic' \
+        -Fq 'bundle provenance manifest does not match current sources, compiler, members, roles, and profiles' \
+        "$WORK/equal-mtime-source.stderr"
+)
 
 # Cache provenance: append bytes that the ELF linker accepts, then restore the
 # original mtimes.  The alternate bundle remains valid but must receive a new
