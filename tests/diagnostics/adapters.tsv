@@ -2,6 +2,7 @@
 adt	tests/conformance/adt/run.sh	verify	tests/diagnostics/reports/adt.tsv
 adt-exhaustiveness	tests/conformance/adt-exhaustiveness/run.sh	verify	tests/diagnostics/reports/adt-exhaustiveness.tsv
 adt-pattern-hir	tests/conformance/adt-pattern-hir/check.sh	verify	tests/diagnostics/reports/adt-pattern-hir.tsv
+adt-pattern-ownership	tests/conformance/adt-pattern-ownership/check.sh	verify	tests/diagnostics/reports/adt-pattern-ownership.tsv
 adt-usefulness-stage2	tests/conformance/adt-usefulness-stage2/check.sh	verify	tests/diagnostics/reports/adt-usefulness-stage2.tsv
 affine-resource-handle	tests/ownership/affine-resource-handle/check.sh	verify	tests/diagnostics/reports/affine-resource-handle.tsv
 bytes-read-file	tests/conformance/bytes-read-file/run.sh	verify	tests/diagnostics/reports/bytes-read-file.tsv

@@ -11,6 +11,7 @@ adt
 adt-exhaustiveness
 adt-match-v2-contract
 adt-pattern-hir
+adt-pattern-ownership
 adt-usefulness-stage2
 adt-usefulness-v2
 affine-resource-handle

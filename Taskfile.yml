@@ -1046,6 +1046,11 @@ tasks:
     cmds:
       - "sh tests/conformance/adt-pattern-hir/check.sh"
 
+  adt-pattern-ownership:
+    desc: "Check ADT pattern guards, payload transfers, borrows and cleanup on every exit"
+    cmds:
+      - "sh tests/conformance/adt-pattern-ownership/check.sh"
+
   adt-usefulness-stage2:
     desc: "Check typed ADT match coverage, redundancy, diagnostic spans and analysis limits"
     cmds:
@@ -1945,6 +1950,7 @@ tasks:
             wasi-command-memory \
             adt-match-v2-contract \
             adt-pattern-hir \
+            adt-pattern-ownership \
             adt-usefulness-stage2 \
             wasi-host-matrix-policy \
             wasi-command-projection-contract \

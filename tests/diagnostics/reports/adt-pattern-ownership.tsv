@@ -1,0 +1,9 @@
+# code	adapter	channel	exit	primary-span	secondary-span	artifact
+E2S122	adt-pattern-ownership	stdout	1	required	not-applicable	forbidden
+E2S123	adt-pattern-ownership	stdout	1	required	required	forbidden
+E2S15	adt-pattern-ownership	stdout	1	required	not-applicable	forbidden
+E2S233	adt-pattern-ownership	stdout	1	required	not-applicable	forbidden
+E2S234	adt-pattern-ownership	stdout	1	required	not-applicable	forbidden
+E2S235	adt-pattern-ownership	stdout	1	required	not-applicable	forbidden
+E2S25	adt-pattern-ownership	stdout	1	required	not-applicable	forbidden
+E2S26	adt-pattern-ownership	stdout	1	required	not-applicable	forbidden

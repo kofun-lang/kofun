@@ -2056,7 +2056,7 @@ static char *pattern_duplicate_binding_error(
     return owned_text("");
 }
 
-static char *ac_after_surface(const char *source, const char *flat);
+static char *ac_after_surface(const char *source, const char *flat, char **moves);
 
 static char *validate_executable_patterns(const char *source) {
     int64_t length = source_length(source);
@@ -22750,10 +22750,8 @@ static char *initializer_type_bounded(
     bool optional_coalescing =
         optional_int_coalescing_operator(source, initializer, end) >= 0;
     bool exact_decimal_division = false;
-    /* The operator scan covers the whole initializer line: it ends at the
-     * first newline outside parentheses, not at the bounded arithmetic
-     * expression end, so `1 < 2` and multi-line parenthesized calls are
-     * both seen completely. */
+    /* Look past arithmetic prefixes for comparisons and multiline
+     * calls. The next arm's guard does not belong to this block. */
     int64_t depth = 0;
     int64_t walk = initializer;
     int64_t previous_end = initializer;
@@ -22766,7 +22764,7 @@ static char *initializer_type_bounded(
             }
         }
         if (depth == 0 && newline) break;
-        if (token_equal(source, walk, "{")) break;
+        if (token_equal(source, walk, "{") || token_equal(source, walk, "}")) break;
         if (token_equal(source, walk, "(")) {
             ++depth;
         } else if (token_equal(source, walk, ")")) {
@@ -37277,6 +37275,14 @@ static char *validate_move_uses(const char *source, const char *hir) {
             bool explicit_move = move_statement_head(source, scan);
             int64_t call_move = move_call_binding(source, hir, scan);
             int64_t argument = explicit_move ? skip_trivia(source, token_end(source, scan)) : scan;
+            if (explicit_move || call_move) {
+                char key[48];
+                snprintf(key, sizeof(key), "ao-move|%" PRId64, argument);
+                if (hir_record_start(hir, key, 0) >= 0) {
+                    scan = fixed_match_next(source, argument);
+                    continue;
+                }
+            }
             if ((explicit_move || call_move) && moved_authority_parameter(hir, argument)) {
                 /* #1244 owns direct authority transfers and partial refusals. */
                 scan = fixed_match_next(source, argument);
@@ -41307,6 +41313,7 @@ static bool stage2_compile_outcome(
         stage2_active_declaration_observer;
     char *tokens;
     char *pattern_check;
+    char *arm_moves = NULL;
     char *lowered;
     memset(result, 0, sizeof(*result));
     stage2_diagnostic_reset(context);
@@ -41431,7 +41438,7 @@ static bool stage2_compile_outcome(
     }
 
     pattern_check = validate_executable_patterns(source);
-    char *typed = ac_after_surface(source, pattern_check);
+    char *typed = ac_after_surface(source, pattern_check, &arm_moves);
     if (typed) { free(pattern_check); pattern_check = typed; }
     if (strncmp(pattern_check, "error[", 6) == 0) {
         result->diagnostic = pattern_check;
@@ -41470,8 +41477,16 @@ static bool stage2_compile_outcome(
         buffer_init(&observations);
         buffer_append(&observations, "kofun-stage2-observations/v1\n");
         stage2_active_semantic_observer = &observations;
-        lowered = root_input < 0 ? lower_c(source, result->scope_hir) :
-            lower_c_for_entry(source, result->scope_hir, root_input);
+        Buffer checked = {0};
+        if (arm_moves) {
+            buffer_init(&checked);
+            buffer_append(&checked, result->scope_hir);
+            buffer_append(&checked, arm_moves);
+        }
+        const char *private_hir = arm_moves ? checked.data : result->scope_hir;
+        lowered = root_input < 0 ? lower_c(source, private_hir) :
+            lower_c_for_entry(source, private_hir, root_input);
+        free(checked.data);
         stage2_active_semantic_observer = previous_semantic_observer;
         /* lower_c may reallocate observations; retain the final owner. */
         result->semantic_observations = observations.data;
@@ -41486,6 +41501,7 @@ static bool stage2_compile_outcome(
     result->exit_class = 0u;
 
 done:
+    free(arm_moves);
     stage2_active_declaration_observer =
         previous_declaration_observer;
     stage2_active_semantic_observer = previous_semantic_observer;
@@ -42667,10 +42683,12 @@ static int compile_file_with_bundle(
             return status;
         }
         char *pattern_check = validate_executable_patterns(source);
-        char *typed = ac_after_surface(source, pattern_check);
+        char *arm_moves = NULL;
+        char *typed = ac_after_surface(source, pattern_check, &arm_moves);
         if (typed) { free(pattern_check); pattern_check = typed; }
         else write_parse_artifacts(ir_output, ir, tokens_output, tokens);
         if (strncmp(pattern_check, "error[", 6) == 0) {
+            free(arm_moves);
             int status = unsupported_lowering_error(pattern_check) ? 3 : 1;
             puts(pattern_check);
             free(pattern_check);
@@ -42682,6 +42700,7 @@ static int compile_file_with_bundle(
         free(pattern_check);
         char *hir = build_scope_hir(source);
         if (strncmp(hir, "error[", 6) == 0) {
+            free(arm_moves);
             /* Scope-prefix facts have already been observed. Keep the public
              * unsupported-list diagnostic exact without moving validation
              * back inside scope-HIR construction. */
@@ -42707,12 +42726,14 @@ static int compile_file_with_bundle(
         /* Only the complete bounded checker can grant these Bool operations.
          * The private marker is never written to the public scope HIR. */
         Buffer checked = {0};
-        if (generics) {
+        if (generics || arm_moves) {
             buffer_init(&checked);
             buffer_append(&checked, hir);
-            buffer_append(&checked, "generic-functions|checked\n");
+            if (generics) buffer_append(&checked, "generic-functions|checked\n");
+            if (arm_moves) buffer_append(&checked, arm_moves);
         }
-        const char *private_hir = generics ? checked.data : hir;
+        free(arm_moves);
+        const char *private_hir = checked.data ? checked.data : hir;
         char *c_source = root_input < 0 ? lower_c(source, private_hir) :
             lower_c_for_entry(source, private_hir, root_input);
         free(checked.data);
@@ -53493,7 +53514,7 @@ static char *ap_uses(ApFunction *fn, const char *facts) {
             free(binding);
             if (arm) {
                 buffer_format(&arm->rows, "use|%s|%" PRId64 "|%" PRId64 "\n", arm->id, start, end);
-            } else if (local < 0) {
+            } else if (!fn->unit->coverage && local < 0) {
                 bool escaped = false;
                 for (ApArm *prior = fn->first; !inside && prior; prior = prior->next) {
                     if (prior->from <= start && prior->name && !strcmp(prior->name, name)) {
@@ -53522,12 +53543,13 @@ static char *ap_uses(ApFunction *fn, const char *facts) {
 /* Some earlier matches have no matrix: Bool expressions, or invalid
  * constructor heads deferred to the existing enum diagnostics. Check
  * their heads in source order before selecting a later typed refusal. */
-static char *ac_preceding(const ApUnit *unit) {
+static char *ac_preceding(const ApUnit *unit, int64_t stop) {
     Stage2AuthorityContext *context = stage2_active_authority_context;
     int64_t function = hir_record_start(unit->hir, "hir-function", 0);
     for (const char *row = unit->preceding.data; row && *row; row = strchr(row, '\n') + 1) {
         Stage2StructuredDiagnostic prior = context ? context->diagnostic : (Stage2StructuredDiagnostic){0};
         int64_t at = ap_number(row, 1);
+        if (at >= stop) break;
         /* A header the ordinary checker cannot enter still belongs to
          * that checker, including its diagnostic and parse products. */
         while (function >= 0 && ap_number(unit->hir + function, 1) < at) {
@@ -53571,7 +53593,7 @@ static char *ap_function(ApUnit *unit, const char *facts, int64_t start,
             bool preceding = unit->coverage && !unit->general;
             error = ap_match(&fn, at, index++);
             if (preceding && (unit->general || error)) {
-                char *earlier = ac_preceding(unit);
+                char *earlier = ac_preceding(unit, at);
                 if (earlier) { free(error); error = earlier; }
             } else if (preceding) {
                 buffer_format(&unit->preceding, "flat|%" PRId64 "\n", at);
@@ -53581,7 +53603,7 @@ static char *ap_function(ApUnit *unit, const char *facts, int64_t start,
     }
     /* Check all patterns before reporting the first unresolved use, even
      * when it belongs to an earlier function. */
-    if (!unit->coverage && !error && fn.first && !*use_error) *use_error = ap_uses(&fn, facts);
+    if (!error && fn.first && !*use_error) *use_error = ap_uses(&fn, facts);
     while (fn.first) {
         ApArm *arm = fn.first;
         fn.first = arm->next;
@@ -53593,7 +53615,691 @@ static char *ap_function(ApUnit *unit, const char *facts, int64_t start,
     return error;
 }
 
-static char *ap_document(const char *source, const char *logical_path, bool coverage) {
+/* #1285. A match snapshot owns the scrutinee until selection. A selected
+ * arm either keeps its cleanup, transfers it, or terminates. */
+typedef enum { AO_BORROW, AO_WHOLE, AO_MOVED, AO_DONE } AoState;
+typedef struct {
+    AoState state;
+    int64_t first, last;
+} AoFlow;
+typedef struct {
+    const char *source, *rows, *id, *role, *name, *payload;
+    int64_t start;
+    bool copy;
+    Buffer *out;
+} AoArm;
+
+/* Recover the checked record name (including its arguments) from the
+ * binding's canonical type when classifying a projected field. */
+static const char *ao_payload(CheckedPlaceArena *arena, const ApUnit *unit, const char *id) {
+    for (size_t i = 0; i < unit->instance_count; ++i)
+        if (!strcmp(unit->instances[i].id, id)) return unit->instances[i].identity;
+    int64_t count = ga_count(unit->table);
+    for (int64_t i = 0; i < count; ++i) {
+        char *row = ga_row_at(unit->table, i);
+        char *type = ga_field(row, 4);
+        bool same = !strcmp(type, id);
+        free(type);
+        char *name = same ? ga_field(row, 0) : NULL;
+        free(row);
+        if (same) return cp_keep(arena, name);
+    }
+    return "";
+}
+
+/* Memoize a concrete instance only after every alternative has been
+ * checked. A second instance of the same declaration may own resources. */
+static bool ao_copy_members(const ApUnit *unit, const char *name, Buffer *known, int depth) {
+    if (copy_type(name)) return true;
+    if (!*name || depth > 16) return false;
+    bool adt = false;
+    char *id = NULL;
+    char *error = ap_type(unit, name, 0, false, &id, &adt);
+    if (error) { free(error); return false; }
+    bool found = false;
+    Buffer key;
+    buffer_init(&key);
+    buffer_format(&key, "|%s|", name);
+    if (strstr(known->data, key.data)) {
+        free(key.data);
+        free(id);
+        return true;
+    }
+    free(key.data);
+    const ApInstance *instance = ap_instance(unit, name);
+    const char *owner = instance ? instance->owner : id;
+    if (!adt) {
+        found = enum_payload_record_flat(unit->source, name);
+    } else {
+        for (size_t i = 0; i < unit->count; ++i) {
+            const ApConstructor *ctor = &unit->constructors[i];
+            if (strcmp(ctor->owner, owner)) continue;
+            found = true;
+            if (!ctor->payload) continue;
+            char *payload = adt_payload_type(unit->source, name, ctor->name);
+            bool copy = ao_copy_members(unit, payload, known, depth + 1);
+            free(payload);
+            if (!copy) { found = false; break; }
+        }
+    }
+    free(id);
+    if (found) buffer_format(known, "%s|", name);
+    return found;
+}
+
+static bool ao_copy(const ApUnit *unit, const char *id, const char *name) {
+    const char *names[] = {"Int", "Bool", "Unit", "Float"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
+        char *type = gr_primitive_id(names[i]);
+        bool same = !strcmp(id, type);
+        free(type);
+        if (same) return true;
+    }
+    Buffer known;
+    buffer_init(&known);
+    buffer_append(&known, "|");
+    bool copy = ao_copy_members(unit, name, &known, 0);
+    free(known.data);
+    return copy;
+}
+
+static char *ao_refuse(const char *reason, int64_t at) {
+    return lower_error("E2S122", reason, at);
+}
+
+static int64_t ao_previous(const char *source, int64_t from, int64_t at) {
+    int64_t before = -1;
+    for (int64_t cursor = from; cursor < at; cursor = ap_next(source, cursor))
+        before = cursor;
+    return before;
+}
+
+typedef struct {
+    int64_t start, after;
+    bool field, copy;
+} AoPlace;
+
+static bool ao_whole(const char *source, int64_t after) {
+    return !arithmetic_operator_at(source, after) && !comparison_operator(source, after) &&
+        !token_equal(source, after, ".") && !token_equal(source, after, "[") &&
+        !token_equal(source, after, "&&") && !token_equal(source, after, "||") &&
+        !token_equal(source, after, "|>") && !token_equal(source, after, "(") &&
+        !token_equal(source, after, "??");
+}
+
+/* Peel groups around the base or its projection, stopping at a call. */
+static AoPlace ao_operand(const char *source, int64_t from, int64_t at, const char *payload) {
+    AoPlace place = { .start = at, .after = ap_next(source, at) };
+    int64_t left = ao_previous(source, from, at);
+    char *projected = NULL;
+    while (place.after < source_length(source)) {
+        if (token_equal(source, place.after, ".")) {
+            int64_t field = ap_next(source, place.after);
+            char *name = token_copy(source, field);
+            char *type = record_field_type_named(source, projected ? projected : payload, name);
+            free(name); free(projected);
+            projected = type;
+            place.after = ap_next(source, field);
+            place.field = true;
+        } else if (token_equal(source, place.after, "[")) {
+            int64_t end = balanced_end(source, place.after, "[", "]");
+            if (end <= place.after) break;
+            place.after = skip_lexical_trivia(source, end);
+            free(projected);
+            projected = owned_text("");
+            place.field = true;
+        } else if (token_equal(source, place.after, ")") && left >= from && token_equal(source, left, "(")) {
+            int64_t before = ao_previous(source, from, left);
+            if (before >= from && token_equal(source, before, "]")) break;
+            if (before >= from && !strcmp(token_kind(source, before), "identifier") &&
+                !token_equal(source, before, "take") && !token_equal(source, before, "edit"))
+                break;
+            place.start = left;
+            place.after = ap_next(source, place.after);
+            left = before;
+        } else break;
+    }
+    place.copy = projected && copy_type(projected);
+    free(projected);
+    return place;
+}
+
+/* Follow the innermost call/list, keeping the name across Box[T].
+ * A nested call or index does not transfer its operands to the parent. */
+static bool ao_stored(const char *source, int64_t from, int64_t before, int64_t operand) {
+    if (!token_equal(source, before, ":") && !token_equal(source, before, ",") &&
+        !token_equal(source, before, "(") && !token_equal(source, before, "[")) return false;
+    int64_t previous = -1, group = -1, owner = -1;
+    for (int64_t cursor = from; cursor < operand;) {
+        bool list = token_equal(source, cursor, "[");
+        if (list || token_equal(source, cursor, "(")) {
+            int64_t end = balanced_end(source, cursor, list ? "[" : "(", list ? "]" : ")");
+            if (end > cursor && end <= operand) {
+                if (!list) previous = end - 1;
+                cursor = skip_trivia(source, end);
+                continue;
+            }
+            group = cursor;
+            owner = previous;
+        }
+        previous = cursor;
+        cursor = ap_next(source, cursor);
+    }
+    if (group < 0 || owner < 0) return false;
+    if (token_equal(source, group, "[")) {
+        return token_equal(source, owner, "[") || token_equal(source, owner, "(") ||
+            token_equal(source, owner, "{") || token_equal(source, owner, ":") ||
+            token_equal(source, owner, ",") || token_equal(source, owner, "=") ||
+            token_equal(source, owner, "=>") || token_equal(source, owner, "return");
+    }
+    char *name = token_copy(source, owner);
+    char *adt = enum_constructor_owner(source, name);
+    bool record = record_declaration_start(source, name) >= 0;
+    bool stored = *adt || record;
+    /* A same-named function wins outside a typed constructor site. */
+    if (stored && function_start_named(source, name) >= 0) {
+        int64_t open = enclosing_function_open(source, owner);
+        stored = (record && record_initializer_constructor_token(source, open, owner)) ||
+            (*adt && (enum_initializer_constructor_token(source, open, owner) ||
+                      enum_value_position(source, owner, adt, false)));
+    }
+    free(adt); free(name);
+    return stored;
+}
+
+typedef enum { AO_READ, AO_TAKE, AO_EDIT, AO_ALIAS, AO_RESULT } AoIntent;
+static AoIntent ao_intent(const char *source, int64_t from, int64_t before, AoPlace place) {
+    int64_t operand = place.start;
+    if (token_equal(source, before, "take")) return AO_TAKE;
+    if (token_equal(source, before, "edit")) return AO_EDIT;
+    int64_t pipe = place.after;
+    while (token_equal(source, pipe, ")")) pipe = ap_next(source, pipe);
+    if (token_equal(source, pipe, "|>") && pipeline_takes_first(source, pipe) &&
+        pipeline_subject_for_call(source, ap_next(source, pipe)) == operand)
+        return AO_TAKE;
+    if (!ao_whole(source, place.after)) return AO_READ;
+    char *parameter = call_argument_expected_mode(source, operand);
+    AoIntent mode = !strcmp(parameter, "take") ? AO_TAKE : !strcmp(parameter, "edit") ? AO_EDIT : AO_READ;
+    free(parameter);
+    if (mode != AO_READ) return mode;
+    if (place.copy) return AO_READ;
+    if (ao_stored(source, from, before, operand)) return AO_TAKE;
+    if (token_equal(source, before, "=")) return AO_ALIAS;
+    if (token_equal(source, before, "return") || token_equal(source, before, "=>")) return AO_RESULT;
+    if (token_equal(source, before, "{") &&
+        token_equal(source, place.after, "}")) return AO_RESULT;
+    return AO_READ;
+}
+
+static void ao_exit(AoArm *arm, AoFlow flow, const char *kind, int64_t at) {
+    if (flow.state == AO_WHOLE)
+        buffer_format(arm->out, "drop|%s|%" PRId64 "\n", arm->id, at);
+    buffer_format(arm->out, "exit|%s|%s|%" PRId64 "\n", arm->id, kind, at);
+}
+
+static char *ao_use(AoArm *arm, AoFlow *flow, int64_t at, bool guard, int64_t value, bool nested) {
+    const char *source = arm->source;
+    AoPlace place = ao_operand(source, arm->start, at, arm->payload);
+    int64_t prior = ao_previous(source, arm->start, place.start);
+    AoIntent mode = ao_intent(source, arm->start, prior, place);
+    int64_t start = token_equal(source, prior, "edit") || token_equal(source, prior, "take") ? prior : at;
+    const char *op = arm->copy ? "copy" : "read";
+    bool result = mode == AO_RESULT || (value == place.start && !place.field && ao_whole(source, place.after));
+    bool move = mode == AO_TAKE || mode == AO_EDIT || (result && !arm->copy);
+    int64_t end = token_end(source, at);
+    if (flow->state == AO_MOVED) {
+        Buffer error;
+        buffer_init(&error);
+        move_reuse_message(&error, arm->name, "by `take`", move ? "by `take`" : NULL,
+                           start, end, flow->first, flow->last);
+        return error.data;
+    }
+    if (!arm->copy && mode == AO_ALIAS)
+        return ao_refuse("cannot alias a non-Copy pattern binding", at);
+    if (move) {
+        if (guard) return ao_refuse("a match guard can only borrow the pending payload", start);
+        if (mode == AO_EDIT) return ao_refuse("pattern bindings do not support edit access", start);
+        if (place.field)
+            return ao_refuse("a take must transfer the whole match payload", start);
+        /* Explicit match take also consumes a copyable subject. */
+        if (!arm->copy || nested) {
+            if (flow->state == AO_BORROW)
+                return ao_refuse("cannot transfer a borrowed match payload", start);
+            op = nested ? "reserve" : result ? "result" : "move";
+            *flow = (AoFlow){ AO_MOVED, start, end };
+        }
+    }
+    buffer_format(arm->out, "use|%s|%s|%" PRId64 "|%" PRId64 "\n", arm->role, op, at, end);
+    return NULL;
+}
+
+static const char *ao_role_at(const char *rows, int64_t at) {
+    for (const char *use = strstr(rows, "\nuse|"); use; use = strstr(use + 1, "\nuse|")) {
+        if (ap_number(use + 1, 2) == at) return use + 5;
+    }
+    return NULL;
+}
+
+static char *ao_walk(AoArm *, AoFlow *, int64_t, int64_t, int64_t, int, bool);
+
+/* An inner match has a single pending subject. Guards see the incoming
+ * outer state. Only the selected body receives the transfer. */
+static char *ao_nested(AoArm *arm, AoFlow *flow, int64_t at, int64_t open, int64_t close, int depth) {
+    const char *source = arm->source;
+    int64_t access = ap_next(source, at);
+    int64_t subject = token_equal(source, access, "take") ? ap_next(source, access) : access;
+    AoFlow selected = *flow, joined = { .state = AO_DONE };
+    char *error;
+    if (ao_role_at(arm->rows, subject) && ap_next(source, subject) == open)
+        error = ao_use(arm, &selected, subject, false, -1, true);
+    else {
+        error = ao_walk(arm, &selected, access, open, -1, depth, false);
+        /* A computed subject finishes evaluating before its guards. */
+        *flow = selected;
+    }
+    if (error) return error;
+    bool first = true;
+    for (int64_t cursor = ap_next(source, open); cursor < close; ) {
+        int64_t arrow = pattern_arm_arrow(source, cursor, close);
+        if (arrow < cursor) return ao_refuse("unresolved nested match arm", cursor);
+        buffer_format(arm->out, "%s|%s|%" PRId64 "\n", first ? "fork" : "else", arm->id, at);
+        first = false;
+        AoFlow pending = *flow;
+        error = ao_walk(arm, &pending, cursor, arrow, -1, depth, true);
+        if (error) return error;
+        if (flow->state != selected.state)
+            buffer_format(arm->out, "transfer|%s|%" PRId64 "\n", arm->id, at);
+        int64_t body = ap_next(source, arrow);
+        bool block = token_equal(source, body, "{");
+        int64_t start = block ? ap_next(source, body) : body;
+        int64_t stop = block ? balanced_end(source, body, "{", "}") - 1 : pattern_recovery_end(source, body);
+        if (stop < start || stop > close) return ao_refuse("unresolved nested match arm", cursor);
+        AoFlow branch = selected;
+        error = ao_walk(arm, &branch, start, stop, block ? -1 : body, depth, false);
+        if (error) return error;
+        if (joined.state == AO_DONE) joined = branch;
+        else if (branch.state != AO_DONE && branch.state != joined.state)
+            return ao_refuse("match payload ownership differs across continuing branches", at);
+        cursor = block ? ap_next(source, stop) : stop;
+        if (token_equal(source, cursor, ",")) cursor = ap_next(source, cursor);
+    }
+    if (first) return ao_refuse("unresolved nested match arm", at);
+    buffer_format(arm->out, "merge|%s|%" PRId64 "\n", arm->id, at);
+    *flow = joined;
+    return NULL;
+}
+
+/* An else-if condition runs only on the preceding false edge. */
+static int64_t ao_branch_end(const char *source, int64_t start) {
+    for (int64_t link = start; link < source_length(source); ) {
+        int64_t end = if_then_branch_end(source, link);
+        if (end <= link) return -1;
+        int64_t otherwise = skip_lexical_trivia(source, end);
+        if (!token_equal(source, otherwise, "else")) return end;
+        link = ap_next(source, otherwise);
+        if (token_equal(source, link, "{")) return balanced_end(source, link, "{", "}");
+        if (!token_equal(source, link, "if")) return -1;
+    }
+    return -1;
+}
+
+/* Only continuing paths participate in the join. A propagated error
+ * discharges the cleanup on its own edge without changing the success edge. */
+static char *ao_walk(AoArm *arm, AoFlow *flow, int64_t from, int64_t limit,
+                     int64_t value, int depth, bool guard) {
+    if (depth > 16) return ap_budget("ownership depth exceeds 16", from);
+    const char *source = arm->source;
+    int64_t cursor = from, returning = -1, returned = -1;
+    while (cursor < limit && flow->state != AO_DONE) {
+        int64_t next = ap_next(source, cursor);
+        /* A list parameter can be indexed even without a list local. */
+        if (returned >= 0 && cursor == skip_lexical_trivia(source, returned) && token_equal(source, cursor, "[")) {
+            int64_t indexed = expression_end(source, cursor);
+            if (indexed > cursor) returned = indexed;
+        }
+        if (returned >= 0 && cursor >= returned && !token_equal(source, cursor, ";"))
+            return ao_refuse("unreachable match arm statement", cursor);
+        if (!guard && token_equal(source, cursor, "return")) {
+            if (returning >= 0) return ao_refuse("unreachable match arm statement", cursor);
+            returning = cursor;
+            if (token_equal(source, next, "take")) {
+                returned = expression_end(source, ap_next(source, next));
+            } else if (!token_equal(source, next, "if") && !token_equal(source, next, "match")) {
+                returned = expression_end(source, next);
+                int64_t comparison = condition_end(source, next);
+                if (comparison > returned) returned = comparison;
+            }
+        }
+        if (returning >= 0 && (token_equal(source, cursor, "let") || token_equal(source, cursor, "while")))
+            return ao_refuse("unreachable match arm statement", cursor);
+        if (!guard && token_equal(source, cursor, "match")) {
+            int64_t open = pattern_match_open(source, cursor);
+            int64_t stop = open < next ? -1 : balanced_end(source, open, "{", "}");
+            if (stop <= open || stop > limit) return ao_refuse("unresolved nested match arm", cursor);
+            char *error = ao_nested(arm, flow, cursor, open, stop - 1, depth + 1);
+            if (error) return error;
+            if (returning >= 0 && ap_next(source, returning) == cursor) returned = stop;
+            cursor = skip_lexical_trivia(source, stop);
+            continue;
+        }
+        if (!guard && (token_equal(source, cursor, "&&") || token_equal(source, cursor, "||") ||
+                       token_equal(source, cursor, "??"))) {
+            int64_t stop = token_equal(source, cursor, "??") ? expression_end(source, next)
+                                                             : condition_span(source, next, 0, 0);
+            if (stop <= next || stop > limit) stop = limit;
+            AoFlow right = *flow;
+            buffer_format(arm->out, "fork|%s|%" PRId64 "\n", arm->id, cursor);
+            char *error = ao_walk(arm, &right, next, stop, -1, depth + 1, false);
+            if (error) return error;
+            if (right.state != flow->state)
+                return ao_refuse("match payload ownership differs across continuing branches", cursor);
+            buffer_format(arm->out, "else|%s|%" PRId64 "\nmerge|%s|%" PRId64 "\n",
+                          arm->id, cursor, arm->id, cursor);
+            cursor = skip_lexical_trivia(source, stop);
+            continue;
+        }
+        if (token_equal(source, cursor, "?")) {
+            if (guard) return ao_refuse("a match guard cannot propagate a pending payload", cursor);
+            ao_exit(arm, *flow, "error", cursor);
+        }
+        if (ao_role_at(arm->rows, cursor)) {
+            char *error = ao_use(arm, flow, cursor, guard, value, false);
+            if (error) return error;
+        }
+        if (!guard && (token_equal(source, cursor, "if") || token_equal(source, cursor, "while"))) {
+            int64_t stop = ao_branch_end(source, cursor);
+            if (stop <= cursor || stop > limit) return ao_refuse("unbounded match payload branch", cursor);
+            int64_t branch = skip_trivia(source, condition_end(source, next));
+            int64_t end = if_then_branch_end(source, cursor);
+            AoState initial = flow->state;
+            char *error = ao_walk(arm, flow, next, branch, -1, depth + 1, false);
+            if (error) return error;
+            if (token_equal(source, cursor, "while") && flow->state != initial)
+                return ao_refuse("a loop condition cannot consume a match payload", cursor);
+            AoFlow yes = *flow, no = *flow;
+            buffer_format(arm->out, "fork|%s|%" PRId64 "\n", arm->id, cursor);
+            error = ao_walk(arm, &yes, ap_next(source, branch), end - 1, -1, depth + 1, false);
+            if (error) return error;
+            buffer_format(arm->out, "else|%s|%" PRId64 "\n", arm->id, cursor);
+            if (stop > end) {
+                int64_t other = ap_next(source, skip_lexical_trivia(source, end));
+                bool block = token_equal(source, other, "{");
+                error = ao_walk(arm, &no, block ? ap_next(source, other) : other,
+                                block ? stop - 1 : stop, -1, depth + 1, false);
+                if (error) return error;
+            }
+            buffer_format(arm->out, "merge|%s|%" PRId64 "\n", arm->id, cursor);
+            if (yes.state != AO_DONE && no.state != AO_DONE && yes.state != no.state)
+                return ao_refuse("match payload ownership differs across continuing branches", cursor);
+            *flow = yes.state == AO_DONE ? no : yes;
+            if (returning >= 0 && ap_next(source, returning) == cursor) returned = stop;
+            cursor = skip_lexical_trivia(source, stop);
+        } else {
+            cursor = next;
+        }
+    }
+    /* No continuation may discard a resolved use after all paths exit. */
+    for (; cursor < limit; cursor = ap_next(source, cursor))
+        if (ao_role_at(arm->rows, cursor))
+            return ao_refuse("unreachable match payload use", cursor);
+    if (returning >= 0 && flow->state != AO_DONE) {
+        ao_exit(arm, *flow, "return", returning);
+        flow->state = AO_DONE;
+    }
+    return NULL;
+}
+
+static char *ao_arm(CheckedPlaceArena *arena, const ApUnit *unit, const char *rows,
+                    const char *mode, Buffer *out) {
+    const char *source = unit->source;
+    AoArm arm = { .source = source, .rows = rows, .out = out,
+        .id = cp_field(arena, rows, 0, 1), .role = "-", .start = ap_number(rows, 3) };
+    int64_t end = ap_number(rows, 4);
+    int64_t binding = hir_record_start(rows, "binding", 0);
+    if (binding >= 0) {
+        arm.role = cp_field(arena, rows, binding, 1);
+        arm.name = cp_field(arena, rows, binding, 2);
+        const char *path = cp_field(arena, rows, binding, 4);
+        int64_t at = ap_number(rows + binding, 6);
+        if (strcmp(cp_field(arena, rows, binding, 5), mode) ||
+            strcmp(arm.role, cp_format(arena, "%s.b0", arm.id)) || !*path)
+            return ao_refuse("unresolved match binding or access mode", at);
+        if (!strcmp(mode, "take") && strchr(path, ','))
+            return ao_refuse("a take must transfer the whole match payload", at);
+        const char *type = cp_field(arena, rows, binding, 3);
+        arm.payload = ao_payload(arena, unit, type);
+        arm.copy = ao_copy(unit, type, arm.payload);
+    }
+    int count = 0;
+    for (int64_t alt = hir_record_start(rows, "alternative", 0); alt >= 0;
+         alt = hir_record_start(rows, "alternative", alt + 1)) {
+        if (strcmp(cp_field(arena, rows, alt, 3), arm.role))
+            return ao_refuse("inconsistent alternative binding", arm.start);
+        count++;
+    }
+    buffer_format(out, "arm|%s|%d\n", arm.id, count);
+    if (binding >= 0) {
+        buffer_format(out, "%.*s|%s\n", (int)strcspn(rows + binding, "\n"), rows + binding,
+                      arm.copy ? "copy" : "owned");
+    }
+    int64_t guard = hir_record_start(rows, "guard", 0);
+    if (guard >= 0) {
+        AoFlow pending = { .state = AO_BORROW };
+        buffer_format(out, "%.*s\n", (int)strcspn(rows + guard, "\n"), rows + guard);
+        char *error = ao_walk(&arm, &pending, ap_next(source, ap_number(rows + guard, 2)),
+                              ap_number(rows + guard, 3), -1, 0, true);
+        if (error) return error;
+        buffer_format(out, "rollback|%s|available\n", cp_field(arena, rows, guard, 1));
+    }
+    buffer_format(out, "select|%s|%s\n", arm.id, mode);
+    AoFlow flow = { .state = !strcmp(mode, "take") ? AO_WHOLE : AO_BORROW };
+    int64_t arrow = pattern_arm_arrow(source, arm.start, end);
+    if (arrow < 0) return ao_refuse("unresolved match payload boundary", arm.start);
+    int64_t body = ap_next(source, arrow), value = body, limit = end;
+    const char *kind = "value";
+    if (token_equal(source, body, "{")) {
+        body = ap_next(source, body);
+        value = -1;
+        limit = end - 1;
+        kind = "end";
+    }
+    char *error = ao_walk(&arm, &flow, body, limit, value, 0, false);
+    if (!error && flow.state != AO_DONE) ao_exit(&arm, flow, kind, limit);
+    return error;
+}
+
+/* Pass only successful transfer sites to the private lowering view.
+ * A pending guard and a sibling branch precede the move on their path.
+ * Neither can be checked by a linear scan past the original take. */
+static char *ao_sites(const char *source, const char *trace) {
+    if (strncmp(trace, "kofun-adt-pattern-ownership/v1\n",
+                sizeof("kofun-adt-pattern-ownership/v1\n") - 1)) return NULL;
+    Buffer sites;
+    buffer_init(&sites);
+    for (const char *p = trace; *p; p += strcspn(p, "\n") + 1) {
+        int64_t at = -1;
+        if (!strncmp(p, "snapshot|", 9)) {
+            char *mode = pattern_record_field(p, 3);
+            if (!strcmp(mode, "take")) at = ap_next(source, ap_next(source, ap_number(p, 5)));
+            free(mode);
+        } else if (!strncmp(p, "use|", 4)) {
+            char *action = pattern_record_field(p, 2);
+            if (!strcmp(action, "move")) at = ap_number(p, 3);
+            free(action);
+        }
+        if (at >= 0) buffer_format(&sites, "ao-move|%" PRId64 "|checked\n", at);
+    }
+    if (sites.length) return sites.data;
+    free(sites.data);
+    return NULL;
+}
+
+static bool ao_pending(const char *rows, int64_t at) {
+    for (const char *g = strstr(rows, "\nguard|"); g; g = strstr(g + 1, "\nguard|")) {
+        if (ap_number(g + 1, 2) <= at && at < ap_number(g + 1, 3)) return true;
+    }
+    return false;
+}
+
+/* A parameter or local can be consumed inside another control
+ * construct. Join its resolved uses with the arm walk, whose continuing
+ * paths determine the state after the outermost enclosing branch. */
+static char *ao_subject_branch(CheckedPlaceArena *a, const ApUnit *unit,
+                               const char *rows, const char *binding, const char *subject,
+                               int64_t at, const char *payload, bool copy,
+                               int64_t *boundary, AoFlow *flow) {
+    const char *source = unit->source, *hir = unit->hir;
+    int64_t cursor = skip_lexical_trivia(source,
+        decimal_value(cp_keep(a, hir_binding_field(hir, binding, 10))));
+    while (cursor < at) {
+        int64_t stop = -1;
+        if (token_equal(source, cursor, "if") || token_equal(source, cursor, "while"))
+            stop = ao_branch_end(source, cursor);
+        else if (token_equal(source, cursor, "match")) {
+            int64_t open = pattern_match_open(source, cursor);
+            if (open > cursor) stop = balanced_end(source, open, "{", "}");
+        }
+        if (stop > at) {
+            Buffer uses, scratch;
+            buffer_init(&uses);
+            buffer_init(&scratch);
+            for (int64_t row = hir_record_start(hir, "use", 0); row >= 0;
+                 row = hir_record_start(hir, "use", row + 1)) {
+                int64_t pos = ap_number(hir + row, 1);
+                if (pos < cursor || pos >= stop || ao_role_at(rows, pos)) continue;
+                char *id = hir_field(hir, row, 4);
+                if (!strcmp(id, binding))
+                    buffer_format(&uses, "\nuse|%s|%" PRId64 "|subject\n", subject, pos);
+                free(id);
+            }
+            AoArm owner = { .source = source, .rows = uses.data, .id = subject,
+                .role = subject, .name = cp_keep(a, hir_binding_field(hir, binding, 3)),
+                .payload = payload, .copy = copy, .start = cursor, .out = &scratch };
+            *boundary = stop;
+            *flow = (AoFlow){ .state = AO_WHOLE };
+            char *error = ao_walk(&owner, flow, cursor, stop, -1, 0, false);
+            free(uses.data);
+            free(scratch.data);
+            return error;
+        }
+        cursor = stop > cursor ? skip_lexical_trivia(source, stop) : ap_next(source, cursor);
+    }
+    return NULL;
+}
+
+static char *ao_subject(CheckedPlaceArena *a, const ApUnit *unit,
+                        const char *rows, const char *current) {
+    const char *source = unit->source, *hir = unit->hir;
+    bool consuming = !strcmp(cp_field(a, current, 0, 3), "take");
+    const char *subject = cp_field(a, current, 0, 4);
+    int64_t access = ap_next(source, ap_number(current, 5));
+    int64_t at = consuming ? ap_next(source, access) : access;
+    int64_t end = ap_number(current, 6);
+    const char *type = cp_field(a, current, 0, 2);
+    const char *payload = ao_payload(a, unit, type);
+    bool copy = ao_copy(unit, type, payload);
+    int64_t role = hir_record_start(rows, cp_format(a, "binding|%s", subject), 0);
+    const char *binding = cp_keep(a, hir_use_binding_id(hir, at));
+    const char *mode = role >= 0 ? cp_field(a, rows, role, 5) :
+        *binding ? cp_keep(a, hir_binding_field(hir, binding, 6)) : "";
+    if (!*mode) return ao_refuse("unresolved match scrutinee place", at);
+    if (consuming && (!strcmp(mode, "read") || !strcmp(mode, "edit")))
+        return ao_refuse("cannot consume a borrowed match scrutinee", access);
+    int64_t boundary = end;
+    AoFlow moved = { AO_MOVED, access, token_end(source, at) };
+    if (consuming && role < 0) {
+        char *error = ao_subject_branch(a, unit, rows, binding, subject, ap_number(current, 5),
+                                        payload, copy, &boundary, &moved);
+        if (error) return error;
+    }
+    for (const char *row = hir; *row; row += strcspn(row, "\n") + 1) {
+        bool use = !strncmp(row, "use|", 4);
+        if (!use && strncmp(row, "candidate-use|", 14)) continue;
+        int64_t pos = ap_number(row, 1);
+        /* The enclosing arm joins a pattern binding's continuations.
+         * A later use in a sibling is not downstream of this take. */
+        bool later = consuming && role < 0 && pos >= boundary && moved.state != AO_WHOLE;
+        if (pos <= at || (!later && pos >= end)) continue;
+        const char *inner = ao_role_at(rows, pos);
+        if (inner) {
+            if (strcspn(inner, "|") != strlen(subject) || strncmp(inner, subject, strlen(subject))) continue;
+        } else {
+            if (role >= 0 || !use) continue;
+            char *local = hir_field(row, 0, 4);
+            bool same = !strcmp(local, binding);
+            free(local);
+            if (!same) continue;
+        }
+        if (later && moved.state == AO_DONE) return ao_refuse("unreachable match scrutinee use", pos);
+        AoPlace place = ao_operand(source, at, pos, payload);
+        int64_t before = ao_previous(source, at, place.start);
+        AoIntent param = ao_intent(source, at, before, place);
+        bool taking = param == AO_TAKE;
+        if (ao_pending(current, pos) || !consuming) {
+            if (taking || param == AO_EDIT || ((param == AO_ALIAS || param == AO_RESULT) &&
+                !copy))
+                return ao_refuse("cannot consume a match scrutinee while borrowed", pos);
+        } else {
+            int64_t start = token_equal(source, before, "take") ? before : pos;
+            Buffer error;
+            buffer_init(&error);
+            move_reuse_message(&error, cp_keep(a, token_copy(source, at)), "by `take`",
+                taking ? "by `take`" : NULL, start, token_end(source, pos), moved.first, moved.last);
+            return error.data;
+        }
+    }
+    return NULL;
+}
+
+static char *ao_validate(const ApUnit *unit, const char *rows) {
+    CheckedPlaceArena arena = {0};
+    Buffer out;
+    buffer_init(&out);
+    const char *file = rows + hir_record_start(rows, "file", 0);
+    buffer_format(&out, "kofun-adt-pattern-ownership/v1\n%.*s\n", (int)strcspn(file, "\n"), file);
+    char *error = NULL;
+    for (int64_t at = hir_record_start(rows, "match", 0); at >= 0 && !error; ) {
+        int64_t next = hir_record_start(rows, "match", at + 1);
+        int64_t stop = next < 0 ? (int64_t)strlen(rows) : next;
+        const char *current = cp_keep(&arena, copy_span(rows, at, stop));
+        const char *mode = cp_field(&arena, current, 0, 3);
+        error = ao_subject(&arena, unit, rows, current);
+        if (!error) buffer_format(&out, "snapshot%.*s\n", (int)strcspn(current + 5, "\n"), current + 5);
+        for (int64_t arm = hir_record_start(current, "arm", 0); arm >= 0 && !error; ) {
+            int64_t following = hir_record_start(current, "arm", arm + 1);
+            int64_t limit = following < 0 ? stop - at : following;
+            CheckedPlaceText *mark = arena.texts;
+            const char *part = cp_keep(&arena, copy_span(current, arm, limit));
+            error = ao_arm(&arena, unit, part, mode, &out);
+            capture_release(&arena, mark);
+            arm = following;
+        }
+        /* The existing flat checker owns prior errors and parse products.
+         * Recheck the prefix only when we would otherwise supersede it. */
+        if (error && unit->coverage && !unit->general) {
+            Stage2AuthorityContext *ctx = stage2_active_authority_context;
+            Stage2StructuredDiagnostic saved = ctx ? ctx->diagnostic : (Stage2StructuredDiagnostic){0};
+            int64_t unsupported = -1;
+            char *prior = ac_preceding(unit, ap_number(current, 5));
+            if (!prior) prior = ac_match(unit, current, &unsupported);
+            if (ctx) ctx->diagnostic = saved;
+            if (prior) {
+                free(prior);
+                free(error);
+                error = owned_text("defer-flat");
+            }
+        }
+        if (!error) buffer_format(&out, "join|%s|%s\n", cp_field(&arena, current, 0, 1),
+                                  !strcmp(mode, "take") ? "moved" : "available");
+        capture_release(&arena, NULL);
+        at = next;
+    }
+    capture_release(&arena, NULL);
+    if (error) { free(out.data); return error; }
+    return out.data;
+}
+
+static char *ap_document(const char *source, const char *logical_path, bool coverage, bool ownership) {
     if (!coverage) {
         char *tokens = lex_source(source);
         if (strncmp(tokens, "error[", 6) == 0) return tokens;
@@ -53640,14 +54346,19 @@ static char *ap_document(const char *source, const char *logical_path, bool cove
         if (error) free(use_error);
         else error = use_error;
     }
-    if (unit.general && !error) {
-        int64_t unsupported = -1;
+    int64_t unsupported = -1;
+    if ((unit.general || ownership) && !error) {
         for (const char *at = strstr(out.data, "\nmatch|"); at && !error;
              at = strstr(at + 1, "\nmatch|"))
             error = ac_match(&unit, at + 1, &unsupported);
-        if (!error && unsupported >= 0)
-            error = lower_error("E2S24", "general pattern syntax is parsed but not executable in Stage 2 Core", unsupported);
     }
+    if (!error && (coverage || ownership)) {
+        char *checked = ao_validate(&unit, out.data);
+        if (!strncmp(checked, "error[", 6)) error = checked;
+        else { free(out.data); out.data = checked; }
+    }
+    if (!error && !ownership && unsupported >= 0)
+        error = lower_error("E2S24", "general pattern syntax is parsed but not executable in Stage 2 Core", unsupported);
     for (size_t i = 0; i < unit.count; ++i) {
         free(unit.constructors[i].name);
         free(unit.constructors[i].owner);
@@ -53668,26 +54379,32 @@ static char *ap_document(const char *source, const char *logical_path, bool cove
 }
 
 static char *adt_pattern_document(const char *source, const char *logical_path) {
-    return ap_document(source, logical_path, false);
+    return ap_document(source, logical_path, false, false);
 }
 
-static char *ac_projection(const char *source) {
+static char *ac_checked(const char *source, char **moves) {
     if (!strstr(source, "match") || !strchr(source, '|')) return NULL;
     Stage2AuthorityContext *context = stage2_active_authority_context;
     Stage2StructuredDiagnostic prior = context ? context->diagnostic : (Stage2StructuredDiagnostic){0};
     char **prefix = stage2_active_scope_prefix_output;
     stage2_active_scope_prefix_output = NULL;
-    char *check = ap_document(source, "unit.kofun", true);
+    char *check = ap_document(source, "unit.kofun", true, false);
     stage2_active_scope_prefix_output = prefix;
     if (!strncmp(check, "error[E2S29]", 12) || !strncmp(check, "error[E2S32]", 12) ||
+        !strncmp(check, "error[E2S122]", 13) || !strncmp(check, "error[E2S123]", 13) ||
         !strncmp(check, "error[E2S233]", 13) || !strncmp(check, "error[E2S234]", 13) ||
         !strncmp(check, "error[E2S25]", 12) || !strncmp(check, "error[E2S26]", 12) ||
         !strncmp(check, "error[E2S24]", 12) || !strncmp(check, "error[E2S235]", 13)) {
         return check;
     }
     if (context) context->diagnostic = prior;
+    if (moves) *moves = ao_sites(source, check);
     free(check);
     return NULL;
+}
+
+static char *ac_projection(const char *source) {
+    return ac_checked(source, NULL);
 }
 
 static char *ac_structural_limit(const char *source, bool constructors) {
@@ -53701,9 +54418,9 @@ static char *ac_structural_limit(const char *source, bool constructors) {
     return ac_projection(source);
 }
 
-static char *ac_after_surface(const char *source, const char *flat) {
+static char *ac_after_surface(const char *source, const char *flat, char **moves) {
     if (!strncmp(flat, "error[E2S47]", 12)) return NULL;
-    return ac_projection(source);
+    return ac_checked(source, moves);
 }
 
 static int emit_adt_pattern_hir_file(const char *input, const char *output, const char *logical_path) {
