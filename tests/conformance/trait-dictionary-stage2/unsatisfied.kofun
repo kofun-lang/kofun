@@ -1,0 +1,16 @@
+# expect-reject: No Choose[Int] implementation satisfies this call.
+trait Choose[T] {
+    fn choose(first: T, second: T) -> T
+}
+
+impl Choose[Bool] for Bool {
+    fn choose(first: Bool, second: Bool) -> Bool { return first }
+}
+
+fn pick[T: Choose[T]](left: T, right: T) -> T {
+    return Choose.choose(left, right)
+}
+
+fn main() -> Int {
+    return pick[Int](3, 37)
+}

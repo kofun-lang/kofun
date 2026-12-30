@@ -6,7 +6,7 @@
     "VERSION": "bc9e78987ea0db86da387f9e15219de9a9dc1f73aa17151f78c87e8f62e1c41a",
     "release/claims.json": "dad586291f15d37cb1593ed7bb9e952024e2bc7bc8242f8947a76245e7d55d1e",
     "spec/release-claim.schema.json": "06af4520ca7f4e5d364d5d795a8eeab6ea4dba6185f005c2bd29f778fd5d5366",
-    "bootstrap/manifest.json": "502f484708a97641097e49236360a70df6430d93fc6be8289586952e638173f0"
+    "bootstrap/manifest.json": "3b13fa206e183f765ebdd23d80617d6ce7563478394f8f41023ae394f4f183d7"
   },
   "states": {
     "checkpoint": 45,
@@ -868,7 +868,7 @@
   ],
   "evidence_digests": {
     ".github/workflows/native-hosts.yml": "212c15d303c8adb242c6dd67e81b6936a67206c7cec27c817ddf7367d1d39bad",
-    "Taskfile.yml": "4de6818b8283dd6feca9b33262afa4a87a4355f0c25f78cbaf1d502bf14ec705",
+    "Taskfile.yml": "3a61ea3961564a394d18f3f47527e4006358ef2594c85c3af9bdc6e0dfcf2016",
     "bootstrap/native/README.md": "04175d6a48bd642cb918ac9ef2608a1bed907e8c97ba798c91c6af2430b80ac6",
     "bootstrap/native/check-macho64-signed.sh": "6fc51ddfec599ea85b8b06a5c16d68b6fdc994621cdb8ca4267e20be38141393",
     "bootstrap/native/check-macho64.sh": "d6bd52e3f6756aa607a2dc44a0117defeaaa55e64fa3f4221986da6406251e15",
@@ -926,7 +926,7 @@
     "tests/cli_stage2_outcomes.sh": "2985ef2269796702cd74a578e3c12badae3321cb2adbdf88bcbf3bfbf655604f",
     "tests/conformance/aggregate-bridge/README.md": "aec3624a10648a59d18723bf7429422ff017cec17995402653e403f065ec0f0a",
     "tests/conformance/bytes-mutation/same_carrier.kofun": "114d7b5fc79b76c38d23bac12dc5d3dcec523edb57ca7f605c34ba920b92eceb",
-    "tests/conformance/capabilities.tsv": "c717a515d2b6c92f56ec47c6b1752974dfeb7fe3e6c2d238ad8ea87a4840a479",
+    "tests/conformance/capabilities.tsv": "90e2612356cbbf168c9a06b08960874b83fde022c5f4e87626ec82ffd3cb510b",
     "tests/conformance/functions/division_floor_signs.kofun": "6bfd48679ebcf604305c78271b80e803866a64d8e9c8f732f5b1884d4d0d67b0",
     "tests/conformance/generic-functions-stage2/README.md": "5aa3a13592bce425343a7daebf8bdcb3c11b9645b08272df83f9194cd3d563cc",
     "tests/conformance/generic-functions-stage2/moved.kofun": "565d0b4b19799042ad83521ec461b68d922a1c461cd1ffe737614e07e37f6629",

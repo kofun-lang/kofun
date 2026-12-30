@@ -1,0 +1,23 @@
+# Bounded C11 trait calls. Test the return value so no host callback or I/O
+# is required to distinguish the two methods.
+
+fn corpus_name() -> Text {
+    return "trait-dictionary-stage2"
+}
+
+fn expected_cases() -> Int {
+    return 4
+}
+
+fn case_names() -> List[Text] {
+    return [
+        "choose.kofun",
+        "ordered_slots.kofun",
+        "recursive.kofun",
+        "unsatisfied.kofun"
+    ]
+}
+
+fn observations_sha256() -> Text {
+    return "296d1e28f96e524b5eee27bfa465ef68797abb6f148d8e5ec4e94ce4e4d4749a"
+}

@@ -1,0 +1,16 @@
+# expect-reject: A bounded template cannot call itself.
+trait Code[T] {
+    fn code(value: T) -> Int
+}
+
+impl Code[Int] for Int {
+    fn code(value: Int) -> Int { return value }
+}
+
+fn loop[T: Code[T]](value: T) -> Int {
+    return loop[Int](9)
+}
+
+fn main() -> Int {
+    return loop[Int](3)
+}

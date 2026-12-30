@@ -37,8 +37,8 @@ function boundary(source) {
         start + ".." + (start + head[1].length) + "\n";
 }
 
-// Compile independently. Errors precede E2S244, and even valid trait HIR
-// cannot commit a C, ordinary IR or token file.
+// Compile these library examples independently. Errors precede E2S244.
+// Without an executable entrypoint they must leave all three files absent.
 function compile(input, sample, failure) {
     const { source, primary, related, kind } = sample;
     const paths = [".c", ".ir", ".tokens"].map(ext => input + ext);

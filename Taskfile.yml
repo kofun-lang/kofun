@@ -361,6 +361,11 @@ tasks:
     cmds:
       - "sh tests/conformance/traits-production-hir/check.sh"
 
+  trait-dictionary-stage2:
+    desc: "Execute checked static dictionaries and bounded calls on C11 Stage 2"
+    cmds:
+      - "sh tests/conformance/trait-dictionary-stage2/check.sh"
+
   trait-dictionary-c11:
     desc: "Execute the bounded one-method Equal[Int] dictionary in C11"
     cmds:
@@ -1955,6 +1960,7 @@ tasks:
             call-arguments-spec \
             call-arguments-surface \
             task-help \
+            trait-dictionary-stage2 \
             trait-dictionary-c11 \
             repository-check \
             assertions \
