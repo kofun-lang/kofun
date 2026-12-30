@@ -34,29 +34,27 @@
 #                      C path — the native, wasm, or selfhost-A1 corpora. Its
 #                      owning gate compiles it with its own translation units
 #                      and flags. Running the default driver over it is the
-#                      WRONG INVOCATION, not a defect, and the row retires when
-#                      the file stops being tracked or its driver changes.
+#                      WRONG INVOCATION. Retire the row when the file leaves
+#                      the corpus, builds or gets a named refusal.
 #
-#   seed-include-path  bootstrap/stage1/compiler.kofun, which emits C that
-#                      includes `kofun_unicode.c`. Its own build supplies that
-#                      translation unit; the default driver does not.
+#   seed-include-path  Historical category for the Stage 1 seed when its C
+#                      required the seed build's include path.
 #
 #   emission-defect    A REAL VIOLATION of the property above, on a file the
 #                      default driver owns. #1539 predicted this set would be
 #                      empty — "it finds nothing new, because those files
-#                      already build in some gate". It is not empty. Owner:
-#                      #1628.
+#                      already build in some gate". #1628 retired the three
+#                      violations found in the original measurement.
 #
 # path	kind	reason
 # Remeasured 2026-09-06 for #1628: 363 built, 940 refused, 17 other-driver/seed
 # exceptions. All three emission defects and two now-building native fixtures
 # have been removed; no emission-defect row remains.
+# Remeasured 2026-12-31 for #1948 on ba205d03: 564 built, 1388 refused by
+# name, 12 other-driver exceptions. The Stage 1 seed, a native fixture and
+# two driver programs build. The frontend's accept_expressions now gets E2S15.
 bootstrap/native/fixtures/function_int64_too_large.kofun	other-driver	Native backend fixture. `task native` builds it through the native image writer, which is where its INT64 bound is decided; the C path emits INT64_C(9223372036854775808) and gcc calls that unsigned.
-bootstrap/native/fixtures/function_text_file_operation.kofun	other-driver	Native backend fixture; its emitted C includes kofun_unicode.c, which `task native` supplies and the default driver does not.
 bootstrap/native/fixtures/function_text_wrong_argument.kofun	other-driver	Native backend must-fail fixture: the refusal it proves is the native lowering's, so the C path reaching cc is the wrong invocation rather than a missing diagnostic.
-bootstrap/selfhost/driver/corpus_builtins.kofun	other-driver	Selfhost A1 driver corpus. `bootstrap/selfhost/check-compiler-driver.sh` compiles it with the driver's translation units, including kofun_unicode.c.
-bootstrap/selfhost/driver/corpus_trap_fail.kofun	other-driver	Selfhost A1 driver corpus, same translation-unit set as corpus_builtins.
-bootstrap/selfhost/frontend/accept_expressions.kofun	other-driver	Selfhost A1 frontend corpus; compiled by bootstrap/selfhost/frontend/check-frontend.sh with the frontend's own units.
 bootstrap/selfhost/frontend/reject_arithmetic_operands.kofun	other-driver	Selfhost A1 frontend MUST-FAIL fixture. The refusal it proves belongs to A1's checker, so the default driver emitting C at all is the wrong invocation; that C is expected not to compile.
 bootstrap/selfhost/frontend/reject_assignment_type.kofun	other-driver	Selfhost A1 frontend must-fail fixture, same reasoning as reject_arithmetic_operands.
 bootstrap/selfhost/frontend/reject_call_argument.kofun	other-driver	Selfhost A1 frontend must-fail fixture, same reasoning as reject_arithmetic_operands.
@@ -67,4 +65,3 @@ bootstrap/wasm/fixtures/reject_function_value.kofun	other-driver	Wasm backend mu
 bootstrap/wasm/fixtures/reject_non_int_parameter.kofun	other-driver	Wasm backend must-fail fixture, same reasoning as reject_function_value.
 tests/wasm-list-v1/negative-index.kofun	other-driver	wasm-list-v1 fixture, exercised by `task wasm-list-v1` through the wasm path.
 tests/wasm-text-v1/unsupported_int_parameter.kofun	other-driver	wasm-text-v1 must-fail fixture, exercised by `task wasm-text-v1` through the wasm path.
-bootstrap/stage1/compiler.kofun	seed-include-path	The Stage 1 seed. Its emitted C includes kofun_unicode.c, which bootstrap/stage1/build.sh supplies and the default driver does not. Not a defect and not another backend: the same C path, invoked without the seed's own translation units.
