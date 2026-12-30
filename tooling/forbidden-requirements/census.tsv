@@ -166,7 +166,8 @@ cc	invoke	7	required-today	required	tests/conformance/bytes-mutation/run.sh
 cc	invoke	2	required-today	required	tests/conformance/bytes-read-file/run.sh
 cc	invoke	1	required-today	required	tests/conformance/bytes-read-stream/run.sh
 cc	invoke	5	required-today	required	tests/conformance/bytes-text/run.sh
-cc	invoke	2	required-today	required	tests/conformance/call-arguments/run.sh
+cc	invoke	1	required-today	required	tests/conformance/call-arguments/int-slots/runner.mjs
+cc	invoke	3	required-today	required	tests/conformance/call-arguments/run.sh
 cc	invoke	3	required-today	required	tests/conformance/callable-purity/arity/check.mjs
 cc	invoke	2	required-today	required	tests/conformance/callable-purity/run.sh
 cc	invoke	5	required-today	required	tests/conformance/codegen/dense-enum-dispatch/run.sh
@@ -362,7 +363,7 @@ node	invoke	1	required-today	required	tests/conformance/authority-entrypoint/run
 node	invoke	1	required-today	required	tests/conformance/authority-structural-kind/run.sh
 node	invoke	1	required-today	unknown	tests/conformance/backends/wasm32-node.sh
 node	invoke	2	required-today	required	tests/conformance/bytes-read-stream/run.sh
-node	invoke	1	required-today	required	tests/conformance/call-arguments/run.sh
+node	invoke	2	required-today	required	tests/conformance/call-arguments/run.sh
 node	invoke	2	required-today	required	tests/conformance/callable-purity/run.sh
 node	invoke	2	required-today	required	tests/conformance/command-operands/run.sh
 node	invoke	1	required-today	required	tests/conformance/concurrency/ownership/run.sh
@@ -565,6 +566,9 @@ node	source	1	required-today	required	tests/conformance/authority-affine-state/f
 node	source	1	required-today	required	tests/conformance/authority-entrypoint/check.mjs
 node	source	1	required-today	required	tests/conformance/authority-structural-kind/list-payloads.mjs
 node	source	1	required-today	required	tests/conformance/bytes-read-stream/pair.mjs
+node	source	1	required-today	required	tests/conformance/call-arguments/int-slots/cases.mjs
+node	source	1	required-today	required	tests/conformance/call-arguments/int-slots/check.mjs
+node	source	1	required-today	required	tests/conformance/call-arguments/int-slots/runner.mjs
 node	source	1	required-today	required	tests/conformance/callable-purity/arity/check.mjs
 node	source	1	required-today	required	tests/conformance/callable-purity/pair.mjs
 node	source	1	required-today	required	tests/conformance/command-operands/pair.mjs

@@ -82,8 +82,9 @@ sample("wrong-argument", sink + inside("return eat(123)"), "E2S15", "", [106, 10
 sample("wrong-arity", sink + inside("return eat(take root, 123)"), "E2S17", "", [102, 105]);
 sample("missing-label", labelled + take, "E2S164", "", [111, 115], "related|12|16|declared parameter");
 sample("wrong-label-value", labelled + inside("return eat(into: 123)"), "E2S15", "", [117, 117]);
+// #1944. The Int slot owns the entire Text literal, even next to a root transfer.
 sample("sibling-slot", labelled.replace("Authority)", "Authority, check n: Int)") +
-    inside('return eat(check: "a", into: root)'), "E2S15", "", [132, 132]);
+    inside('return eat(check: "a", into: root)'), "E2S15", "", [132, 135]);
 sample("pipeline", sink + inside("return root |> eat()"), "E2S158", "", [110, 113]);
 
 for (const [name, param] of [

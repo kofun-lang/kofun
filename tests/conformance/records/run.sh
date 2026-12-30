@@ -439,8 +439,14 @@ fn main() -> Int {
     return 0
 }
 KOFUN
-printf '%s\n' 'error[E2S157]: List[Int] value must be a whole binding or same-typed direct call at byte 173' \
-    >"$lists/shadow.diagnostic"
+# The outer declaration must not determine the lexical call's type.
+# Rename only that declaration, preserving both source lengths and spans.
+sed 's/^fn make()/fn list()/' "$lists/shadow.kofun" >"$lists/renamed.kofun"
+grep -Fq 'fn list()' "$lists/renamed.kofun" || fail 'missing same-width control'
+for stem in shadow renamed; do
+    printf '%s\n' 'error[E2S32]: record field `l` expects List[Int], got Int at byte 173' \
+        >"$lists/$stem.diagnostic"
+done
 
 node "$ROOT/tests/conformance/core-text-io/pair.mjs" \
     "$WORK/kofun-stage2" "$lists/pair" "$literal" "$lists"/*.kofun

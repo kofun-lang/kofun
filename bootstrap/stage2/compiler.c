@@ -10532,7 +10532,19 @@ static char *emit_argument(
                         !strcmp(actual_type, "Bool")) &&
                        (!strcmp(expected_type, "Text") || !strcmp(expected_type, "Int") ||
                         !strcmp(expected_type, "Bool"));
-    if (
+    bool text_in_int = !strcmp(expected_type, "Int") && !strcmp(actual_type, "Text");
+    if (text_in_int && !authority_entry_checking(hir)) {
+        /* A nested argument or operator error precedes the type of the
+         * enclosing value. Preserve that diagnostic and its own span. */
+        char *checked = emit_expression(source, hir, start, end);
+        if (!strncmp(checked, "error[", 6)) {
+            free(actual_type);
+            free(expected_type);
+            return checked;
+        }
+        free(checked);
+    }
+    if (text_in_int ||
         (authority_entry_checking(hir) && strcmp(expected_type, actual_type) &&
          (authority_type_name(expected_type) || authority_type_name(actual_type) || scalar_pair)) ||
         /* A standalone literal outside the Int grammar keeps E2S12. */
@@ -10556,6 +10568,7 @@ static char *emit_argument(
         free(actual_type);
         free(expected_type);
         char *error = lower_error("E2S15", message.data, start);
+        if (text_in_int) stage2_diagnostic_set("E2S15", start, end, true, error);
         free(message.data);
         return error;
     }
@@ -16135,6 +16148,17 @@ static char *validate_pipeline_checked(
     int64_t call_start,
     int64_t open
 ) {
+    char *binding = hir_use_binding_id(hir, call_start);
+    bool lexical = *binding != 0;
+    free(binding);
+    if (lexical) {
+        return pipeline_refusal(
+            source,
+            "a pipeline cannot call a lexical binding",
+            call_start,
+            call_start
+        );
+    }
     int64_t declaration = function_start_named(source, callee);
     if (declaration < 0) return owned_text("ok");
     int64_t expected = parameter_count(source, declaration);
@@ -16245,9 +16269,11 @@ static char *validate_pipeline_checked(
                 carrier,
                 actual
             );
+            char *error = lower_error("E2S15", message.data, subject);
+            if (!strcmp(carrier, "Int") && !strcmp(actual, "Text"))
+                stage2_diagnostic_set("E2S15", subject, subject_end, true, error);
             free(actual);
             free(carrier);
-            char *error = lower_error("E2S15", message.data, subject);
             free(message.data);
             return error;
         }
@@ -22753,6 +22779,34 @@ static char *initializer_binding_id(
     return binding_id;
 }
 
+/* Lexical callables have an Int result. A same-name declaration must
+ * not retype a pipeline before its separate direct-target check. */
+static bool initializer_callable(const char *source, const char *hir, const char *binding) {
+    return *binding && (lambda_binding_open(source, hir, binding) >= 0 ||
+                        callable_parameter_type_start(source, hir, binding) >= 0);
+}
+
+/* A grouped pipeline can be the first operand of a larger expression.
+ * The closing parenthesis ends the stage walk. The argument's original
+ * bounds still own its diagnostic. */
+static char *initializer_pipeline_type(
+    const char *source, const char *hir, int64_t function_open,
+    int64_t start, int64_t end
+) {
+    int64_t pipe = pipeline_last_pipe(source, start, end);
+    if (pipe < 0) return NULL;
+    int64_t stage = skip_trivia(source, token_end(source, pipe));
+    char *name = token_copy(source, stage);
+    char *target = initializer_binding_id(source, hir, function_open, stage, name);
+    char *result = initializer_callable(source, hir, target)
+        ? owned_text("Int") : function_return_type(source, name);
+    free(target);
+    free(name);
+    if (*result) return result;
+    free(result);
+    return NULL;
+}
+
 /* Bounded classification keeps operators after one subexpression from
  * changing that subexpression's type. */
 static char *initializer_type_bounded(
@@ -22789,21 +22843,8 @@ static char *initializer_type_bounded(
      * slot it is later piped into, so `let v = 1 |> twice()` could be piped
      * into a `Text` slot and accepted.
      */
-    int64_t initializer_pipe = pipeline_last_pipe(source, initializer, end);
-    if (initializer_pipe >= 0) {
-        int64_t initializer_stage = skip_trivia(
-            source,
-            token_end(source, initializer_pipe)
-        );
-        char *initializer_stage_name = token_copy(source, initializer_stage);
-        char *staged = function_return_type(source, initializer_stage_name);
-        free(initializer_stage_name);
-        /* An undeclared callee is somebody else's diagnostic. Falling through
-         * leaves the classification exactly as it was rather than inventing a
-         * type for a call that does not resolve. */
-        if (staged[0] != '\0') return staged;
-        free(staged);
-    }
+    char *staged = initializer_pipeline_type(source, hir, function_open, initializer, end);
+    if (staged) return staged;
     /*
      * A `let` whose whole initializer is a bit-operation chain binds `Int`,
      * whatever the receiver is, because the eight operations return `Int`.
@@ -22870,7 +22911,12 @@ static char *initializer_type_bounded(
          token_equal(source, cursor, "-") ||
          token_equal(source, cursor, "+"))
     ) {
+        bool group = token_equal(source, cursor, "(");
         cursor = skip_trivia(source, token_end(source, cursor));
+        if (group && cursor < end) {
+            staged = initializer_pipeline_type(source, hir, function_open, cursor, end);
+            if (staged) return staged;
+        }
     }
     if (cursor >= end) return owned_text("Int");
     if (token_equal(source, cursor, "[")) {
@@ -22943,6 +22989,16 @@ static char *initializer_type_bounded(
          * lines, and `[` follows the resolved primary directly. */
         int64_t open = skip_trivia(source, token_end(source, cursor));
         if (open < length && token_equal(source, open, "(")) {
+            /* Scope construction may precede the use row. Lexical
+             * callables return Int and shadow same-name declarations. */
+            char *binding = initializer_binding_id(source, hir, function_open, cursor, name);
+            bool lexical = binding[0] != '\0';
+            bool callable = initializer_callable(source, hir, binding);
+            free(binding);
+            if (callable) {
+                free(name);
+                return owned_text("Int");
+            }
             char *declared = function_return_type(source, name);
             if (declared[0] != '\0') {
                 free(name);
@@ -22958,34 +23014,13 @@ static char *initializer_type_bounded(
                 return constructor_type;
             }
             free(constructor_type);
-            /* Scope construction asks for this type before it has appended
-             * the call's `use|` record. Resolve from the bindings already in
-             * HIR as well, so a lexical callable still outranks a same-name
-             * builtin during inference, not only validation and emission. */
-            int64_t call_scope_open = parent_block_open(
-                source,
-                function_open,
-                cursor
-            );
-            char *call_scope_id = hir_scope_id_for_open(
-                hir,
-                call_scope_open
-            );
-            char *lexical_binding = hir_resolve_binding(
-                hir,
-                call_scope_id,
-                cursor,
-                name
-            );
-            free(call_scope_id);
             const char *builtin =
-                lexical_binding[0] == '\0' && call_resolves_to_builtin(
+                !lexical && call_resolves_to_builtin(
                     source,
                     hir,
                     cursor,
                     name
                 ) ? builtin_return_type(name) : NULL;
-            free(lexical_binding);
             free(name);
             if (builtin != NULL) return owned_text(builtin);
             return owned_text("Int");
@@ -34324,12 +34359,16 @@ static const char *numeric_primary_type(
         token_equal(source, cursor, "+") ||
         token_equal(source, cursor, "(")
     ) {
-        return numeric_primary_type(
-            source,
-            hir,
-            function_open,
-            skip_trivia(source, token_end(source, cursor))
-        );
+        int64_t next = skip_trivia(source, token_end(source, cursor));
+        if (token_equal(source, cursor, "(") && next < length) {
+            char *staged = initializer_pipeline_type(source, hir, function_open, next, length);
+            if (staged) {
+                const char *type = numeric_name(staged);
+                free(staged);
+                return type;
+            }
+        }
+        return numeric_primary_type(source, hir, function_open, next);
     }
     /* A named conversion is typed by its destination, which is what makes
      * `Decimal.from_int(n) + 1.5` a same-type expression rather than a mix. */
@@ -34389,6 +34428,13 @@ static bool text_operand(
     if (cursor >= length) return false;
     while (token_equal(source, cursor, "(")) {
         cursor = skip_trivia(source, token_end(source, cursor));
+        if (cursor >= length) return false;
+        char *staged = initializer_pipeline_type(source, hir, function_open, cursor, length);
+        if (staged) {
+            bool text = strcmp(staged, "Text") == 0;
+            free(staged);
+            return text;
+        }
     }
     if (strcmp(token_kind(source, cursor), "string") == 0) return true;
     if (strcmp(token_kind(source, cursor), "identifier") != 0) return false;
@@ -34545,6 +34591,7 @@ static char *validate_numeric_operand_types(
         if (function_open >= 0) {
             int64_t cursor = skip_trivia(source, function_open);
             int64_t last_primary = -1;
+            int64_t previous = -1;
             while (cursor < function_close) {
                 /* A conversion is one primary and its argument is not an
                  * operand of the surrounding expression. Without this skip the
@@ -34576,7 +34623,11 @@ static char *validate_numeric_operand_types(
                     int64_t close = balanced_end(source, open, "(", ")");
                     if (close > 0) advance = skip_trivia(source, close);
                 } else if (arithmetic_operator_at(source, cursor) &&
-                    last_primary >= 0) {
+                    last_primary >= 0 &&
+                    (previous == last_primary || token_equal(source, previous, ")") ||
+                     token_equal(source, previous, "]") || token_equal(source, previous, "}"))) {
+                    /* A leading sign cannot borrow a left operand from another
+                     * expression. A closing delimiter can finish a call or group. */
                     int64_t right = skip_trivia(
                         source,
                         token_end(source, cursor)
@@ -34603,6 +34654,7 @@ static char *validate_numeric_operand_types(
                         last_primary = cursor;
                     }
                 }
+                previous = cursor;
                 if (advance >= 0) {
                     cursor = advance;
                 } else {

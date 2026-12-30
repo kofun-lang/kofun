@@ -115,6 +115,12 @@ test -z "$positional" ||
 # temporaries as written before the ABI-ordered call runs.
 kofun_stage2_build "$root" "$temporary/stage2"
 
+# #1944. Compare an unoptimized compiler with the shared Stage 2 seed.
+"$compiler" -std=c11 -O0 -Wall -Wextra -Werror -pedantic \
+    "$root/bootstrap/stage2/compiler.c" -o "$temporary/stage2-O0"
+node "$root/tests/conformance/call-arguments/int-slots/check.mjs" \
+    "$temporary/int-slots" "$temporary/observer" "$temporary/stage2-O0" "$temporary/stage2"
+
 # Lower one case and run it against its golden. `stem` names the fixture and
 # the artifacts, so a second case cannot silently assert against the first
 # one's output.
