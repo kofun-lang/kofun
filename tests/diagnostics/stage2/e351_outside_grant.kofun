@@ -1,0 +1,15 @@
+# diagnostic-mode: compile
+# expect-code: E351
+# expect-span: bytes 297..324
+fn main(take root: RootAuthority) -> Int {
+    match take EnvironmentKey.parse("DB_URL") {
+        Ok(key) => {
+            match take Environment.authorize(edit root, []) {
+                Ok(grant) => { let response = Environment.get(grant, key) },
+                Err(denied) => { return 2 },
+            }
+        },
+        Err(invalid) => { return 1 },
+    }
+    return 0
+}

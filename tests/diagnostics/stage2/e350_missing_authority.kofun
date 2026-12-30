@@ -1,0 +1,8 @@
+# diagnostic-mode: compile
+# expect-code: E350
+# expect-span: bytes 113..164
+pure fn load() -> Text {
+    return Environment.get(EnvironmentKey.parse("API_TOKEN")?)?
+}
+
+fn main() -> Int { return 0 }

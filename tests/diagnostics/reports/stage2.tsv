@@ -77,6 +77,8 @@ E2S95	stage2	stdout	1	required	not-applicable	forbidden
 E2S96	stage2	stdout	1	required	not-applicable	forbidden
 E2S97	stage2	stdout	1	required	not-applicable	forbidden
 E2S98	stage2	stdout	1	required	not-applicable	forbidden
+E350	stage2	stdout	1	required	not-applicable	forbidden
+E351	stage2	stdout	1	required	required	forbidden
 E352	stage2	stdout	1	required	not-applicable	forbidden
 E353	stage2	stdout	1	required	not-applicable	forbidden
 E354	stage2	stdout	1	required	required	forbidden

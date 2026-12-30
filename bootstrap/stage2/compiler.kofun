@@ -17968,17 +17968,21 @@ fn build_scope_hir_analysis_mode(
     preserve_pattern_candidates: Bool,
     scoped_analysis: Bool
 ) -> Text {
-    return build_scope_hir_candidates(source, preserve_pattern_candidates, scoped_analysis, false)
+    let mut mode = "ordinary"
+    if preserve_pattern_candidates { mode = "candidates" }
+    return build_scope_hir_candidates(source, mode, scoped_analysis)
 }
 
 # Ordinary HIR defers unresolved call heads to call lowering. Pattern HIR
 # must check names in guards and arms before that lowering exists.
 fn build_scope_hir_candidates(
     source: Text,
-    preserve_pattern_candidates: Bool,
-    scoped_analysis: Bool,
-    check_pattern_calls: Bool
+    mode: Text,
+    scoped_analysis: Bool
 ) -> Text {
+    let check_pattern_calls = mode == "patterns"
+    let preserve_pattern_candidates = mode != "ordinary"
+    let declare_patterns = mode == "ordinary" || mode == "environment"
     # The removed callable notation is rejected before any binding is
     # collected, so a source written in it gets the migration diagnostic
     # rather than whatever its multi-token type happens to desynchronise.
@@ -18529,11 +18533,10 @@ fn build_scope_hir_candidates(
             # loop body.  Arm bodies are skipped whole, so a nested match is
             # reached by its own `match` token and no arm is visited twice.
             #
-            # Not in candidate-preserving mode: there the resolved ADT adapter
-            # owns pattern bindings and expects the payload name to arrive
-            # unresolved as a `candidate-use`.  Declaring it here would resolve
-            # the name first and take that input away from it.
-            if !preserve_pattern_candidates &&
+            # The ADT adapter resolves candidates itself. The environment
+            # checker needs unresolved operation names too, but an ordinary
+            # payload still shadows an outer parameter in guards and bodies.
+            if declare_patterns &&
                token_text(source, cursor) == "match" && fixed_let_match_end(source, function_open, cursor) < 0 {
                 let arms_open = pattern_match_open(source, cursor)
                 let mut arms_end = -1
@@ -23740,20 +23743,34 @@ fn authority_read_type(
     function_open: Int,
     start: Int
 ) -> Text {
+    let environment = starts_with(hir, "environment-check\n")
     let mut cursor = skip_trivia(source, start)
+    if environment && token_text(source, cursor) == "(" {
+        let end = primary_end(source, cursor)
+        if end <= cursor { return "" }
+        let stop = optional_int_coalescing_transparent_bound(source, cursor, end, false)
+        cursor = optional_int_coalescing_transparent_bound(source, cursor, end, true)
+        if primary_end(source, cursor) != stop { return "" }
+    }
     while cursor < len(source) && token_text(source, cursor) == "(" {
         cursor = skip_trivia(source, token_end(source, cursor))
     }
     if cursor >= len(source) || token_kind(source, cursor) != "identifier" {
         return ""
     }
-    let scope_open = parent_block_open(source, function_open, cursor)
-    let binding_id = hir_resolve_binding(
-        hir,
-        hir_scope_id_for_open(hir, scope_open),
-        cursor,
-        token_text(source, cursor)
-    )
+    # A guard belongs to the arm's scope before its opening brace.
+    let mut binding_id = ""
+    if environment {
+        binding_id = hir_use_binding_id(hir, cursor)
+    } else {
+        let scope_open = parent_block_open(source, function_open, cursor)
+        binding_id = hir_resolve_binding(
+            hir,
+            hir_scope_id_for_open(hir, scope_open),
+            cursor,
+            token_text(source, cursor)
+        )
+    }
     if len(binding_id) == 0 {
         return ""
     }
@@ -23771,8 +23788,11 @@ fn authority_read_type(
         }
         return ""
     }
+    # Operation checking defers the parameter carrier. A key remains
+    # an opaque name through that private check.
     if authority_type_name(binding_type) &&
-       hir_binding_declaration_start(hir, binding_id) > function_open {
+       (hir_binding_declaration_start(hir, binding_id) > function_open ||
+        (environment && binding_type == "EnvironmentKey")) {
         return binding_type
     }
     return ""
@@ -23814,7 +23834,8 @@ fn authority_read_type(
 # `print` is refused only when the read is its whole argument. In
 # `print(value.slot + 1)` the operator is what is wrong, and it is reported.
 fn validate_authority_reads(source: Text, hir: Text) -> Text {
-    if !source_declares_authority_member(source) {
+    let environment = starts_with(hir, "environment-check\n")
+    if !environment && !source_declares_authority_member(source) {
         return "ok"
     }
     let mut function_start = next_function_start(source, 0)
@@ -23862,7 +23883,7 @@ fn validate_authority_reads(source: Text, hir: Text) -> Text {
                         )
                     }
                 }
-                if arithmetic_operator(text) {
+                if arithmetic_operator(text) || (environment && comparison_operator(text)) {
                     let right = skip_trivia(source, token_end(source, cursor))
                     let authority = authority_read_type(
                         source,
@@ -23917,7 +23938,8 @@ fn validate_authority_reads(source: Text, hir: Text) -> Text {
                     if end >= 0 {
                         let operator = skip_trivia(source, end)
                         if operator < function_close &&
-                           arithmetic_operator(token_text(source, operator)) {
+                           (arithmetic_operator(token_text(source, operator)) ||
+                            (environment && comparison_operator(token_text(source, operator)))) {
                             let authority = authority_read_type(
                                 source,
                                 hir,
@@ -26560,7 +26582,9 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
     if starts_with(authority_read_check, "error[") {
         return authority_read_check
     }
-    let type_check = validate_core_types(source, hir, root_input >= 0)
+    let environment = starts_with(hir, "environment-check\n")
+    let checking_entry = root_input >= 0 || environment
+    let type_check = validate_core_types(source, hir, checking_entry)
     if starts_with(type_check, "error[") {
         return type_check
     }
@@ -26572,7 +26596,6 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
     if starts_with(pipeline_check, "error[") {
         return pipeline_check
     }
-    let checking_entry = root_input >= 0
     let mut carrier_at = -1
     let mut body_source = source
     let mut body_hir = hir
@@ -26743,6 +26766,12 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
             "(" + c_parameters + ") {\n" + body + "}\n"
         }
         cursor = next_function_start(source, function_end(source, cursor))
+    }
+    # The private operation query also checks helper-only units. Return
+    # only the deferred carrier site. This view cannot generate C.
+    if environment {
+        if carrier_at < 0 { return "" }
+        return to_text(carrier_at)
     }
     if main_count != 1 {
         return "error[E2S15]: C11 Core requires exactly one `fn main()`"
@@ -28447,6 +28476,7 @@ fn authority_flow_sequence(
     while at < limit {
         let word = token_text(source, at)
         let next = fixed_match_next(source, at)
+        if starts_with(hir, "environment-check\n") { rows = rows + environment_action(hir, params, at) }
         if word == "return" {
             let mut end = expression_end(source, next)
             if token_text(source, next) == "match" {
@@ -28565,6 +28595,9 @@ fn authority_flow_step(params: Text, program: Text, op: Int, paths: Text, trace:
             let tag = "|" + index + ":"
             let at = find(path, tag) + len(tag)
             let cause = text_slice(path, at, text_find_from(path, "|", at))
+            if mode == "match" {
+                return move_reuse_message(name, "by `take`", "by `take`", from + ".." + end, cause)
+            }
             let error = "error[E354]: `" + name + "` is an environment authority already transferred by `take` at bytes "
             if action == "take" {
                 return error + from + ".." + end + "; first transferred by `take` at bytes " + cause
@@ -28829,7 +28862,7 @@ fn authority_flow_query(source: Text, hir: Text) -> Text {
     return projection
 }
 
-fn validate_authority_uses(source: Text) -> Text {
+fn validate_authority_bindings(source: Text) -> Text {
     let mut function_start = next_function_start(source, 0)
     let mut direct = false
     while function_start < len(source) {
@@ -28908,7 +28941,13 @@ fn validate_authority_uses(source: Text) -> Text {
         }
         function_start = next_function_start(source, function_close)
     }
-    if !direct { return "ok" }
+    if direct { return "direct" }
+    return "ok"
+}
+
+fn validate_authority_uses(source: Text) -> Text {
+    let bindings = validate_authority_bindings(source)
+    if bindings != "direct" { return bindings }
     let hir = build_scope_hir(source)
     if starts_with(hir, "error[") { return "ok" }
     let projection = authority_flow_query(source, hir)
@@ -28916,6 +28955,780 @@ fn validate_authority_uses(source: Text) -> Text {
     let entry = hir_record_start(projection, "entry-candidate", 0)
     if entry >= 0 { return hir_field(projection, entry, 1) }
     return "ok"
+}
+
+# #1922. A fact is "?" for a dynamic set, "-" for no value, or
+# comma-separated portable keys. Only the last form may prove membership.
+fn environment_key_valid(key: Text) -> Bool {
+    if len(key) == 0 || len(key) > 255 { return false }
+    let mut i = 0
+    while i < len(key) {
+        let c = stage2_unicode_scalar_at(key, i)
+        if c != 95 && (c < 65 || c > 90) && (i == 0 || c < 48 || c > 57) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn environment_before(left: Text, right: Text) -> Bool {
+    let mut i = 0
+    while i < len(left) && i < len(right) {
+        let a = stage2_unicode_scalar_at(left, i)
+        let b = stage2_unicode_scalar_at(right, i)
+        if a != b { return a < b }
+        i = i + 1
+    }
+    return len(left) < len(right)
+}
+
+fn environment_has(set: Text, key: Text) -> Bool {
+    return contains("," + set + ",", "," + key + ",")
+}
+
+fn environment_keys(input: Text, count: Int) -> Text {
+    if count > 256 { return "limit" }
+    let mut keys = ""
+    let mut dynamic = false
+    let mut start = 0
+    while start < len(input) {
+        let mut end = text_find_from(input, ",", start)
+        if end < 0 { end = len(input) }
+        let key = text_slice(input, start, end)
+        if key == "?" {
+            dynamic = true
+        } else {
+            let mut at = 0
+            while at < len(keys) {
+                let next = text_find_from(keys, ",", at)
+                let other = text_slice(keys, at, next)
+                if key == other { return "duplicate" }
+                if environment_before(key, other) { break }
+                at = next + 1
+            }
+            keys = text_slice(keys, 0, at) + key + "," + text_slice(keys, at, len(keys))
+        }
+        start = end + 1
+    }
+    if dynamic { return "?" }
+    if keys == "" { return "" }
+    return text_slice(keys, 0, len(keys) - 1)
+}
+
+fn environment_difference(parent: Text, subset: Text) -> Text {
+    if parent == "?" || subset == "?" { return "?" }
+    let mut at = 0
+    let mut result = ""
+    while at < len(parent) {
+        let mut end = text_find_from(parent, ",", at)
+        if end < 0 { end = len(parent) }
+        let key = text_slice(parent, at, end)
+        if !environment_has(subset, key) {
+            if result != "" { result = result + "," }
+            result = result + key
+        }
+        at = end + 1
+    }
+    return result
+}
+
+# Requested fact, outcome, successful grant, remainder, returned parent.
+# Unknown inputs keep the Result alternatives until runtime.
+fn environment_decision(op: Text, parent: Text, input: Text, count: Int) -> Text {
+    if op == "parse" {
+        if count < 0 { return "?|dynamic|?|-|-" }
+        if !environment_key_valid(input) { return "-|InvalidEnvironmentKey|-|-|-" }
+        return input + "|ok|" + input + "|-|-"
+    }
+    if op == "get" {
+        if parent == "?" || input == "?" { return input + "|dynamic|-|-|-" }
+        if !environment_has(parent, input) { return input + "|outside|-|-|-" }
+        return input + "|member|-|-|-"
+    }
+    let keys = environment_keys(input, count)
+    if keys == "limit" { return "-|EnvironmentAuthorityKeyLimitExceeded|-|-|" + parent }
+    if keys == "duplicate" { return "-|DuplicateEnvironmentKey|-|-|" + parent }
+    let mut outcome = "ok"
+    let mut remainder = "-"
+    let mut failure = "-"
+    if op != "authorize" {
+        let extra = environment_difference(keys, parent)
+        if extra == "?" {
+            outcome = "dynamic"
+            failure = parent
+        } else if extra != "" { return keys + "|widen|-|-|-" }
+        if op == "partition" { remainder = environment_difference(parent, keys) }
+    } else if keys == "?" { outcome = "dynamic" }
+    return keys + "|" + outcome + "|" + keys + "|" + remainder + "|" + failure
+}
+
+fn environment_profile() -> Text {
+    return "kofun.environment-authority/compiler-v1"
+}
+
+# Qualified name, modes, input types and both Result variants. An operation
+# ID commits to this complete signature in the selected profile.
+fn environment_signature(op: Text) -> Text {
+    if op == "parse" { return "EnvironmentKey.parse|read|Text|-|-|EnvironmentKey|InvalidEnvironmentKey" }
+    if op == "authorize" {
+        return "Environment.authorize|edit|RootAuthority|read|List[EnvironmentKey]|" +
+            "EnvironmentAuthority|EnvironmentGrantError"
+    }
+    if op == "restrict" {
+        return "Environment.restrict|take|EnvironmentAuthority|read|List[EnvironmentKey]|" +
+            "EnvironmentAuthority|EnvironmentAttenuationFailure"
+    }
+    if op == "partition" {
+        return "Environment.partition|take|EnvironmentAuthority|read|List[EnvironmentKey]|" +
+            "EnvironmentPartition|EnvironmentAttenuationFailure"
+    }
+    if op == "get" { return "Environment.get|read|EnvironmentAuthority|read|EnvironmentKey|Option[Text]|EnvironmentReadError" }
+    return ""
+}
+
+fn environment_head(source: Text, at: Int) -> Text {
+    let name = token_text(source, at)
+    if name != "Environment" && name != "EnvironmentKey" { return "" }
+    let dot = fixed_match_next(source, at)
+    if token_text(source, dot) != "." { return "" }
+    let member = fixed_match_next(source, dot)
+    let op = token_text(source, member)
+    if !starts_with(environment_signature(op), name + ".") ||
+       token_text(source, fixed_match_next(source, member)) != "(" { return "" }
+    return op
+}
+
+# Constructors, including generic ADT constructors, share the value
+# namespace with functions and constants. Reject a user-defined head.
+fn environment_user_value(source: Text, name: Text) -> Bool {
+    return constant_is_declared(source, name) || function_start_named(source, name) >= 0 ||
+        enum_constructor_owner(source, name) != ""
+}
+
+fn environment_user_name(source: Text, name: Text) -> Bool {
+    return environment_user_value(source, name) || record_declaration_start(source, name) >= 0 ||
+        enum_declaration_start(source, name) >= 0
+}
+
+fn environment_has_calls(source: Text) -> Bool {
+    if !contains(source, "Environment") { return false }
+    let mut at = skip_trivia(source, 0)
+    while at < len(source) {
+        if environment_head(source, at) != "" { return true }
+        at = fixed_match_next(source, at)
+    }
+    return false
+}
+
+fn environment_number(rows: Text, row: Int, field: Int) -> Int {
+    return decimal_value(hir_field(rows, row, field))
+}
+
+# Return an exclusive expression boundary, ignoring commas inside nested
+# calls and lists. Parsing and delimiter diagnostics have already run.
+fn environment_separator(source: Text, at: Int, close: Int) -> Int {
+    let mut cursor = at
+    while cursor < close && token_text(source, cursor) != "," {
+        let token = token_text(source, cursor)
+        let mut end = token_end(source, cursor)
+        if token == "(" { end = balanced_end(source, cursor, "(", ")") }
+        if token == "[" { end = balanced_end(source, cursor, "[", "]") }
+        if end <= cursor || end > close { return -1 }
+        cursor = skip_trivia(source, end)
+    }
+    return cursor
+}
+
+fn environment_mode(source: Text, at: Int, expected: Text) -> Int {
+    let mode = token_text(source, at)
+    if mode == expected { return fixed_match_next(source, at) }
+    if expected == "read" && mode != "take" && mode != "edit" { return at }
+    return -1
+}
+
+fn environment_type_error(wanted: Text, at: Int) -> Text {
+    return lower_error("E2S15", "environment operation expects " + wanted, at)
+}
+
+# A checked Result supplies the operation type at its own declaration.
+# A later declaration in an ordinary arm or local scope shadows it.
+fn environment_payload(source: Text, rows: Text, at: Int, declared: Int) -> Int {
+    if token_text(source, at) == "_" { return -1 }
+    let mut chosen = -1
+    let mut latest = declared
+    let mut row = hir_record_start(rows, "payload", 0)
+    while row >= 0 {
+        let pos = environment_number(rows, row, 1)
+        if pos >= latest && environment_number(rows, row, 2) <= at &&
+           at < environment_number(rows, row, 3) && token_text(source, pos) == token_text(source, at) {
+            chosen = row
+            latest = pos
+        }
+        row = hir_record_start(rows, "payload", row + 1)
+    }
+    return chosen
+}
+
+# Name, ownership and field checks precede set reasoning. The origin is
+# where the capability's set was derived, not where a field is borrowed.
+# Return declaration | fact | origin start | origin end | use end.
+fn environment_value(
+    source: Text, hir: Text, rows: Text, at: Int, boundary: Int, wanted: Text, mode: Text, site: Int
+) -> Text {
+    if token_kind(source, at) != "identifier" { return environment_type_error(wanted, at) }
+    let id = hir_use_binding_id(hir, at)
+    let mut declared = -1
+    if id != "" { declared = decimal_value(hir_binding_field(hir, id, 8)) }
+    let payload = environment_payload(source, rows, at, declared)
+    let mut end = token_end(source, at)
+    let mut ty = ""
+    let mut actual = "take"
+    let mut fact = "?"
+    let mut origin = "-"
+    let mut stop = "-"
+    if payload >= 0 {
+        declared = environment_number(rows, payload, 1)
+        ty = hir_field(rows, payload, 4)
+        fact = hir_field(rows, payload, 5)
+        origin = hir_field(rows, payload, 7)
+        stop = hir_field(rows, payload, 8)
+        let dot = skip_trivia(source, end)
+        if token_text(source, dot) == "." {
+            let field = fixed_match_next(source, dot)
+            let part = token_text(source, field)
+            if (ty == "EnvironmentPartition" && (part == "delegated" || part == "remainder")) ||
+               (ty == "EnvironmentAttenuationFailure" && part == "authority") {
+                ty = "EnvironmentAuthority"
+                if part == "remainder" { fact = hir_field(rows, payload, 6) }
+                end = token_end(source, field)
+                if mode == "take" {
+                    return "error[E2S122]: partial move `take value." + part +
+                        "` is rejected in v1; move the whole record instead at bytes " +
+                        diagnostic_span(site, end)
+                }
+            }
+        }
+    } else {
+        if id == "" { return unknown_lexical_binding(source, at) }
+        ty = hir_binding_field(hir, id, 5)
+        actual = hir_binding_field(hir, id, 6)
+        if hir_record_start(rows, "stored|" + to_text(declared), 0) >= 0 { ty = "Result" }
+    }
+    if ty != wanted || skip_trivia(source, end) != boundary { return environment_type_error(wanted, at) }
+    if (mode == "take" && actual != "take") || (mode == "edit" && actual == "read") {
+        return environment_type_error(mode + " " + wanted, at)
+    }
+    if fact == "-" { fact = "?" }
+    return to_text(declared) + "|" + fact + "|" + origin + "|" + stop + "|" + to_text(end)
+}
+
+# The partial Core has no propagation path for these private Results.
+# Preserve the ordinary propagation diagnostic and operand span.
+fn environment_propagation(source: Text, at: Int, question: Int) -> Text {
+    let sig = environment_signature(environment_head(source, at))
+    let ty = "Result[" + hir_field(sig, 0, 5) + ", " + hir_field(sig, 0, 6) + "]"
+    let enclosing = function_return_type_containing(source, question)
+    if starts_with(enclosing, "Result[") { return authority_flow_unsupported(question) }
+    return "error[E2S221]: `?` propagates `" + ty + "` but this function returns `" + enclosing +
+        "`; use `match` at byte " + to_text(question) + "; operand at byte " + to_text(at)
+}
+
+fn environment_list(source: Text, hir: Text, rows: Text, at: Int, stop: Int, call: Text) -> Text {
+    if token_text(source, at) != "[" { return environment_type_error("List[EnvironmentKey]", at) }
+    let close = balanced_end(source, at, "[", "]") - 1
+    if close <= at || skip_trivia(source, close + 1) != stop {
+        return environment_type_error("List[EnvironmentKey]", at)
+    }
+    let mut cursor = fixed_match_next(source, at)
+    let mut count = 0
+    let mut keys = ""
+    let mut uses = ""
+    while cursor < close {
+        let end = environment_separator(source, cursor, close)
+        if end <= cursor { return environment_type_error("EnvironmentKey", cursor) }
+        let item = environment_value(source, hir, rows, cursor, end, "EnvironmentKey", "read", cursor)
+        if starts_with(item, "error[") { return item }
+        if count > 0 { keys = keys + "," }
+        keys = keys + hir_field(item, 0, 1)
+        uses = uses + "key-use|" + call + "|" + to_text(count) + "|" +
+            to_text(cursor) + "|" + hir_field(item, 0, 4) + "|" + hir_field(item, 0, 0) + "\n"
+        count = count + 1
+        cursor = fixed_match_next(source, end)
+    }
+    return to_text(count) + "|" + keys + "|" + to_text(close + 1) + "\n" + uses
+}
+
+fn environment_operand(
+    call: Text, index: Int, mode: Text, ty: Text, at: Int, end: Text, binding: Text
+) -> Text {
+    return "operand|" + call + "|" + to_text(index) + "|" + mode + "|" +
+        generic_record_primitive_id(ty) + "|" + to_text(at) + "|" + end + "|" + binding + "\n"
+}
+
+fn environment_call(
+    source: Text, hir: Text, rows: Text, owner: Text, at: Int, site: Int
+) -> Text {
+    let op = environment_head(source, at)
+    let sig = environment_signature(op)
+    let namespace = token_text(source, at)
+    let call = to_text(at)
+    if sig == "" || hir_record_start(hir, "candidate-use|" + call, 0) < 0 ||
+       environment_user_name(source, namespace) || environment_payload(source, rows, at, -1) >= 0 {
+        return unknown_lexical_binding(source, at)
+    }
+    let open = fixed_match_next(source, fixed_match_next(source, fixed_match_next(source, at)))
+    let close = balanced_end(source, open, "(", ")") - 1
+    if close <= open { return environment_type_error("a complete argument list", open) }
+    let end = to_text(close + 1)
+    let first = fixed_match_next(source, open)
+    let mut separator = close
+    let mut count = 0
+    let mut cursor = first
+    while cursor < close {
+        let next = environment_separator(source, cursor, close)
+        if next <= cursor { return environment_type_error("an argument", cursor) }
+        if count == 0 { separator = next }
+        count = count + 1
+        cursor = fixed_match_next(source, next)
+    }
+    let mut arity = 2
+    if op == "parse" { arity = 1 }
+    let missing = op == "get" && count == 1
+    if count != arity && !missing {
+        return lower_error("E2S17", "Core function `" + hir_field(sig, 0, 0) + "` expects " +
+            to_text(arity) + " arguments, got " + to_text(count), at)
+    }
+    let mut parent = "-"
+    let mut from = "-"
+    let mut until = "-"
+    let mut uses = ""
+    let mut arg = first
+    if op != "parse" && !missing {
+        let mode = hir_field(sig, 0, 1)
+        let ty = hir_field(sig, 0, 2)
+        let target = environment_mode(source, first, mode)
+        if target < 0 { return environment_type_error(mode + " " + ty, first) }
+        let value = environment_value(source, hir, rows, target, separator, ty, mode, first)
+        if starts_with(value, "error[") { return value }
+        let binding = hir_field(value, 0, 0)
+        if op != "authorize" { parent = hir_field(value, 0, 1) }
+        from = hir_field(value, 0, 2)
+        until = hir_field(value, 0, 3)
+        uses = environment_operand(call, 0, mode, ty, first, hir_field(value, 0, 4), binding) +
+            "environment-action|" + to_text(site) + "|" + binding + "|" + mode + "|" +
+            to_text(first) + "|" + hir_field(value, 0, 4) + "|" + end + "|" + to_text(target) + "\n"
+        arg = fixed_match_next(source, separator)
+    }
+    let start = environment_mode(source, arg, "read")
+    if start < 0 { return environment_type_error("a read argument", arg) }
+    let boundary = environment_separator(source, arg, close)
+    let mut input = ""
+    let mut amount = 1
+    if op == "parse" {
+        let mut name = "-"
+        if token_kind(source, start) == "string" {
+            if skip_trivia(source, token_end(source, start)) != boundary {
+                return environment_type_error("Text", start)
+            }
+            input = text_slice(source, start + 1, token_end(source, start) - 1)
+        } else {
+            let value = environment_value(source, hir, rows, start, boundary, "Text", "read", arg)
+            if starts_with(value, "error[") { return value }
+            name = hir_field(value, 0, 0)
+            amount = -1
+        }
+        uses = environment_operand(call, 0, "read", "Text", arg, to_text(token_end(source, start)), name)
+    } else if op == "get" {
+        # RFC-0002 names the missing argument even for the nested parse
+        # example. Verify the inner Result and the explicit projection.
+        if environment_head(source, start) == "parse" {
+            let inner = environment_call(source, hir, rows, owner, start, start)
+            if starts_with(inner, "error[") { return inner }
+            let mark = skip_trivia(source, environment_number(inner, 0, 2))
+            if token_text(source, mark) != "?" || fixed_match_next(source, mark) != boundary {
+                return environment_type_error("EnvironmentKey", start)
+            }
+            if !missing { return environment_propagation(source, start, mark) }
+        } else {
+            let value = environment_value(source, hir, rows, start, boundary, "EnvironmentKey", "read", arg)
+            if starts_with(value, "error[") { return value }
+            input = hir_field(value, 0, 1)
+            uses = uses + environment_operand(call, 1, "read", "EnvironmentKey", arg,
+                hir_field(value, 0, 4), hir_field(value, 0, 0))
+        }
+    } else {
+        let list = environment_list(source, hir, rows, start, boundary, call)
+        if starts_with(list, "error[") { return list }
+        amount = environment_number(list, 0, 0)
+        input = hir_field(list, 0, 1)
+        uses = uses + environment_operand(call, 1, "read", "List[EnvironmentKey]", arg,
+            hir_field(list, 0, 2), "-") + text_slice(list, capture_line_end(list, 0) + 1, len(list))
+    }
+    let mut decision = "-|missing|-|-|-"
+    if !missing { decision = environment_decision(op, parent, input, amount) }
+    let outcome = hir_field(decision, 0, 1)
+    let ok = hir_field(sig, 0, 5)
+    let err = hir_field(sig, 0, 6)
+    let id = scoped_hir_hash_frame("kofun.environment-authority/operation-v1",
+        scoped_hir_text_hex(environment_profile()), scoped_hir_text_hex(sig), "", "")
+    if outcome == "outside" || outcome == "widen" {
+        uses = uses + "denied|" + call + "|" + end + "|" + from + "|" + until + "\n"
+    } else if missing {
+        uses = uses + "missing|" + call + "|" + end + "\n"
+    } else if op == "get" {
+        uses = uses + "io|" + id + "|" + owner + "|" + call + "|" + end + "\n"
+    }
+    return "operation|" + call + "|" + end + "|" + id + "|" + owner + "|" + op + "|" +
+        generic_record_primitive_id("Result[" + ok + "," + err + "]") + "|" +
+        generic_record_primitive_id(ok) + "|" + generic_record_primitive_id(err) + "|" +
+        parent + "|" + decision + "\n" + uses
+}
+
+# Result arms are consuming statements. Verify both complete heads before
+# recording a binding. Each payload is local to exactly one block. Only the
+# two existing block bodies survive in the ordinary Core checking view.
+fn environment_arms(source: Text, rows: Text, site: Int, call: Text, open: Int) -> Text {
+    if token_text(source, open) != "{" { return authority_flow_unsupported(site) }
+    let close = balanced_end(source, open, "{", "}") - 1
+    let operation = hir_record_start(rows, "operation|" + call, 0)
+    if operation < 0 || close <= open { return authority_flow_unsupported(site) }
+    let op = hir_field(rows, operation, 5)
+    let sig = environment_signature(op)
+    let end = hir_field(rows, operation, 2)
+    let mut cursor = fixed_match_next(source, open)
+    let mut first = ""
+    let mut result = ""
+    let mut cut = site
+    let mut index = 0
+    while index < 2 {
+        let variant = token_text(source, cursor)
+        let head = fixed_match_next(source, cursor)
+        let name = fixed_match_next(source, head)
+        let paren = fixed_match_next(source, name)
+        let arrow = fixed_match_next(source, paren)
+        let block = fixed_match_next(source, arrow)
+        if cursor >= close || (variant != "Ok" && variant != "Err") || first == variant ||
+           token_text(source, head) != "(" || token_kind(source, name) != "identifier" ||
+           token_text(source, paren) != ")" || token_text(source, arrow) != "=>" ||
+           token_text(source, block) != "{" { return authority_flow_unsupported(cursor) }
+        if environment_user_value(source, variant) {
+            return environment_type_error("a built-in Result variant", cursor)
+        }
+        let stop = balanced_end(source, block, "{", "}")
+        if stop <= block || stop > close { return authority_flow_unsupported(cursor) }
+        let mut keyword = "if true"
+        if index == 1 { keyword = "else" }
+        result = result + environment_cover(cut, block, keyword)
+        let mut ty = hir_field(sig, 0, 5)
+        let mut fact = hir_field(rows, operation, 12)
+        let mut rest = hir_field(rows, operation, 13)
+        if variant == "Err" {
+            ty = hir_field(sig, 0, 6)
+            fact = hir_field(rows, operation, 14)
+            rest = "-"
+        }
+        result = result + "payload|" + to_text(name) + "|" + to_text(block) + "|" +
+            to_text(stop) + "|" + ty + "|" + fact + "|" + rest + "|" + call + "|" + end + "\n"
+        if ty == "EnvironmentAuthority" || ty == "EnvironmentPartition" ||
+           ty == "EnvironmentAttenuationFailure" {
+            result = result + "environment-slot|" + to_text(name) + "|" + to_text(block) + "|" +
+                to_text(stop) + "|" + ty + "|take\n"
+        }
+        first = variant
+        cut = stop
+        cursor = skip_trivia(source, stop)
+        if token_text(source, cursor) == "," { cursor = fixed_match_next(source, cursor) }
+        else if index == 0 { return authority_flow_unsupported(cursor) }
+        index = index + 1
+    }
+    if cursor != close { return authority_flow_unsupported(cursor) }
+    return result + environment_cover(cut, close + 1, "")
+}
+
+fn environment_cover(start: Int, end: Int, token: Text) -> Text {
+    return "cover|" + to_text(start) + "|" + to_text(end) + "|" + token + "\n"
+}
+
+# Only the ordinary checker sees this byte-preserving view. Operations
+# have already been typed. No rewritten source or placeholder can execute.
+fn environment_view(source: Text, rows: Text) -> Text {
+    let mut view = source
+    let mut row = hir_record_start(rows, "cover", 0)
+    while row >= 0 {
+        let start = environment_number(rows, row, 1)
+        let end = environment_number(rows, row, 2)
+        let token = hir_field(rows, row, 3)
+        if start < 0 || end > len(source) || end < start + len(token) {
+            return authority_flow_unsupported(start)
+        }
+        view = text_slice(view, 0, start) + token + gf_blanks(end - start - len(token)) +
+            text_slice(view, end, len(view))
+        row = hir_record_start(rows, "cover", row + 1)
+    }
+    return view
+}
+
+fn environment_stored(source: Text, hir: Text, rows: Text, at: Int) -> Int {
+    let binding = hir_use_binding_id(hir, at)
+    if binding == "" { return -1 }
+    let name = hir_binding_field(hir, binding, 8)
+    if environment_payload(source, rows, at, decimal_value(name)) >= 0 { return -1 }
+    return hir_record_start(rows, "stored|" + name, 0)
+}
+
+fn environment_problem(rows: Text) -> Text {
+    let denied = hir_record_start(rows, "denied", 0)
+    if denied >= 0 {
+        let at = hir_field(rows, denied, 1)
+        let call = hir_record_start(rows, "operation|" + at, 0)
+        let keys = hir_field(rows, call, 10)
+        let parent = hir_field(rows, call, 9)
+        let mut message = "environment authority cannot widen from {" + parent + "} to {" + keys + "}"
+        if hir_field(rows, call, 11) == "outside" {
+            message = "environment authority {" + parent + "} does not grant read access to " + keys
+        }
+        return "error[E351]: " + message + " at bytes " + at + ".." + hir_field(rows, denied, 2) +
+            "; authority derived at bytes " + hir_field(rows, denied, 3) + ".." + hir_field(rows, denied, 4)
+    }
+    let missing = hir_record_start(rows, "missing", 0)
+    if missing >= 0 {
+        return "error[E350]: environment read requires an EnvironmentAuthority argument; " +
+            "io permission does not grant authority; `Environment.get` at bytes " +
+            hir_field(rows, missing, 1) + ".." + hir_field(rows, missing, 2)
+    }
+    return ""
+}
+
+# Resolve the private use by declaration, including within a shadowing arm.
+# Feed the same read/edit/take action into #1244's paths and joins.
+fn environment_action(hir: Text, params: Text, at: Int) -> Text {
+    let row = hir_record_start(hir, "environment-action|" + to_text(at), 0)
+    if row < 0 { return "" }
+    let mut slot = hir_record_start(params, "param", 0)
+    while slot >= 0 {
+        if hir_field(params, slot, 6) == hir_field(hir, row, 2) {
+            return "op|" + hir_field(params, slot, 1) + "|" + hir_field(hir, row, 3) +
+                "|" + hir_field(hir, row, 4) + "|" + hir_field(hir, row, 5) + "|" +
+                hir_field(hir, row, 6) + "|" + hir_field(hir, row, 7) + "\n"
+        }
+        slot = hir_record_start(params, "param", slot + 1)
+    }
+    return ""
+}
+
+# Begin at the arm brace for an owned payload, or immediately after the
+# initializer for a stored Result. Plain matches use the same paths and
+# loop edges without introducing an authority obligation.
+fn environment_payload_flow(source: Text, view: Text, rows: Text) -> Text {
+    let mut traces = ""
+    let mut row = hir_record_start(rows, "environment-slot", 0)
+    while row >= 0 {
+        let ty = hir_field(rows, row, 4)
+        let mode = hir_field(rows, row, 5)
+        let name = environment_number(rows, row, 1)
+        let block = environment_number(rows, row, 2)
+        let stop = environment_number(rows, row, 3) - 1
+        let params = "\nparam|0|0|" + token_text(source, name) + "|" + ty +
+            "|" + mode + "|" + to_text(name) + "|" + to_text(token_end(source, name)) + "\n"
+        let ops = authority_flow_sequence(view, "environment-check\n" + rows, params,
+            "", block, fixed_match_next(view, block), stop)
+        if starts_with(ops, "error[") { return ops }
+        let program = "\n" + ops + "leave|" + to_text(stop) + "\n"
+        let result = authority_flow_walk(params, program, 1, len(program), "0|\n", "")
+        if starts_with(result, "error[") { return result }
+        if mode == "take" {
+            traces = traces + "payload-flow|" + to_text(name) + "\n" + text_slice(result, 0, find(result, "@"))
+        }
+        row = hir_record_start(rows, "environment-slot", row + 1)
+    }
+    return traces
+}
+
+
+# Check residual uses before the private Core view removes the
+# consuming Result patterns. Ordinary arms keep their own bindings.
+fn environment_residual(source: Text, hir: Text, rows: Text, at: Int, previous: Int) -> Text {
+    let id = hir_use_binding_id(hir, at)
+    if id == "" && hir_record_start(hir, "candidate-use|" + to_text(at), 0) < 0 { return "" }
+    let mut decl = -1
+    if id != "" { decl = decimal_value(hir_binding_field(hir, id, 8)) }
+    let payload = environment_payload(source, rows, at, decl)
+    if payload < 0 {
+        if id == "" && token_text(source, fixed_match_next(source, at)) == "." {
+            return unknown_lexical_binding(source, at)
+        }
+        if environment_stored(source, hir, rows, at) >= 0 {
+            return environment_type_error("a consuming Result match", at)
+        }
+        return ""
+    }
+    let ty = hir_field(rows, payload, 4)
+    let prior = token_text(source, previous)
+    let following = token_text(source, fixed_match_next(source, at))
+    if ty == "EnvironmentAuthority" || ty == "EnvironmentPartition" ||
+       ty == "EnvironmentAttenuationFailure" {
+        if following == "==" || following == "!=" || prior == "==" || prior == "!=" {
+            return lower_error("E353", ty + " is an Owned authority and has no equality; " +
+                "compare the capability you derived from it instead", at)
+        }
+        if prior == "=" {
+            return lower_error("E353", ty + " is an Owned authority and cannot be copied; " +
+                "pass it with `take`, or borrow it with `read` or `edit`", at)
+        }
+    }
+    return authority_flow_unsupported(at)
+}
+
+fn environment_rows(source: Text, hir: Text) -> Text {
+    let mut rows = "\nprofile|" + environment_profile() + "\n"
+    let mut function = hir_record_start(hir, "hir-function", 0)
+    while function >= 0 {
+        let name = function_name(source, environment_number(hir, function, 1))
+        let owner = scoped_hir_hash_frame("kofun.stage2.authority-owner/v1", scoped_hir_text_hex(name), "", "", "")
+        let body = hir_field(hir, function, 3)
+        let close = decimal_value(hir_scope_field(hir, body, 5)) - 1
+        let mut cursor = fixed_match_next(source, decimal_value(hir_scope_field(hir, body, 4)))
+        let mut previous = cursor
+        while cursor < close {
+            let prior = previous
+            previous = cursor
+            let token = token_text(source, cursor)
+            let next = fixed_match_next(source, cursor)
+            let mut at = cursor
+            let mut local = -1
+            let mut matched = false
+            if token == "let" {
+                let equal = fixed_match_next(source, next)
+                if token_text(source, equal) == "=" {
+                    at = fixed_match_next(source, equal)
+                    local = next
+                }
+            } else if token == "match" && token_text(source, next) == "take" {
+                at = fixed_match_next(source, next)
+                matched = true
+            } else if token == "return" { at = next }
+            let mut saved = -1
+            if matched { saved = environment_stored(source, hir, rows, at) }
+            if saved >= 0 {
+                let binding = hir_field(rows, saved, 1)
+                let through = to_text(token_end(source, at))
+                rows = rows + "environment-action|" + to_text(cursor) + "|" + binding + "|take|" +
+                    to_text(next) + "|" + through + "|" + through + "|" + to_text(at) + "\n"
+                let arms = environment_arms(source, rows, cursor, hir_field(rows, saved, 2),
+                    fixed_match_next(source, at))
+                if starts_with(arms, "error[") { return arms }
+                rows = rows + arms
+                cursor = fixed_match_next(source, at)
+            } else if environment_head(source, at) != "" {
+                let mut site = at
+                if matched { site = cursor }
+                let event = environment_call(source, hir, rows, owner, at, site)
+                if starts_with(event, "error[") { return event }
+                let mut end = environment_number(event, 0, 2)
+                if end <= at || end > close { return authority_flow_unsupported(at) }
+                rows = rows + event
+                cursor = skip_trivia(source, end)
+                if matched {
+                    let arms = environment_arms(source, rows, site, to_text(at), cursor)
+                    if starts_with(arms, "error[") { return arms }
+                    rows = rows + arms
+                } else {
+                    let missing = hir_field(event, 0, 11) == "missing"
+                    if token_text(source, cursor) == "?" && missing {
+                        end = token_end(source, cursor)
+                        cursor = skip_trivia(source, end)
+                    } else if token_text(source, cursor) == "?" {
+                        return environment_propagation(source, at, cursor)
+                    }
+                    let following = token_text(source, cursor)
+                    if authority_return_continues(following) || arithmetic_operator(following) ||
+                       following == ".." || following == "|>" || following == "??" {
+                        return environment_type_error("a complete Result expression", cursor)
+                    }
+                    if local >= 0 {
+                        let binding = hir_definition_id_at(hir, local)
+                        if binding == "" { return authority_flow_unsupported(local) }
+                        let op = hir_field(event, 0, 5)
+                        let mut mode = "take"
+                        if op == "parse" || op == "get" { mode = "match" }
+                        let scope = hir_binding_field(hir, binding, 2)
+                        rows = rows + "environment-slot|" + to_text(local) + "|" + to_text(at) + "|" +
+                            hir_scope_field(hir, scope, 5) + "|Result|" + mode + "\n"
+                        rows = rows + "stored|" + to_text(local) + "|" + to_text(at) + "\n"
+                    } else if !missing {
+                        return environment_type_error("a Result binding or consuming match", at)
+                    }
+                    let mut replacement = "0"
+                    if token == "return" {
+                        let ty = function_return_type_containing(source, at)
+                        if ty == "Text" { replacement = "\"\"" }
+                        if ty == "Bool" { replacement = "false" }
+                    }
+                    rows = rows + environment_cover(at, end, replacement)
+                }
+            } else {
+                if token_kind(source, cursor) == "identifier" {
+                    let error = environment_residual(source, hir, rows, cursor, prior)
+                    if error != "" { return error }
+                }
+                cursor = next
+            }
+        }
+        function = hir_record_start(hir, "hir-function", function + 1)
+    }
+    return rows
+}
+
+fn environment_query(source: Text) -> Text {
+    if !environment_has_calls(source) { return "" }
+    let list = validate_list_int_annotations(source)
+    if starts_with(list, "error[") { return list }
+    let hir = build_scope_hir_candidates(source, "environment", false)
+    if starts_with(hir, "error[") { return hir }
+    let rows = environment_rows(source, hir)
+    if starts_with(rows, "error[") { return rows }
+    let view = environment_view(source, rows)
+    if starts_with(view, "error[") { return view }
+    let checked = build_scope_hir(view)
+    if starts_with(checked, "error[") { return checked }
+    return environment_check(source, rows, view, checked)
+}
+
+# Keep ordinary type and ownership failures ahead of the membership and
+# missing-argument diagnostics. The Core check sees both arms. The private
+# rows retain the actual operation, binding and effect site.
+fn environment_check(source: Text, rows: Text, view: Text, checked: Text) -> Text {
+    let bindings = validate_authority_bindings(view)
+    if starts_with(bindings, "error[") { return bindings }
+    let facts = "environment-check\n" + checked
+    let flow = authority_flow_query(view, facts + rows)
+    if starts_with(flow, "error[") { return flow }
+    let payloads = environment_payload_flow(source, view, rows)
+    if starts_with(payloads, "error[") { return payloads }
+    let carrier = lower_c_body(view, facts, -1)
+    if starts_with(carrier, "error[") { return carrier }
+    let problem = environment_problem(rows)
+    if problem != "" { return problem }
+    let pure_check = validate_pure_annotations(view)
+    if starts_with(pure_check, "error[") { return pure_check }
+    let entry = hir_record_start(flow, "entry-candidate", 0)
+    let mut transfer = ""
+    if entry >= 0 {
+        transfer = authority_checked_entrypoint(source, checked, environment_number(flow, entry, 1))
+        if starts_with(transfer, "error[") { return transfer }
+    }
+    return rows + flow + payloads + transfer + "carrier|" + carrier + "\n"
+}
+
+fn environment_diagnostic(source: Text) -> Text {
+    let rows = environment_query(source)
+    if rows == "" || starts_with(rows, "error[") { return rows }
+    let carrier = hir_field(rows, hir_record_start(rows, "carrier", 0), 1)
+    if carrier != "" { return authority_carrier_error(source, decimal_value(carrier)) }
+    let row = hir_record_start(rows, "operation", 0)
+    if row < 0 { return authority_flow_unsupported(0) }
+    let sig = environment_signature(hir_field(rows, row, 5))
+    return lower_error("E2S10", "unsupported Core builtin call `" + hir_field(sig, 0, 0) + "`",
+        environment_number(rows, row, 1))
 }
 
 # #1921. This probe chooses only the exit class. The scope failure
@@ -31080,6 +31893,12 @@ fn compile_file_outputs(
         return 1
     }
     if ends_with(output_path, ".c") {
+        let environment = environment_diagnostic(source)
+        if environment != "" {
+            print(environment)
+            if unsupported_lowering_error(environment) { return 3 }
+            return 1
+        }
         # #1242. Before the pattern check, because an authority misuse is a
         # fact about the program and the pattern check is a fact about this
         # lowering slice; #1241 orders E351-E355 ahead of the codegen answer.
@@ -42590,7 +43409,7 @@ fn adt_pattern_projection(
     if cycle != "" { return cycle }
     let types = adt_pattern_types(source, declarations, coverage)
     if starts_with(types, "error[") { return types }
-    let hir = build_scope_hir_candidates(source, true, false, true)
+    let hir = build_scope_hir_candidates(source, "patterns", false)
     if starts_with(hir, "error[") { return hir }
     let mut raw = "kofun-adt-pattern-hir/v1\nfile|" + scoped_hir_file_id(logical_path) + "\n"
     let mut preceding = ""
