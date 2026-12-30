@@ -1534,7 +1534,7 @@ tasks:
       - "sh tests/conformance/authority-structural-kind/run.sh"
 
   authority-affine-state:
-    desc: "Verify the E355 direct-return escape of a read/edit authority parameter"
+    desc: "Verify authority transfers, branch and loop states, borrow escapes and exit obligations"
     cmds:
       - "sh tests/conformance/authority-affine-state/run.sh"
 

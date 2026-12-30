@@ -2322,7 +2322,7 @@ static char *visibility_prefix_error(const char *source, int64_t start) {
          * mean something — an annotation that parses and is never checked is a
          * promise nothing keeps. */
         if (token_equal(source, start, "pure") && next < length) {
-            if (token_equal(source, next, "fn")) return owned_text("");
+            if (token_equal(source, next, "fn")) return error.data;
             if (token_equal(source, next, "type")) {
                 buffer_format(
                     &error,
@@ -7851,6 +7851,13 @@ static char *call_argument_parameter_property(
                                     parameter = next;
                                     ++slot;
                                 }
+                            }
+                            if (strcmp(property, "slot") == 0) {
+                                Buffer index;
+                                buffer_init(&index);
+                                buffer_format(&index, "%" PRId64, slot);
+                                free(callee);
+                                return index.data;
                             }
                             char *type = strcmp(property, "mode") == 0
                                 ? function_parameter_mode(
@@ -17476,6 +17483,26 @@ static const char *bytes_producer_refusal(
     return "";
 }
 
+static char *authority_copy_parameter(const char *name, int64_t at) {
+    Buffer message;
+    buffer_init(&message);
+    buffer_format(&message, "%s is an Owned authority and cannot be copied into a "
+                  "parameter; use `read`, `edit`, or `take`", name);
+    char *error = lower_error("E353", message.data, at);
+    free(message.data);
+    return error;
+}
+
+static char *authority_creation(const char *name, int64_t at) {
+    Buffer message;
+    buffer_init(&message);
+    buffer_format(&message, "no source construct creates a value of type %s; it is "
+                  "produced by the runtime and received as a parameter", name);
+    char *error = lower_error("E352", message.data, at);
+    free(message.data);
+    return error;
+}
+
 static char *core_parameters(
     const char *source,
     const char *hir,
@@ -17739,10 +17766,7 @@ static char *core_parameters(
         {
             char *authority_name = token_copy(source, type_cursor);
             if (authority_type_name(authority_name)) {
-                Buffer message;
-                buffer_init(&message);
-                const char *code = "E2S10";
-                int64_t at = type_cursor;
+                char *error;
                 /* #1242. An Owned authority arrives by whole-binding transfer
                  * or by borrow; a parameter head with no ownership mode is a
                  * copy in, and copying an unforgeable value is the forgery
@@ -17758,23 +17782,14 @@ static char *core_parameters(
                  * adding it. */
                 if (authority_type_is_owned(authority_name) &&
                     !ownership_mode_token(source, cursor)) {
-                    code = "E353";
-                    at = cursor;
-                    buffer_format(
-                        &message,
-                        "%s is an Owned authority and cannot be copied into a "
-                        "parameter; use `read`, `edit`, or `take`",
-                        authority_name
-                    );
+                    error = authority_copy_parameter(authority_name, cursor);
                 } else {
-                    buffer_format(
-                        &message,
-                        "unsupported Core parameter type %s",
-                        authority_name
-                    );
+                    Buffer message;
+                    buffer_init(&message);
+                    buffer_format(&message, "unsupported Core parameter type %s", authority_name);
+                    error = lower_error("E2S10", message.data, type_cursor);
+                    free(message.data);
                 }
-                char *error = lower_error(code, message.data, at);
-                free(message.data);
                 free(authority_name);
                 free(declarator);
                 free(name);
@@ -30512,16 +30527,7 @@ static char *lower_body_with_workspace(
              * attempted — the annotation itself is a legitimate thing to
              * write. */
             if (authority_type != NULL) {
-                Buffer message;
-                buffer_init(&message);
-                buffer_format(
-                    &message,
-                    "no source construct creates a value of type %s; it is "
-                    "produced by the runtime and received as a parameter",
-                    authority_type
-                );
-                char *error = lower_error("E352", message.data, value_start);
-                free(message.data);
+                char *error = authority_creation(authority_type, value_start);
                 free(authority_type);
                 free(record_type);
                 free(enum_type);
@@ -37085,6 +37091,11 @@ static char *validate_move_uses(const char *source, const char *hir) {
             bool explicit_move = move_statement_head(source, scan);
             int64_t call_move = move_call_binding(source, hir, scan);
             int64_t argument = explicit_move ? skip_trivia(source, token_end(source, scan)) : scan;
+            if ((explicit_move || call_move) && moved_authority_parameter(hir, argument)) {
+                /* #1244 owns direct authority transfers and partial refusals. */
+                scan = fixed_match_next(source, argument);
+                continue;
+            }
             if ((explicit_move || call_move) && borrowed_text_transfer(hir, argument)) {
                 Buffer error;
                 buffer_init(&error);
@@ -37198,36 +37209,12 @@ static char *validate_move_uses(const char *source, const char *hir) {
                             Buffer error;
                             memset(&candidate, 0, sizeof(candidate));
                             buffer_init(&error);
-                            if (strcmp(moved_how, "by `take`") == 0 &&
-                                strcmp(again_how, "by `take`") == 0 &&
-                                moved_authority_parameter(hir, target)) {
-                                /* #1836. An authority a `take` already
-                                 * transferred cannot be transferred again: the
-                                 * later take is the consuming site, and the
-                                 * first transfer is the line to read. RFC-0002
-                                 * gives this refusal its own code so a
-                                 * downstream gate can ask for it by name. */
-                                buffer_format(
-                                    &error,
-                                    "error[E354]: `%s` is an environment "
-                                    "authority already transferred by "
-                                    "`take` at bytes %" PRId64 "..%" PRId64
-                                    "; first transferred by `take` at bytes %"
-                                    PRId64 "..%" PRId64,
-                                    moved, use, again_end,
-                                    move_start, move_end
-                                );
-                                candidate.code = "E354";
-                                candidate.related_label =
-                                    "first transferred by `take`";
-                            } else {
-                                move_reuse_message(&error, moved, moved_how, again_how,
-                                    use, again_end, move_start, move_end);
-                                candidate.code = "E2S123";
-                                candidate.related_label = ok_move >= 0 ?
-                                    "first moved into `Ok`" :
-                                    "first moved by `take`";
-                            }
+                            move_reuse_message(&error, moved, moved_how, again_how,
+                                use, again_end, move_start, move_end);
+                            candidate.code = "E2S123";
+                            candidate.related_label = ok_move >= 0 ?
+                                "first moved into `Ok`" :
+                                "first moved by `take`";
                             candidate.present = true;
                             candidate.primary_start = use;
                             candidate.primary_end = again_end;
@@ -37247,29 +37234,11 @@ static char *validate_move_uses(const char *source, const char *hir) {
                         Buffer error;
                         memset(&candidate, 0, sizeof(candidate));
                         buffer_init(&error);
-                        if (strcmp(moved_how, "by `take`") == 0 &&
-                            moved_authority_parameter(hir, target)) {
-                            /* #1836. The later use is the site that needed an
-                             * authority that a `take` already transferred. */
-                            buffer_format(
-                                &error,
-                                "error[E354]: `%s` is an environment "
-                                "authority already transferred by `take` at "
-                                "bytes %" PRId64 "..%" PRId64 "; this use at "
-                                "bytes %" PRId64 "..%" PRId64 " has no "
-                                "authority left",
-                                moved, move_start, move_end,
-                                use, token_end(source, use)
-                            );
-                            candidate.code = "E354";
-                            candidate.related_label = "transferred by `take`";
-                        } else {
-                            move_reuse_message(&error, moved, moved_how, NULL,
-                                use, token_end(source, use), move_start, move_end);
-                            candidate.code = "E2S123";
-                            candidate.related_label = ok_move >= 0 ?
-                                "moved into `Ok`" : "moved by `take`";
-                        }
+                        move_reuse_message(&error, moved, moved_how, NULL,
+                            use, token_end(source, use), move_start, move_end);
+                        candidate.code = "E2S123";
+                        candidate.related_label = ok_move >= 0 ?
+                            "moved into `Ok`" : "moved by `take`";
                         candidate.present = true;
                         candidate.primary_start = use;
                         candidate.primary_end = token_end(source, use);
@@ -39705,109 +39674,30 @@ static bool authority_return_continues(const char *token) {
 }
 
 static char *authority_binding_misuse(
-    const char *source,
-    int64_t body_start,
-    int64_t body_end,
-    const char *binding,
-    const char *authority,
-    const char *mode
+    const char *source, int64_t body_start, int64_t body_end,
+    const char *binding, const char *authority
 ) {
-    char *owned_path = composite_owned_path(source, authority, "");
-    bool is_composite = owned_path[0] != '\0';
-    int64_t cursor = skip_trivia(source, body_start);
-    char *previous = owned_text("");
-    while (cursor < body_end) {
-        char *text = token_copy(source, cursor);
-        if (strcmp(text, binding) == 0 &&
-            strcmp(token_kind(source, cursor), "identifier") == 0) {
-            int64_t after = skip_trivia(source, token_end(source, cursor));
-            char *following = after < body_end
-                ? token_copy(source, after)
-                : owned_text("");
-            /* #1244. A `read`/`edit` authority parameter is a frame-bounded
-             * borrow; returning it directly would escape the frame as an owned
-             * value. A token after it that continues an expression
-             * (`value.slot + 1`) is not a direct return. */
-            if (strcmp(previous, "return") == 0 &&
-                (strcmp(mode, "read") == 0 || strcmp(mode, "edit") == 0) &&
-                !authority_return_continues(following)) {
-                Buffer message;
-                buffer_init(&message);
-                buffer_format(
-                    &message,
-                    "`%s` is a %s authority borrow and cannot be returned as "
-                    "an owned value",
-                    binding,
-                    mode
-                );
-                char *error = lower_error("E355", message.data, cursor);
-                free(message.data);
-                free(following);
-                free(text);
-                free(previous);
-                free(owned_path);
-                return error;
-            }
-            /* `==` and `!=` are one token, so this cannot collide with `=`.
-             * Ordered ahead of #1658's general record-operand refusal. */
-            bool compared =
-                strcmp(following, "==") == 0 ||
-                strcmp(following, "!=") == 0 ||
-                strcmp(previous, "==") == 0 ||
-                strcmp(previous, "!=") == 0;
-            /* #1837. A pipeline binds the result of the call. Let the
-             * existing slot and arity checks diagnose its subject. */
-            bool copied = strcmp(previous, "=") == 0 &&
-                          strcmp(following, ".") != 0 &&
-                          (strcmp(following, "|>") != 0 || !authority_type_is_owned(authority) ||
-                           direct_let_pipeline_stage(source, cursor) < 0);
-            free(following);
-            if (compared || copied) {
-                Buffer message;
-                buffer_init(&message);
-                if (compared && is_composite) {
-                    buffer_format(
-                        &message,
-                        "%s is owned and has no equality; compare the "
-                        "capability you derived from it instead",
-                        owned_path
-                    );
-                } else if (compared) {
-                    buffer_format(
-                        &message,
-                        "%s is an Owned authority and has no equality; compare "
-                        "the capability you derived from it instead",
-                        authority
-                    );
-                } else if (is_composite) {
-                    buffer_format(
-                        &message,
-                        "%s is owned and cannot be copied; pass it with `take` "
-                        "or borrow it",
-                        owned_path
-                    );
-                } else {
-                    buffer_format(
-                        &message,
-                        "%s is an Owned authority and cannot be copied; pass "
-                        "it with `take`, or borrow it with `read` or `edit`",
-                        authority
-                    );
-                }
-                char *error = lower_error("E353", message.data, cursor);
-                free(message.data);
-                free(text);
-                free(previous);
-                free(owned_path);
-                return error;
-            }
+    int64_t previous = -1;
+    for (int64_t cursor = skip_trivia(source, body_start); cursor < body_end;
+         previous = cursor, cursor = fixed_match_next(source, cursor)) {
+        if (!token_equal(source, cursor, binding) || strcmp(token_kind(source, cursor), "identifier")) continue;
+        int64_t next = fixed_match_next(source, cursor);
+        bool compared = token_equal(source, next, "==") || token_equal(source, next, "!=") ||
+            (previous >= 0 && (token_equal(source, previous, "==") || token_equal(source, previous, "!=")));
+        bool copied = previous >= 0 && token_equal(source, previous, "=") && !token_equal(source, next, ".");
+        if (compared || copied) {
+            char *path = composite_owned_path(source, authority, "");
+            Buffer message;
+            buffer_init(&message);
+            buffer_append(&message, path);
+            buffer_append(&message, compared
+                ? " is owned and has no equality; compare the capability you derived from it instead"
+                : " is owned and cannot be copied; pass it with `take` or borrow it");
+            char *error = lower_error("E353", message.data, cursor);
+            free(message.data); free(path);
+            return error;
         }
-        free(previous);
-        previous = text;
-        cursor = skip_trivia(source, token_end(source, cursor));
     }
-    free(previous);
-    free(owned_path);
     return owned_text("ok");
 }
 
@@ -40891,9 +40781,12 @@ static char *discarded_pure_call_error(
     }
 }
 
+static char *authority_flow_query(const char *source, const char *hir);
+
 static char *validate_authority_uses(const char *source) {
     int64_t function_start = next_function_start(source, 0);
     int64_t length = (int64_t)strlen(source);
+    bool direct = false;
     while (function_start < length) {
         int64_t function_close = function_end(source, function_start);
         int64_t parameters = parameter_open(source, function_start);
@@ -40909,13 +40802,13 @@ static char *validate_authority_uses(const char *source) {
         int64_t cursor = skip_trivia(source, token_end(source, parameters));
         char *previous_text = owned_text("");
         char *previous_name = owned_text("");
-        char *previous_mode = owned_text("");
         while (cursor < parameters_close) {
             char *text = token_copy(source, cursor);
             char *type_path = composite_owned_path(source, text, "");
             bool is_owned_composite = type_path[0] != '\0';
             free(type_path);
-            if ((authority_type_name(text) || is_owned_composite) &&
+            if (authority_type_is_owned(text) && !strcmp(previous_text, ":")) direct = true;
+            if (is_owned_composite &&
                 strcmp(previous_text, ":") == 0 &&
                 strcmp(previous_name, "") != 0) {
                 char *misuse = authority_binding_misuse(
@@ -40923,14 +40816,12 @@ static char *validate_authority_uses(const char *source) {
                     parameters_close,
                     function_close,
                     previous_name,
-                    text,
-                    previous_mode
+                    text
                 );
                 if (strcmp(misuse, "ok") != 0) {
                     free(text);
                     free(previous_text);
                     free(previous_name);
-                    free(previous_mode);
                     return misuse;
                 }
                 free(misuse);
@@ -40939,17 +40830,6 @@ static char *validate_authority_uses(const char *source) {
                 strcmp(previous_text, ":") != 0) {
                 free(previous_name);
                 previous_name = owned_text(text);
-                /* #1244. The token before the binding name is its declared
-                 * mode when it is `read`, `edit`, or `take`; E355 distinguishes
-                 * a `read`/`edit` borrow from a `take` owner. */
-                free(previous_mode);
-                if (strcmp(previous_text, "read") == 0 ||
-                    strcmp(previous_text, "edit") == 0 ||
-                    strcmp(previous_text, "take") == 0) {
-                    previous_mode = owned_text(previous_text);
-                } else {
-                    previous_mode = owned_text("");
-                }
             }
             free(previous_text);
             previous_text = text;
@@ -40957,7 +40837,6 @@ static char *validate_authority_uses(const char *source) {
         }
         free(previous_text);
         free(previous_name);
-        free(previous_mode);
         /* #1243. A local `let name: T` whose T is an Owned composite binds an
          * Owned value; copying it later is the same misuse the parameter head
          * check catches for a parameter. */
@@ -40995,8 +40874,7 @@ static char *validate_authority_uses(const char *source) {
                                 parameters_close,
                                 function_close,
                                 local_name,
-                                local_type,
-                                ""
+                                local_type
                             );
                             if (strcmp(misuse, "ok") != 0) {
                                 free(local_path);
@@ -41016,6 +40894,26 @@ static char *validate_authority_uses(const char *source) {
         }
         function_start = next_function_start(source, function_close);
     }
+    if (!direct) return owned_text("ok");
+
+    /* Only the eventual scope checkpoint publishes prefix facts. On a
+     * scope error defer to that path for the normal fallback and exit. */
+    char **saved = stage2_active_scope_prefix_output;
+    stage2_active_scope_prefix_output = NULL;
+    char *hir = build_scope_hir(source);
+    stage2_active_scope_prefix_output = saved;
+    if (!strncmp(hir, "error[", 6)) {
+        free(hir);
+        return owned_text("ok");
+    }
+    char *projection = authority_flow_query(source, hir);
+#ifdef KOFUN_AUTHORITY_FLOW_OBSERVE
+    KOFUN_AUTHORITY_FLOW_OBSERVE(source, hir, projection);
+#endif
+    hir_index_invalidate();
+    free(hir);
+    if (!strncmp(projection, "error[", 6)) return projection;
+    free(projection);
     return owned_text("ok");
 }
 
@@ -52400,6 +52298,803 @@ static int emit_adt_pattern_hir_file(const char *input, const char *output, cons
     free(document);
     if (!written) { puts("error[E2S235]: cannot commit ADT pattern HIR output"); return 1; }
     return 0;
+}
+
+/* Direct authority parameters are indexed by their resolved binding ID.
+ * The compact flow program retains the source position of each branch,
+ * call and transfer until exit obligations or diagnostics are emitted. */
+typedef struct {
+    int64_t id, start, end;
+    char *name, *type, *mode;
+} AuthorityParam;
+
+typedef struct {
+    const char *source, *hir;
+    AuthorityParam *params;
+    int64_t count;
+} AuthorityFlow;
+
+static char *af_unsupported(const AuthorityFlow *fn, int64_t at);
+static char *af_sequence(const AuthorityFlow *fn, Buffer *rows, const char *shadow,
+                         int64_t previous, int64_t start, int64_t limit);
+
+/* The binding ID is global to the HIR. Only a payload in an enclosing
+ * match arm can hide a resolved parameter at this point. */
+static const AuthorityParam *af_operation_param(const AuthorityFlow *fn,
+                                                const char *shadow, int64_t at) {
+    if (strcmp(token_kind(fn->source, at), "identifier") != 0) return NULL;
+    char *binding = hir_use_binding_id(fn->hir, at);
+    if (!*binding) {
+        free(binding);
+        return NULL;
+    }
+    int64_t id = decimal_value(binding);
+    free(binding);
+    if (*shadow) {
+        char key[sizeof("|-9223372036854775808|")];
+        snprintf(key, sizeof(key), "|%" PRId64 "|", id);
+        if (strstr(shadow, key)) return NULL;
+    }
+    for (int64_t i = 0; i < fn->count; ++i) {
+        if (fn->params[i].id == id) return &fn->params[i];
+    }
+    return NULL;
+}
+
+static bool af_direct_callee(const AuthorityFlow *fn, int64_t at) {
+    char *binding = hir_use_binding_id(fn->hir, at);
+    bool direct = !*binding;
+    free(binding);
+    return direct;
+}
+
+static char *af_operation(const AuthorityFlow *fn, Buffer *rows, const char *shadow,
+                          int64_t previous, int64_t at) {
+    const AuthorityParam *param = af_operation_param(fn, shadow, at);
+    if (!param) return NULL;
+    const char *source = fn->source;
+    int64_t end = token_end(source, at), next = skip_trivia(source, end);
+    bool compared = token_equal(source, next, "==") || token_equal(source, next, "!=") ||
+        (previous >= 0 && (token_equal(source, previous, "==") || token_equal(source, previous, "!=")));
+    bool copied = previous >= 0 && token_equal(source, previous, "=") &&
+        !token_equal(source, next, ".") && !token_equal(source, next, "|>");
+    if (compared || copied) {
+        Buffer message;
+        buffer_init(&message);
+        buffer_format(&message, "%s is an Owned authority and %s", param->type,
+            compared ? "has no equality; compare the capability you derived from it instead" :
+                       "cannot be copied; pass it with `take`, or borrow it with `read` or `edit`");
+        char *error = lower_error("E353", message.data, at);
+        free(message.data);
+        return error;
+    }
+
+    int64_t from = at, call_end = 0;
+    const char *action = "unsupported";
+    char *mode = NULL;
+    bool skip = false;
+    if (previous >= 0 && move_statement_head(source, previous)) {
+        if (move_statement_partial(source, at)) {
+            char *field = token_copy(source, fixed_match_next(source, next));
+            int64_t stop = move_statement_end(source, at);
+            Buffer message;
+            buffer_init(&message);
+            buffer_format(&message, "error[E2S122]: partial move `take value.%s` is rejected "
+                          "in v1; move the whole record instead at bytes %" PRId64 "..%" PRId64,
+                          field, previous, stop);
+            free(field);
+            stage2_diagnostic_set("E2S122", previous, stop, true, message.data);
+            return message.data;
+        }
+        from = previous;
+        char *following = token_copy(source, next);
+        if (strcmp(following, "|>") && !authority_return_continues(following)) action = "take";
+        free(following);
+    } else if (token_equal(source, next, "|>")) {
+        int64_t callee = fixed_match_next(source, next);
+        char *name = token_copy(source, callee);
+        int64_t arity = function_arity(source, name);
+        call_end = pipeline_call_end(source, next);
+        if (arity >= 0 && call_end > callee && af_direct_callee(fn, callee) &&
+            pipeline_subject_for_call(source, callee) == at) {
+            /* The call checker owns arity and type errors for this slot. */
+            char *expected = function_parameter_type(source, name, 0);
+            skip = arity != 1 + call_arity(source, fixed_match_next(source, callee)) ||
+                   strcmp(expected, param->type) != 0;
+            free(expected);
+            if (!skip) mode = function_parameter_mode(source, name, 0);
+        }
+        free(name);
+    } else if (previous >= 0 && token_equal(source, previous, "return")) {
+        char *following = token_copy(source, next);
+        if (!authority_return_continues(following)) action = "return";
+        free(following);
+    } else if (previous >= 0 && token_equal(source, previous, ":") &&
+               (token_equal(source, next, ")") || token_equal(source, next, ","))) {
+        char *labelled = call_argument_labelled(source, at);
+        if (strcmp(labelled, "yes") == 0) {
+            char *callee = call_argument_parameter_property(source, at, "callee");
+            if (*callee) {
+                int64_t pos = decimal_value(callee);
+                char *name = token_copy(source, pos);
+                if (af_direct_callee(fn, pos) && function_arity(source, name) >= 0) {
+                    int64_t open = fixed_match_next(source, pos);
+                    char *check = validate_declared_call_arguments(source, name, pos, open);
+                    if (*check) { free(name); free(callee); free(labelled); return check; }
+                    free(check);
+                    char *expected = call_argument_expected_type(source, at);
+                    if (*expected && strcmp(expected, param->type)) {
+                        char *slot = call_argument_parameter_property(source, at, "slot");
+                        Buffer reason;
+                        buffer_init(&reason);
+                        buffer_format(&reason, "Core function `%s` expects %s for argument %" PRId64 ", got %s",
+                                      name, expected, decimal_value(slot) + 1, param->type);
+                        char *error = lower_error("E2S15", reason.data, at);
+                        free(slot); free(reason.data); free(expected);
+                        free(name); free(callee); free(labelled);
+                        return error;
+                    }
+                    if (strcmp(expected, param->type) == 0) {
+                        call_end = balanced_end(source, open, "(", ")");
+                        mode = call_argument_expected_mode(source, at);
+                    }
+                    free(expected);
+                }
+                free(name);
+            }
+            free(callee);
+        }
+        free(labelled);
+    }
+    if (mode) action = mode;
+    if ((strcmp(action, "take") == 0 && strcmp(param->mode, "take") != 0) ||
+        (strcmp(action, "take") && strcmp(action, "read") && strcmp(action, "edit") &&
+         strcmp(action, "return"))) action = "unsupported";
+    if (!skip)
+        buffer_format(rows, "op|%" PRId64 "|%s|%" PRId64 "|%" PRId64 "|%" PRId64 "|%" PRId64 "\n",
+                      param->id, action, from, end, call_end, at);
+    free(mode);
+    return NULL;
+}
+
+/* Each edge uses the byte position of the branch that owns it. */
+static char *af_branch(const AuthorityFlow *fn, Buffer *rows, const char *shadow,
+                       int64_t at, int64_t limit, int64_t *after) {
+    const char *source = fn->source;
+    int64_t condition = fixed_match_next(source, at), open = pattern_match_open(source, at);
+    if (open < condition || open >= limit) return af_unsupported(fn, at);
+    int64_t end = balanced_end(source, open, "{", "}");
+    if (end <= open || end > limit) return af_unsupported(fn, at);
+    bool loop = token_equal(source, at, "while");
+    if (loop) buffer_format(rows, "loop|%" PRId64 "\n", at);
+    size_t start = rows->length;
+    char *error = af_sequence(fn, rows, shadow, at, condition, open);
+    if (error) return error;
+    /* The condition lowerer rejects non-copy transfers in either operand
+     * of a logical chain. Do not turn one into an unconditional move. */
+    if (strstr(rows->data + start, "|take|")) {
+        for (int64_t token = condition; token < open; token = fixed_match_next(source, token)) {
+            if (token_equal(source, token, "&&") || token_equal(source, token, "||")) {
+                int64_t moved = condition_take_at(source, fn->hir, condition, open);
+                if (moved < 0) return af_unsupported(fn, token);
+                return lower_error("E2S123", "cannot take a binding in a short-circuit condition", moved);
+            }
+        }
+    }
+    if (loop) buffer_format(rows, "test|%" PRId64 "\n", at);
+    else buffer_format(rows, "choice|%" PRId64 "\narm|%" PRId64 "|0\n", at, at);
+    error = af_sequence(fn, rows, shadow, open, fixed_match_next(source, open), end - 1);
+    if (error) return error;
+    if (loop) {
+        buffer_format(rows, "back|%" PRId64 "\n", at);
+    } else {
+        buffer_format(rows, "arm|%" PRId64 "|1\n", at);
+        int64_t keyword = skip_trivia(source, end);
+        if (keyword < limit && token_equal(source, keyword, "else")) {
+            int64_t other = fixed_match_next(source, keyword);
+            if (token_equal(source, other, "if")) {
+                error = af_branch(fn, rows, shadow, other, limit, &end);
+            } else {
+                end = balanced_end(source, other, "{", "}");
+                if (end <= other || end > limit) return af_unsupported(fn, keyword);
+                error = af_sequence(fn, rows, shadow, other, fixed_match_next(source, other), end - 1);
+            }
+            if (error) return error;
+        }
+        buffer_format(rows, "join|%" PRId64 "\n", at);
+    }
+    *after = end;
+    return NULL;
+}
+
+/* The match binding hides the corresponding parameter only in this arm. */
+static char *af_arm_shadow(const AuthorityFlow *fn, const char *shadow, int64_t name) {
+    if (name < 0) return NULL;
+    for (int64_t i = 0; i < fn->count; ++i) {
+        if (token_equal(fn->source, name, fn->params[i].name)) {
+            Buffer extended;
+            buffer_init(&extended);
+            buffer_format(&extended, "%s|%" PRId64 "|", shadow, fn->params[i].id);
+            return extended.data;
+        }
+    }
+    return NULL;
+}
+
+/* A resolved scrutinee decides the owner. Leave unresolved expressions
+ * open to the arm heads instead of guessing a type from an outer binding. */
+static char *af_match_owner(const AuthorityFlow *fn, const char *shadow,
+                            int64_t start, int64_t open) {
+    const char *source = fn->source;
+    if (fixed_match_next(source, start) == open && !strcmp(token_kind(source, start), "identifier")) {
+        char *id = hir_use_binding_id(fn->hir, start);
+        Buffer key;
+        buffer_init(&key);
+        buffer_format(&key, "|%s|", id);
+        char *type = *id && !strstr(shadow, key.data)
+            ? hir_binding_field(fn->hir, id, 5) : owned_text("");
+        free(key.data);
+        free(id);
+        return type;
+    }
+    int64_t end = condition_end(source, start);
+    return owned_text(end > start && skip_trivia(source, end) == open ? "Bool" : "");
+}
+
+static char *af_match(const AuthorityFlow *fn, Buffer *rows, const char *shadow,
+                      int64_t at, int64_t limit, bool statement, int64_t *after) {
+    const char *source = fn->source;
+    int64_t start = fixed_match_next(source, at), open = pattern_match_open(source, at);
+    if (open < start || open >= limit) return af_unsupported(fn, at);
+    int64_t close = balanced_end(source, open, "{", "}") - 1;
+    if (close <= open || close >= limit) return af_unsupported(fn, at);
+    size_t begin = rows->length;
+    char *error = af_sequence(fn, rows, shadow, at, start, open);
+    if (error) return error;
+    buffer_format(rows, "choice|%" PRId64 "\n", at);
+    int64_t cursor = fixed_match_next(source, open), count = 0;
+    char *owner = af_match_owner(fn, shadow, start, open);
+    int64_t total = !strcmp(owner, "Bool") ? 2 : enum_constructor_count(source, owner);
+    bool wildcard = false, supported = statement && (!*owner || total > 0);
+    Buffer heads;
+    buffer_init(&heads);
+    buffer_append(&heads, "|");
+    while (cursor < close) {
+        PatternSummary pattern = pattern_summary(source, cursor);
+        char *word = token_copy(source, cursor);
+        bool boolean = pattern.kind == PATTERN_LITERAL &&
+            (!strcmp(word, "true") || !strcmp(word, "false"));
+        if (!*owner && pattern.kind != PATTERN_WILDCARD) {
+            free(owner);
+            owner = boolean ? owned_text("Bool") : enum_constructor_owner(source, word);
+            total = boolean ? 2 : enum_constructor_count(source, owner);
+        }
+        if (wildcard || (total > 0 && count >= total) || enum_name_covered(heads.data, word))
+            supported = false;
+        buffer_format(&heads, "%s|", word);
+        int64_t name = -1;
+        if (pattern.kind == PATTERN_WILDCARD) {
+            wildcard = true;
+        } else if (!strcmp(owner, "Bool")) {
+            if (!boolean) supported = false;
+        } else if (total <= 0 || (pattern.kind != PATTERN_NAME && pattern.kind != PATTERN_CONSTRUCTOR)) {
+            supported = false;
+        } else {
+            int64_t tag = enum_constructor_index(source, owner, word);
+            if (pattern.kind == PATTERN_NAME && tag < 0 && enum_binding_catchall_name(word)) {
+                wildcard = true;
+                name = cursor;
+            } else {
+                int64_t arity = enum_constructor_payload_arity(source, owner, word);
+                bool applied = pattern.kind == PATTERN_CONSTRUCTOR;
+                if (tag < 0 || arity != (applied ? 1 : 0)) {
+                    supported = false;
+                } else if (applied) {
+                    int64_t field = fixed_match_next(source, fixed_match_next(source, cursor));
+                    if (!token_equal(source, fixed_match_next(source, field), ")"))
+                        supported = false;
+                    else if (!token_equal(source, field, "_")) {
+                        if (strcmp(token_kind(source, field), "identifier")) supported = false;
+                        else name = field;
+                    }
+                }
+            }
+        }
+        free(word);
+        int64_t tail = skip_trivia(source, pattern.end);
+        int64_t arrow = pattern_arm_arrow(source, tail, close);
+        if (arrow < tail || arrow >= close) {
+            error = af_unsupported(fn, at);
+            break;
+        }
+        char *extra = af_arm_shadow(fn, shadow, name);
+        const char *inner = extra ? extra : shadow;
+        if (token_equal(source, tail, "if")) {
+            supported = false;
+            size_t mark = rows->length;
+            error = af_sequence(fn, rows, inner, tail, fixed_match_next(source, tail), arrow);
+            if (error || rows->length != mark) {
+                free(extra);
+                free(error);
+                error = af_unsupported(fn, at);
+                break;
+            }
+        }
+        int64_t body = fixed_match_next(source, arrow);
+        int64_t from = body, until, next;
+        if (token_equal(source, body, "{")) {
+            next = balanced_end(source, body, "{", "}");
+            until = next - 1;
+            from = fixed_match_next(source, body);
+        } else {
+            supported = false;
+            next = until = pattern_recovery_end(source, body);
+        }
+        if (next <= cursor || next > close) {
+            free(extra);
+            error = af_unsupported(fn, at);
+            break;
+        }
+        buffer_format(rows, "arm|%" PRId64 "|%" PRId64 "\n", at, count++);
+        error = af_sequence(fn, rows, inner, body, from, until);
+        free(extra);
+        if (error) break;
+        cursor = skip_trivia(source, next);
+        if (token_equal(source, cursor, ",")) cursor = fixed_match_next(source, cursor);
+    }
+    free(heads.data);
+    free(owner);
+    if (error) return error;
+    const char *local = rows->data + begin;
+    if ((!supported || (!wildcard && count != total)) &&
+        (strncmp(local, "op|", 3) == 0 || strstr(local, "\nop|"))) return af_unsupported(fn, at);
+    if (statement) buffer_format(rows, "join|%" PRId64 "\n", at);
+    else rows->data[rows->length = begin] = '\0';
+    *after = close + 1;
+    return NULL;
+}
+
+static char *af_sequence(const AuthorityFlow *fn, Buffer *rows, const char *shadow,
+                         int64_t previous, int64_t start, int64_t limit) {
+    const char *source = fn->source;
+    size_t begin = rows->length;
+    char *error = NULL;
+    int64_t at = start;
+    while (at < limit) {
+        int64_t next = fixed_match_next(source, at);
+        if (token_equal(source, at, "return")) {
+            int64_t end;
+            if (token_equal(source, next, "match")) {
+                int64_t open = pattern_match_open(source, next);
+                if (open < next) {
+                    error = af_unsupported(fn, next);
+                    break;
+                }
+                end = balanced_end(source, open, "{", "}");
+            } else {
+                end = expression_end(source, next);
+            }
+            if (end < next || end > limit) end = limit;
+            error = af_sequence(fn, rows, shadow, at, next, end);
+            if (error) break;
+            int64_t after = skip_trivia(source, end);
+            if (after < limit) error = lower_error("E2S14", "statement follows `return`", after);
+            else buffer_format(rows, "leave|%" PRId64 "\n", at);
+            break;
+        }
+        if (token_equal(source, at, "break") || token_equal(source, at, "continue")) {
+            error = af_unsupported(fn, at);
+            break;
+        }
+        if (token_equal(source, at, "??")) {
+            /* The right operand runs on the absent edge only. */
+            int64_t end = arithmetic_expression_end(source, next);
+            if (end <= next || end > limit) {
+                error = af_unsupported(fn, at);
+                break;
+            }
+            size_t before = rows->length;
+            buffer_format(rows, "choice|%" PRId64 "\narm|%" PRId64 "|0\n", at, at);
+            size_t content = rows->length;
+            error = af_sequence(fn, rows, shadow, at, next, end);
+            if (error) break;
+            if (rows->length == content) rows->data[rows->length = before] = '\0';
+            else buffer_format(rows, "arm|%" PRId64 "|1\njoin|%" PRId64 "\n", at, at);
+            previous = end - 1;
+            at = skip_trivia(source, end);
+        } else if (token_equal(source, at, "match") || token_equal(source, at, "if") ||
+            token_equal(source, at, "while")) {
+            int64_t end = at;
+            if (token_equal(source, at, "match")) {
+                bool statement = bytes_private_result_statement_boundary(source, previous, at);
+                error = af_match(fn, rows, shadow, at, limit, statement, &end);
+            } else {
+                error = af_branch(fn, rows, shadow, at, limit, &end);
+            }
+            if (error) break;
+            if (end <= at) {
+                error = af_unsupported(fn, at);
+                break;
+            }
+            previous = end - 1;
+            at = skip_trivia(source, end);
+        } else {
+            error = af_operation(fn, rows, shadow, previous, at);
+            if (error) break;
+            previous = at;
+            at = next;
+        }
+    }
+    if (error) rows->data[rows->length = begin] = '\0';
+    return error;
+}
+
+/* Each reachable state owns its witnesses. Equal bit vectors can be
+ * coalesced while preserving the first transfer in source edge order. */
+typedef struct { int64_t start, end; } AuthorityMove;
+typedef struct {
+    AuthorityMove **rows;
+    size_t count, capacity;
+} AuthorityPaths;
+
+typedef struct {
+    const AuthorityFlow *fn;
+    const char *program;
+    Buffer *output;
+    int64_t edge, exit, bound;
+} AuthorityWalk;
+
+static void af_clear(AuthorityPaths *paths) {
+    for (size_t i = 0; i < paths->count; ++i) free(paths->rows[i]);
+    free(paths->rows);
+    *paths = (AuthorityPaths){0};
+}
+
+static void af_join(AuthorityPaths *paths, const AuthorityPaths *other, int64_t width) {
+    for (size_t i = 0; i < other->count; ++i) {
+        const AuthorityMove *row = other->rows[i];
+        bool seen = false;
+        for (size_t j = 0; j < paths->count && !seen; ++j) {
+            int64_t k = 0;
+            while (k < width && (paths->rows[j][k].end == 0) == (row[k].end == 0)) ++k;
+            seen = k == width;
+        }
+        if (seen) continue;
+        if (paths->count == paths->capacity) {
+            paths->capacity = paths->capacity ? paths->capacity * 2 : 2;
+            AuthorityMove **storage = realloc(paths->rows, paths->capacity * sizeof(*storage));
+            if (!storage) fail("stage2 seed: out of memory");
+            paths->rows = storage;
+        }
+        size_t bytes = (size_t)width * sizeof(*row);
+        AuthorityMove *copy = allocate(bytes);
+        memcpy(copy, row, bytes);
+        paths->rows[paths->count++] = copy;
+    }
+}
+
+static char *af_unsupported(const AuthorityFlow *fn, int64_t at) {
+    char *message = lower_error("E2S236", "unsupported authority flow shape", at);
+    stage2_diagnostic_set("E2S236", at, token_end(fn->source, at), true, message);
+    return message;
+}
+
+static char *af_reuse(const AuthorityParam *param, bool take,
+                      AuthorityMove site, AuthorityMove cause) {
+    Buffer error;
+    buffer_init(&error);
+    buffer_format(&error, "error[E354]: `%s` is an environment authority already transferred by `take` at bytes ",
+                  param->name);
+    if (take)
+        buffer_format(&error, "%" PRId64 "..%" PRId64 "; first transferred by `take` at bytes %" PRId64 "..%" PRId64,
+                      site.start, site.end, cause.start, cause.end);
+    else
+        buffer_format(&error, "%" PRId64 "..%" PRId64 "; this use at bytes %" PRId64 "..%" PRId64 " has no authority left",
+                      cause.start, cause.end, site.start, site.end);
+    stage2_diagnostic_set("E354", site.start, site.end, true, error.data);
+    stage2_diagnostic_related(cause.start, cause.end, take ? "first transferred by `take`" : "transferred by `take`");
+    return error.data;
+}
+
+static char *af_escape(const AuthorityParam *param, AuthorityMove site) {
+    Buffer error;
+    buffer_init(&error);
+    buffer_format(&error, "error[E355]: `%s` is a %s authority borrow and cannot be returned as an owned value at byte %" PRId64,
+                  param->name, param->mode, site.start);
+    stage2_diagnostic_set("E355", site.start, site.end, true, error.data);
+    stage2_diagnostic_related(param->start, param->end, "borrowed here");
+    return error.data;
+}
+
+static int64_t af_number(const char *line, int field) {
+    char *text = pattern_record_field(line, field);
+    int64_t value = decimal_value(text);
+    free(text);
+    return value;
+}
+
+static bool af_conflict(const char *program, const char *op, int64_t id,
+                        const char *action, int64_t end) {
+    if (!end) return false;
+    for (const char *row = program; row < op; row = strchr(row, '\n') + 1) {
+        if (strncmp(row, "op|", 3) || af_number(row, 1) != id || af_number(row, 5) != end) continue;
+        char *prior = pattern_record_field(row, 2);
+        bool conflict = strcmp(prior, action) != 0;
+        free(prior);
+        if (conflict) return true;
+    }
+    return false;
+}
+
+static char *af_step(AuthorityWalk *run, AuthorityPaths *paths, const char *op) {
+    const AuthorityFlow *fn = run->fn;
+    int64_t id = af_number(op, 1);
+    int64_t slot = 0;
+    while (slot < fn->count && fn->params[slot].id != id) ++slot;
+    if (slot == fn->count) return af_unsupported(fn, af_number(op, 6));
+    const AuthorityParam *param = &fn->params[slot];
+    AuthorityMove site = {af_number(op, 3), af_number(op, 4)};
+    int64_t end = af_number(op, 5);
+    char *action = pattern_record_field(op, 2);
+    bool take = !strcmp(action, "take"), returned = !strcmp(action, "return");
+    char *error = NULL;
+    if (!strcmp(action, "unsupported") || af_conflict(run->program, op, id, action, end))
+        error = af_unsupported(fn, af_number(op, 6));
+    for (size_t i = 0; !error && i < paths->count; ++i) {
+        AuthorityMove *move = &paths->rows[i][slot];
+        if (move->end)
+            error = af_reuse(param, take, site, *move);
+        else if (returned && (!strcmp(param->mode, "read") || !strcmp(param->mode, "edit")))
+            error = af_escape(param, site);
+        else if (take || returned)
+            *move = site;
+    }
+    if (!error) {
+        if (take || returned) {
+            buffer_format(run->output, "move|%" PRId64 "|%" PRId64 "|%" PRId64 "\n", slot, site.start, site.end);
+            buffer_format(run->output, "moved|%" PRId64 "|%" PRId64 "|%" PRId64 "\n", slot, site.start, site.end);
+        } else {
+            buffer_format(run->output, "borrow|%" PRId64 "|%s|%" PRId64 "|%" PRId64 "|%" PRId64 "\n",
+                          slot, action, site.start, site.end, end);
+        }
+    }
+    free(action);
+    return error;
+}
+
+/* Obligations only: no source destructor or runtime operation. */
+static void af_leave(AuthorityWalk *run, AuthorityPaths *paths, int64_t at) {
+    for (size_t i = 0; i < paths->count; ++i) {
+        const AuthorityMove *moves = paths->rows[i];
+        buffer_format(run->output, "exit|%" PRId64 "|%" PRId64 "|", run->exit, at);
+        const char *separator = "";
+        for (int64_t j = run->fn->count; j-- > 0;) {
+            const AuthorityParam *p = &run->fn->params[j];
+            if (!moves[j].end && !strcmp(p->mode, "take")) {
+                buffer_format(run->output, "%s%" PRId64, separator, p->start);
+                separator = ",";
+            }
+        }
+        buffer_append(run->output, "\n");
+        for (int64_t j = run->fn->count; j-- > 0;) {
+            if (!moves[j].end && !strcmp(run->fn->params[j].mode, "take"))
+                buffer_format(run->output, "internal-dropped|%" PRId64 "|%" PRId64 "\n", j, run->exit);
+        }
+        ++run->exit;
+    }
+    af_clear(paths);
+}
+
+static void af_edge(AuthorityWalk *run, const char *kind, int64_t at, int64_t successor) {
+    buffer_format(run->output, "edge|%" PRId64 "|%s|%" PRId64 "|%" PRId64 "\n",
+                  run->edge++, kind, at, successor);
+}
+
+static const char *af_boundary(const char *start, const char *stop, const char *kind, int64_t site) {
+    size_t length = strlen(kind);
+    for (const char *row = start; row < stop; row = strchr(row, '\n') + 1)
+        if (!strncmp(row, kind, length) && af_number(row, 1) == site) return row;
+    return stop;
+}
+
+static char *af_walk(AuthorityWalk *, AuthorityPaths *, const char *, const char *);
+
+/* Include the zero-iteration edge and re-evaluate the condition on each
+ * enlarged header. Tentative passes never duplicate exits in the result. */
+static char *af_loop(AuthorityWalk *run, AuthorityPaths *header, int64_t site,
+                     const char *start, const char *back) {
+    const char *test = af_boundary(start, back, "test|", site);
+    if (test == back) return af_unsupported(run->fn, site);
+    const char *body = strchr(test, '\n') + 1;
+    size_t keep = run->output->length;
+    int64_t edge = run->edge, exit_id = run->exit, width = run->fn->count;
+    for (int64_t pass = 0; pass < run->bound; ++pass) {
+        run->output->data[keep] = '\0';
+        run->output->length = keep;
+        run->edge = edge;
+        run->exit = exit_id;
+        AuthorityPaths exits = {0}, more = {0};
+        af_join(&exits, header, width);
+        char *error = af_walk(run, &exits, start, test);
+        if (!error) {
+            af_edge(run, "while", site, 0);
+            af_edge(run, "while", site, 1);
+            af_join(&more, &exits, width);
+            error = af_walk(run, &more, body, back);
+        }
+        if (error) {
+            af_clear(&exits);
+            af_clear(&more);
+            return error;
+        }
+        size_t before = header->count;
+        if (more.count) af_edge(run, "back", site, 0);
+        af_join(header, &more, width);
+        af_clear(&more);
+        if (header->count == before) {
+            af_clear(header);
+            *header = exits;
+            return NULL;
+        }
+        af_clear(&exits);
+    }
+    return af_unsupported(run->fn, site);
+}
+
+static char *af_walk(AuthorityWalk *run, AuthorityPaths *paths, const char *start, const char *stop) {
+    const char *row = start;
+    while (row < stop && paths->count) {
+        const char *next = strchr(row, '\n') + 1;
+        if (!strncmp(row, "leave|", 6)) {
+            af_leave(run, paths, af_number(row, 1));
+            return NULL;
+        } else if (!strncmp(row, "choice|", 7)) {
+            int64_t at = af_number(row, 1);
+            const char *close = af_boundary(next, stop, "join|", at);
+            if (close == stop) return af_unsupported(run->fn, at);
+            AuthorityPaths joined = {0};
+            while (next < close) {
+                const char *first = strchr(next, '\n') + 1;
+                const char *last = af_boundary(first, close, "arm|", at);
+                af_edge(run, "arm", at, af_number(next, 2));
+                AuthorityPaths branch = {0};
+                af_join(&branch, paths, run->fn->count);
+                char *error = af_walk(run, &branch, first, last);
+                if (!error) af_join(&joined, &branch, run->fn->count);
+                af_clear(&branch);
+                if (error) { af_clear(&joined); return error; }
+                next = last;
+            }
+            af_clear(paths);
+            *paths = joined;
+            next = strchr(close, '\n') + 1;
+        } else if (!strncmp(row, "loop|", 5)) {
+            int64_t at = af_number(row, 1);
+            const char *back = af_boundary(next, stop, "back|", at);
+            if (back == stop) return af_unsupported(run->fn, at);
+            char *error = af_loop(run, paths, at, next, back);
+            if (error) return error;
+            next = strchr(back, '\n') + 1;
+        } else {
+            char *error = af_step(run, paths, row);
+            if (error) return error;
+        }
+        row = next;
+    }
+    return NULL;
+}
+
+static char *af_function(AuthorityFlow *fn, const char *facts, Buffer *out) {
+    const char *source = fn->source, *hir = fn->hir;
+    char *scope = pattern_record_field(facts, 3);
+    char *first = hir_scope_field(hir, scope, 4);
+    char *last = hir_scope_field(hir, scope, 5);
+    int64_t open = decimal_value(first), close = decimal_value(last) - 1;
+    free(first); free(last); free(scope);
+    int64_t start = af_number(facts, 1);
+    char *name = function_name(source, start);
+    char *hex = scoped_hir_text_hex(name);
+    char *id = scoped_hir_hash_frame("kofun.stage2.authority-owner/v1", hex, "", "", "");
+    buffer_format(out, "owner|%s|%" PRId64 "\n", id, start);
+    free(id); free(hex); free(name);
+    for (int64_t i = 0; i < fn->count; ++i) {
+        AuthorityParam *p = &fn->params[i];
+        char *ty = gr_primitive_id(p->type);
+        buffer_format(out, "binding|%" PRId64 "|%s|%s|%" PRId64 "|%" PRId64 "|live\n",
+                      i, ty, p->mode, p->start, p->end);
+        free(ty);
+    }
+    Buffer ops;
+    buffer_init(&ops);
+    char *error = af_sequence(fn, &ops, "", open, fixed_match_next(source, open), close);
+    if (!error) {
+        buffer_format(&ops, "leave|%" PRId64 "\n", close);
+        int64_t blocks = 1;
+        for (const char *row = ops.data; *row; row = strchr(row, '\n') + 1)
+            if (!strncmp(row, "arm|", 4) || !strncmp(row, "loop|", 5)) ++blocks;
+        AuthorityWalk walk = { .fn = fn, .program = ops.data, .output = out, .bound = 1 + fn->count * blocks };
+        AuthorityPaths paths = { .count = 1, .capacity = 1 };
+        paths.rows = allocate(sizeof(*paths.rows));
+        size_t width = (size_t)fn->count * sizeof(AuthorityMove);
+        paths.rows[0] = allocate(width);
+        memset(paths.rows[0], 0, width);
+        error = af_walk(&walk, &paths, ops.data, ops.data + ops.length);
+        af_clear(&paths);
+    }
+    free(ops.data);
+    return error;
+}
+
+/* Resolve the two declaration errors before deriving any move facts. */
+static char *af_prerequisites(const char *source, const char *hir) {
+    for (int64_t row = hir_record_start(hir, "binding", 0); row >= 0;
+         row = hir_record_start(hir, "binding", row + 1)) {
+        char *type = hir_field(hir, row, 5);
+        if (!authority_type_is_owned(type)) { free(type); continue; }
+        char *scope = hir_field(hir, row, 2);
+        char *kind = hir_scope_field(hir, scope, 3);
+        int64_t name = af_number(hir + row, 8);
+        char *error = NULL;
+        if (!strcmp(kind, "parameters")) {
+            char *mode = hir_field(hir, row, 6);
+            if (!strcmp(mode, "copy")) {
+                char *begin = hir_scope_field(hir, scope, 4);
+                int64_t cursor = decimal_value(begin), previous = cursor;
+                free(begin);
+                while (cursor < name) {
+                    previous = cursor;
+                    cursor = fixed_match_next(source, cursor);
+                }
+                error = authority_copy_parameter(type, parameter_word_token(source, previous) ? previous : name);
+            }
+            free(mode);
+        } else {
+            int64_t colon = fixed_match_next(source, name);
+            if (token_equal(source, colon, ":")) {
+                int64_t equal = fixed_match_next(source, fixed_match_next(source, colon));
+                int64_t value = fixed_match_next(source, equal);
+                if (token_equal(source, equal, "=") && !moved_authority_parameter(hir, value))
+                    error = authority_creation(type, value);
+            }
+        }
+        free(type); free(scope); free(kind);
+        if (error) return error;
+    }
+    return NULL;
+}
+
+static char *authority_flow_query(const char *source, const char *hir) {
+    char *problem = af_prerequisites(source, hir);
+    if (problem) return problem;
+    Buffer out;
+    buffer_init(&out);
+    char *error = NULL;
+    for (int64_t at = hir_record_start(hir, "hir-function", 0); at >= 0 && !error;
+         at = hir_record_start(hir, "hir-function", at + 1)) {
+        int64_t scope = af_number(hir + at, 2);
+        AuthorityFlow fn = { .source = source, .hir = hir };
+        const char *first = strchr(hir + at, '\n') + 1;
+        for (const char *row = first; *row && strncmp(row, "hir-function|", 13);
+             row = strchr(row, '\n') + 1) {
+            if (strncmp(row, "binding|", 8) || af_number(row, 2) != scope) continue;
+            char *type = pattern_record_field(row, 5);
+            if (!authority_type_is_owned(type)) { free(type); continue; }
+            AuthorityParam *storage = realloc(fn.params, (size_t)(fn.count + 1) * sizeof(*storage));
+            if (!storage) fail("stage2 seed: out of memory");
+            fn.params = storage;
+            fn.params[fn.count++] = (AuthorityParam){
+                .id = af_number(row, 1), .start = af_number(row, 8), .end = af_number(row, 9),
+                .type = type, .name = pattern_record_field(row, 3), .mode = pattern_record_field(row, 6)
+            };
+        }
+        if (fn.count) error = af_function(&fn, hir + at, &out);
+        for (int64_t i = 0; i < fn.count; ++i) {
+            free(fn.params[i].name); free(fn.params[i].type); free(fn.params[i].mode);
+        }
+        free(fn.params);
+    }
+    if (error) { free(out.data); return error; }
+    return out.data;
 }
 
 static int emit_scope_hir_v2_file(const char *input, const char *output, const char *logical_path) {

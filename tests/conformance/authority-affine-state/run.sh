@@ -1,14 +1,11 @@
 #!/bin/sh
 set -eu
 
-# #1244, the E355 slice. A direct `return` of a `read` or `edit` authority
-# parameter escapes a frame-bounded borrow as an owned value, and is refused
-# E355 before carrier lowering. The controls keep the neighbouring behaviour:
-# a borrow used inside an expression is not a direct return, and returning a
-# whole `take` parameter is an allowed transfer that reaches the carrier
-# refusal it always did.
+# #1244. Observe the shared authority query in both production adapters
+# before carrier lowering. Keep the original end-to-end CLI controls for
+# read/edit escape, whole-binding transfers and ordinary shadowed values.
 #
-# Every fixture is a whole program driven through the same `bin/kofun build`
+# Each checked-in program is driven through the same `bin/kofun build`
 # a user runs. A refusal exits with its fixed status, prints exactly one line,
 # matches its golden, and publishes no C artifact.
 
@@ -30,6 +27,12 @@ set -- "$cases"/pipeline_*.kofun "$cases"/take_reuse_*.kofun \
 . "$root/bootstrap/stage2/build.sh"
 kofun_stage2_build "$root" "$work/stage2"
 node "$root/tests/conformance/callable-purity/pair.mjs" "$work/stage2" "$work/pair" "$@"
+
+for level in 0 2; do
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic "-O$level" \
+        -I"$root/bootstrap/stage2" "$cases/flow-driver.c" -o "$work/driver-O$level"
+done
+node "$cases/check.mjs" "$work"
 
 for source in "$cases/read_return.kofun" "$cases/edit_return.kofun" \
     "$cases/expression_use.kofun" "$cases/take_return.kofun" "$@"; do
