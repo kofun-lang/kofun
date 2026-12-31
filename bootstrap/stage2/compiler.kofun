@@ -14844,6 +14844,20 @@ fn emit_value_into(
     target: Text,
     failure_result: Text
 ) -> Text {
+    return emit_value_branch_into(source, hir, start, end, target, failure_result, false)
+}
+
+# The innermost control supplies the diagnostic. Check scalar leaves
+# after syntax, coverage and the expression's own diagnostics.
+fn emit_value_branch_into(
+    source: Text,
+    hir: Text,
+    start: Int,
+    end: Int,
+    target: Text,
+    failure_result: Text,
+    match_arm: Bool
+) -> Text {
     let cursor = skip_trivia(source, start)
     if token_text(source, cursor) == "match" {
         return emit_value_match_into(
@@ -14864,9 +14878,15 @@ fn emit_value_into(
         if starts_with(value, "error[") {
             return value
         }
-        if initializer_type_bounded(source, hir, enclosing_function_open(source, cursor),
-                                    cursor, end) == "Bool" {
+        let actual = initializer_type_bounded(source, hir, enclosing_function_open(source, cursor), cursor, end)
+        if actual == "Bool" {
             return "error[E2S15]: expected an Int result, got Bool at byte " + to_text(cursor)
+        }
+        if actual == "Text" {
+            if match_arm {
+                return lower_error("E2S30", "value-position match arm must produce Int, got Text", cursor)
+            }
+            return lower_error("E2S28", "value-position if branch must produce Int, got Text", cursor)
         }
         return "    " + target + " = " + value + ";\n" +
         "    if (kofun_failed) return " + failure_result + ";\n"
@@ -15028,13 +15048,14 @@ fn emit_value_enum_match_into(
             " = kofun_match_value;\n" +
             "            (void)k_b" + catchall_id + ";\n"
         }
-        let arm_body = emit_value_into(
+        let arm_body = emit_value_branch_into(
             source,
             hir,
             arm_start,
             arm_end,
             target,
-            failure_result
+            failure_result,
+            true
         )
         if starts_with(arm_body, "error[") {
             return arm_body
@@ -15143,13 +15164,14 @@ fn emit_value_match_into(
         } else if pattern_false {
             pattern_condition = "!kofun_match_value"
         }
-        let arm_body = emit_value_into(
+        let arm_body = emit_value_branch_into(
             source,
             hir,
             arm_start,
             arm_end,
             target,
-            failure_result
+            failure_result,
+            true
         )
         # Refused whole, as `emit_value_into` refuses its pieces (#1658).
         if starts_with(arm_body, "error[") {
@@ -23259,17 +23281,31 @@ fn argument_lambda_capture_error(at: Int) -> Text {
         " captures an enclosing binding; pass a lambda that reads only its parameters"
 }
 
-fn validate_argument_lambda_captures(source: Text, hir: Text) -> Text {
+# Captures must be known before lifting. A Text result uses the same
+# lambda boundaries, but is checked after the enclosing statements so
+# an invalid call, branch or pattern keeps its original diagnostic.
+fn validate_lambdas(source: Text, hir: Text, results: Bool) -> Text {
     let mut cursor = skip_trivia(source, 0)
     let mut previous = -1
     let mut before_previous = -1
     while cursor < len(source) {
         let close = lambda_parameters_end(source, previous, cursor)
-        if close >= 0 &&
-           argument_position_lambda(source, previous, before_previous) {
-            let captures = lambda_captures(source, hir, cursor)
-            if len(captures) > 0 {
-                return argument_lambda_capture_error(cursor)
+        if close >= 0 {
+            if results {
+                let mut after = token_end(source, cursor)
+                if token_text(source, cursor) == "(" { after = balanced_end(source, cursor, "(", ")") }
+                let arrow = skip_trivia(source, after)
+                if token_text(source, arrow) == "=>" {
+                    let start = skip_trivia(source, token_end(source, arrow))
+                    if initializer_type_bounded(source, hir, enclosing_function_open(source, start),
+                                                start, close) == "Text" {
+                        return lower_error("E2S15", "expected an Int result, got Text", start)
+                    }
+                }
+            } else if argument_position_lambda(source, previous, before_previous) {
+                if len(lambda_captures(source, hir, cursor)) > 0 {
+                    return argument_lambda_capture_error(cursor)
+                }
             }
         }
         before_previous = previous
@@ -26694,7 +26730,7 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
     if starts_with(list_lambda_check, "error[") {
         return list_lambda_check
     }
-    let capture_check = validate_argument_lambda_captures(source, hir)
+    let capture_check = validate_lambdas(source, hir, false)
     if starts_with(capture_check, "error[") {
         return capture_check
     }
@@ -26849,6 +26885,10 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
             "(" + c_parameters + ") {\n" + body + "}\n"
         }
         cursor = next_function_start(source, function_end(source, cursor))
+    }
+    if lifted != "" || arguments != "" {
+        let result_check = validate_lambdas(source, hir, true)
+        if starts_with(result_check, "error[") { return result_check }
     }
     # The private operation query also checks helper-only units. Return
     # only the deferred carrier site. This view cannot generate C.

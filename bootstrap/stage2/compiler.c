@@ -6752,7 +6752,7 @@ static int64_t callable_type_arity(const char *source, int64_t start) {
  * `int64_t (*NAME)(int64_t, ...)` for the callable type at `start`. Every
  * value this Core lowers is an `int64_t`, so a callable is a plain C function
  * pointer and needs no environment; that is exactly why a capturing lambda
- * cannot be one, and `validate_argument_lambda_captures` refuses those.
+ * cannot be one, and `validate_lambdas` refuses those.
  */
 static char *callable_c_declarator(
     const char *source,
@@ -20131,12 +20131,19 @@ static char *emit_value_match_into(
 );
 
 static char *emit_value_into(
+    const char *, const char *, int64_t, int64_t, const char *, const char *
+);
+
+/* The innermost control owns the diagnostic. Check only scalar leaves,
+ * after coverage, syntax and the expression's own diagnostics. */
+static char *emit_value_branch_into(
     const char *source,
     const char *hir,
     int64_t start,
     int64_t end,
     const char *target,
-    const char *failure_result
+    const char *failure_result,
+    bool match_arm
 ) {
     int64_t cursor = skip_trivia(source, start);
     if (token_equal(source, cursor, "match")) {
@@ -20156,9 +20163,18 @@ static char *emit_value_into(
     if (!token_equal(source, cursor, "if")) {
         char *value = emit_expression(source, hir, cursor, end);
         if (strncmp(value, "error[", 6) == 0) return value;
-        if (bounded_bool_value(source, hir, enclosing_function_open(source, cursor), cursor, end)) {
+        char *type = initializer_type_bounded(source, hir, enclosing_function_open(source, cursor), cursor, end);
+        bool predicate = !strcmp(type, "Bool"), text = !strcmp(type, "Text");
+        free(type);
+        if (predicate || text) {
             free(value);
-            return lower_error("E2S15", "expected an Int result, got Bool", cursor);
+            if (predicate) return lower_error("E2S15", "expected an Int result, got Bool", cursor);
+            const char *code = match_arm ? "E2S30" : "E2S28";
+            const char *message = match_arm ? "value-position match arm must produce Int, got Text"
+                                            : "value-position if branch must produce Int, got Text";
+            char *error = lower_error(code, message, cursor);
+            stage2_diagnostic_set(code, cursor, end, true, error);
+            return error;
         }
         Buffer emitted;
         buffer_init(&emitted);
@@ -20233,6 +20249,17 @@ static char *emit_value_into(
     free(then_body);
     free(else_body);
     return emitted.data;
+}
+
+static char *emit_value_into(
+    const char *source,
+    const char *hir,
+    int64_t start,
+    int64_t end,
+    const char *target,
+    const char *failure_result
+) {
+    return emit_value_branch_into(source, hir, start, end, target, failure_result, false);
 }
 
 static char *emit_value_match_into(
@@ -20313,13 +20340,14 @@ static char *emit_value_match_into(
             arm_end = expression_end(source, arm_start);
         }
 
-        char *arm_body = emit_value_into(
+        char *arm_body = emit_value_branch_into(
             source,
             hir,
             arm_start,
             arm_end,
             target,
-            failure_result
+            failure_result,
+            true
         );
         if (strncmp(arm_body, "error[", 6) == 0) {
             free(dispatch.data);
@@ -27748,13 +27776,14 @@ static char *emit_value_enum_match_into(
             free(prefix);
             free(catchall_id);
         }
-        char *arm_body = emit_value_into(
+        char *arm_body = emit_value_branch_into(
             source,
             hir,
             arm_start,
             arm_end,
             target,
-            failure_result
+            failure_result,
+            true
         );
         if (strncmp(arm_body, "error[", 6) == 0) {
             free(payload_declaration.data);
@@ -34066,9 +34095,12 @@ static char *argument_lambda_capture_error(int64_t at) {
     return message.data;
 }
 
-static char *validate_argument_lambda_captures(
+/* Captures precede lifting. Check expression results on the same
+ * boundaries only once the enclosing statements have passed. */
+static char *validate_lambdas(
     const char *source,
-    const char *hir
+    const char *hir,
+    bool results
 ) {
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, 0);
@@ -34076,10 +34108,23 @@ static char *validate_argument_lambda_captures(
     int64_t before_previous = -1;
     while (cursor < length) {
         int64_t close = lambda_parameters_end(source, previous, cursor);
-        if (
-            close >= 0 &&
-            argument_position_lambda(source, previous, before_previous)
-        ) {
+        if (close >= 0 && results) {
+            int64_t after = token_equal(source, cursor, "(")
+                ? balanced_end(source, cursor, "(", ")") : token_end(source, cursor);
+            int64_t arrow = skip_trivia(source, after);
+            if (token_equal(source, arrow, "=>")) {
+                int64_t start = skip_trivia(source, token_end(source, arrow));
+                char *actual = initializer_type_bounded(
+                    source, hir, enclosing_function_open(source, start), start, close);
+                bool text = !strcmp(actual, "Text");
+                free(actual);
+                if (text) {
+                    char *error = lower_error("E2S15", "expected an Int result, got Text", start);
+                    stage2_diagnostic_set("E2S15", start, close, true, error);
+                    return error;
+                }
+            }
+        } else if (close >= 0 && argument_position_lambda(source, previous, before_previous)) {
             char *captures = lambda_captures(source, hir, cursor);
             bool captured = captures[0] != '\0';
             free(captures);
@@ -38634,7 +38679,7 @@ static char *lower_c_body(
         return list_lambda_check;
     }
     free(list_lambda_check);
-    char *capture_check = validate_argument_lambda_captures(source, hir);
+    char *capture_check = validate_lambdas(source, hir, false);
     if (strncmp(capture_check, "error[", 6) == 0) return capture_check;
     free(capture_check);
     /* #1943. Bind the enclosing call and reject captures before checking
@@ -38693,6 +38738,7 @@ static char *lower_c_body(
         return lifted_arguments;
     }
     free(lifted_arguments);
+    bool has_lambdas = bodies.length > 0;
     int64_t cursor = next_function_start(source, 0);
     int64_t main_count = 0;
     while (cursor < length) {
@@ -38961,6 +39007,15 @@ static char *lower_c_body(
         free(name);
         free(c_name);
         cursor = next_function_start(source, function_end(source, cursor));
+    }
+    if (has_lambdas) {
+        char *check = validate_lambdas(source, hir, true);
+        if (!strncmp(check, "error[", 6)) {
+            free(prototypes.data);
+            free(bodies.data);
+            return check;
+        }
+        free(check);
     }
     /* The private operation query also checks helper-only units. Return
      * the first deferred carrier site; never publish the checking view. */
