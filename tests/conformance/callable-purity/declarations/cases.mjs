@@ -21,11 +21,11 @@ export function cases() {
     samples.push({name, source, expected: {output}});
   }
   // Mark a half-open span with @...@, or a byte position with @@.
-  function reject(name, marked, code, reason) {
+  function reject(name, marked, code, reason, hint = '') {
     const [prefix, token, suffix] = marked.split('@');
     const start = Buffer.byteLength(prefix);
     const end = start + Buffer.byteLength(token);
-    const message = 'error[' + code + ']: ' + reason + ' at byte ' + start + '\n';
+    const message = 'error[' + code + ']: ' + reason + ' at byte ' + start + hint + '\n';
     samples.push({name, source: prefix + token + suffix, expected: {code, message, start, end}});
   }
   for (const [name, definition, call, result] of [
@@ -106,5 +106,94 @@ export function cases() {
     reject(callee + '-local', program(definition, 'let ' + callee + ' = n => n return ' + marked + '(3)'),
       'E2S16', 'a call through a local binding named `' + callee + '` is not supported; rename the binding');
   }
+  printValues(accept, reject);
   return samples;
+}
+
+// #1950. A statement can share a spelling with a binding. Check the
+// same read at the start of an arm and inside a compound expression.
+function printValues(accept, reject) {
+  const keep = 'fn keep(n: Int) -> Int { return n }';
+  for (const [arm, value] of [
+    ['if', 'if true { print } else { 0 }'],
+    ['else', 'if false { 0 } else { print + 1 }'],
+    ['group', 'if true { ((print)) } else { 0 }'],
+    ['arm', 'match true { true => { print }, _ => { 0 }, }'],
+    ['wildcard', 'match false { true => { 0 }, _ => { print + 1 }, }'],
+    ['nested', 'if true { match false { true => { 0 }, _ => { print }, } } else { 0 }'],
+    ['argument', 'keep(print)'],
+  ]) {
+    const expected = value.includes(' + ') ? 8 : 7;
+    const use = 'fn use(print: Int) -> Int { return ' + value + ' }';
+    const local = 'let print = 7 let n = ' + value + ' return n - ' + expected;
+    accept('print-local-' + arm, program(keep, local));
+    accept('print-parameter-' + arm, program(keep + '\n' + use, 'return use(7) - ' + expected, true));
+  }
+  accept('print-enum', program('type Tag = | A | B\n' +
+    'fn item(x: Tag, print: Int) -> Int { return match x { A => { print }, B => { 0 }, } }',
+    'let x: Tag = A return item(x, 7) - 7'));
+  accept('print-after-block', program('', 'if true { let print = 7 let n = print + 1 } print(4) return 0'), '4\n');
+  accept('print-ordinary', program(keep, 'print(keep(4)) return 0'), '4\n');
+
+  accept('print-constant', program('let print = 7', 'let answer = if true { print } else { 1 } return answer - 7'));
+  const moduleRead = 'pure fn sample() -> Int { return keep(print) }\nlet print = 7';
+  accept('print-constant-argument', program(keep + '\n' + moduleRead, 'return sample() - 7', true));
+  reject('print-constant-call', program('let print = 7\npure @@fn f() -> Int { print(1) return 0 }',
+    'return f()'), 'E2S176', '`pure fn f` reaches `print` directly');
+  const number = keep + '\nlet print = 7';
+  accept('print-constant-sum', program(number, 'return keep(print + 1) - 8'));
+  accept('print-constant-output', program(number, 'print(keep(print)) return 0'), '7\n');
+  accept('constant-product', program(keep + '\nlet factor = 7', 'return keep(factor * 2) - 14', true));
+  accept('print-constant-unused', program('let print = 7', 'print(4) return 0'), '4\n');
+  accept('constant-shadowed', program('let accent = 7', 'let accent = 4 return accent - 4'));
+  accept('constant-call', program(keep + '\nlet len = 7', 'return keep(len("abc")) - 3'));
+  accept('print-write', program('',
+    'let mut print = 2 print = print + 5 let answer = if true { print } else { 1 } return answer - 7'));
+  accept('print-index-write', program('',
+    'let mut print: List[Int] = [1, 2] print[0] = 7 return print[0] - 7'));
+  accept('print-pure-read', program('pure fn use(print: Int) -> Int { return if true { print } else { 0 } }',
+    'return use(7) - 7'));
+  const hint = '; declare it with `let mut`';
+  reject('print-immutable', program('', 'let print = 2 @@print = 7 return print'), 'E2S22',
+    'cannot assign to immutable binding `print`', hint);
+  reject('print-immutable-list', program('', 'let print: List[Int] = [1, 2] @@print[0] = 7 return print[0]'),
+    'E2S22', 'cannot assign through immutable List[Int] binding `print`', hint);
+  reject('print-unbound-write', program('', '@@print = 4 return 0'), 'E2S13', 'expected `print(`');
+  reject('print-malformed', program('', 'let print = 1 @@print 4 return 0'), 'E2S13', 'expected `print(`');
+
+  const reason = 'builtin `print` returns Void and cannot be used as a value';
+  reject('void-constant', program(number, 'keep(@print(print)@) return 0'), 'E2S15', reason);
+  reject('void-constant-add', program(number, 'return keep(print + @print(4)@)'), 'E2S15', reason);
+  reject('void-constant-return', program(number, 'return keep(@print(4)@)'), 'E2S15', reason);
+  for (const [name, body] of [
+    ['return', 'return @print(4)@'],
+    ['nested', 'print(@print("値")@) return 0'],
+    ['init', 'let n = @print(4)@ return n'],
+    ['typed', 'let n: Int = @print(4)@ return n'],
+    ['assign', 'let mut n = 3 n = @print(4)@ return n'],
+    ['discard', 'let _ = @print(4)@ return 0'],
+    ['argument', 'return keep(@print(4)@)'],
+    ['grouped', 'return keep(((@print(4)@)))'],
+    ['right', 'return 7 + @print(4)@'],
+    ['left', 'return @print(4)@ + 7'],
+    ['condition', 'if @print(4)@ == 0 { return 1 } return 0'],
+    ['condition-right', 'if 0 == @print(4)@ { return 1 } return 0'],
+    ['unselected', 'return if true { 0 } else { (@print(4)@) }'],
+    ['lambda', 'let f = (n: Int) => @print(n)@ return f(2)'],
+    ['unused', 'let f = fn() => @print(4)@ return 0'],
+    ['trivia', 'return @print (keep(4))@'],
+  ]) {
+    reject('void-' + name, program(keep, '# 日本語\n' + body), 'E2S15', reason);
+  }
+  reject('void-length', program('', 'return len(@@print(4))'), 'E2S15',
+    'builtin `len` expects TextOrList for argument 1, got Void');
+  reject('void-statement', program('', '@@print 4 return 0'), 'E2S13', 'expected `print(`');
+  reject('unbound-if', program('', 'return if true { @print@ } else { 0 }'), 'E2S35',
+    'unknown lexical binding `print`');
+  reject('unbound-arm', program('', 'return match true { true => { @print@ }, _ => { 0 }, }'), 'E2S35',
+    'unknown lexical binding `print`');
+  reject('bound-call', program('', 'let print = 7 return @print@(4)'), 'E2S16',
+    '`print` is a local binding that is not callable');
+  reject('pure-void', program('pure @@fn f() -> Int { return print(4) }', 'return f()'),
+    'E2S176', '`pure fn f` reaches `print` directly');
 }

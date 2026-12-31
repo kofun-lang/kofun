@@ -919,6 +919,7 @@ tests/conformance/effects/pure-boundary/host_local_name.kofun
 tests/conformance/effects/pure-boundary/host_loop.kofun
 tests/conformance/effects/pure-boundary/host_member.kofun
 tests/conformance/effects/pure-boundary/host_member_root.kofun
+tests/conformance/effects/pure-boundary/host_module_print.kofun
 tests/conformance/effects/pure-boundary/host_print_local_value.kofun
 tests/conformance/effects/pure-boundary/host_read.kofun
 tests/conformance/effects/pure-boundary/host_stat.kofun

@@ -1,0 +1,16 @@
+# A bare print names a module constant, even in a pure function. The
+# statement in main still reaches the builtin in the same compilation unit.
+let print = 7
+
+fn keep(n: Int) -> Int {
+    return n
+}
+
+pure fn sample() -> Int {
+    return keep(print)
+}
+
+fn main() -> Int {
+    print(sample())
+    return 0
+}

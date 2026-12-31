@@ -6279,10 +6279,8 @@ fn emit_argument(
                 }
                 return "kofun_fn_" + c_identifier_name(name)
             }
-            # A module constant lowers to its own file-scope C constant.
-            if constant_is_declared(source, name) {
-                return constant_c_name(c_identifier_name(name))
-            }
+            # Leave module constants to emit_primary. The name may only
+            # start the argument, as in keep(n + 1) or keep(print(n)).
         }
     }
     return emit_expression(source, hir, start, end)
@@ -6773,6 +6771,22 @@ fn call_resolves_to_builtin(
 # table. A top-level declaration uses ordinary call and discard rules.
 fn builtin_print_head(source: Text, at: Int) -> Bool {
     return token_text(source, at) == "print" && function_start_named(source, "print") < 0
+}
+
+# Resolved assignment targets go to the assignment checker. A malformed
+# print statement still belongs to E2S13.
+fn builtin_print_statement(source: Text, hir: Text, at: Int) -> Bool {
+    if !builtin_print_head(source, at) { return false }
+    let following = token_text(source, skip_trivia(source, token_end(source, at)))
+    if following != "=" && following != "[" { return true }
+    let binding = hir_use_binding_id(hir, at)
+    return len(binding) == 0 || binding == "-1"
+}
+
+# Only a call yields Void. A bare name in a value arm is a read.
+fn builtin_print_call(source: Text, at: Int) -> Bool {
+    return builtin_print_head(source, at) &&
+        token_text(source, skip_trivia(source, token_end(source, at))) == "("
 }
 
 # #1559. These eight outcomes are implementation carriers, not Kofun values.
@@ -8927,6 +8941,9 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
         }
         let name = token_text(source, cursor)
         let open = skip_trivia(source, token_end(source, cursor))
+        if open < end && builtin_print_call(source, cursor) {
+            return lower_error("E2S15", "builtin `print` returns Void and cannot be used as a value", cursor)
+        }
         if open < end && token_text(source, open) == "(" && name == "validate_unicode_source" &&
            call_resolves_to_builtin(source, hir, cursor, name) {
             let argument = skip_trivia(source, token_end(source, open))
@@ -9434,6 +9451,9 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             # lowers to the file-scope C constant instead of `k_b`.
             if len(binding_id) == 0 && constant_is_declared(source, name) {
                 return constant_c_name(c_identifier_name(name))
+            }
+            if len(binding_id) == 0 && name == "print" {
+                return unknown_lexical_binding(source, cursor)
             }
             if len(binding_id) == 0 && function_result_is_bool(source, name) {
                 return "error[E2S15]: Bool helpers require a direct call at byte " +
@@ -14395,7 +14415,7 @@ fn validate_value_if(source: Text, hir: Text, start: Int) -> Text {
         }
         then_end = value_match_end(source, then_start)
     } else {
-        if builtin_print_head(source, then_start) {
+        if builtin_print_call(source, then_start) {
             return "error[E2S28]: value-position if branch must produce Int, not Void at byte " +
             to_text(then_start)
         }
@@ -14442,7 +14462,7 @@ fn validate_value_if(source: Text, hir: Text, start: Int) -> Text {
         }
         else_end = value_match_end(source, else_start)
     } else {
-        if builtin_print_head(source, else_start) {
+        if builtin_print_call(source, else_start) {
             return "error[E2S28]: value-position if branch must produce Int, not Void at byte " +
             to_text(else_start)
         }
@@ -14503,7 +14523,7 @@ fn validate_value_arm(source: Text, hir: Text, arm_open: Int) -> Text {
         }
         arm_end = value_match_end(source, arm_start)
     } else {
-        if builtin_print_head(source, arm_start) {
+        if builtin_print_call(source, arm_start) {
             return "error[E2S30]: value-position match arm must produce Int, not Void at byte " +
             to_text(arm_start)
         }
@@ -17146,6 +17166,7 @@ fn initializer_type_bounded(
             if len(constructor_type) > 0 {
                 return constructor_type
             }
+            if len(lexical_binding) == 0 && cursor_text == "print" { return "Void" }
             if len(lexical_binding) == 0 && call_resolves_to_builtin(
                 source,
                 hir,
@@ -19008,11 +19029,8 @@ fn build_scope_hir_candidates(
                     cursor
                 )
                 let lambda_token = lambda_declaration_syntax_token_mode(source, function_open, cursor, scoped_analysis)
-                # A print statement owns its syntax errors (E2S13). A value
-                # named print goes through ordinary lexical resolution.
-                let print_head = builtin_print_head(source, cursor) &&
-                    (token_text(source, skip_trivia(source, token_end(source, cursor))) == "(" ||
-                     bytes_private_result_statement_boundary(source, preceding, cursor))
+                # A branch can begin with a read of a binding named print.
+                let print_head = builtin_print_call(source, cursor)
                 # Ordinary lowering checks typed enum initializers separately.
                 # In a pattern arm that same token can read a payload binding.
                 let arm_value = check_pattern_calls && preceding >= 0 &&
@@ -19166,8 +19184,11 @@ fn build_scope_hir_candidates(
                             if name != "print" {
                                 return unknown_lexical_binding(source, cursor)
                             }
-                            # Preserve E2S218 for print in a pure callable slot.
-                            if unbound_print < 0 { unbound_print = cursor }
+                            # Leave malformed statements to E2S13 and pure callable slots to E2S218.
+                            if unbound_print < 0 &&
+                               !bytes_private_result_statement_boundary(source, preceding, cursor) {
+                                unbound_print = cursor
+                            }
                         }
                     }
                     cursor = after
@@ -21968,7 +21989,7 @@ fn lower_body(
                 "    if (kofun_failed) return " + failure_result + ";\n"
                 cursor = skip_trivia(source, value_end)
             }
-        } else if builtin_print_head(source, cursor) {
+        } else if builtin_print_statement(source, hir, cursor) {
             let call_open = skip_trivia(source, token_end(source, cursor))
             if call_open >= len(source) ||
                token_text(source, call_open) != "(" {
@@ -26255,8 +26276,18 @@ fn validate_move_uses(source: Text, hir: Text) -> Text {
 # A reference rather than external linkage: dropping `static` would make every
 # generated symbol global to fix a warning, which is a linking change for a
 # diagnostic problem.
-fn emit_function_references(source: Text) -> Text {
+fn emit_declaration_references(source: Text) -> Text {
     let mut references = ""
+    # Calling a builtin may leave the module constant of the same name unused.
+    let mut constant = next_constant_start(source, 0)
+    while constant < len(source) {
+        let name = constant_name(source, constant)
+        references = references + "    (void)" + constant_c_name(c_identifier_name(name)) + ";\n"
+        let finish = constant_declaration_end(source, constant)
+        if finish < 0 { constant = len(source) } else {
+            constant = next_constant_start(source, finish)
+        }
+    }
     let mut cursor = next_function_start(source, 0)
     while cursor < len(source) {
         let name = function_name(source, cursor)
@@ -26884,7 +26915,7 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
             "    (void)kofun_bit_rotr;\n" +
             "    (void)kofun_bit_wrapping_add;\n" +
             command_main_setup +
-            emit_function_references(source) +
+            emit_declaration_references(source) +
             emit_lambda_references(source, hir) +
             decimal_cleanup + body + "}\n"
         } else {
@@ -27536,6 +27567,9 @@ fn names_function_value(source: Text, cursor: Int) -> Bool {
     if names_other_root_value(source, cursor) {
         return false
     }
+    # A module constant has no scope HIR use row. Pass its Int without
+    # charging the print root. Direct calls are checked separately.
+    if token_text(source, cursor) == "print" && constant_is_declared(source, "print") { return false }
     return call_argument_position(source, cursor)
 }
 
@@ -44822,7 +44856,7 @@ fn ar_value(source: Text, hir: Text, types: Text, rows: Text,
         }
         return ar_bool(source, hir, types, rows, at, end, expected, depth)
     }
-    if builtin_print_head(source, at) { return ar_error("value-position match arm must produce Int, not Void", at) }
+    if builtin_print_call(source, at) { return ar_error("value-position match arm must produce Int, not Void", at) }
     let open = enclosing_function_open(source, at)
     let moving = token_text(source, at) == "take"
     if moving {

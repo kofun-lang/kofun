@@ -62,7 +62,7 @@ compile() {
 # The two programs the boundary must not touch: one that keeps its promise, and
 # one that never made it.
 
-for stem in accept identifier callable_argument_pure callable_labelled_io discarded_accept host_discard host_declared host_local_name host_called_binding host_called_local host_print_local_value host_member_root; do
+for stem in accept identifier callable_argument_pure callable_labelled_io discarded_accept host_discard host_declared host_local_name host_module_print host_called_binding host_called_local host_print_local_value host_member_root; do
     compile "$stem"
     assert_num "$stem exit" "$compile_status" -eq 0
     assert_file_nonempty "$stem C output" "$WORK/$stem.c"
@@ -314,7 +314,9 @@ cmp "$CASES/accept.expected" "$WORK/accept.report" ||
 # The positional double is pure. The labelled noisy makes relay and main io.
 # #1947. A unit that declares print and read_text publishes only pure
 # functions here. Both identifiers resolve to the unit's own declarations.
-for stem in callable_argument_pure callable_labelled_io host_declared; do
+# #1950. Passing a module constant called print keeps sample pure.
+# The print statement in main still reaches the builtin.
+for stem in callable_argument_pure callable_labelled_io host_declared host_module_print; do
     "$WORK/kofun-stage2-semantic-events" \
         "$CASES/$stem.kofun" "src/$stem.kofun" "$WORK/$stem.kse" 1
     node "$ROOT/tooling/typed-sidecar/emit-stage2.mjs" \
