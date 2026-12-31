@@ -22969,6 +22969,12 @@ fn lower_body(
                     if starts_with(replacement, "error[") {
                         return replacement
                     }
+                    if binding_type == "Int" &&
+                       assignment_value_leaves_int(source, hir, function_open, value_start,
+                           local_initializer_end(source, value_start, value_end)) {
+                        return "error[E2S15]: assignment type mismatch at byte " +
+                        to_text(value_start)
+                    }
                     emitted = emitted +
                     "    {\n" +
                     "        " + replacement_type + " kofun_replacement = " +
@@ -26484,6 +26490,18 @@ fn authority_entry_arguments(source: Text, view: Text, hir: Text) -> Text {
         at = value
     }
     return ""
+}
+
+# #1971. An Int local takes an Int value. Name the types that can never be
+# one: requiring `Int` exactly would refuse `seen = x + 1` where a narrowed
+# `x: Int?` still reports `Int?`. Ask only about a value that lowered, so an
+# unsupported form keeps its own diagnostic.
+fn assignment_value_leaves_int(source: Text, hir: Text, function_open: Int, start: Int, end: Int) -> Bool {
+    let actual = initializer_type_bounded(source, hir, function_open, start, end)
+    # Exact names: a user type may begin with any of these words.
+    if actual == "Text" || actual == "Text?" || actual == "Bytes" { return true }
+    if actual == "Float" || actual == "Decimal" || actual == "DecimalResult" { return true }
+    return actual == "DecimalError" || actual == "List" || starts_with(actual, "List[")
 }
 
 fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {

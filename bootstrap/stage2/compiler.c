@@ -14182,6 +14182,24 @@ static bool bounded_bool_value(
     return predicate;
 }
 
+/* #1971. An Int local takes an Int value. Name the types that can never be
+ * one: requiring `Int` exactly would refuse `seen = x + 1` where a narrowed
+ * `x: Int?` still reports `Int?`. Ask only about a value that lowered, so an
+ * unsupported form keeps its own diagnostic. */
+static bool assignment_value_leaves_int(
+    const char *source, const char *hir, int64_t function_open, int64_t start, int64_t end
+) {
+    char *actual = initializer_type_bounded(source, hir, function_open, start, end);
+    /* Exact names: a user type may begin with any of these words. */
+    bool leaves = strcmp(actual, "Text") == 0 || strcmp(actual, "Text?") == 0 ||
+        strcmp(actual, "Bytes") == 0 || strcmp(actual, "Float") == 0 ||
+        strcmp(actual, "Decimal") == 0 || strcmp(actual, "DecimalResult") == 0 ||
+        strcmp(actual, "DecimalError") == 0 || strcmp(actual, "List") == 0 ||
+        strncmp(actual, "List[", 5) == 0;
+    free(actual);
+    return leaves;
+}
+
 static char *emit_unary(
     const char *source,
     const char *hir,
@@ -18282,6 +18300,14 @@ static int64_t local_initializer_end(
         end = next;
     }
     return end;
+}
+
+/* #1971. A refused assignment spans the whole assigned expression. */
+static char *assignment_type_error(const char *source, int64_t start, int64_t left_end) {
+    char *error = lower_error("E2S15", "assignment type mismatch", start);
+    int64_t end = local_initializer_end(source, start, left_end);
+    if (end > start) stage2_diagnostic_set("E2S15", start, end, true, error);
+    return error;
 }
 
 /*
@@ -26577,8 +26603,8 @@ static char *emit_bool_store(
     int64_t start, int64_t end, bool declare, const char *failure_result
 ) {
     if (end < 0) {
-        return lower_error("E2S15", declare ? "initializer type mismatch" :
-                           "assignment type mismatch", start);
+        return declare ? lower_error("E2S15", "initializer type mismatch", start)
+                       : assignment_type_error(source, start, -1);
     }
     int64_t left_end = expression_end(source, start);
     if (left_end >= 0 && left_end < end && primary_is_text(source, hir, start)) {
@@ -33588,7 +33614,8 @@ static char *lower_body_with_workspace(
                     free(name);
                     free(emitted.data);
                     if (token_equal(source, value_start, "true") || token_equal(source, value_start, "false")) {
-                        return lower_error("E2S15", "assignment type mismatch", value_start);
+                        return assignment_type_error(source, value_start,
+                            token_end(source, value_start));
                     }
                     return lower_error(
                         "E2S12",
@@ -33627,7 +33654,7 @@ static char *lower_body_with_workspace(
                     free(binding_id);
                     free(name);
                     free(emitted.data);
-                    return lower_error("E2S15", "assignment type mismatch", value_start);
+                    return assignment_type_error(source, value_start, value_end);
                 }
                 const char *replacement_type = "int64_t";
                 char *value = NULL;
@@ -33648,6 +33675,9 @@ static char *lower_body_with_workspace(
                         value_end
                     );
                 }
+                bool foreign = strcmp(binding_type, "Int") == 0 &&
+                    assignment_value_leaves_int(source, hir, function_open, value_start,
+                        local_initializer_end(source, value_start, value_end));
                 free(binding_type);
                 /* The rejected value became the C initializer text here too. */
                 if (strncmp(value, "error[", 6) == 0) {
@@ -33656,6 +33686,14 @@ static char *lower_body_with_workspace(
                     free(name);
                     free(emitted.data);
                     return value;
+                }
+                if (foreign) {
+                    free(value);
+                    free(mutability);
+                    free(binding_id);
+                    free(name);
+                    free(emitted.data);
+                    return assignment_type_error(source, value_start, value_end);
                 }
                 buffer_format(
                     &emitted,
