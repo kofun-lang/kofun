@@ -28,7 +28,7 @@ const compiler = loadCompiler({
     validate: () => "",
 });
 
-function compare(source, diagnostic) {
+function compare(source, diagnostic, prior = false) {
     const name = path.basename(source, ".kofun");
     const outputs = [".c", ".ir", ".tokens"].map(ext => path.join(work, name + ext));
     const args = [source, ...outputs];
@@ -36,13 +36,17 @@ function compare(source, diagnostic) {
     const expected = (diagnostic || outputs[0]) + "\n";
     // Same paths in both invocations, emptied before each. A matching pair
     // of rejections or stale outputs must never count as a successful build.
-    function reset() { for (const file of outputs) fs.rmSync(file, { force: true }); }
+    function reset() {
+        for (const file of outputs) fs.rmSync(file, { force: true });
+        if (prior) fs.writeFileSync(outputs[0], "prior C");
+    }
     function snapshot() { return outputs.map(file => fs.existsSync(file) ? fs.readFileSync(file) : null); }
     reset();
     const actual = run(native, ["--compile-outcome", ...args], status);
     assert.equal(actual, expected, name + " native diagnostic");
     const artifacts = snapshot();
-    if (diagnostic) assert.equal(artifacts[0], null, name + " refused before emitting C");
+    if (diagnostic) assert.equal(artifacts[0]?.toString() ?? null, prior ? "prior C" : null,
+        name + " refused before emitting C");
     else assert.ok(artifacts.every(file => file?.length), name + " empty or missing artifact");
     reset();
     message = "";
@@ -118,6 +122,116 @@ for (const [name, type, initializer] of [
         "error[E2S170]: Stage 2 Bytes[65536] cannot lower possible managed Bytes alias for `escaped` " +
         "(escaping return) at byte " + escaped.indexOf("consume(flag, owned)"));
 }
+
+// #1954. A Bytes field in a record is legal, but an ADT cannot take
+// ownership of the record's storage. A layout-only or name-based check
+// would also reject an unused argument or a record with a similar name.
+const row = "type Row = { data: Bytes }\n";
+const maybe = "type Opt[T] = | None | Some(value: T)\n";
+const boxed = "type Box[A] = { item: A }\n";
+const managedReturn = "# 戻り値\n" + maybe + row + `fn make() -> Opt[Row] {
+    let fresh = stage2_bytes_empty()
+    stage2_bytes_assign_zeroed(fresh, 512)
+    let rec: Row = Row(data: fresh)
+    return Some(rec)
+}
+fn show(item: Opt[Row]) -> Int {
+    match item {
+        None => { return 0 },
+        Some(value) => { return stage2_bytes_len(value.data) },
+    }
+    return 1
+}
+fn main() -> Int { print(show(make())) return 0 }
+`;
+function unsupportedRecord(name, program, application, stored) {
+    const at = program.indexOf(application);
+    assert.ok(at >= 0, name);
+    const expected = "error[E2S201]: unsupported constructor payload type `" + stored +
+        "` at byte " + Buffer.byteLength(program.slice(0, at));
+    compare(fixture(name, program), expected);
+    compare(fixture(name + "-moved", program), expected, true);
+}
+unsupportedRecord("return-record", managedReturn, "Opt[Row]", "Row");
+const either = "type Either[L,R] = | Left(value: L) | Right(value: R)\n";
+for (const [label, slot] of [["once", "Box[Row]"], ["twice", "Box[Box[Row]]"]]) {
+    const head = "Either[Int," + slot + "]";
+    const decl = row + boxed;
+    const f = "fn f(value: " + head + ") -> Int { return 1 }\n";
+    for (const [order, body] of [["before", decl + f], ["after", f + decl]]) {
+        unsupportedRecord("stored-" + label + "-" + order,
+            "# 検査\n" + either + body + "fn main() -> Int { return 0 }\n", head, slot);
+    }
+}
+// Reuse a record row built outside the ADT. Declaration order must not
+// turn that row into evidence of an owning payload transfer.
+const argument = "fn f(item: Opt[Row]) -> Int { return 0 }\n";
+const plainMain = "fn main() -> Int { return 0 }\n";
+unsupportedRecord("reused-row", maybe + row + boxed +
+    "fn remember(value: Box[Row]) -> Int { return 0 }\n" +
+    argument.replace("Opt[Row]", "Opt[Box[Row]]") + plainMain,
+    "Opt[Box[Row]]", "Box[Row]");
+
+// Any generic ADT declaration sends every enum through this layout, so a
+// concrete enum that only declares such a record is refused beside one.
+// Without it the declaration stays accepted, and constructing it is E2S32.
+const holder = row + "type Holder = | Empty | Full(value: Row)\n" +
+    "fn main() -> Int { print(1) return 0 }\n";
+execute("declared-record-enum", "1\n", holder);
+unsupportedRecord("concrete-enum-record", "type Flag[T] = | On | Off\n" + holder,
+    "type Holder", "Row");
+
+// The carrier check runs after the existing layout, type and ownership
+// checks. Each of these programs had its own diagnostic before #1954.
+const priorCheck = maybe + row + argument + plainMain;
+reject(priorCheck, "prior-cycle", "data: Bytes", "data: Bytes, next: Row",
+    "error[E2S199]: `Row` holds itself by value at byte 38");
+reject(maybe + row + boxed + argument + plainMain, "prior-arity", "Opt[Row]", "Opt[Box[Row,Int]]",
+    "error[E2S206]: `Box` expects 1 arguments, got 2 at byte 106");
+reject(maybe + boxed + argument + plainMain, "prior-binder", "Opt[Row]", "Opt[Box[Bytes]]",
+    "error[E2S205]: unbound type parameter `Bytes` at byte 83");
+compare(fixture("prior-type", priorCheck.replace("return 0", "return false")),
+    "error[E2S15]: Core function `f` returns Bool, expected Int at byte 102");
+compare(fixture("prior-move", priorCheck.replace("return 0", "take item return f(item)")),
+    "error[E2S123]: `item` was moved by `take` and cannot be used again at bytes 114..118; moved by `take` at bytes 95..104");
+
+const ignored = "type Phantom[T] = { value: Int }\n";
+execute("phantom-record", "42\n", maybe + row + ignored + `fn make() -> Opt[Phantom[Row]] {
+    let rec: Phantom[Row] = Phantom[Row](value: 42)
+    return Some(rec)
+}
+fn main() -> Int {
+    let item: Opt[Phantom[Row]] = make()
+    match item {
+        None => { print(1) },
+        Some(record) => { print(record.value) },
+    }
+    return 0
+}
+`);
+
+// An unused argument can itself be an ADT application. It needs a
+// well-formed type, but its constructors do not contribute any storage.
+const phantom = maybe + row + ignored + "type Tag[T] = | Alpha | Beta\n";
+execute("nested-phantom", "42\n", phantom + `fn choose(item: Tag[Opt[Row]]) -> Int {
+    match item {
+        Alpha => { return 2 },
+        Beta => { return 0 },
+    }
+    return 1
+}
+fn main() -> Int {
+    let tag: Tag[Opt[Row]] = Alpha
+    let rec: Phantom[Opt[Row]] = Phantom[Opt[Row]](value: 40)
+    print(rec.value + choose(tag))
+    return 0
+}
+`);
+// The closing parenthesis selects the second occurrence, where the
+// parameter uses the ADT itself and its payload really needs storage.
+unsupportedRecord("stored-after-phantom", phantom +
+    "fn ignore(item: Tag[Opt[Row]]) -> Int { return 0 }\n" + argument + plainMain,
+    "Opt[Row])", "Row");
 
 // Phantom arguments make the layouts identical. Even here, forwarding a
 // Color[Int, Bool] must preserve its nominal type and tag.

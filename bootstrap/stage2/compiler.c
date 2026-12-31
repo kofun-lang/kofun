@@ -3074,7 +3074,7 @@ static char *gr_binder_names(const char *, int64_t);
 static char *aggregate_symbol(const char *, const char *, const char *);
 static bool aggregate_layout_enabled(const char *, bool);
 static bool adt_value_type(const char *, const char *);
-static char *gr_executable_layouts(const char *);
+static char *gr_executable_layouts(const char *, bool);
 static int64_t annotation_type_end(const char *source, int64_t type_start);
 static char *annotation_type_text(const char *source, int64_t type_start);
 
@@ -5078,7 +5078,7 @@ static char *parse_program_for(const char *source, bool executable) {
      * recorded, so a refused source never reaches layout, IR, or an
      * artifact. */
     if (aggregate_layout_enabled(source, false)) {
-        char *checked = gr_executable_layouts(source);
+        char *checked = gr_executable_layouts(source, false);
         if (strncmp(checked,"error[",6) == 0) return checked;
         free(checked);
     }
@@ -36178,7 +36178,11 @@ static char *emit_record_c_declarations(const char *source) {
     Buffer declarations;
     buffer_init(&declarations);
     if (generic) {
-        char *concrete = gr_executable_layouts(source);
+        char *concrete = gr_executable_layouts(source, true);
+        if (strncmp(concrete, "error[", 6) == 0) {
+            free(declarations.data);
+            return concrete;
+        }
         buffer_append(&declarations,concrete);
         free(concrete);
     }
@@ -40154,6 +40158,10 @@ static char *lower_c_body(
         free(fixed_prelude);
     }
     char *record_declarations = emit_record_c_declarations(source);
+    if (strncmp(record_declarations, "error[", 6) == 0) {
+        free(output.data); free(prototypes.data); free(bodies.data);
+        return record_declarations;
+    }
     buffer_append(&output, record_declarations);
     free(record_declarations);
     char *widened_enum_typedef = enum_widened_typedef(source);
@@ -62004,10 +62012,12 @@ typedef struct {
     char *identity;
     int64_t size;
     int64_t align;
+    bool contains_bytes;
 } GrConcreteLayout;
 
 typedef struct {
     GrConcreteLayout *rows;
+    bool emitting;
     size_t count;
     size_t capacity;
     Buffer definitions;
@@ -62083,6 +62093,9 @@ static char *gr_build_layout(const char *source, const char *identity, int64_t a
     buffer_append(&definition, "typedef struct {\n");
     char *symbol = record_c_type_name(source, identity);
     int64_t size = 0, align = 1;
+    /* #1954. Remember actual storage, even if another use built this row
+     * before an ADT needed it. Phantom arguments contribute no fields. */
+    bool contains_bytes = false;
     char *error = NULL;
     for (int64_t i = 0; i < fields && error == NULL; ++i) {
         char *field = record_field_text(source, identity, i, false);
@@ -62095,12 +62108,16 @@ static char *gr_build_layout(const char *source, const char *identity, int64_t a
         else if (strcmp(stored, "Text") == 0) c = "const char *";
         else if (strcmp(stored, "Bool") == 0) { c = "bool"; width = 1; boundary = 1; }
         else if (strcmp(stored, "List[Int]") == 0) { c = "KofunIntListValue"; width = 520; }
-        else if (strcmp(stored, "Bytes") == 0) { c = "KofunBytesValue"; width = 24; }
+        else if (strcmp(stored, "Bytes") == 0) {
+            c = "KofunBytesValue"; width = 24;
+            contains_bytes = true;
+        }
         else if (record_declaration_start(source, stored) >= 0) {
             error = gr_build_layout(source, stored, at, &active, layouts);
             if (!error) {
                 GrConcreteLayout *layout = gr_find_layout(layouts, stored);
                 width = layout->size; boundary = layout->align;
+                if (layout->contains_bytes) contains_bytes = true;
                 c = nested = record_c_type_name(source, stored);
             }
         }
@@ -62140,7 +62157,8 @@ static char *gr_build_layout(const char *source, const char *identity, int64_t a
             layouts->capacity = capacity;
             layouts->rows = rows;
         }
-        layouts->rows[layouts->count++] = (GrConcreteLayout){owned_text(identity),size,align};
+        layouts->rows[layouts->count++] =
+            (GrConcreteLayout){owned_text(identity), size, align, contains_bytes};
         buffer_format(&layouts->definitions, "%s} %s;\n%s", definition.data, symbol, assertions.data);
         buffer_format(&layouts->definitions, "_Static_assert(sizeof(%s) == %" PRId64 ", \"AggregateLayout record size\");\n", symbol,size);
         buffer_format(&layouts->definitions, "_Static_assert(_Alignof(%s) == %" PRId64 ", \"AggregateLayout record alignment\");\n\n",symbol,align);
@@ -62164,7 +62182,7 @@ static bool aggregate_layout_enabled(const char *source, bool adt_only) {
     return false;
 }
 
-static char *gr_executable_layouts(const char *source) {
+static char *gr_executable_layouts(const char *source, bool emitting) {
     /* Reject an unsupported generic ADT before the record-only layout pass
      * resolves a field that uses it, including a forward reference. */
     int64_t length = source_length(source);
@@ -62194,7 +62212,7 @@ static char *gr_executable_layouts(const char *source) {
         table = ga_table(source, "main.kofun");
     }
     bool type_slot = false;
-    GrConcreteLayouts layouts = {0};
+    GrConcreteLayouts layouts = {.emitting = emitting};
     buffer_init(&layouts.definitions);
     char *error = NULL;
     for (int64_t at = first; at < length && !error;) {
@@ -62222,6 +62240,7 @@ static char *gr_executable_layouts(const char *source) {
             type_slot = false;
             at = skip_trivia(source,end);
         } else {
+            int64_t after = token_end(source, at);
             if (strcmp(token_kind(source,at),"identifier") == 0) {
                 int64_t end = ga_application_end(source,at);
                 if (end >= 0) {
@@ -62257,9 +62276,13 @@ static char *gr_executable_layouts(const char *source) {
                         free(identity);
                     }
                 }
+                /* Validate every application. When emitting, follow only the
+                 * fields and payloads the outer layout actually stores. An
+                 * application in a phantom argument is not a separate use. */
+                if (emitting && has_adt && end >= 0) after = end;
             }
             type_slot = token_equal(source, at, ":") || token_equal(source, at, "->");
-            at = skip_trivia(source,token_end(source,at));
+            at = skip_trivia(source, after);
         }
     }
     free(table);
@@ -62310,12 +62333,15 @@ static char *adt_payload_c_type(
             : adt_build_layout(source, stored, at, active_parent, layouts);
         if (nested) return nested;
         GrConcreteLayout *layout = gr_find_layout(layouts, stored);
-        *out_width = layout->size;
-        *out_align = layout->align;
-        *out_c = *out_owned = is_record
-            ? record_c_type_name(source, stored)
-            : adt_c_type_name(source, stored);
-        return NULL;
+        /* A constructor has no owning transfer for a Bytes field. */
+        if (!layouts->emitting || !layout->contains_bytes) {
+            *out_width = layout->size;
+            *out_align = layout->align;
+            *out_c = *out_owned = is_record
+                ? record_c_type_name(source, stored)
+                : adt_c_type_name(source, stored);
+            return NULL;
+        }
     }
     Buffer detail;
     buffer_init(&detail);
@@ -62463,7 +62489,7 @@ static char *adt_build_layout(
                 layouts->capacity = capacity;
             }
             layouts->rows[layouts->count++] =
-                (GrConcreteLayout){owned_text(identity), size, align};
+                (GrConcreteLayout){owned_text(identity), size, align, false};
             buffer_format(&layouts->definitions, "%s} %s;\n%s", definition.data, symbol,
                 assertions.data);
             buffer_format(&layouts->definitions,
