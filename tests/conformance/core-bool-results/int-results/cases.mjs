@@ -11,7 +11,7 @@ const size = 'fn size(read word: Text) -> Int { return len(word) }';
 
 export function cases() {
   const samples = [];
-  function add(name, body, answer, helpers = [], forward = false) {
+  function add(name, body, answer, helpers = [], forward = false, text = '') {
     const sample = 'fn sample() -> Int { ' + body + ' }';
     const code = typeof answer === 'string' ? answer : '';
     const main = code ? 'fn main() -> Int { return sample() }' :
@@ -23,11 +23,11 @@ export function cases() {
       return;
     }
     const parts = template.split('§');
-    if (parts.length !== 3 || !parts[1] || !messages[code]) throw new Error(name);
+    if (parts.length !== 3 || !parts[1] || !(text || messages[code])) throw new Error(name);
     const [prefix, value, suffix] = parts;
     const start = Buffer.byteLength(prefix);
     const end = start + Buffer.byteLength(value);
-    const message = 'error[' + code + ']: ' + messages[code] + ' at byte ' + start + '\n';
+    const message = 'error[' + code + ']: ' + (text || messages[code]) + ' at byte ' + start + '\n';
     samples.push({name, source: prefix + value + suffix, expected: {code, message, start, end}});
   }
 
@@ -151,6 +151,38 @@ export function cases() {
     'E2S17', 'Core function `label` expects 1 arguments, got 2', [label]);
   keep('if-label-bool', 'return if true { label(§true) } else { 0 }',
     'E2S12', 'invalid Int expression', [label]);
+
+  // #1971. An assignment to an Int local refuses a value that leaves Int
+  // before any C is written, whether or not the statement is reached.
+  for (const [name, setup, value, helpers] of [
+    ['literal', '', '"b"', []],
+    ['local', 'let word = "w" ', 'word', []],
+    ['call', '', 'label(1)', [label]],
+    ['concat', '', '"c" + "d"', []],
+    ['decimal', '', '1.5', []],
+    ['list', '', '[3]', []],
+    ['chars', '', 'chars("ab")', []],
+    ['bytes', '', 'stage2_bytes_empty()', []],
+  ]) {
+    add('assign-' + name, 'let mut x = 0 ' + setup + 'x = §' + value + '§ return x',
+      'E2S15', helpers, false, 'assignment type mismatch');
+  }
+  for (const [name, body] of [
+    ['unreached', 'let mut x = 0 if false { x = §"b"§ } return x'],
+    ['loop', 'let mut x = 0 while x < 1 { x = §"b"§ } return x'],
+    ['compared', 'let mut x = 0 x = §1 < 2§ return x'],
+    ['bool-literal', 'let mut x = 0 x = §true§ return x'],
+    ['to-bool', 'let mut f = false f = §1 + 2§ return 0'],
+    ['to-list', 'let mut xs = [1] xs = §"b"§ return 0'],
+  ]) {
+    add('assign-' + name, body, 'E2S15', [], false, 'assignment type mismatch');
+  }
+  // The values that stay legal: a narrowed optional, and Int results whose
+  // operands are not Int.
+  add('assign-narrowed', 'return bump(1)', 2,
+    ['fn bump(x: Int?) -> Int { let mut seen = 0 if x != null { seen = x + 1 } return seen }']);
+  add('assign-from-text', 'let mut x = 0 x = len("ab") return x', 2);
+  add('assign-from-list', 'let xs = [4] let mut x = 0 x = xs[0] return x', 4);
 
   return samples;
 }
