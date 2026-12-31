@@ -1,0 +1,14 @@
+# #1947. Both declarations return scalars and cannot retain either Text.
+fn to_text(s: Text) -> Int { if s == "a" { return 6 } return 0 }
+fn text_slice(s: Text) -> Int { if s == "b" { return 8 } return 0 }
+
+fn main() -> Int {
+    let a = "a"
+    let b = "b"
+    let x = to_text(a)
+    compiler.ensure_move(a)
+    let y = text_slice(b)
+    compiler.ensure_move(b)
+    print(x + y)
+    return 0
+}

@@ -422,6 +422,17 @@ QUOTED
     prove_case moved-table 1 "$SRC" "$LED" "$PROVE/moved-table.c" \
         "read no builtin names"
 
+    # Leaving a helper unused, or removing its declaration check, must
+    # invalidate the statement-form exemption even if other uses survive.
+    sed 's/else if (builtin_print_head(source, cursor))/else if (false)/' \
+        "$CC_SRC" >"$PROVE/unused-head.c"
+    prove_case unused-head 1 "$SRC" "$LED" "$PROVE/unused-head.c" \
+        "no longer parses 'print' as a statement head"
+    sed 's/ && function_start_named(source, "print") < 0;/;/' \
+        "$CC_SRC" >"$PROVE/unguarded-head.c"
+    prove_case unguarded-head 1 "$SRC" "$LED" "$PROVE/unguarded-head.c" \
+        "no longer parses 'print' as a statement head"
+
     printf '%s of %s proof cases behaved as required\n' \
         "$passed" "$((passed + failed))"
     test "$failed" -eq 0 || exit 1
@@ -602,10 +613,17 @@ inside && /"/ {
 ' "$C_HALF" | sort -u >"$WORK/keywords.txt"
 require_nonempty "keywords" "$WORK/keywords.txt"
 
-# `print` is neither: the C half parses it as a statement head, by token, in
-# five places. Derived rather than listed, so that if `print` ever becomes an
-# ordinary builtin this gate stops granting it a special case.
-if grep -q 'token_equal(source, cursor, "print")' "$C_HALF"; then
+# The statement form goes through the declaration-aware print predicate.
+# Require both the token test there and its use in statement lowering. A
+# helper left behind after a syntax change cannot justify an exemption.
+if awk '
+/^static bool builtin_print_head\(/ { head = 1 }
+/^static char \*lower_body_with_workspace\(/ { lower = 1 }
+/^}/ { head = lower = 0 }
+head && /return token_equal\(source, at, "print"\) && function_start_named\(source, "print"\) < 0;/ { token = 1 }
+lower && /else if \(builtin_print_head\(source, cursor\)\)/ { statement = 1 }
+END { exit !(token && statement) }
+' "$C_HALF"; then
     echo print >"$WORK/statement-forms.txt"
 else
     echo "calls.sh: the C half no longer parses 'print' as a statement head." >&2

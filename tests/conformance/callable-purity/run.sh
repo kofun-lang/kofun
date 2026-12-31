@@ -19,8 +19,8 @@ set -eu
 # indexed element or a record field, and an index after those receivers.
 # The `bound_` cases are #1890. A call through a binding that is not callable
 # is refused under any builtin's name, and a callable binding named `len`,
-# `print`, `to_text` or `text_slice` is refused while those names are still
-# recognised by spelling. `bound_builtin_names` is what keeps running.
+# `print`, `to_text` or `text_slice` is also refused. Top-level declarations
+# are ordinary function calls. `bound_builtin_names` checks the value uses.
 #
 # Positives build under strict C11 and ASan/UBSan, and both halves must agree
 # on outcome, emitted C, tokens, and scope HIR. Refusals exit 1, write no C,
@@ -93,6 +93,14 @@ for source in "$CASES"/*.kofun; do
         fail "the sanitized positive $stem observation changed"
     printf '%s\n' "PASS: positive $stem (ASan/UBSan, no leaks)"
 done
+
+# #1947. A declaration must win over special builtin lowering, including
+# statement print. Check both halves, generated C and API and CLI failures.
+# Use the embedded O0 observer as the CLI seed too.
+"$CC" -std=c11 -O0 -Wall -Wextra -Werror -pedantic \
+    "$ROOT/tests/conformance/call-arguments/observer_test.c" -o "$WORK/observer"
+node "$ROOT/tests/conformance/callable-purity/declarations/check.mjs" \
+    "$WORK/declarations" "$WORK/observer" "$WORK/observer" "$COMPILER"
 
 # #1869. Pin both sides of the print value rule and the earlier statement
 # and effect diagnostics. impure_root_argument above owns the pure slot.

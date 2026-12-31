@@ -59,6 +59,7 @@ const never = "every match arm terminates and Never is unavailable";
 const destination = "match result does not match its destination type";
 
 function extraCases() {
+    const group = tag + "\nfn item(v: Tag) -> Int { return match v { (A | B) => { ";
     const inside = { position: "arm", before: "return if 1 == 1 { ", after: " } else { 2 }" };
     const projecting = { extra: pair, params: ", p: Pair" };
     const borrowing = { extra: row, params: ", read r: Row" };
@@ -116,6 +117,15 @@ function extraCases() {
         focused("field-conflict", "Int", "p.n == 2", "0", { ...projecting, error: [conflict, 1] }),
         focused("value-if", "Int", "1", "2", { ...inside, flat: true }),
         focused("value-if-conflict", "Int", "1", '"x"', { ...inside, error: [conflict, 1] }),
+        focused("declared-print", "Int", "print(3)", "0", {
+            extra: "fn print(n: Int) -> Int { return n + 7 }", flat: true,
+        }),
+        {
+            name: "builtin-print-group",
+            source: group + "print(3) }, } }\nfn main() {}\n",
+            expected: { start: size(group), end: size(group),
+                message: "value-position match arm must produce Int, not Void" },
+        },
         focused("constant", "Int", "N", "0", { extra: "let N = 9", flat: true }),
         focused("all-if-exit", "Int", "if true { return 1 } else { return 2 }", "return 0", {
             error: [never, -1],

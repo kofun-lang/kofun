@@ -169,7 +169,7 @@ cc	invoke	5	required-today	required	tests/conformance/bytes-text/run.sh
 cc	invoke	1	required-today	required	tests/conformance/call-arguments/int-slots/runner.mjs
 cc	invoke	2	required-today	required	tests/conformance/call-arguments/run.sh
 cc	invoke	3	required-today	required	tests/conformance/callable-purity/arity/check.mjs
-cc	invoke	2	required-today	required	tests/conformance/callable-purity/run.sh
+cc	invoke	3	required-today	required	tests/conformance/callable-purity/run.sh
 cc	invoke	5	required-today	required	tests/conformance/codegen/dense-enum-dispatch/run.sh
 cc	invoke	1	required-today	required	tests/conformance/command-operands/run.sh
 cc	invoke	2	required-today	required	tests/conformance/concurrency/ownership/check.mjs
@@ -364,7 +364,7 @@ node	invoke	1	required-today	required	tests/conformance/authority-structural-kin
 node	invoke	1	required-today	unknown	tests/conformance/backends/wasm32-node.sh
 node	invoke	2	required-today	required	tests/conformance/bytes-read-stream/run.sh
 node	invoke	2	required-today	required	tests/conformance/call-arguments/run.sh
-node	invoke	2	required-today	required	tests/conformance/callable-purity/run.sh
+node	invoke	3	required-today	required	tests/conformance/callable-purity/run.sh
 node	invoke	2	required-today	required	tests/conformance/command-operands/run.sh
 node	invoke	1	required-today	required	tests/conformance/concurrency/ownership/run.sh
 node	invoke	1	required-today	required	tests/conformance/concurrency/runtime/native.sh
@@ -570,6 +570,8 @@ node	source	1	required-today	required	tests/conformance/call-arguments/int-slots
 node	source	1	required-today	required	tests/conformance/call-arguments/int-slots/check.mjs
 node	source	1	required-today	required	tests/conformance/call-arguments/int-slots/runner.mjs
 node	source	1	required-today	required	tests/conformance/callable-purity/arity/check.mjs
+node	source	1	required-today	required	tests/conformance/callable-purity/declarations/cases.mjs
+node	source	1	required-today	required	tests/conformance/callable-purity/declarations/check.mjs
 node	source	1	required-today	required	tests/conformance/callable-purity/pair.mjs
 node	source	1	required-today	required	tests/conformance/command-operands/pair.mjs
 node	source	1	required-today	required	tests/conformance/concurrency/ownership/check.mjs

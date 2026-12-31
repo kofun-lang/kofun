@@ -1,0 +1,8 @@
+fn len(s: Text) -> Text { return s }
+fn main() -> Int {
+    let a: Text = "abc"
+    let b: Text = len(a)
+    compiler.ensure_move(a)
+    if b == "abc" { return 0 }
+    return 1
+}

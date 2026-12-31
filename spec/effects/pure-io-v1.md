@@ -157,10 +157,15 @@ field label is not a binding, so `Item(args: 1)` beside a real `args()` stays
 refused (`host_field_label`). The boundary builds scope HIR only for an
 annotated unit that spells a root other than as a direct call. A unit whose HIR
 cannot be built keeps the spelling answer, so a malformed program reports what
-it reported before. A parameter named `print` that is then called is still
-charged. `print(...)` is lowered as the builtin whatever is in scope, and the
-boundary follows the lowering. A name after a dot is not charged: `x.read_text()` is not a call of
-the builtin, and today no member call lowers to a root. On a bare variable the
+it reported before. A top-level declaration of `print` also governs a
+statement call. The compiler checks its arguments, the effects of its body
+and the normal rule for discarding the result. Only the builtin writes to
+the host by virtue of its name. A call through a parameter or local named
+`print` remains unsupported (#1890). The earlier purity check still charges
+the spelling when no top-level declaration exists.
+
+A name after a dot is not charged. `x.read_text()` does not call the builtin,
+and today no member call lowers to a root. On a bare variable the
 call is refused (`E2S32`, or `E2S168` on an Int). Since #1868 every other
 receiver is refused before any C is written, also as `E2S32` naming the member:
 a literal, a list literal, a parenthesised expression (a variable or a
