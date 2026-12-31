@@ -165,6 +165,12 @@ uint8_t *kofun_stage2_nominal_envelope(
     const char *logical_path, size_t *length
 );
 
+/* Same contract for a function-only provider with checked direct returns. */
+uint8_t *kofun_stage2_function_envelope(
+    const uint8_t *source, size_t source_length,
+    const char *logical_path, size_t *length
+);
+
 bool kofun_stage2_compile_interface(
     const KofunStage2SemanticInput *input,
     KofunSemanticBytes edition,

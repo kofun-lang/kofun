@@ -576,10 +576,15 @@ tasks:
     cmds:
       - task: kif-generics-nominal-producer
 
+  kif-generics-function-templates:
+    desc: "Read checked KIF function templates after deleting the provider source"
+    cmds:
+      - task: kif-generics-nominal-reader
+
   stage2-kif-producer:
     desc: "Verify committed Stage 2 declarations publish KIF"
     cmds:
-      - task: kif-generics-nominal-reader
+      - task: kif-generics-function-templates
 
   visibility-filtering:
     desc: "Verify compiler-produced public and package-internal KIF views"

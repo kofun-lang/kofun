@@ -11,6 +11,10 @@ Run:
 sh spec/kif-generics-v1/check.sh
 ```
 
+See the [direct-return function profile](../../tests/conformance/modules/kif-generics-function-templates/README.md)
+for the production interpretation of a checked function signature and
+typed Core. The generic codec keeps the body bytes opaque.
+
 ## Why this is not in the compiler
 
 A codec checked only against its own producer proves that one program is

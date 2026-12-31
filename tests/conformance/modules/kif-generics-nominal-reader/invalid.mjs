@@ -16,7 +16,7 @@ const hex = id => Buffer.from(id, "hex");
 
 // Keep the envelope and digests internally consistent even when the
 // reference graph, record order or declared lengths violate the profile.
-function wire(doc, edit = {}) {
+export function wire(doc, edit = {}) {
     function records(list, section) {
         const rows = sortRecords(list).map(r => frame(r.kind, encodeRecordPayload(r)));
         if (edit.rows) edit.rows(rows, section);
@@ -149,7 +149,7 @@ export function invalid(p, reject) {
         doc.publicRecords = doc.publicRecords.filter(r => r !== app);
         doc.internalRecords.push(app);
     });
-    for (const name of ["Int", "List", "RootAuthority"]) {
+    for (const name of ["Int", "List", "RootAuthority", "fn", "return", "par"]) {
         mutation("reserved record " + name, "noncanonical", doc => {
             doc.publicRecords.push(...record(p.record(name), [field("data", int)]));
         });

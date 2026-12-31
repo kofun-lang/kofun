@@ -19,11 +19,11 @@
 
 #include <errno.h>
 
-/* A checked nominal provider has no main or function body. Reuse the
- * declaration projection directly and never parse an emitted artifact. */
-uint8_t *kofun_stage2_nominal_envelope(
+/* Both profiles own the complete provider. They share the lexer memo
+ * lifetime and byte conversion but never merge partial projections. */
+static uint8_t *generic_envelope(
     const uint8_t *source, size_t source_length,
-    const char *logical_path, size_t *length
+    const char *logical_path, size_t *length, bool functions
 ) {
     if (!source || !logical_path || !length || source_length > 65536u ||
         memchr(source, 0, source_length)) return NULL;
@@ -34,7 +34,8 @@ uint8_t *kofun_stage2_nominal_envelope(
      * key. Consecutive providers may reuse that address and length. */
     source_length_text = NULL;
     token_end_memo_source = NULL;
-    char *hex = kif_nominal_document(input, logical_path);
+    char *hex = functions ? kif_function_document(input, logical_path)
+                          : kif_nominal_document(input, logical_path);
     source_length_text = NULL;
     token_end_memo_source = NULL;
     free(input);
@@ -47,6 +48,20 @@ uint8_t *kofun_stage2_nominal_envelope(
     for (size_t at = 0; at < *length; ++at)
         envelope[at] = (uint8_t)scoped_hir_hex_byte(hex, (int64_t)(2 * at));
     return envelope;
+}
+
+uint8_t *kofun_stage2_nominal_envelope(
+    const uint8_t *source, size_t source_length,
+    const char *logical_path, size_t *length
+) {
+    return generic_envelope(source, source_length, logical_path, length, false);
+}
+
+uint8_t *kofun_stage2_function_envelope(
+    const uint8_t *source, size_t source_length,
+    const char *logical_path, size_t *length
+) {
+    return generic_envelope(source, source_length, logical_path, length, true);
 }
 
 enum {

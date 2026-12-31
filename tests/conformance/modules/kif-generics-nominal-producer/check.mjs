@@ -49,6 +49,7 @@ function checkProvider(sample, name, file) {
     fs.writeFileSync(file, sample.source);
     assert.equal(direct(file, warm, 0, { logical: name }).stderr, "");
     const actual = fs.readFileSync(warm);
+    assert.equal(run(driver, ["--nominal", file, name], 0).stdout, actual.toString("hex") + "\n");
     const decoded = decodeDocument(actual);
     assert.deepEqual(encodeDocument(decoded), actual);
     assert.deepEqual(actual, sample.bytes, sample.name);

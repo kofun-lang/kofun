@@ -163,6 +163,10 @@ typedef struct {
 void kofun_kif_framed_hash(
     const char *domain, const uint8_t *payload, uint32_t length, uint8_t digest[32]
 );
+void kofun_kif_function_symbol_id(
+    const uint8_t module[32], const char *name, uint16_t length, uint8_t digest[32]
+);
+
 void kofun_kif_type_symbol_id(
     const uint8_t module[32], bool adt, const char *name, uint16_t length, uint8_t digest[32]
 );

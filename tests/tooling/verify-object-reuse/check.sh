@@ -1828,8 +1828,9 @@ KOFUN_VERIFY_CC_LOG=$common_wrapper_log \
     "$bundle/kif-v1-common-o2.o" \
     "$bundle/sha256-common-o2.o" \
     -o "$link_contract/kofun-stage2-kif"
-# The new reader consumes both the production implementation and one
-# driver, beside exactly the same three objects as the v1 reader.
+# The two v3 readers and their shared driver must each occur once,
+# beside exactly the same three objects as the v1 reader.
+function_reader="$ROOT/bootstrap/stage2/kif_function.c"
 nominal_driver="$ROOT/tests/conformance/modules/kif-generics-nominal-reader/driver.c"
 nominal_wrapper_probe() {
     KOFUN_STAGE2_COMMON_LINK_ID=stage2-kif-producer/nominal-reader \
@@ -1843,9 +1844,11 @@ nominal_wrapper_probe() {
         "$bundle/sha256-common-o2.o" \
         -o "$link_contract/reader-O2"
 }
+nominal_wrapper_probe "$function_reader" "$nominal_driver"
+nominal_wrapper_probe "$function_reader"
+nominal_wrapper_probe "$function_reader" "$nominal_driver" "$nominal_driver"
 nominal_wrapper_probe "$nominal_driver"
-nominal_wrapper_probe
-nominal_wrapper_probe "$nominal_driver" "$nominal_driver"
+nominal_wrapper_probe "$function_reader" "$function_reader" "$nominal_driver"
 KOFUN_STAGE2_COMMON_LINK_ID=incremental/graph \
 KOFUN_VERIFY_REAL_CC=$stand_in_true \
 KOFUN_VERIFY_REAL_CC_PATH=/wrong/compiler \
@@ -1864,9 +1867,9 @@ assert_num 'wrapper accepts exact common object links including producer semanti
 assert_num 'wrapper accepts one exact standalone common source link' \
     "$(census_count "$common_wrapper_log" common-source-link)" -eq 1
 assert_num 'wrapper rejects mixes, role drift, semantic extras, and compiler drift' \
-    "$(census_count "$common_wrapper_log" unexpected-common)" -eq 13
+    "$(census_count "$common_wrapper_log" unexpected-common)" -eq 15
 assert_num 'wrapper common shape mutation count' \
-    "$(wc -l <"$common_wrapper_log" | tr -d ' ')" -eq 17
+    "$(wc -l <"$common_wrapper_log" | tr -d ' ')" -eq 19
 assert_num 'wrapper common rows preserve lossless complete argv' \
     "$(awk -F '\t' '
         {

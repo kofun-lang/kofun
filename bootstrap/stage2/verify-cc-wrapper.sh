@@ -91,6 +91,7 @@ expect_output=0
 primary=none
 primary_count=0
 nominal_driver_count=0
+function_reader_count=0
 argument_count=0
 
 for argument in "$@"; do
@@ -204,6 +205,9 @@ for argument in "$@"; do
         */tests/artifact-qualification/kif_measure.c)
             primary=artifact-kif-measure
             primary_count=$((primary_count + 1))
+            ;;
+        */bootstrap/stage2/kif_function.c)
+            function_reader_count=$((function_reader_count + 1))
             ;;
         */bootstrap/stage2/kif_nominal.c)
             primary=kif-nominal
@@ -551,9 +555,10 @@ case $common_site in
     none) ;;
 esac
 
-# The nominal reader has a separate test translation unit. No other
-# compile or link profile admits that input, even once.
-if test "$nominal_driver_count" -ne "$expected_nominal_driver"; then
+# Only the v3 reader site links the function reader and the common test
+# driver. Both must occur exactly once there and nowhere else.
+if test "$nominal_driver_count" -ne "$expected_nominal_driver" ||
+   test "$function_reader_count" -ne "$expected_nominal_driver"; then
     profile_extra=$((profile_extra + 1))
 fi
 
