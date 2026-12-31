@@ -106,6 +106,38 @@ host; compares `len` and valid indexing with native x86-64; and checks bounds
 aborts, deterministic/sanitized builds, transactional refusal, and legacy
 wasm32 bytes.
 
+## WASI command entrypoint
+
+On `wasm32-wasi-command1`, `_start` calls the program's private `main`
+exactly once. A plain `fn main() -> Int` receives no authority. Only the
+following signature opts in to a root.
+
+```kofun
+fn main(take root: RootAuthority) -> Int {
+    return 0
+}
+```
+
+The root lives in a private parameter slot in this invocation's call
+frame. The internal `i32` marker distinguishes a live slot from a missing
+one. The frame owns the slot and disappears on return or trap. The marker
+never enters an `Int` expression, exported memory or a host call. A grant
+in the manifest alone enables no operation. Calls to `main` from source
+and a source definition of `_start` are refused.
+
+The operation-free subset executes checked `Int` expressions, helpers
+and early returns. An `Int` helper parameter can have an ownership mode
+and an external label, in that order. A labelled call requires a function
+declaration in scope. Checked arithmetic failures trap. A normal return
+from `_start` reports status zero. Until status transport is implemented
+(#1300), each return from an `Int` main must be a literal zero. The
+existing no-result `fn main()` form also runs. A nonzero or computed
+status is refused before publishing the module.
+
+```sh
+task wasi-command-backend-shell
+```
+
 ## WASI command memory
 
 `wasm32-wasi-command1` (#1296) emits the minimal Preview 1 command shape: one
@@ -251,8 +283,8 @@ independently rather than implied here.
 `spec/wasi-command-profile-v1.md` reserves `wasm32-wasi-command1` and makes
 its command-capability boundary executable as a reference model, and
 `spec/wasi-command-projection-v1/PROFILE.md` decides which checked source
-operation reaches which import. This backend emits the command shape and the
-command-memory carriers described above, imports no
+operation reaches which import. This backend runs the operation-free command
+entrypoint and provides the command-memory carriers described above. It imports no
 `wasi_snapshot_preview1` function, refuses every host operation at its span,
 and claims no WASI capability.
 
