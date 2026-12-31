@@ -121,6 +121,7 @@ for (const [label, bad] of [
     ["unknown", call([unknown, "Int"], ["Int", unknown])],
     ["open", call([open, "Int"], ["Int", open])],
     ["short", call([ref.slice(0, -1), "Int"], ["Int", "Int"])],
+    ["long type", call([Buffer.concat([ref, Buffer.of(0)]), "Int"], ["Int", "Int"])],
     ["long", call(["Int", "Int"], ["Int", Buffer.concat([ref, ref])])],
 ]) reject(label, "argument", { calls: [equivalent, bad] });
 
