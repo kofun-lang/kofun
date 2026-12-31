@@ -177,6 +177,12 @@ export function cases() {
   ]) {
     add('assign-' + name, body, 'E2S15', [], false, 'assignment type mismatch');
   }
+  // The type is asked about only after the value lowers, so a form that is
+  // not supported keeps its own diagnostic.
+  keep('assign-member-call', 'let mut x = 0 x = "abc".§len() return x',
+    'E2S32', 'member `len` cannot be read from a string literal; only a field of a bound record local is read');
+  keep('assign-grouped-index', 'let xs = [4] let mut x = 0 x = (xs)§[0] return x',
+    'E2S32', 'an index cannot follow a parenthesised expression; only a bound list or a `List[Int]` record field is indexed');
   // The values that stay legal: a narrowed optional, and Int results whose
   // operands are not Int.
   add('assign-narrowed', 'return bump(1)', 2,

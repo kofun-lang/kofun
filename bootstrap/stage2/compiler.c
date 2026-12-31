@@ -14184,11 +14184,11 @@ static bool bounded_bool_value(
 
 /* #1971. An Int local takes an Int value. Name the types that can never be
  * one: requiring `Int` exactly would refuse `seen = x + 1` where a narrowed
- * `x: Int?` still reports `Int?`. */
+ * `x: Int?` still reports `Int?`. Ask only about a value that lowered, so an
+ * unsupported form keeps its own diagnostic. */
 static bool assignment_value_leaves_int(
     const char *source, const char *hir, int64_t function_open, int64_t start, int64_t end
 ) {
-    if (bounded_bool_value(source, hir, function_open, start, end)) return true;
     char *actual = initializer_type_bounded(source, hir, function_open, start, end);
     /* Exact names: a user type may begin with any of these words. */
     bool leaves = strcmp(actual, "Text") == 0 || strcmp(actual, "Text?") == 0 ||
@@ -33645,7 +33645,7 @@ static char *lower_body_with_workspace(
                     mismatch = strcmp(actual_type, "List[Int]") != 0;
                     free(actual_type);
                 } else if (strcmp(binding_type, "Int") == 0) {
-                    mismatch = assignment_value_leaves_int(source, hir, function_open, value_start,
+                    mismatch = bounded_bool_value(source, hir, function_open, value_start,
                         local_initializer_end(source, value_start, value_end));
                 }
                 if (mismatch) {
@@ -33675,6 +33675,9 @@ static char *lower_body_with_workspace(
                         value_end
                     );
                 }
+                bool foreign = strcmp(binding_type, "Int") == 0 &&
+                    assignment_value_leaves_int(source, hir, function_open, value_start,
+                        local_initializer_end(source, value_start, value_end));
                 free(binding_type);
                 /* The rejected value became the C initializer text here too. */
                 if (strncmp(value, "error[", 6) == 0) {
@@ -33683,6 +33686,14 @@ static char *lower_body_with_workspace(
                     free(name);
                     free(emitted.data);
                     return value;
+                }
+                if (foreign) {
+                    free(value);
+                    free(mutability);
+                    free(binding_id);
+                    free(name);
+                    free(emitted.data);
+                    return assignment_type_error(source, value_start, value_end);
                 }
                 buffer_format(
                     &emitted,
