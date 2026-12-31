@@ -57,11 +57,9 @@ bootstrap/native/fixtures/function_int64_too_large.kofun	other-driver	Native bac
 bootstrap/native/fixtures/function_text_wrong_argument.kofun	other-driver	Native backend must-fail fixture: the refusal it proves is the native lowering's, so the C path reaching cc is the wrong invocation rather than a missing diagnostic.
 bootstrap/selfhost/frontend/reject_arithmetic_operands.kofun	other-driver	Selfhost A1 frontend MUST-FAIL fixture. The refusal it proves belongs to A1's checker, so the default driver emitting C at all is the wrong invocation; that C is expected not to compile.
 bootstrap/selfhost/frontend/reject_assignment_type.kofun	other-driver	Selfhost A1 frontend must-fail fixture, same reasoning as reject_arithmetic_operands.
-bootstrap/selfhost/frontend/reject_call_argument.kofun	other-driver	Selfhost A1 frontend must-fail fixture, same reasoning as reject_arithmetic_operands.
 bootstrap/selfhost/frontend/reject_unary_operand.kofun	other-driver	Selfhost A1 frontend must-fail fixture, same reasoning as reject_arithmetic_operands.
 bootstrap/wasm/fixtures/argument_order.kofun	other-driver	Wasm backend fixture; `task wasm` lowers it to a module and never hands it to cc.
 bootstrap/wasm/fixtures/argument_order_mirrored.kofun	other-driver	Wasm backend fixture, the mirrored half of argument_order.
 bootstrap/wasm/fixtures/reject_function_value.kofun	other-driver	Wasm backend must-fail fixture; the refusal it proves is the wasm lowering's.
 bootstrap/wasm/fixtures/reject_non_int_parameter.kofun	other-driver	Wasm backend must-fail fixture, same reasoning as reject_function_value.
 tests/wasm-list-v1/negative-index.kofun	other-driver	wasm-list-v1 fixture, exercised by `task wasm-list-v1` through the wasm path.
-tests/wasm-text-v1/unsupported_int_parameter.kofun	other-driver	wasm-text-v1 must-fail fixture, exercised by `task wasm-text-v1` through the wasm path.

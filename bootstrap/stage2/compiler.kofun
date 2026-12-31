@@ -6214,7 +6214,15 @@ fn emit_argument(
     let scalar_pair = (actual_type == "Int" || actual_type == "Bool" || actual_type == "Text") &&
         (expected_type == "Int" || expected_type == "Bool" || expected_type == "Text")
     # A standalone literal outside the Int expression grammar keeps E2S12.
-    if (authority_entry_checking(hir) && expected_type != actual_type &&
+    let text_in_int = expected_type == "Int" && actual_type == "Text"
+    if text_in_int && !authority_entry_checking(hir) {
+        # Check the argument itself before rejecting its type. Errors
+        # inside a nested call still belong to that inner argument.
+        let checked = emit_expression(source, hir, start, end)
+        if starts_with(checked, "error[") { return checked }
+    }
+    if text_in_int ||
+       (authority_entry_checking(hir) && expected_type != actual_type &&
         (authority_type_name(expected_type) || authority_type_name(actual_type) || scalar_pair)) ||
        (actual_type == "Bool" && len(expected_type) > 0 && expected_type != "Bool" &&
         expression_end(source, start) >= 0) ||
@@ -11149,11 +11157,18 @@ fn direct_let_pipeline_stage(source: Text, subject: Int) -> Int {
 fn validate_pipeline_checked(
     source: Text,
     hir: Text,
-    before_pipe: Int,
+    subject: Int,
+    subject_end: Int,
     callee: Text,
     call_start: Int,
     open: Int
 ) -> Text {
+    if hir_use_binding_id(hir, call_start) != "" {
+        return pipeline_refusal(
+            "a pipeline cannot call a lexical binding",
+            call_start
+        )
+    }
     let declaration = function_start_named(source, callee)
     if declaration < 0 {
         return "ok"
@@ -11172,27 +11187,29 @@ fn validate_pipeline_checked(
         to_text(expected) + " arguments, got " + to_text(effective) +
         " at byte " + to_text(call_start)
     }
-    if expected > 0 {
+    if expected > 0 && subject >= 0 {
         let carrier = function_parameter_type(source, callee, 0)
-        let mut site = call_start
-        let mut actual = ""
-        if before_pipe >= 0 && token_kind(source, before_pipe) == "identifier" {
-            let id = hir_use_binding_id(hir, before_pipe)
-            if len(id) > 0 && direct_let_pipeline_stage(source, before_pipe) == call_start {
-                actual = hir_binding_field(hir, id, 5)
-                if authority_type_is_owned(actual) { site = before_pipe }
-            }
-        }
         if !call_slot_carried(source, carrier) {
+            let mut site = call_start
+            if direct_let_pipeline_stage(source, subject) == call_start {
+                let id = hir_use_binding_id(hir, subject)
+                if authority_type_is_owned(hir_binding_field(hir, id, 5)) {
+                    site = subject
+                }
+            }
             return pipeline_refusal(
                 "a pipeline subject whose slot 0 carrier is outside the " +
                 "call-arguments v1 matrix is not checked",
                 site
             )
         }
+        # Only the preceding expression belongs to slot zero. With no end
+        # bound the classifier sees the result of this call instead.
+        let actual = initializer_type_bounded(source, hir,
+            enclosing_function_open(source, subject), subject, subject_end)
         if actual != "" && actual != carrier {
             return lower_error("E2S15", "Core function `" + callee + "` expects " +
-                carrier + " for argument 1, got " + actual, before_pipe)
+                carrier + " for argument 1, got " + actual, subject)
         }
     }
     return "ok"
@@ -11212,7 +11229,6 @@ fn validate_pipeline_calls(source: Text, hir: Text) -> Text {
         }
         if body_open >= 0 {
             let mut cursor = skip_trivia(source, body_open)
-            let mut previous = -1
             while cursor < function_close {
                 if token_text(source, cursor) == "|>" {
                     let call_end = pipeline_call_end(source, cursor)
@@ -11223,10 +11239,6 @@ fn validate_pipeline_calls(source: Text, hir: Text) -> Text {
                     if call_end < 0 {
                         return "ok"
                     }
-                    # The C authority also publishes a pipeline span here.
-                    # This checkpoint resolves the subject on demand when
-                    # the carrier diagnostic needs its location.
-                    #
                     # #1226 binds before the boundary holds. The binder runs
                     # from here rather than from `validate_core_calls`, because
                     # this pass returns first and that one would never see the
@@ -11249,10 +11261,16 @@ fn validate_pipeline_calls(source: Text, hir: Text) -> Text {
                     if starts_with(binding, "error[") {
                         return binding
                     }
+                    let subject = pipeline_subject_start(source, body_open, cursor)
+                    let mut subject_end = -1
+                    if subject >= 0 {
+                        subject_end = pipeline_subject_end(source, subject, cursor)
+                    }
                     let checked = validate_pipeline_checked(
                         source,
                         hir,
-                        previous,
+                        subject,
+                        subject_end,
                         token_text(source, callee_at),
                         callee_at,
                         open_at
@@ -11271,7 +11289,6 @@ fn validate_pipeline_calls(source: Text, hir: Text) -> Text {
                     # same thing; a chain makes them different, and returning
                     # here left every stage after the first unchecked.
                 }
-                previous = cursor
                 cursor = skip_trivia(source, token_end(source, cursor))
             }
         }
@@ -16889,6 +16906,29 @@ fn initializer_binding_id(
     return hir_resolve_binding(hir, scope_id, cursor, name)
 }
 
+# Lexical callables in this Core profile return Int. This is true even
+# before a use row exists, and a same-name declaration cannot retype a
+# pipeline before its separate direct-target check.
+fn initializer_callable(source: Text, hir: Text, binding: Text) -> Bool {
+    return binding != "" && (lambda_binding_open(source, hir, binding) >= 0 ||
+        callable_parameter_type_start(source, hir, binding) >= 0)
+}
+
+# A grouped pipeline can be the first operand of a larger expression.
+# The closing parenthesis ends the stage walk. The original argument
+# bounds still own its diagnostic.
+fn initializer_pipeline_type(
+    source: Text, hir: Text, function_open: Int, start: Int, end: Int
+) -> Text {
+    let pipe = pipeline_last_pipe(source, start, end)
+    if pipe < 0 { return "" }
+    let stage = skip_trivia(source, token_end(source, pipe))
+    let name = token_text(source, stage)
+    let target = initializer_binding_id(source, hir, function_open, stage, name)
+    if initializer_callable(source, hir, target) { return "Int" }
+    return function_return_type(source, name)
+}
+
 # The same initializer classification with an explicit token bound. This is
 # what keeps a comparison after `Optional(Int) ?? Int` from being mistaken for
 # part of the fallback's type.
@@ -16921,23 +16961,8 @@ fn initializer_type_bounded(
     # rather than the one that came out. Until this they classified it as
     # nothing at all, and a binding with no type is not checked against the
     # slot it is later piped into.
-    let initializer_pipe = pipeline_last_pipe(source, initializer, end)
-    if initializer_pipe >= 0 {
-        let initializer_stage = skip_trivia(
-            source,
-            token_end(source, initializer_pipe)
-        )
-        let staged = function_return_type(
-            source,
-            token_text(source, initializer_stage)
-        )
-        # An undeclared callee is somebody else's diagnostic. Falling through
-        # leaves the classification exactly as it was rather than inventing a
-        # type for a call that does not resolve.
-        if staged != "" {
-            return staged
-        }
-    }
+    let staged = initializer_pipeline_type(source, hir, function_open, initializer, end)
+    if staged != "" { return staged }
     # A `let` whose whole initializer is a bit-operation chain binds `Int`,
     # whatever the receiver is, because the eight operations return `Int`.
     # Without this, `let y = f.and(1)` bound `y` as `Float` and the reader was
@@ -16999,7 +17024,12 @@ fn initializer_type_bounded(
           (token_text(source, cursor) == "(" ||
            token_text(source, cursor) == "-" ||
            token_text(source, cursor) == "+") {
+        let group = token_text(source, cursor) == "("
         cursor = skip_trivia(source, token_end(source, cursor))
+        if group && cursor < end {
+            let inner = initializer_pipeline_type(source, hir, function_open, cursor, end)
+            if inner != "" { return inner }
+        }
     }
     if cursor >= end {
         return "Int"
@@ -17071,6 +17101,8 @@ fn initializer_type_bounded(
         # follows the resolved primary directly.
         let open = skip_trivia(source, token_end(source, cursor))
         if open < len(source) && token_text(source, open) == "(" {
+            let lexical_binding = initializer_binding_id(source, hir, function_open, cursor, cursor_text)
+            if initializer_callable(source, hir, lexical_binding) { return "Int" }
             let declared = function_return_type(source, cursor_text)
             if len(declared) > 0 {
                 return declared
@@ -17085,22 +17117,6 @@ fn initializer_type_bounded(
             if len(constructor_type) > 0 {
                 return constructor_type
             }
-            # Scope construction asks for this type before it has appended the
-            # call's `use|` record. Resolve from the bindings already in HIR as
-            # well, so a lexical callable still outranks a same-name builtin
-            # during inference, not only during validation and emission.
-            let call_scope_open = parent_block_open(
-                source,
-                function_open,
-                cursor
-            )
-            let call_scope_id = hir_scope_id_for_open(hir, call_scope_open)
-            let lexical_binding = hir_resolve_binding(
-                hir,
-                call_scope_id,
-                cursor,
-                cursor_text
-            )
             if len(lexical_binding) == 0 && call_resolves_to_builtin(
                 source,
                 hir,
@@ -23292,9 +23308,12 @@ fn numeric_primary_type(
     let token = token_text(source, cursor)
     # Unary sign and a parenthesised group both delegate to what follows.
     if token == "-" || token == "+" || token == "(" {
-        return numeric_primary_type(
-            source, hir, function_open,
-            skip_trivia(source, token_end(source, cursor)))
+        let next = skip_trivia(source, token_end(source, cursor))
+        if token == "(" && next < len(source) {
+            let staged = initializer_pipeline_type(source, hir, function_open, next, len(source))
+            if staged != "" { return numeric_name(staged) }
+        }
+        return numeric_primary_type(source, hir, function_open, next)
     }
     # A named conversion is typed by its destination, which is what makes
     # `Decimal.from_int(n) + 1.5` a same-type expression rather than a mix.
@@ -23352,6 +23371,9 @@ fn text_operand(
     }
     while token_text(source, cursor) == "(" {
         cursor = skip_trivia(source, token_end(source, cursor))
+        if cursor >= len(source) { return false }
+        let staged = initializer_pipeline_type(source, hir, function_open, cursor, len(source))
+        if staged != "" { return staged == "Text" }
     }
     if token_kind(source, cursor) == "string" {
         return true
@@ -23638,6 +23660,7 @@ fn validate_numeric_operand_types(source: Text, hir: Text) -> Text {
         if function_open >= 0 {
             let mut cursor = skip_trivia(source, function_open)
             let mut last_primary = -1
+            let mut previous = -1
             while cursor < function_close {
                 let token = token_text(source, cursor)
                 # A conversion is one primary and its argument is not an
@@ -23656,7 +23679,11 @@ fn validate_numeric_operand_types(source: Text, hir: Text) -> Text {
                     if close > 0 {
                         advance = skip_trivia(source, close)
                     }
-                } else if arithmetic_operator(token) && last_primary >= 0 {
+                } else if arithmetic_operator(token) && last_primary >= 0 &&
+                          (previous == last_primary || token_text(source, previous) == ")" ||
+                           token_text(source, previous) == "]" || token_text(source, previous) == "}") {
+                    # A leading sign cannot borrow a left operand from another
+                    # expression. A closing delimiter can finish a call or group.
                     let right = skip_trivia(source, token_end(source, cursor))
                     let left_type = numeric_primary_type(
                         source, hir, function_open, last_primary)
@@ -23673,6 +23700,7 @@ fn validate_numeric_operand_types(source: Text, hir: Text) -> Text {
                           token_kind(source, cursor) == "identifier" {
                     last_primary = cursor
                 }
+                previous = cursor
                 if advance >= 0 {
                     cursor = advance
                 } else {

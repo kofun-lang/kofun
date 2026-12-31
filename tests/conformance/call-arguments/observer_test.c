@@ -28,6 +28,8 @@ static char *read_source(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 6 && strcmp(argv[1], "--compile-outcome") == 0)
+        return kofun_stage2_call_arguments_embedded_main(argc, argv);
     Stage2AuthorityContext context;
     Stage2AuthorityResult result;
     char *source;
@@ -72,6 +74,16 @@ int main(int argc, char **argv) {
         stage2_authority_result_destroy(&result);
         free(source);
         return 0;
+    }
+    if (argc == 3 && strcmp(argv[2], "primary-span") == 0) {
+        const Stage2StructuredDiagnostic *d = &context.diagnostic;
+        bool ok = result.exit_class == 1 && d->present && d->has_byte_span &&
+            !d->truncated && !d->related_count && result.diagnostic &&
+            !strcmp(d->fallback, result.diagnostic);
+        if (ok) printf("%s %" PRId64 "..%" PRId64 " %s\n", d->code, d->start, d->end, d->fallback);
+        stage2_authority_result_destroy(&result);
+        free(source);
+        return ok ? 0 : 1;
     }
     if (argc == 3 && strcmp(argv[2], "diagnostic") == 0) {
         if (result.diagnostic != NULL) fputs(result.diagnostic, stdout);
