@@ -41644,9 +41644,131 @@ static char *validate_authority_bindings(const char *source) {
     return owned_text(direct ? "direct" : "ok");
 }
 
+/* #1975. A `read` borrow of a record or enum that carries authority does not
+ * own it, so it can be neither returned nor moved. The flow walk gives direct
+ * authority parameters the same two refusals and does not carry composites. */
+static bool authority_read_composite_parameter(const char *source) {
+    int64_t function_start = next_function_start(source, 0);
+    int64_t length = (int64_t)strlen(source);
+    while (function_start < length) {
+        int64_t close = function_end(source, function_start);
+        int64_t parameters = parameter_open(source, function_start);
+        if (close < 0 || parameters < 0) return false;
+        int64_t parameters_close = balanced_end(source, parameters, "(", ")");
+        if (parameters_close < 0) return false;
+        int64_t cursor = skip_trivia(source, token_end(source, parameters));
+        while (cursor < parameters_close) {
+            if (token_equal(source, cursor, "read")) {
+                int64_t type_at =
+                    parameter_type_start(source, cursor, parameters_close);
+                if (type_at >= 0) {
+                    char *type = token_copy(source, type_at);
+                    char *path = composite_owned_path(source, type, "");
+                    bool carries = path[0] != '\0';
+                    free(path);
+                    free(type);
+                    if (carries) return true;
+                }
+            }
+            cursor = skip_trivia(source, token_end(source, cursor));
+        }
+        function_start = next_function_start(source, close);
+    }
+    return false;
+}
+
+static char *authority_borrowed_composite_use(
+    const char *source, int64_t previous, int64_t at,
+    int64_t declared_start, int64_t declared_end
+) {
+    char *following = token_copy(source, fixed_match_next(source, at));
+    bool returned = token_equal(source, previous, "return") &&
+        strcmp(following, "|>") != 0 && !authority_return_continues(following);
+    free(following);
+    if (returned) {
+        char *name = token_copy(source, at);
+        Buffer out;
+        buffer_init(&out);
+        buffer_format(&out, "error[E355]: `%s` is a read authority borrow and "
+            "cannot be returned as an owned value at byte %" PRId64, name, at);
+        free(name);
+        stage2_diagnostic_set("E355", at, token_end(source, at), true, out.data);
+        stage2_diagnostic_related(declared_start, declared_end, "borrowed here");
+        return out.data;
+    }
+    bool whole = expression_end(source, at) == token_end(source, at);
+    bool moved = token_equal(source, previous, "take") &&
+        move_statement_head(source, previous) &&
+        !move_statement_partial(source, at);
+    if (!moved && whole) {
+        char *mode = call_argument_expected_mode(source, at);
+        moved = strcmp(mode, "take") == 0;
+        free(mode);
+    }
+    if (moved || pipeline_subject_take(source, at)) {
+        return lower_error("E2S236", "unsupported authority flow shape", at);
+    }
+    return owned_text("");
+}
+
+static char *authority_borrowed_composite_uses(
+    const char *source, const char *hir
+) {
+    int64_t function_start = next_function_start(source, 0);
+    int64_t length = (int64_t)strlen(source);
+    while (function_start < length) {
+        int64_t close = function_end(source, function_start);
+        int64_t parameters = parameter_open(source, function_start);
+        if (close < 0 || parameters < 0) return owned_text("");
+        int64_t parameters_close = balanced_end(source, parameters, "(", ")");
+        if (parameters_close < 0) return owned_text("");
+        int64_t previous = parameters_close - 1;
+        int64_t cursor = skip_trivia(source, parameters_close);
+        while (cursor < close) {
+            if (strcmp(token_kind(source, cursor), "identifier") == 0) {
+                char *binding = hir_use_binding_id(hir, cursor);
+                bool borrowed = false;
+                if (binding[0] != '\0') {
+                    char *mode = hir_binding_field(hir, binding, 6);
+                    if (strcmp(mode, "read") == 0) {
+                        char *type = hir_binding_field(hir, binding, 5);
+                        char *path = composite_owned_path(source, type, "");
+                        borrowed = path[0] != '\0';
+                        free(path);
+                        free(type);
+                    }
+                    free(mode);
+                }
+                free(binding);
+                if (borrowed) {
+                    char *again = hir_use_binding_id(hir, cursor);
+                    char *start = hir_binding_field(hir, again, 8);
+                    char *end = hir_binding_field(hir, again, 9);
+                    char *refusal = authority_borrowed_composite_use(
+                        source, previous, cursor,
+                        decimal_value(start), decimal_value(end));
+                    free(end);
+                    free(start);
+                    free(again);
+                    if (refusal[0] != '\0') return refusal;
+                    free(refusal);
+                }
+            }
+            previous = cursor;
+            cursor = fixed_match_next(source, cursor);
+        }
+        function_start = next_function_start(source, close);
+    }
+    return owned_text("");
+}
+
 static char *validate_authority_uses(const char *source) {
     char *bindings = validate_authority_bindings(source);
-    if (strcmp(bindings, "direct")) return bindings;
+    bool direct = strcmp(bindings, "direct") == 0;
+    if (!strncmp(bindings, "error[", 6) ||
+        (!direct && !authority_read_composite_parameter(source))) {
+        return bindings;
+    }
     free(bindings);
 
     /* Only the eventual scope checkpoint publishes prefix facts. On a
@@ -41659,6 +41781,15 @@ static char *validate_authority_uses(const char *source) {
         free(hir);
         return owned_text("ok");
     }
+    char *borrowed = authority_borrowed_composite_uses(source, hir);
+    if (borrowed[0] != '\0' || !direct) {
+        hir_index_invalidate();
+        free(hir);
+        if (borrowed[0] != '\0') return borrowed;
+        free(borrowed);
+        return owned_text("ok");
+    }
+    free(borrowed);
     char *projection = authority_flow_query(source, hir);
 #ifdef KOFUN_AUTHORITY_FLOW_OBSERVE
     KOFUN_AUTHORITY_FLOW_OBSERVE(source, hir, projection);

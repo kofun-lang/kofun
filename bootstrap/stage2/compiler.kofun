@@ -29216,11 +29216,88 @@ fn validate_authority_bindings(source: Text) -> Text {
     return "ok"
 }
 
+# #1975. A `read` borrow of a record or enum that carries authority does not
+# own it, so it can be neither returned nor moved. The flow walk gives direct
+# authority parameters the same two refusals and does not carry composites.
+fn authority_read_composite_parameter(source: Text) -> Bool {
+    let mut function_start = next_function_start(source, 0)
+    while function_start < len(source) {
+        let close = function_end(source, function_start)
+        let parameters = parameter_open(source, function_start)
+        if close < 0 || parameters < 0 { return false }
+        let parameters_close = balanced_end(source, parameters, "(", ")")
+        if parameters_close < 0 { return false }
+        let mut cursor = skip_trivia(source, token_end(source, parameters))
+        while cursor < parameters_close {
+            if token_text(source, cursor) == "read" {
+                let type_at = parameter_type_start(source, cursor, parameters_close)
+                if type_at >= 0 &&
+                   len(composite_owned_path(source, token_text(source, type_at), "")) > 0 {
+                    return true
+                }
+            }
+            cursor = skip_trivia(source, token_end(source, cursor))
+        }
+        function_start = next_function_start(source, close)
+    }
+    return false
+}
+
+fn authority_borrowed_composite_use(source: Text, previous: Int, at: Int, name: Text) -> Text {
+    let following = token_text(source, fixed_match_next(source, at))
+    let before = token_text(source, previous)
+    if before == "return" && following != "|>" && !authority_return_continues(following) {
+        return "error[E355]: `" + name +
+            "` is a read authority borrow and cannot be returned as an owned value at byte " +
+            to_text(at)
+    }
+    let whole = expression_end(source, at) == token_end(source, at)
+    if (before == "take" && move_statement_head(source, previous) && !move_statement_partial(source, at)) ||
+       (whole && call_argument_expected_mode(source, at) == "take") ||
+       pipeline_subject_take(source, at) {
+        return authority_flow_unsupported(at)
+    }
+    return ""
+}
+
+fn authority_borrowed_composite_uses(source: Text, hir: Text) -> Text {
+    let mut function_start = next_function_start(source, 0)
+    while function_start < len(source) {
+        let close = function_end(source, function_start)
+        let parameters = parameter_open(source, function_start)
+        if close < 0 || parameters < 0 { return "" }
+        let parameters_close = balanced_end(source, parameters, "(", ")")
+        if parameters_close < 0 { return "" }
+        let mut previous = parameters_close - 1
+        let mut cursor = skip_trivia(source, parameters_close)
+        while cursor < close {
+            if token_kind(source, cursor) == "identifier" {
+                let binding = hir_use_binding_id(hir, cursor)
+                if binding != "" && hir_binding_field(hir, binding, 6) == "read" &&
+                   len(composite_owned_path(source, hir_binding_field(hir, binding, 5), "")) > 0 {
+                    let refusal = authority_borrowed_composite_use(
+                        source, previous, cursor, token_text(source, cursor)
+                    )
+                    if refusal != "" { return refusal }
+                }
+            }
+            previous = cursor
+            cursor = fixed_match_next(source, cursor)
+        }
+        function_start = next_function_start(source, close)
+    }
+    return ""
+}
+
 fn validate_authority_uses(source: Text) -> Text {
     let bindings = validate_authority_bindings(source)
-    if bindings != "direct" { return bindings }
+    if starts_with(bindings, "error[") { return bindings }
+    if bindings != "direct" && !authority_read_composite_parameter(source) { return bindings }
     let hir = build_scope_hir(source)
     if starts_with(hir, "error[") { return "ok" }
+    let borrowed = authority_borrowed_composite_uses(source, hir)
+    if borrowed != "" { return borrowed }
+    if bindings != "direct" { return bindings }
     let projection = authority_flow_query(source, hir)
     if starts_with(projection, "error[") { return projection }
     let entry = hir_record_start(projection, "entry-candidate", 0)

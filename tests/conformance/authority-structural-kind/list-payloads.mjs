@@ -194,6 +194,44 @@ example("phantom-growth", grow + pack("Skip[Grow[Int]]") + "\ntype Skip[T] = { n
 atMarker("boxed-list", pack("Box[@List[Int]]"), "E2S207", "unknown nominal type `List`");
 atMarker("boxed-bytes", pack("Box[@Bytes]"), "E2S205", "unbound type parameter `Bytes`");
 
+// #1975. A `read` borrow of an authority composite is not an owner. It can be
+// neither returned nor moved; `@` marks the borrowed name.
+const held = "type Held = { slot: RootAuthority, n: Int }\n";
+const sealed = "type Sealed = | None | Full(root: RootAuthority)\n";
+const relay = "fn relay(take h: Held) -> Held { return h }\n";
+const look = "fn look(read h: Held) -> Int { return h.n }\n";
+const eat = "fn eat(take h: Held) -> Int { return 0 }\n";
+const owned1975 = "`v` is a read authority borrow and cannot be returned as an owned value";
+const moved1975 = "unsupported authority flow shape";
+// E355 covers the returned name and relates the parameter it borrows.
+function escapes(name, marked) {
+    atMarker(name, marked, "E355", owned1975, 1);
+    const sample = cases.at(-1);
+    const at = Buffer.byteLength(sample.source.slice(0, sample.source.indexOf("read v:") + "read ".length));
+    sample.related = ["related|" + at + "|" + (at + 1) + "|borrowed here"];
+}
+escapes("borrow-return-record", held + "fn f(read v: Held) -> Held { return @v }");
+escapes("borrow-return-enum", sealed + "fn f(read v: Sealed) -> Sealed { return @v }");
+escapes("borrow-return-branch",
+    held + relay + "fn f(read v: Held, n: Int) -> Held {\n    if n == 0 {\n        return @v\n    }\n    return relay(v)\n}");
+escapes("borrow-return-environment",
+    "type Granted = { grant: EnvironmentAuthority }\nfn f(read v: Granted) -> Granted { return @v }");
+atMarker("borrow-take", held + eat + "fn f(read v: Held) -> Int { return eat(@v) }", "E2S236", moved1975);
+atMarker("borrow-take-second",
+    held + "fn two(n: Int, take h: Held) -> Int { return n }\nfn f(read v: Held) -> Int { return two(1, @v) }",
+    "E2S236", moved1975);
+atMarker("borrow-take-statement", held + "fn f(read v: Held) -> Int {\n    take @v\n    return 0\n}",
+    "E2S236", moved1975);
+atMarker("borrow-take-pipeline", held + relay + "fn f(read v: Held) -> Held { return @v |> relay() }",
+    "E2S236", moved1975);
+example("borrow-read-argument", held + look + "fn f(read v: Held) -> Int { return look(v) }");
+example("borrow-read-pipeline", held + look + "fn f(read v: Held) -> Int { return v |> look() }");
+example("borrow-read-field", held + "fn f(read v: Held) -> Int { return v.n }");
+example("borrow-shadowed",
+    held + relay + "fn f(read v: Held, take w: Held) -> Held {\n    let v: Held = relay(w)\n    return v\n}");
+example("borrow-owner-return", held + "fn f(take v: Held) -> Held { return v }");
+example("borrow-no-authority", "type Plain = { n: Int }\nfn f(read v: Plain) -> Plain { return v }");
+
 function run(tool, args, sample) {
     const r = spawnSync(tool, args, { encoding: "utf8" });
     if (r.error) throw r.error;
@@ -240,7 +278,8 @@ function adapters(sample, input, prefix) {
             assert.equal(rows[2], "code|" + code, sample.name);
             if (sample.span) {
                 assert.equal(rows[0], "count|0", sample.name);
-                assert.deepEqual(rows.slice(3), ["primary|" + sample.span.join("|")], sample.name);
+                assert.deepEqual(rows.slice(3),
+                    ["primary|" + sample.span.join("|"), ...(sample.related ?? [])], sample.name);
             }
             assert.equal(fs.existsSync(out + ".c"), !sample.error && entry === "cli", out);
         }
