@@ -19418,12 +19418,22 @@ static bool int_step_value(const char *source, const char *hir, int64_t start, i
     return integer;
 }
 
+/* Keep initializer names stable across ? and its longer explicit match. */
+static void int_step_name(char *out, size_t size, const char *prefix,
+                          const char *binding, int64_t origin, int64_t at) {
+    if (*binding) {
+        (void)snprintf(out, size, "%sb%s_%" PRId64, prefix, binding, at - origin);
+    } else {
+        (void)snprintf(out, size, "%s%" PRId64, prefix, at);
+    }
+}
+
 /* The original emitter already checked the operand. Fold flat arithmetic
  * chains iteratively. Calls receive only completed argument values. */
 static char *emit_condition_int_steps(
     const char *source, const char *hir, int64_t start, int64_t end,
     const char *target, const char *indent, const char *guard, int64_t level,
-    const McEvaluation *eval
+    const char *binding, int64_t origin, const McEvaluation *eval
 ) {
     Buffer out;
     /* Check arguments at their own expression boundary. An Int parameter
@@ -19432,7 +19442,7 @@ static char *emit_condition_int_steps(
     if (integer && level < 2 && (level == 1 || arithmetic_expression_end(source, start) == end)) {
         int64_t stop = level == 0 ? product_end(source, start) : unary_end(source, start);
         if (stop <= start || stop > end) return lower_error("E2S12", "invalid Int expression", start);
-        char *first = emit_condition_int_steps(source, hir, start, stop, target, indent, guard, level + 1, eval);
+        char *first = emit_condition_int_steps(source, hir, start, stop, target, indent, guard, level + 1, binding, origin, eval);
         if (stop == end || strncmp(first, "error[", 6) == 0) return first;
         buffer_init(&out);
         buffer_append(&out, first);
@@ -19446,9 +19456,9 @@ static char *emit_condition_int_steps(
                 free(out.data);
                 return lower_error("E2S12", "invalid Int expression", op);
             }
-            char operand[48];
-            (void)snprintf(operand, sizeof(operand), "kofun_operand_%" PRId64, op);
-            char *steps = emit_condition_int_steps(source, hir, right, stop, operand, indent, guard, level + 1, eval);
+            char operand[80];
+            int_step_name(operand, sizeof(operand), "kofun_operand_", binding, origin, op);
+            char *steps = emit_condition_int_steps(source, hir, right, stop, operand, indent, guard, level + 1, binding, origin, eval);
             if (strncmp(steps, "error[", 6) == 0) { free(out.data); return steps; }
             buffer_format(&out, "%s%s%s = %s(%s, %s);\n%s", steps, indent, target, operation, target, operand, guard);
             free(steps);
@@ -19459,12 +19469,12 @@ static char *emit_condition_int_steps(
     if (integer && token_equal(source, start, "(") && balanced_end(source, start, "(", ")") == end) {
         int64_t inner = expression_end(source, next);
         if (inner > next && inner < end) {
-            return emit_condition_int_steps(source, hir, next, inner, target, indent, guard, 0, eval);
+            return emit_condition_int_steps(source, hir, next, inner, target, indent, guard, 0, binding, origin, eval);
         }
     }
     if (level == 2 && (token_equal(source, start, "+") ||
                        (token_equal(source, start, "-") && !int_min_operand(source, next, end)))) {
-        char *value = emit_condition_int_steps(source, hir, next, end, target, indent, guard, 2, eval);
+        char *value = emit_condition_int_steps(source, hir, next, end, target, indent, guard, 2, binding, origin, eval);
         if (strncmp(value, "error[", 6) == 0 || token_equal(source, start, "+")) return value;
         buffer_init(&out);
         buffer_format(&out, "%s%s%s = kofun_neg(%s);\n%s", value, indent, target, target, guard);
@@ -19493,10 +19503,10 @@ static char *emit_condition_int_steps(
             if (slots) {
                 (void)snprintf(local, sizeof(local), "kofun_call_arg_%" PRId64 "_%" PRId64, start, index);
             } else {
-                (void)snprintf(local, sizeof(local), "kofun_argument_%" PRId64, argument);
+                int_step_name(local, sizeof(local), "kofun_argument_", binding, origin, argument);
             }
             index++;
-            char *steps = emit_condition_int_steps(source, hir, argument, bound, local, indent, guard, 0, eval);
+            char *steps = emit_condition_int_steps(source, hir, argument, bound, local, indent, guard, 0, binding, origin, eval);
             if (strncmp(steps, "error[", 6) == 0) {
                 free(out.data);
                 free(arguments.data);
@@ -19542,7 +19552,7 @@ static char *emit_condition_int_steps(
  * Consume the checked expression and return its replacement or diagnostic. */
 static char *ordered_int_steps(
     const char *source, const char *hir, int64_t start, int64_t end,
-    const char *failure, Buffer *emitted, char *value
+    const char *failure, Buffer *emitted, char *value, const char *binding
 ) {
     if (!strncmp(value, "error[", 6)) return value;
     if (!condition_needs_steps(source, start, end) ||
@@ -19552,10 +19562,12 @@ static char *ordered_int_steps(
     Buffer target, guard;
     buffer_init(&target);
     buffer_init(&guard);
-    buffer_format(&target, "kofun_ordered_%" PRId64, start);
+    char name[80];
+    int_step_name(name, sizeof(name), "kofun_ordered_", binding, start, start);
+    buffer_append(&target, name);
     buffer_format(&guard, "    if (kofun_failed) return %s;\n", failure);
     McEvaluation eval = {false, -1, "", "", failure};
-    char *steps = emit_condition_int_steps(source, hir, start, end, target.data, "    ", guard.data, 0, &eval);
+    char *steps = emit_condition_int_steps(source, hir, start, end, target.data, "    ", guard.data, 0, binding, start, &eval);
     free(guard.data);
     if (!strncmp(steps, "error[", 6)) {
         free(target.data);
@@ -19582,7 +19594,7 @@ static char *checked_int_steps(
     }
     bool integer = !strcmp(actual, "Int");
     free(actual);
-    return integer ? ordered_int_steps(source, hir, start, end, failure, emitted, value) : value;
+    return integer ? ordered_int_steps(source, hir, start, end, failure, emitted, value, "") : value;
 }
 
 static char *emit_condition_int_operand(
@@ -19591,7 +19603,7 @@ static char *emit_condition_int_operand(
     const McEvaluation *eval
 ) {
     if (condition_needs_steps(source, start, end) || (eval->outer >= 0 && mc_has_site(hir, start, end))) {
-        return emit_condition_int_steps(source, hir, start, end, target, indent, guard, 0, eval);
+        return emit_condition_int_steps(source, hir, start, end, target, indent, guard, 0, "", 0, eval);
     }
     Buffer out;
     buffer_init(&out);
@@ -20561,7 +20573,7 @@ static char *emit_value_branch_into(
         Buffer emitted;
         buffer_init(&emitted);
         if (!strcmp(type, "Int"))
-            value = ordered_int_steps(source, hir, cursor, end, failure_result, &emitted, value);
+            value = ordered_int_steps(source, hir, cursor, end, failure_result, &emitted, value, "");
         free(type);
         if (!strncmp(value, "error[", 6)) {
             free(emitted.data);
@@ -30775,7 +30787,7 @@ static char *emit_scalar_print(
         return lower_error("E2S15", "print requires a scalar, got List[Text]", value_start);
     }
     if (!strcmp(value_type, "Int")) {
-        value = ordered_int_steps(source, hir, value_start, value_end, failure_result, emitted, value);
+        value = ordered_int_steps(source, hir, value_start, value_end, failure_result, emitted, value, "");
         if (!strncmp(value, "error[", 6)) {
             free(value_type);
             return value;
@@ -32130,7 +32142,7 @@ static char *lower_body_with_workspace(
                 );
             }
             if (!strcmp(binding_type, "Int")) {
-                value = ordered_int_steps(source, hir, value_start, value_end, failure_result, &emitted, value);
+                value = ordered_int_steps(source, hir, value_start, value_end, failure_result, &emitted, value, binding_id);
                 if (!strncmp(value, "error[", 6)) {
                     free(record_type_owned);
                     free(binding_type);
@@ -57085,7 +57097,7 @@ static char *mc_store(McBody *ctx, int64_t start, int64_t end, const char *ty,
         const char *temp = cp_format(a, "kofun_match_sum_%" PRId64, start);
         const char *guard = cp_format(a, "        if (kofun_failed) return %s;\n", ctx->failure);
         McEvaluation eval = {ctx->is_main, ctx->outer, ctx->cleanup, ctx->comma, ctx->failure};
-        char *steps = emit_condition_int_steps(s, hir, start, end, temp, "        ", guard, 0, &eval);
+        char *steps = emit_condition_int_steps(s, hir, start, end, temp, "        ", guard, 0, "", 0, &eval);
         if (cp_error_p(steps)) return steps;
         buffer_format(out, "%s        %s = %s;\n", steps, dest, temp);
         free(steps);

@@ -1,7 +1,7 @@
 # Which ledger functions does the Kofun half mirror? (#1514, parent #1401)
 #
 # This map describes every row of undefended.tsv at its recorded measurement:
-# 372 functions; 284 same-name, 65 other-name, 23 c-only.
+# 372 functions; 283 same-name, 66 other-name, 23 c-only.
 # It answers whether the Kofun half does the work, and under what name.
 # It does NOT prove semantic agreement. A name match cannot prove behavior.
 #
@@ -39,7 +39,7 @@ argument_position_lambda	same-name	argument_position_lambda	-
 arithmetic_expression_end	same-name	arithmetic_expression_end	-
 authority_binding_misuse	same-name	authority_binding_misuse	-
 balanced_end	same-name	balanced_end	-
-binding_has_use	same-name	binding_has_use	-
+binding_has_use	other-name	binding_is_read	#1972. The measured binding scan now excludes assignment targets in both halves.
 borrowed_collection_check	same-name	borrowed_collection_check	-
 buffer_format	c-only	-	varargs formatting; the bootstrap subset has neither va_list nor a growable buffer
 buffer_reserve	c-only	-	growable Buffer; the Kofun half concatenates Text and has no capacity to reserve

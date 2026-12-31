@@ -14088,9 +14088,16 @@ fn condition_int_operation(op: Text) -> Text {
 
 # The usual expression emitter has already checked the full operand. Keep
 # a flat sum or product iterative. Each call takes only completed values.
+# A preceding ? and its explicit match have different source lengths.
+# Name initializer temporaries by binding and offset within that expression.
+fn int_step_name(prefix: Text, binding: Text, origin: Int, at: Int) -> Text {
+    if binding == "" { return prefix + to_text(at) }
+    return prefix + "b" + binding + "_" + to_text(at - origin)
+}
+
 fn emit_condition_int_steps(
     source: Text, hir: Text, start: Int, end: Int, target: Text,
-    indent: Text, guard: Text, level: Int,
+    indent: Text, guard: Text, level: Int, binding: Text, origin: Int,
     main: Bool, outer: Int, cleanup: Text, comma: Text, failure: Text
 ) -> Text {
     # Check arguments at their own expression boundary. An Int parameter
@@ -14101,7 +14108,7 @@ fn emit_condition_int_steps(
         let mut stop = unary_end(source, start)
         if level == 0 { stop = product_end(source, start) }
         if stop <= start || stop > end { return lower_error("E2S12", "invalid Int expression", start) }
-        let mut out = emit_condition_int_steps(source, hir, start, stop, target, indent, guard, level + 1, main, outer, cleanup, comma, failure)
+        let mut out = emit_condition_int_steps(source, hir, start, stop, target, indent, guard, level + 1, binding, origin, main, outer, cleanup, comma, failure)
         if starts_with(out, "error[") { return out }
         while stop < end {
             let op = skip_trivia(source, stop)
@@ -14112,8 +14119,8 @@ fn emit_condition_int_steps(
             if operation == "" || stop <= right || stop > end {
                 return lower_error("E2S12", "invalid Int expression", op)
             }
-            let operand = "kofun_operand_" + to_text(op)
-            let steps = emit_condition_int_steps(source, hir, right, stop, operand, indent, guard, level + 1, main, outer, cleanup, comma, failure)
+            let operand = int_step_name("kofun_operand_", binding, origin, op)
+            let steps = emit_condition_int_steps(source, hir, right, stop, operand, indent, guard, level + 1, binding, origin, main, outer, cleanup, comma, failure)
             if starts_with(steps, "error[") { return steps }
             out = out + steps + indent + target + " = " + operation + "(" + target + ", " + operand + ");\n" + guard
         }
@@ -14124,11 +14131,11 @@ fn emit_condition_int_steps(
     if integer && first == "(" && balanced_end(source, start, "(", ")") == end {
         let inner = expression_end(source, next)
         if inner > next && inner < end {
-            return emit_condition_int_steps(source, hir, next, inner, target, indent, guard, 0, main, outer, cleanup, comma, failure)
+            return emit_condition_int_steps(source, hir, next, inner, target, indent, guard, 0, binding, origin, main, outer, cleanup, comma, failure)
         }
     }
     if level == 2 && (first == "+" || (first == "-" && !int_min_operand(source, next, end))) {
-        let value = emit_condition_int_steps(source, hir, next, end, target, indent, guard, 2, main, outer, cleanup, comma, failure)
+        let value = emit_condition_int_steps(source, hir, next, end, target, indent, guard, 2, binding, origin, main, outer, cleanup, comma, failure)
         if starts_with(value, "error[") || first == "+" { return value }
         return value + indent + target + " = kofun_neg(" + target + ");\n" + guard
     }
@@ -14148,10 +14155,10 @@ fn emit_condition_int_steps(
             if bound <= argument || bound >= end {
                 return lower_error("E2S12", "invalid Int expression", argument)
             }
-            let mut local = "kofun_argument_" + to_text(argument)
+            let mut local = int_step_name("kofun_argument_", binding, origin, argument)
             if slots { local = "kofun_call_arg_" + to_text(start) + "_" + to_text(index) }
             index = index + 1
-            let steps = emit_condition_int_steps(source, hir, argument, bound, local, indent, guard, 0, main, outer, cleanup, comma, failure)
+            let steps = emit_condition_int_steps(source, hir, argument, bound, local, indent, guard, 0, binding, origin, main, outer, cleanup, comma, failure)
             if starts_with(steps, "error[") { return steps }
             prefix = prefix + steps
             if arguments != "" { arguments = arguments + ", " }
@@ -14187,12 +14194,12 @@ fn ordered_int_name(start: Int) -> Text {
     return "kofun_ordered_" + to_text(start)
 }
 
-fn ordered_int_steps(source: Text, hir: Text, start: Int, end: Int, ty: Text, failure: Text) -> Text {
+fn ordered_int_steps(source: Text, hir: Text, start: Int, end: Int, ty: Text, failure: Text, binding: Text) -> Text {
     if ty != "Int" || !condition_needs_steps(source, start, end) ||
        mc_has_site(hir, start, end) || arithmetic_expression_end(source, start) != end { return "" }
     let guard = "    if (kofun_failed) return " + failure + ";\n"
-    return emit_condition_int_steps(source, hir, start, end, ordered_int_name(start), "    ", guard,
-                                    0, false, -1, "", "", failure)
+    return emit_condition_int_steps(source, hir, start, end, int_step_name("kofun_ordered_", binding, start, start),
+                                    "    ", guard, 0, binding, start, false, -1, "", "", failure)
 }
 
 # Print, initializers and branches already know the expression type.
@@ -14205,7 +14212,7 @@ fn checked_int_steps(
     if actual == "Decimal" || actual == "Float" {
         return lower_error("E2S15", "expected an Int result, got " + actual, start)
     }
-    return ordered_int_steps(source, hir, start, end, actual, failure)
+    return ordered_int_steps(source, hir, start, end, actual, failure, "")
 }
 
 fn ordered_int_value(value: Text, start: Int, steps: Text) -> Text {
@@ -14219,7 +14226,7 @@ fn emit_condition_int_operand(
     main: Bool, outer: Int, cleanup: Text, comma: Text, failure: Text
 ) -> Text {
     if condition_needs_steps(source, start, end) || (outer >= 0 && mc_has_site(hir, start, end)) {
-        return emit_condition_int_steps(source, hir, start, end, target, indent, guard, 0,
+        return emit_condition_int_steps(source, hir, start, end, target, indent, guard, 0, "", 0,
                                         main, outer, cleanup, comma, failure)
     }
     return indent + "int64_t " + target + " = " + value + ";\n" + guard
@@ -15154,7 +15161,7 @@ fn emit_value_branch_into(
             }
             return lower_error("E2S28", "value-position if branch must produce Int, got " + actual, cursor)
         }
-        let ordered = ordered_int_steps(source, hir, cursor, end, actual, failure_result)
+        let ordered = ordered_int_steps(source, hir, cursor, end, actual, failure_result, "")
         if starts_with(ordered, "error[") { return ordered }
         if ordered != "" {
             return ordered + "    " + target + " = " + ordered_int_name(cursor) + ";\n" +
@@ -21246,7 +21253,7 @@ fn emit_scalar_print(
         return "error[E2S15]: print requires a scalar, got List[Text] at byte " +
             to_text(value_start)
     }
-    let ordered = ordered_int_steps(source, hir, value_start, value_end, value_type, failure_result)
+    let ordered = ordered_int_steps(source, hir, value_start, value_end, value_type, failure_result, "")
     if starts_with(ordered, "error[") { return ordered }
     value = ordered_int_value(value, value_start, ordered)
     return ordered + emit_print_value(value_type, value, failure_result)
@@ -22331,10 +22338,10 @@ fn lower_body(
                     return "error[E2S144]: mutable Decimal, DecimalResult, Float, and Text bindings are outside this lowering slice at byte " +
                     to_text(value_start)
                 }
-                let ordered = ordered_int_steps(source, hir, value_start, value_end, inferred_type, failure_result)
+                let ordered = ordered_int_steps(source, hir, value_start, value_end, inferred_type, failure_result, binding_id)
                 if starts_with(ordered, "error[") { return ordered }
                 emitted = emitted + ordered
-                initializer = ordered_int_value(initializer, value_start, ordered)
+                if ordered != "" { initializer = int_step_name("kofun_ordered_", binding_id, value_start, value_start) }
                 emitted = emitted + "    " + c_type + " " + storage + " = " +
                 initializer + ";\n"
                 # #1628. Preserve initializer failure and effects.
@@ -46376,7 +46383,7 @@ fn mc_store(source: Text, hir: Text, start: Int, end: Int, ty: Text, dest: Text,
         if starts_with(checked, "error[") { return checked }
         let temp = "kofun_match_sum_" + to_text(at)
         let guard = "        if (kofun_failed) return " + failure + ";\n"
-        let steps = emit_condition_int_steps(source, hir, at, stop, temp, "        ", guard, 0,
+        let steps = emit_condition_int_steps(source, hir, at, stop, temp, "        ", guard, 0, "", 0,
                                              main, outer, cleanup, comma, failure)
         if starts_with(steps, "error[") { return steps }
         return steps + "        " + dest + " = " + temp + ";\n"
