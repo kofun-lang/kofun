@@ -19,7 +19,25 @@ const calls = [
 const label = 'fn label() -> Text { return "ok" }\n';
 const show = 'fn show(n: Int) -> Text { return to_text(n) }\n';
 const size = 'fn size(read t: Text) -> Int { return len(t) }\n';
+
+// #1963. Every shape gets both numeric domains, including a signed
+// computation that must retain its whole span even when grouped.
+function fractional(type, suffix) {
+  const name = type.toLowerCase() + '-';
+  const value = '1.75' + suffix;
+  const expression = value + ' * 2.0' + suffix + ' + 1.0' + suffix;
+  return [
+    [name + 'literal', type, '', value],
+    [name + 'group', type, '', '-((' + expression + '))'],
+    [name + 'alias', type, 'let n = ' + value + ' let copy = n ', 'copy'],
+    [name + 'annotated', type, 'let n: ' + type + ' = ' + value + ' ', 'n'],
+  ];
+}
+
 const argumentsByType = [
+  ...fractional('Decimal', ''),
+  ...fractional('Float', 'f64'),
+  ['decimal-conversion', 'Decimal', '', 'Decimal.from_int(7)'],
   ['pipeline-text', 'Text', '', '((7 |> show()))', show],
   ['pipeline-alias', 'Text', 'let answer = (7 |> show()) ', 'answer', show],
   ['pipeline-length', 'Int', '', '("1234567" |> size())', size],
@@ -42,7 +60,10 @@ const argumentsByType = [
 ];
 
 export function cases() {
-  const samples = [...priorErrors(), ...signedPipelines(), ...shadowedCalls(), ...lexicalPipelines()];
+  const samples = [
+    ...priorErrors(), ...signedPipelines(), ...shadowedCalls(), ...lexicalPipelines(),
+    ...numericNeighbors(), ...lexicalArguments(),
+  ];
   for (const [shape, declaration, callee, slot, call, answer] of calls) {
     const [left, right] = call.split('§');
     for (const [origin, type, setup, value, helper = ''] of argumentsByType) {
@@ -53,21 +74,46 @@ export function cases() {
       const definitions = declaration + '\n' + helper;
       // Exercise both forward references and declarations before use.
       const forward = origin === 'group-result' || origin === 'annotated' || origin === 'computed' ||
-        origin === 'pipeline-alias';
+        origin === 'pipeline-alias' || origin.endsWith('-annotated');
       const prefix = (forward ? '' : definitions) + main + left;
       const source = prefix + value + tail + (forward ? definitions : '');
       if (ok) {
         samples.push({name, source, expected: {output: answer + '\n'}});
         continue;
       }
-      const start = Buffer.byteLength(prefix);
-      // Existing Bool and List failures are point diagnostics.
-      const end = type === 'Text' ? start + Buffer.byteLength(value) : start;
-      const message = 'error[E2S15]: Core function `' + callee + '` expects Int for argument ' +
-        slot + ', got ' + type + ' at byte ' + start + '\n';
-      samples.push({name, source, expected: {code: 'E2S15', message, start, end}});
+      samples.push({name, source, expected: wrongArgument(callee, slot, type, prefix, value)});
     }
   }
+  return samples;
+}
+
+function wrongArgument(callee, slot, type, prefix, value) {
+  const start = Buffer.byteLength(prefix);
+  // Existing Bool and List failures are point diagnostics.
+  const end = type === 'Bool' || type === 'List[Int]' ? start : start + Buffer.byteLength(value);
+  const message = 'error[E2S15]: Core function `' + callee + '` expects Int for argument ' +
+    slot + ', got ' + type + ' at byte ' + start + '\n';
+  return {code: 'E2S15', message, start, end};
+}
+
+// A following comparison is outside the argument. Keep it on the same
+// line so a classifier that reads up to the newline gets this wrong.
+function numericNeighbors() {
+  const main = identity + '\nfn main() -> Int { ';
+  const call = 'let x = identity(';
+  const tail = ') if (1 == 1) { print(x) } return 0 }\n';
+  const samples = [];
+  for (const [type, value] of [['Float', '+1.75f64'], ['Decimal', '+1.75']]) {
+    const domain = type.toLowerCase();
+    const prefix = main + 'let n = ' + value + ' ' + call;
+    samples.push({name: 'following-' + domain, source: main + call + value + tail,
+      expected: wrongArgument('identity', 1, type, main + call, value)});
+    samples.push({name: 'inferred-' + domain, source: prefix + 'n' + tail,
+      expected: wrongArgument('identity', 1, type, prefix, 'n')});
+  }
+  samples.push({name: 'following-int', source: main + call + '7 // 2' + tail, expected: {output: '3\n'}});
+  samples.push({name: 'int-then-convert', source: identity +
+    '\nfn main() -> Int { print(Decimal.from_int(identity(7))) return 0 }\n', expected: {output: '7e0\n'}});
   return samples;
 }
 
@@ -119,6 +165,41 @@ function signedPipelines() {
     samples.push({name, source: before + '- ' + right + suffix,
       expected: {code: 'E2S100', message, start, end: start + 1}});
   }
+  return samples;
+}
+
+// A lexical callee has Int slots, including when a top-level function
+// with the same spelling has a different parameter type.
+function lexicalArguments() {
+  const samples = [];
+  const shadow = 'fn step(read text: Text) -> Int { return len(text) }\n';
+  const main = 'fn main() -> Int { ';
+  const end = ' }\n';
+  const one = main + 'return relay(n => n)' + end;
+  const two = main + 'return relay((a,b) => a + b)' + end;
+  for (const [site, head, tail, slot] of [
+    ['lambda', main + 'let step = (n: Int) => n ', '', 1],
+    ['lambda-hidden', shadow + main + 'let step = n => n ', '', 1],
+    ['lambda-pair', main + 'let step = (a,b) => a + b ', '', 2],
+    ['parameter', 'fn relay(step: Int -> Int) -> Int { ', one, 1],
+    ['parameter-hidden', shadow + 'fn relay(step: (Int) -> Int) -> Int { ', one, 1],
+    ['parameter-pair', 'fn relay(step: (Int,Int) -> Int) -> Int { ', two, 2],
+  ]) {
+    for (const [origin, type, setup, value] of [
+      ['decimal', 'Decimal', '', '1.75'],
+      ['float', 'Float', '', '-((1.75f64))'],
+      ['alias', 'Float', 'let price = 1.75f64 let copy = price ', 'copy'],
+      ['conversion', 'Decimal', '', 'Decimal.from_int(2)'],
+      ['text', 'Text', '', '"あ"'],
+    ]) {
+      const prefix = head + setup + (slot === 1 ? 'return step(' : 'return step(3, ');
+      const source = prefix + value + ')' + end + tail;
+      samples.push({name: site + '-' + origin, source, expected: wrongArgument('step', slot, type, prefix, value)});
+    }
+  }
+  samples.push({name: 'parameter-hidden-int', source: shadow +
+    'fn relay(step: Int -> Int) -> Int { return step(7) }\n' +
+    'fn main() -> Int { print(relay(n => n + 1)) return 0 }\n', expected: {output: '8\n'}});
   return samples;
 }
 

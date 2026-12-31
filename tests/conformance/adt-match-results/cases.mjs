@@ -35,7 +35,7 @@ function focused(name, type, left, right, options = {}) {
     const end = size(source);
     source += (options.after ?? "") + " }\nfn main() {}\n";
     const position = options.position ?? "return";
-    const sample = { name, source, flat: options.flat, cleanup: options.cleanup };
+    const sample = { name, source, cleanup: options.cleanup };
     if (options.error) {
         const [message, index, token, code = "E2S30"] = options.error;
         let span = index === -1 ? { start, end } : arms[index];
@@ -115,11 +115,11 @@ function extraCases() {
         }),
         focused("field-comparison", "Bool", "p.n == 2", "false", projecting),
         focused("field-conflict", "Int", "p.n == 2", "0", { ...projecting, error: [conflict, 1] }),
-        focused("value-if", "Int", "1", "2", { ...inside, flat: true }),
+        focused("value-if", "Int", "1", "2", inside),
         focused("value-if-conflict", "Int", "1", '"x"', { ...inside, error: [conflict, 1] }),
-        focused("print-parameter", "Int", "print", "0", { params: ", print: Int", flat: true }),
+        focused("print-parameter", "Int", "print", "0", { params: ", print: Int" }),
         focused("declared-print", "Int", "print(3)", "0", {
-            extra: "fn print(n: Int) -> Int { return n + 7 }", flat: true,
+            extra: "fn print(n: Int) -> Int { return n + 7 }",
         }),
         {
             name: "builtin-print-group",
@@ -127,7 +127,7 @@ function extraCases() {
             expected: { start: size(group), end: size(group),
                 message: "value-position match arm must produce Int, not Void" },
         },
-        focused("constant", "Int", "N", "0", { extra: "let N = 9", flat: true }),
+        focused("constant", "Int", "N", "0", { extra: "let N = 9" }),
         focused("all-if-exit", "Int", "if true { return 1 } else { return 2 }", "return 0", {
             error: [never, -1],
         }),
@@ -254,8 +254,6 @@ export function samples() {
         const bytes = Buffer.from(sample.source);
         match.start = bytes.indexOf("match ");
         match.end = bytes.indexOf("}", match.arms.at(-1).end + 2) + 1;
-        sample.flat = match.type === "Int" && match.position !== "argument" &&
-            match.arms.every(arm => arm.kind === "value");
         sample.expected = { matches: [match] };
     }
     const nested = joins();
@@ -263,7 +261,6 @@ export function samples() {
         if (sample.expected.reason) {
             sample.expected.message = sample.expected.reason === "NeverNotRepresented" ? never : conflict;
         }
-        sample.flat = ["inner-return", "inner-let", "inner-assign", "siblings"].includes(sample.name);
     }
     return [...cases, ...nested, ...extraCases(), ...callCases(), ...subsequent()];
 }

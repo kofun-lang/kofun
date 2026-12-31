@@ -3,8 +3,9 @@
 Run `task adt-pattern-ownership` to check the ownership pass in the hosted
 compiler and the C seed at O0 and O2. The driver in this directory exposes
 the private query. The command-line compiler uses the same checks before
-lowering. Acceptance by the ownership pass alone does not enable execution
-of general patterns or expand the existing Result lowering.
+lowering. The [C11 gate](../adt-match-c11/README.md) checks the resulting
+dispatch, transfers and cleanup. Ordinary compilation can still diagnose
+a Core restriction after ownership succeeds.
 
 ## Reading a trace
 

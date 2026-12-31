@@ -1922,6 +1922,8 @@ tests/stage2/text-escapes/reject_nul.kofun
 tests/stage2/text-escapes/reject_unicode.kofun
 tests/stage2/text-escapes/reject_unknown.kofun
 tests/stage2/unused-function/all_called.kofun
+tests/stage2/unused-function/assigned_only.kofun
+tests/stage2/unused-function/assigned_trap.kofun
 tests/stage2/unused-function/called_lambda.kofun
 tests/stage2/unused-function/uncalled.kofun
 tests/stage2/unused-function/uncalled_lambda.kofun

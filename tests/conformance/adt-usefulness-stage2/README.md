@@ -43,10 +43,12 @@ the grammar of this production profile.
   guards without requiring a value from a statement arm. If an earlier
   function header is invalid, the Core checker retains its diagnostic
   and its original token and IR outputs.
-* A complete general match still stops at the existing `E2S24` backend
-  boundary with exit 3. Coverage errors exit 1. Both leave existing C,
-  IR and token files intact. Syntax-only projection retains its own
-  recovery behavior and file-wide bounds.
+* Complete cases run with concrete arguments, including those at the
+  profile limits. The gate compares C, IR and tokens across all three
+  builds, then compiles the identical C once and checks the printed values.
+  Coverage errors exit 1 and leave existing C, IR and token files intact.
+  Syntax-only projection retains its own recovery behavior and file-wide
+  bounds.
 
 For `v: Opt[Opt[Int]]`, `Some(None)` now tests the inner constructor.
 The old shadowing example in the generic ADT gate binds `Some(part)` to

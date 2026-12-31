@@ -1,5 +1,6 @@
 adt	910988203
 adt-exhaustiveness	10924402202
+adt-match-c11	445029910007
 adt-match-results	268263319571
 adt-match-v2-contract	330168696
 adt-pattern-hir	60466787146

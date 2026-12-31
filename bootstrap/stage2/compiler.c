@@ -1778,15 +1778,27 @@ static int64_t pattern_arm_arrow(
     return -1;
 }
 
+static const char *mc_site(const char *, int64_t);
+static char *pattern_listing(const char *, const char *);
+
 static char *parse_pattern_trees(const char *source) {
+    return pattern_listing(source, NULL);
+}
+
+/* Each checked match already satisfies its own 512-node bound. Retain
+ * global occurrence IDs and the syntax budget for all other patterns. */
+static char *pattern_listing(const char *source, const char *plan) {
     int64_t length = source_length(source);
     Buffer tree;
     buffer_init(&tree);
-    buffer_append(
-        &tree,
-        "kofun-pattern-tree/v1\n"
-        "limits|depth|32|nodes-per-compilation|256\n"
-    );
+    buffer_append(&tree, "kofun-pattern-tree/v1\n");
+    if (!plan) buffer_append(&tree, "limits|depth|32|nodes-per-compilation|256\n");
+    else {
+        int64_t budget = PATTERN_NODE_LIMIT;
+        for (const char *p = strstr(plan, "\nmc-site|"); p; p = strstr(p + 1, "\nmc-site|"))
+            budget += 512;
+        buffer_format(&tree, "limits|depth|32|nodes-per-compilation|%" PRId64 "\n", budget);
+    }
     int64_t cursor = skip_lexical_trivia(source, 0);
     int64_t match_id = 0;
     PatternParser parser;
@@ -1809,9 +1821,12 @@ static char *parse_pattern_trees(const char *source) {
                     source,
                     token_end(source, open)
                 );
+                bool own_limit = plan && mc_site(plan, cursor);
                 int64_t arm_id = 0;
                 while (arm_cursor < close &&
                        !token_equal(source, arm_cursor, "}")) {
+                    int64_t shared = parser.nodes;
+                    if (own_limit) parser.nodes = 0;
                     int64_t checkpoint_node_id = parser.next_node_id;
                     int64_t checkpoint_nodes = parser.nodes;
                     int64_t checkpoint_errors = parser.errors;
@@ -1843,6 +1858,7 @@ static char *parse_pattern_trees(const char *source) {
                             false
                         );
                     }
+                    if (own_limit) parser.nodes = shared;
                     buffer_append(&arms, pattern.records.data);
                     free(pattern.records.data);
                     int64_t arrow = pattern_arm_arrow(
@@ -2058,7 +2074,14 @@ static char *pattern_duplicate_binding_error(
 
 static char *ac_after_surface(const char *source, const char *flat, char **moves);
 
+static bool mc_checked_arm(const char *, int64_t, int64_t);
+static char *executable_patterns_after(const char *, const char *);
+
 static char *validate_executable_patterns(const char *source) {
+    return executable_patterns_after(source, NULL);
+}
+
+static char *executable_patterns_after(const char *source, const char *plan) {
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, 0);
     while (cursor < length) {
@@ -2086,7 +2109,7 @@ static char *validate_executable_patterns(const char *source) {
                         (summary.kind == PATTERN_LITERAL &&
                          (token_equal(source, arm, "true") ||
                           token_equal(source, arm, "false")));
-                    if (!executable) {
+                    if (!executable && !mc_checked_arm(plan, cursor, arm)) {
                         Buffer error;
                         buffer_init(&error);
                         buffer_format(
@@ -5011,6 +5034,8 @@ static char *th_boundary(const char *source);
 static int tc_compile(const char *source, const char *output, const char *ir_output,
                       const char *tokens_output, const char *tokens);
 
+static char *ac_checked(const char *, char **);
+
 static char *ac_projection(const char *source);
 static char *ac_structural_limit(const char *source, bool constructors);
 
@@ -5874,12 +5899,22 @@ static char *parse_program_for(const char *source, bool executable) {
         if (executable && first &&
             (strstr(first, "pattern-diagnostic|E2S58|node-limit|") == first ||
              strstr(first, "pattern-diagnostic|E2S58|depth-limit|") == first)) {
-            char *typed = ac_structural_limit(source, false);
+            char *plan = NULL;
+            char *typed = ac_checked(source, &plan);
             if (typed) { free(pattern_error); pattern_error = typed; }
+            else if (plan && strstr(plan, "mc-site|") && strstr(first, "pattern-diagnostic|E2S58|node-limit|") == first) {
+                free(pattern_error);
+                free(patterns);
+                patterns = pattern_listing(source, plan);
+                pattern_error = pattern_first_error(patterns);
+            }
+            free(plan);
         }
-        free(patterns);
-        free(ir.data);
-        return pattern_error;
+        if (*pattern_error) {
+            free(patterns);
+            free(ir.data);
+            return pattern_error;
+        }
     }
     free(pattern_error);
     buffer_append(&ir, patterns);
@@ -6255,6 +6290,7 @@ static int64_t numeric_member_argument(
 static bool decimal_rounding_mode_name(const char *name);
 static bool decimal_rounding_mode_slot(const char *source, int64_t open, int64_t target);
 static const char *decimal_rounding_c_name(const char *name);
+static int64_t mc_text_end(const char *, const char *, int64_t, int64_t);
 static char *emit_arithmetic_expression(
     const char *source,
     const char *hir,
@@ -8619,10 +8655,37 @@ static int64_t call_postfix_end(const char *source, int64_t close) {
     return field_postfix_end(source, after_close);
 }
 
+static bool value_control(const char *, int64_t);
+static bool if_has_else(const char *, int64_t);
+static int64_t propagation_block_expression_end(const char *, int64_t, int64_t);
+
+/* A value if may enclose a match or supply a sibling argument.
+ * Ignore names, comments, strings and matches in other functions. */
+static bool function_has_match(const char *source, int64_t position) {
+    if (!strstr(source, "match")) return false;
+    int64_t open = enclosing_function_open(source, position);
+    if (open < 0) return false;
+    int64_t end = balanced_end(source, open, "{", "}");
+    for (int64_t at = open; at < end;) {
+        if (token_equal(source, at, "match")) return true;
+        int64_t next = skip_lexical_trivia(source, token_end(source, at));
+        if (next <= at) return false;
+        at = next;
+    }
+    return false;
+}
+
 static int64_t primary_end(const char *source, int64_t start) {
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, start);
     if (cursor >= length) return -1;
+    if (token_equal(source, cursor, "if") && function_has_match(source, cursor) &&
+        if_has_else(source, cursor))
+        return propagation_block_expression_end(source, cursor, length);
+    if (token_equal(source, cursor, "match")) {
+        int64_t open = pattern_match_open(source, cursor);
+        return open < 0 ? -1 : balanced_end(source, open, "{", "}");
+    }
     const char *kind = token_kind(source, cursor);
     /*
      * A bracketed list literal. Spanning it is not the same as supporting it:
@@ -10361,6 +10424,23 @@ static bool gf_checked(const char *hir) {
     return ends_with(hir, "\ngeneric-functions|checked\n");
 }
 
+/* #1963. The Int carriers in Core cannot convert Decimal or Float.
+ * Bool and aggregate slots have their own earlier diagnostics. */
+static bool other_int_scalar(const char *actual) {
+    return !strcmp(actual, "Text") || !strcmp(actual, "Decimal") || !strcmp(actual, "Float");
+}
+
+static char *int_slot_error(const char *code, const char *reason, const char *actual,
+                            int64_t start, int64_t end) {
+    Buffer message;
+    buffer_init(&message);
+    buffer_format(&message, "%s, got %s", reason, actual);
+    char *error = lower_error(code, message.data, start);
+    free(message.data);
+    stage2_diagnostic_set(code, start, end, true, error);
+    return error;
+}
+
 /*
  * One argument's C expression.
  *
@@ -10375,14 +10455,30 @@ static char *emit_argument(
     int64_t start,
     int64_t end,
     const char *callee,
-    int64_t argument_index
+    int64_t argument_index,
+    bool lexical
 ) {
     int64_t cursor = skip_trivia(source, start);
-    char *expected_type = function_parameter_type(
-        source,
-        callee,
-        argument_index
-    );
+    if (token_equal(source, cursor, "match")) {
+        const char *site = mc_site(hir, cursor);
+        if (site) {
+            char *bound = pattern_record_field(site, 2);
+            bool whole = decimal_value(bound) == end;
+            free(bound);
+            if (whole) {
+                Buffer temp;
+                buffer_init(&temp);
+                buffer_format(&temp, "kofun_match_result_%" PRId64, cursor);
+                return temp.data;
+            }
+        }
+    }
+    if (value_control(source, cursor) && !mc_site(hir, cursor))
+        return lower_error("E2S12", "invalid Int expression", cursor);
+    /* Local lambdas and callable parameters take Int. A shadowed
+     * declaration contributes no slots to their calls. */
+    char *expected_type = lexical ? owned_text("Int")
+                                  : function_parameter_type(source, callee, argument_index);
     if (strcmp(expected_type, "Bool") == 0 && gf_checked(hir) &&
         (token_equal(source, cursor, "true") || token_equal(source, cursor, "false"))) {
         free(expected_type);
@@ -10551,8 +10647,8 @@ static char *emit_argument(
                         !strcmp(actual_type, "Bool")) &&
                        (!strcmp(expected_type, "Text") || !strcmp(expected_type, "Int") ||
                         !strcmp(expected_type, "Bool"));
-    bool text_in_int = !strcmp(expected_type, "Int") && !strcmp(actual_type, "Text");
-    if (text_in_int && !authority_entry_checking(hir)) {
+    bool mismatched_int = !strcmp(expected_type, "Int") && other_int_scalar(actual_type);
+    if (mismatched_int && !authority_entry_checking(hir)) {
         /* A nested argument or operator error precedes the type of the
          * enclosing value. Preserve that diagnostic and its own span. */
         char *checked = emit_expression(source, hir, start, end);
@@ -10563,7 +10659,7 @@ static char *emit_argument(
         }
         free(checked);
     }
-    if (text_in_int ||
+    if (mismatched_int ||
         (authority_entry_checking(hir) && strcmp(expected_type, actual_type) &&
          (authority_type_name(expected_type) || authority_type_name(actual_type) || scalar_pair)) ||
         /* A standalone literal outside the Int grammar keeps E2S12. */
@@ -10587,7 +10683,7 @@ static char *emit_argument(
         free(actual_type);
         free(expected_type);
         char *error = lower_error("E2S15", message.data, start);
-        if (text_in_int) stage2_diagnostic_set("E2S15", start, end, true, error);
+        if (mismatched_int) stage2_diagnostic_set("E2S15", start, end, true, error);
         free(message.data);
         return error;
     }
@@ -10842,6 +10938,8 @@ static bool labelled_callable_position(const char *source, int64_t target) {
     return callable;
 }
 
+static bool mc_argument_plan(const char *, const char *, int64_t, int64_t);
+
 static bool fixed_slot_call_shape(
     const char *source,
     const char *hir,
@@ -10862,6 +10960,7 @@ static bool fixed_slot_call_shape(
     if (declaration < 0) return false;
     int64_t count = parameter_count(source, declaration);
     if (count < 1 || count > STAGE2_FIXED_SLOT_PARAMETER_LIMIT) return false;
+    if (mc_argument_plan(source, hir, open, count)) return true;
     /*
      * A pipeline always needs fixed slots, whatever it carries. Its subject is
      * written outside the parentheses and must be assigned before any explicit
@@ -11109,6 +11208,7 @@ static char *emit_fixed_slot_call(
     buffer_init(&output);
     buffer_append(&output, "(");
     int64_t argument = skip_trivia(source, token_end(source, open));
+    if (mc_argument_plan(source, hir, open, parameter_count_value)) argument = end;
     int64_t source_index = 0;
     /*
      * The subject is assigned before anything inside the parentheses, because
@@ -11135,7 +11235,8 @@ static char *emit_fixed_slot_call(
                 pipeline_pipe_for_call(source, call_start)
             ),
             callee,
-            0
+            0,
+            false
         );
         if (strncmp(value, "error[", 6) == 0) {
             free(output.data);
@@ -11180,7 +11281,8 @@ static char *emit_fixed_slot_call(
             value_start,
             bound,
             callee,
-            slot
+            slot,
+            false
         );
         if (strncmp(value, "error[", 6) == 0) {
             free(output.data);
@@ -11510,6 +11612,25 @@ static char *record_list_c_type(const char *record_type) {
     return name.data;
 }
 
+static bool mc_has_site(const char *, int64_t, int64_t);
+
+/* A list literal and an index read both evaluate the expressions
+ * between brackets before using their values. */
+static bool mc_list_plan(const char *s, const char *hir, int64_t open) {
+    if (!strstr(hir, "\nmc-site|")) return false;
+    int64_t end = balanced_end(s, open, "[", "]");
+    return mc_has_site(hir, open, end) && !token_equal(s, skip_trivia(s, end), "=") &&
+        list_int_literal_count(s, open, NULL) > 0;
+}
+
+static char *mc_list_value(const char *s, const char *hir, int64_t at, int64_t end, bool staged) {
+    if (!staged) return emit_expression(s, hir, at, end);
+    Buffer dest;
+    buffer_init(&dest);
+    buffer_format(&dest, "kofun_list_element_%" PRId64, at);
+    return dest.data;
+}
+
 /* #1695. A bracketed literal whose elements are one declared nominal record,
  * stored by value in a capacity-128 carrier. */
 static char *emit_list_record_literal(
@@ -11562,6 +11683,7 @@ static char *emit_list_record_literal(
     );
     free(list_type);
     int64_t element = first;
+    bool staged = mc_list_plan(source, hir, open);
     for (int64_t index = 0; index < count; ++index) {
         int64_t bound = expression_end(source, element);
         char *actual = initializer_type(
@@ -11587,7 +11709,7 @@ static char *emit_list_record_literal(
             return error;
         }
         free(actual);
-        char *value = emit_expression(source, hir, element, bound);
+        char *value = mc_list_value(source, hir, element, bound, staged);
         if (strncmp(value, "error[", 6) == 0) {
             free(element_type);
             free(output.data);
@@ -11813,6 +11935,7 @@ static char *emit_list_int_literal(
         count
     );
     int64_t element = skip_trivia(source, token_end(source, open));
+    bool staged = mc_list_plan(source, hir, open);
     for (int64_t index = 0; index < count; ++index) {
         int64_t bound = expression_end(source, element);
         char *actual = initializer_type(
@@ -11836,7 +11959,7 @@ static char *emit_list_int_literal(
             return error;
         }
         free(actual);
-        char *value = emit_expression(source, hir, element, bound);
+        char *value = mc_list_value(source, hir, element, bound, staged);
         if (strncmp(value, "error[", 6) == 0) {
             free(output.data);
             return value;
@@ -11883,6 +12006,7 @@ static char *emit_text_list_literal(
     }
     buffer_format(&output, "((KofunTextList){UINT64_C(%" PRId64 "), {", count);
     int64_t element = skip_trivia(source, token_end(source, open));
+    bool staged = mc_list_plan(source, hir, open);
     for (int64_t index = 0; index < count; ++index) {
         int64_t bound = expression_end(source, element);
         if (bound < 0) {
@@ -11910,7 +12034,7 @@ static char *emit_text_list_literal(
             return error;
         }
         free(actual);
-        char *value = emit_expression(source, hir, element, bound);
+        char *value = mc_list_value(source, hir, element, bound, staged);
         if (strncmp(value, "error[", 6) == 0) {
             free(output.data);
             return value;
@@ -12149,7 +12273,7 @@ static char *emit_list_int_subscript(
         free(message.data);
         return error;
     }
-    return emit_expression(source, hir, index_start, index_end);
+    return mc_list_value(source, hir, index_start, index_end, mc_list_plan(source, hir, open));
 }
 
 static char *emit_list_int_index_value(
@@ -12642,6 +12766,30 @@ static char *unlowered_member_error(
     return refusal;
 }
 
+/* Normalize decimal spellings before C can interpret a leading zero as octal. */
+static char *int_literal_digits(const char *source, int64_t start, int64_t end) {
+    char *digits = source_slice(source, start, end);
+    size_t used = 0;
+    for (size_t i = 0; digits[i] != '\0'; ++i) {
+        if (digits[i] == '_' || (!used && digits[i] == '0')) continue;
+        digits[used++] = digits[i];
+    }
+    if (!used) digits[used++] = '0';
+    digits[used] = '\0';
+    return digits;
+}
+
+/* Only the direct operand of unary minus may have this magnitude. It
+ * cannot be materialized as a positive Int, even for a single step. */
+static bool int_min_operand(const char *source, int64_t start, int64_t end) {
+    if (strcmp(token_kind(source, start), "integer") || token_end(source, start) != end)
+        return false;
+    char *digits = int_literal_digits(source, start, end);
+    bool minimum = !strcmp(digits, "9223372036854775808");
+    free(digits);
+    return minimum;
+}
+
 static char *emit_primary(
     const char *source,
     const char *hir,
@@ -12649,6 +12797,22 @@ static char *emit_primary(
     int64_t end
 ) {
     int64_t cursor = skip_trivia(source, start);
+    if (token_equal(source, cursor, "match")) {
+        const char *site = mc_site(hir, cursor);
+        if (site) {
+            char *bound = pattern_record_field(site, 2);
+            bool whole = decimal_value(bound) == end;
+            free(bound);
+            if (whole) {
+                Buffer temp;
+                buffer_init(&temp);
+                buffer_format(&temp, "kofun_match_result_%" PRId64, cursor);
+                return temp.data;
+            }
+        }
+    }
+    if (value_control(source, cursor) && !mc_site(hir, cursor))
+        return lower_error("E2S12", "invalid Int expression", cursor);
     /*
      * A bit-operation chain owns the whole span, so it is dispatched before any
      * receiver form is examined: the receiver may be a literal, a binding, a
@@ -12761,18 +12925,18 @@ static char *emit_primary(
         return output.data;
     }
     if (strcmp(kind, "integer") == 0) {
-        char *literal = source_slice(source, cursor, end);
+        char *digits = int_literal_digits(source, cursor, end);
+        size_t width = strlen(digits);
+        if (width > 19 || (width == 19 && strcmp(digits, "9223372036854775807") > 0)) {
+            free(digits);
+            char *error = lower_error("E2S12", "integer literal outside Int range", cursor);
+            stage2_diagnostic_set("E2S12", cursor, end, true, error);
+            return error;
+        }
         Buffer output;
         buffer_init(&output);
-        buffer_append(&output, "INT64_C(");
-        for (size_t index = 0; literal[index] != '\0'; ++index) {
-            if (literal[index] != '_') {
-                char symbol[2] = {literal[index], '\0'};
-                buffer_append(&output, symbol);
-            }
-        }
-        buffer_append(&output, ")");
-        free(literal);
+        buffer_format(&output, "INT64_C(%s)", digits);
+        free(digits);
         return output.data;
     }
     if (strcmp(kind, "string") == 0) {
@@ -13694,12 +13858,8 @@ static char *emit_primary(
                     token_end(source, open)
                 );
                 int64_t index_end = expression_end(source, index_start);
-                char *index_value = emit_expression(
-                    source,
-                    hir,
-                    index_start,
-                    index_end
-                );
+                char *index_value = mc_list_value(source, hir, index_start, index_end,
+                                                  mc_list_plan(source, hir, open));
                 if (strncmp(index_value, "error[", 6) == 0) {
                     free(binding_id);
                     free(name);
@@ -14112,7 +14272,8 @@ static char *emit_primary(
                 argument,
                 bound,
                 name,
-                arguments
+                arguments,
+                lambda_open >= 0 || indirect
             );
             /* Every other lowering site propagates an `error[` result. This
              * one appended it, so a rejected argument became C source: the
@@ -14219,6 +14380,7 @@ static char *emit_unary(
     }
     if (token_equal(source, cursor, "-")) {
         int64_t value_start = skip_trivia(source, token_end(source, cursor));
+        if (int_min_operand(source, value_start, end)) return owned_text("INT64_MIN");
         char *value = emit_unary(source, hir, value_start, end);
         if (strncmp(value, "error[", 6) == 0) return value;
         Buffer output;
@@ -14692,6 +14854,14 @@ static char *emit_arithmetic_expression(
         left_is_text = left_is_text && right_is_text;
         cursor = right_end;
         operator_start = skip_trivia(source, cursor);
+    }
+    /* Keep ordinary operand checks even when the match plan owns evaluation. */
+    if (left_is_text && mc_text_end(source, hir, start, end) == end) {
+        free(emitted);
+        Buffer name;
+        buffer_init(&name);
+        buffer_format(&name, "kofun_match_text_%" PRId64, skip_trivia(source, start));
+        return name.data;
     }
     return emitted;
 }
@@ -15181,6 +15351,14 @@ static char *builtin_argument_check(
  * the declared result type. Match guards, value-position `if`, and
  * value-control operands are skipped rather than guessed.
  */
+
+static bool mc_comparison(const char *source, const char *hir, int64_t start) {
+    if (!strstr(hir, "\nmc-site|")) return false;
+    int64_t end = expression_end(source, start);
+    return end > start && mc_has_site(hir, start, end) &&
+        comparison_operator(source, skip_trivia(source, end)) && condition_end(source, start) >= 0;
+}
+
 static char *validate_core_types(const char *source, const char *hir, bool checking_entry) {
     int64_t length = source_length(source);
     int64_t function_start = next_function_start(source, 0);
@@ -15254,7 +15432,8 @@ static char *validate_core_types(const char *source, const char *hir, bool check
                         strcmp(condition_type, "List[Int]") == 0;
                     free(condition_type);
                     if (wrong && !(token_equal(source, condition, "(") &&
-                                   condition_end(source, condition) >= 0)) {
+                                   condition_end(source, condition) >= 0) &&
+                        !mc_comparison(source, hir, condition)) {
                         Buffer error;
                         buffer_init(&error);
                         if (token_equal(source, cursor, "if")) {
@@ -16029,7 +16208,13 @@ static char *declared_bytes_argument_identity_error(
     return owned_text("");
 }
 
-static char *validate_record_uses(const char *source) {
+static bool mc_constructor(const char *, int64_t);
+static bool mc_local_update(const char *, const char *, const char *);
+static void mc_scope(Buffer *, const char *, const char *);
+static char *mc_statement(const char *, const char *, int64_t *, bool *, Buffer *,
+                          bool, bool, int64_t, const char *, const char *, const char *);
+
+static char *validate_record_uses(const char *source, const char *hir) {
     int64_t length = (int64_t)strlen(source);
     int64_t function_start = next_function_start(source, 0);
     while (function_start < length) {
@@ -16069,7 +16254,7 @@ static char *validate_record_uses(const char *source) {
                 free(name);
                 if (
                     construction &&
-                    !record_initializer_constructor_token(
+                    !mc_constructor(hir, cursor) && !record_initializer_constructor_token(
                         source,
                         function_open,
                         cursor
@@ -16316,7 +16501,7 @@ static char *validate_pipeline_checked(
                 actual
             );
             char *error = lower_error("E2S15", message.data, subject);
-            if (!strcmp(carrier, "Int") && !strcmp(actual, "Text"))
+            if (!strcmp(carrier, "Int") && other_int_scalar(actual))
                 stage2_diagnostic_set("E2S15", subject, subject_end, true, error);
             free(actual);
             free(carrier);
@@ -18261,6 +18446,15 @@ static int64_t condition_span(
     return -1;
 }
 
+/* The flat guard grammar cannot prepare a value block. A nested arrow
+ * belongs to that block and cannot stand in for the outer arm arrow. */
+static int64_t flat_guard_end(const char *source, int64_t start) {
+    int64_t end = condition_end(source, start);
+    for (int64_t at = start; at < end; at = skip_lexical_trivia(source, token_end(source, at)))
+        if (value_control(source, at)) return -1;
+    return end;
+}
+
 static int64_t condition_end(const char *source, int64_t start) {
     return condition_span(source, start, 2, 0);
 }
@@ -19194,15 +19388,7 @@ static bool condition_int_call(
     char *name = token_copy(source, start);
     int64_t declaration = function_start_named(source, name);
     if (declaration < 0) { free(name); return false; }
-    char *result = function_return_type(source, name);
-    int64_t count = parameter_count(source, declaration);
-    bool direct = count > 0 && strcmp(result, "Int") == 0;
-    free(result);
-    for (int64_t slot = 0; direct && slot < count; ++slot) {
-        char *type = function_parameter_type(source, name, slot);
-        direct = strcmp(type, "Int") == 0;
-        free(type);
-    }
+    bool direct = parameter_count(source, declaration) > 0 && int_callable_signature(source, name);
     free(name);
     return direct;
 }
@@ -19216,17 +19402,37 @@ static const char *condition_int_operation(const char *source, int64_t at) {
     return NULL;
 }
 
+static char *mc_condition_prefix(const char *, const char *, int64_t, int64_t,
+                                 bool, int64_t, const char *, const char *, const char *);
+
+typedef struct {
+    bool is_main;
+    int64_t outer;
+    const char *cleanup, *comma, *failure;
+} McEvaluation;
+
+static bool int_step_value(const char *source, const char *hir, int64_t start, int64_t end) {
+    char *actual = initializer_type_bounded(source, hir, enclosing_function_open(source, start), start, end);
+    bool integer = !strcmp(actual, "Int");
+    free(actual);
+    return integer;
+}
+
 /* The original emitter already checked the operand. Fold flat arithmetic
  * chains iteratively. Calls receive only completed argument values. */
 static char *emit_condition_int_steps(
     const char *source, const char *hir, int64_t start, int64_t end,
-    const char *target, const char *indent, const char *guard, int64_t level
+    const char *target, const char *indent, const char *guard, int64_t level,
+    const McEvaluation *eval
 ) {
     Buffer out;
-    if (level < 2 && (level == 1 || arithmetic_expression_end(source, start) == end)) {
+    /* Check arguments at their own expression boundary. An Int parameter
+     * does not change the arithmetic used to produce the argument. */
+    bool integer = level != 0 || int_step_value(source, hir, start, end);
+    if (integer && level < 2 && (level == 1 || arithmetic_expression_end(source, start) == end)) {
         int64_t stop = level == 0 ? product_end(source, start) : unary_end(source, start);
         if (stop <= start || stop > end) return lower_error("E2S12", "invalid Int expression", start);
-        char *first = emit_condition_int_steps(source, hir, start, stop, target, indent, guard, level + 1);
+        char *first = emit_condition_int_steps(source, hir, start, stop, target, indent, guard, level + 1, eval);
         if (stop == end || strncmp(first, "error[", 6) == 0) return first;
         buffer_init(&out);
         buffer_append(&out, first);
@@ -19242,7 +19448,7 @@ static char *emit_condition_int_steps(
             }
             char operand[48];
             (void)snprintf(operand, sizeof(operand), "kofun_operand_%" PRId64, op);
-            char *steps = emit_condition_int_steps(source, hir, right, stop, operand, indent, guard, level + 1);
+            char *steps = emit_condition_int_steps(source, hir, right, stop, operand, indent, guard, level + 1, eval);
             if (strncmp(steps, "error[", 6) == 0) { free(out.data); return steps; }
             buffer_format(&out, "%s%s%s = %s(%s, %s);\n%s", steps, indent, target, operation, target, operand, guard);
             free(steps);
@@ -19250,14 +19456,15 @@ static char *emit_condition_int_steps(
         return out.data;
     }
     int64_t next = skip_trivia(source, token_end(source, start));
-    if (token_equal(source, start, "(") && balanced_end(source, start, "(", ")") == end) {
+    if (integer && token_equal(source, start, "(") && balanced_end(source, start, "(", ")") == end) {
         int64_t inner = expression_end(source, next);
         if (inner > next && inner < end) {
-            return emit_condition_int_steps(source, hir, next, inner, target, indent, guard, 0);
+            return emit_condition_int_steps(source, hir, next, inner, target, indent, guard, 0, eval);
         }
     }
-    if (level == 2 && (token_equal(source, start, "-") || token_equal(source, start, "+"))) {
-        char *value = emit_condition_int_steps(source, hir, next, end, target, indent, guard, 2);
+    if (level == 2 && (token_equal(source, start, "+") ||
+                       (token_equal(source, start, "-") && !int_min_operand(source, next, end)))) {
+        char *value = emit_condition_int_steps(source, hir, next, end, target, indent, guard, 2, eval);
         if (strncmp(value, "error[", 6) == 0 || token_equal(source, start, "+")) return value;
         buffer_init(&out);
         buffer_format(&out, "%s%s%s = kofun_neg(%s);\n%s", value, indent, target, target, guard);
@@ -19267,7 +19474,8 @@ static char *emit_condition_int_steps(
     /* Keep the per-operand failure guards. Write directly into any slots
      * already declared in the function prologue for an all-Int call. */
     const char *declaration = strncmp(target, "kofun_call_arg_", 15) == 0 ? "" : "int64_t ";
-    if (condition_int_call(source, hir, start, end)) {
+    bool checked_match = eval->outer >= 0 && mc_has_site(hir, start, end);
+    if (integer && !checked_match && condition_int_call(source, hir, start, end)) {
         bool slots = scalar_call_needs_slots(source, next);
         int64_t index = 0;
         int64_t argument = skip_trivia(source, token_end(source, next));
@@ -19288,7 +19496,7 @@ static char *emit_condition_int_steps(
                 (void)snprintf(local, sizeof(local), "kofun_argument_%" PRId64, argument);
             }
             index++;
-            char *steps = emit_condition_int_steps(source, hir, argument, bound, local, indent, guard, 0);
+            char *steps = emit_condition_int_steps(source, hir, argument, bound, local, indent, guard, 0, eval);
             if (strncmp(steps, "error[", 6) == 0) {
                 free(out.data);
                 free(arguments.data);
@@ -19317,17 +19525,73 @@ static char *emit_condition_int_steps(
                             : emit_expression(source, hir, start, end);
     if (strncmp(leaf, "error[", 6) == 0) return leaf;
     buffer_init(&out);
+    if (checked_match) {
+        char *prep = mc_condition_prefix(source, hir, start, end, eval->is_main, eval->outer,
+                                         eval->cleanup, eval->comma, eval->failure);
+        if (!strncmp(prep, "error[", 6)) { free(out.data); free(leaf); return prep; }
+        buffer_append(&out, prep);
+        free(prep);
+    }
     buffer_format(&out, "%s%s%s = %s;\n%s", indent, declaration, target, leaf, guard);
     free(leaf);
     return out.data;
 }
 
+/* #1960. Ordinary Int results follow the same evaluation order as comparison
+ * operands. A match with its own plan has already prepared the selected path.
+ * Consume the checked expression and return its replacement or diagnostic. */
+static char *ordered_int_steps(
+    const char *source, const char *hir, int64_t start, int64_t end,
+    const char *failure, Buffer *emitted, char *value
+) {
+    if (!strncmp(value, "error[", 6)) return value;
+    if (!condition_needs_steps(source, start, end) ||
+        mc_has_site(hir, start, end) || arithmetic_expression_end(source, start) != end)
+        return value;
+    free(value);
+    Buffer target, guard;
+    buffer_init(&target);
+    buffer_init(&guard);
+    buffer_format(&target, "kofun_ordered_%" PRId64, start);
+    buffer_format(&guard, "    if (kofun_failed) return %s;\n", failure);
+    McEvaluation eval = {false, -1, "", "", failure};
+    char *steps = emit_condition_int_steps(source, hir, start, end, target.data, "    ", guard.data, 0, &eval);
+    free(guard.data);
+    if (!strncmp(steps, "error[", 6)) {
+        free(target.data);
+        return steps;
+    }
+    buffer_append(emitted, steps);
+    free(steps);
+    return target.data;
+}
+
+/* Print, initializers and branches already know the expression type.
+ * For a return or assignment the destination alone cannot tell us that. */
+static char *checked_int_steps(
+    const char *source, const char *hir, int64_t function_open, int64_t start, int64_t end,
+    const char *failure, Buffer *emitted, char *value
+) {
+    if (!strncmp(value, "error[", 6)) return value;
+    char *actual = initializer_type_bounded(source, hir, function_open, start, end);
+    if (!strcmp(actual, "Decimal") || !strcmp(actual, "Float")) {
+        char *error = int_slot_error("E2S15", "expected an Int result", actual, start, end);
+        free(actual);
+        free(value);
+        return error;
+    }
+    bool integer = !strcmp(actual, "Int");
+    free(actual);
+    return integer ? ordered_int_steps(source, hir, start, end, failure, emitted, value) : value;
+}
+
 static char *emit_condition_int_operand(
     const char *source, const char *hir, int64_t start, int64_t end,
-    const char *value, const char *target, const char *indent, const char *guard
+    const char *value, const char *target, const char *indent, const char *guard,
+    const McEvaluation *eval
 ) {
-    if (condition_needs_steps(source, start, end)) {
-        return emit_condition_int_steps(source, hir, start, end, target, indent, guard, 0);
+    if (condition_needs_steps(source, start, end) || (eval->outer >= 0 && mc_has_site(hir, start, end))) {
+        return emit_condition_int_steps(source, hir, start, end, target, indent, guard, 0, eval);
     }
     Buffer out;
     buffer_init(&out);
@@ -19335,14 +19599,26 @@ static char *emit_condition_int_operand(
     return out.data;
 }
 
-static char *emit_condition_into(
+static char *emit_condition_atom(const char *, const char *, int64_t, int64_t,
+                                 const char *, const char *, const char *, const McEvaluation *);
+
+static bool mc_int_comparison(const char *s, const char *hir, int64_t start, int64_t end) {
+    int64_t at = expression_end(s, start);
+    if (at <= start || at >= end || !comparison_operator(s, skip_trivia(s, at)) ||
+        primary_is_text(s, hir, start)) return false;
+    const char *ty = numeric_primary_type(s, hir, enclosing_function_open(s, start), start);
+    return strcmp(ty, "Decimal") && strcmp(ty, "Float");
+}
+
+static char *emit_condition_for(
     const char *source,
     const char *hir,
     int64_t start,
     int64_t end,
     const char *target,
     const char *failure_result,
-    const char *indent
+    const char *indent,
+    bool main, int64_t outer, const char *cleanup, const char *comma
 ) {
     int64_t cursor = skip_trivia(source, start);
     if (token_equal(source, cursor, "(") && balanced_end(source, cursor, "(", ")") == end) {
@@ -19351,7 +19627,8 @@ static char *emit_condition_into(
         if (close < 0 || token_end(source, skip_trivia(source, close)) != end) {
             return lower_error("E2S23", "expected grouped Bool condition", cursor);
         }
-        return emit_condition_into(source, hir, inner, close, target, failure_result, indent);
+        return emit_condition_for(source, hir, inner, close, target, failure_result, indent,
+                                  main, outer, cleanup, comma);
     }
     /* Split at || first, then &&. Every operand is checked before returning
      * the C. Only the first executes unconditionally. The blocks keep each
@@ -19377,8 +19654,8 @@ static char *emit_condition_into(
         buffer_format(&out, "%sbool %s;\n", indent, target);
         int64_t part = cursor;
         while (part < end && bound > part && bound <= end) {
-            char *value = emit_condition_into(
-                source, hir, part, bound, local, failure_result, nested.data
+            char *value = emit_condition_for(
+                source, hir, part, bound, local, failure_result, nested.data, main, outer, cleanup, comma
             );
             if (strncmp(value, "error[", 6) == 0) {
                 free(out.data);
@@ -19403,6 +19680,32 @@ static char *emit_condition_into(
         free(nested.data);
         return lower_error("E2S23", "expected Bool operand", part);
     }
+    /* A match on the right of && or || belongs inside that operand. */
+    char *prefix = NULL;
+    if (outer >= 0 && mc_has_site(hir, cursor, end) && !mc_int_comparison(source, hir, cursor, end)) {
+        prefix = mc_condition_prefix(source, hir, cursor, end, main, outer, cleanup, comma, failure_result);
+        if (!strncmp(prefix, "error[", 6)) return prefix;
+    }
+    McEvaluation eval = {main, outer, cleanup, comma, failure_result};
+    char *atom = emit_condition_atom(source, hir, cursor, end, target, failure_result, indent, &eval);
+    if (!prefix || !strncmp(atom, "error[", 6)) { free(prefix); return atom; }
+    Buffer result;
+    buffer_init(&result);
+    buffer_append(&result, prefix);
+    buffer_append(&result, atom);
+    free(prefix);
+    free(atom);
+    return result.data;
+}
+
+static char *emit_condition_into(const char *source, const char *hir, int64_t start, int64_t end,
+                                 const char *target, const char *failure_result, const char *indent) {
+    return emit_condition_for(source, hir, start, end, target, failure_result, indent, false, -1, "", "");
+}
+
+static char *emit_condition_atom(const char *source, const char *hir, int64_t cursor, int64_t end,
+                                 const char *target, const char *failure_result, const char *indent,
+                                 const McEvaluation *eval) {
     if (
         token_equal(source, cursor, "true") ||
         token_equal(source, cursor, "false")
@@ -19570,10 +19873,10 @@ static char *emit_condition_into(
         buffer_init(&guard);
         buffer_format(&guard, "%sif (kofun_failed) return %s;\n", indent, failure_result);
         char *lhs = emit_condition_int_operand(
-            source, hir, cursor, left_end, left, "kofun_condition_left", indent, guard.data
+            source, hir, cursor, left_end, left, "kofun_condition_left", indent, guard.data, eval
         );
         char *rhs = emit_condition_int_operand(
-            source, hir, right_start, end, right, "kofun_condition_right", indent, guard.data
+            source, hir, right_start, end, right, "kofun_condition_right", indent, guard.data, eval
         );
         free(guard.data);
         if (strncmp(lhs, "error[", 6) == 0 || strncmp(rhs, "error[", 6) == 0) {
@@ -20066,7 +20369,7 @@ static char *parse_value_match(
                 source,
                 token_end(source, arrow)
             );
-            int64_t guard_end = condition_end(source, guard_start);
+            int64_t guard_end = flat_guard_end(source, guard_start);
             if (guard_end < 0) {
                 return lower_error(
                     "E2S29",
@@ -20242,20 +20545,28 @@ static char *emit_value_branch_into(
         char *value = emit_expression(source, hir, cursor, end);
         if (strncmp(value, "error[", 6) == 0) return value;
         char *type = initializer_type_bounded(source, hir, enclosing_function_open(source, cursor), cursor, end);
-        bool predicate = !strcmp(type, "Bool"), text = !strcmp(type, "Text");
-        free(type);
-        if (predicate || text) {
+        if (!strcmp(type, "Bool")) {
+            free(type);
             free(value);
-            if (predicate) return lower_error("E2S15", "expected an Int result, got Bool", cursor);
-            const char *code = match_arm ? "E2S30" : "E2S28";
-            const char *message = match_arm ? "value-position match arm must produce Int, got Text"
-                                            : "value-position if branch must produce Int, got Text";
-            char *error = lower_error(code, message, cursor);
-            stage2_diagnostic_set(code, cursor, end, true, error);
+            return lower_error("E2S15", "expected an Int result, got Bool", cursor);
+        }
+        if (other_int_scalar(type)) {
+            char *error = int_slot_error(match_arm ? "E2S30" : "E2S28",
+                match_arm ? "value-position match arm must produce Int" : "value-position if branch must produce Int",
+                type, cursor, end);
+            free(type);
+            free(value);
             return error;
         }
         Buffer emitted;
         buffer_init(&emitted);
+        if (!strcmp(type, "Int"))
+            value = ordered_int_steps(source, hir, cursor, end, failure_result, &emitted, value);
+        free(type);
+        if (!strncmp(value, "error[", 6)) {
+            free(emitted.data);
+            return value;
+        }
         buffer_format(
             &emitted,
             "    %s = %s;\n"
@@ -20392,7 +20703,7 @@ static char *emit_value_match_into(
         if (arrow < end && token_equal(source, arrow, "if")) {
             guarded = true;
             guard_start = skip_trivia(source, token_end(source, arrow));
-            guard_end = condition_end(source, guard_start);
+            guard_end = flat_guard_end(source, guard_start);
             arrow = skip_trivia(source, guard_end);
         }
 
@@ -20945,6 +21256,17 @@ static int64_t scoped_arrow_end(const char *source, int64_t start) {
     return last;
 }
 
+/* Shorthand arrows take expressions. A following brace cannot start one,
+ * so this common match arm needs no scan for an enclosing match.
+ * Scoped analysis still spans unchecked canonical fn arrows on its own. */
+static int64_t lambda_arrow_end(const char *source, int64_t arrow, bool scoped) {
+    int64_t body = skip_trivia(source, token_end(source, arrow));
+    if (!scoped && token_equal(source, body, "{")) return -1;
+    if (match_arm_pattern_start(source, arrow) >= 0) return -1;
+    if (scoped) return scoped_arrow_end(source, body);
+    return expression_end(source, body);
+}
+
 static int64_t lambda_parameters_end_mode(
     const char *source,
     int64_t previous,
@@ -20963,11 +21285,7 @@ static int64_t lambda_parameters_end_mode(
             !token_equal(source, bare_arrow, "=>")) {
             return -1;
         }
-        if (match_arm_pattern_start(source, bare_arrow) >= 0) return -1;
-        return expression_end(
-            source,
-            skip_trivia(source, token_end(source, bare_arrow))
-        );
+        return lambda_arrow_end(source, bare_arrow, false);
     }
     if (
         previous >= 0 &&
@@ -20998,14 +21316,7 @@ static int64_t lambda_parameters_end_mode(
         return balanced_end(source, arrow, "{", "}");
     }
     if (!token_equal(source, arrow, "=>")) return -1;
-    if (match_arm_pattern_start(source, arrow) >= 0) return -1;
-    if (scoped_analysis && lambda_fn_keyword_before(source, open)) {
-        return scoped_arrow_end(source, skip_trivia(source, token_end(source, arrow)));
-    }
-    return expression_end(
-        source,
-        skip_trivia(source, token_end(source, arrow))
-    );
+    return lambda_arrow_end(source, arrow, scoped_analysis && lambda_fn_keyword_before(source, open));
 }
 
 static int64_t lambda_parameters_end(
@@ -21060,6 +21371,12 @@ static char *validate_list_int_lambda_uses(
     const char *source,
     const char *hir
 ) {
+    /* E2S157 requires a literal, a List annotation or a List[Int] binding.
+     * Avoid reconstructing lambda scopes at every token when none is possible. */
+    if (strchr(source, '[') == NULL && strstr(source, "List") == NULL &&
+        strstr(hir, "List[Int]") == NULL) {
+        return owned_text("ok");
+    }
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, 0);
     int64_t previous = -1;
@@ -22239,6 +22556,11 @@ static char *hir_resolve_binding(
     int64_t use_start,
     const char *name
 ) {
+    if (strstr(hir, "\nmc-use|")) {
+        char key[64];
+        snprintf(key, sizeof(key), "\nmc-use|%" PRId64 "|", use_start);
+        if (strstr(hir, key)) return hir_use_binding_id(hir, use_start);
+    }
     char *scope_id = owned_text(current_scope);
     while (scope_id[0] != '\0' && strcmp(scope_id, "-1") != 0) {
         const HirIndexEntry *list =
@@ -22923,6 +23245,10 @@ static char *initializer_type_bounded(
     int64_t bounded_end
 ) {
     int64_t length = source_length(source);
+    if (token_equal(source, initializer, "match")) {
+        const char *site = mc_site(hir, initializer);
+        if (site) return pattern_record_field(site, 4);
+    }
     if (fixed_conversion_head(source, initializer)) {
         char *clone = fixed_clone_type(source, hir, function_open, initializer, true);
         if (clone[0] != '\0') return clone;
@@ -23005,6 +23331,13 @@ static char *initializer_type_bounded(
             exact_decimal_division = true;
         }
         previous_end = token_end(source, walk);
+        /* An argument's arm braces are inside this operand. Resume the
+         * comparison walk after the whole checked block. */
+        if (depth > 0 && value_control(source, walk)) {
+            int64_t block = primary_end(source, walk);
+            if (block > walk && (bounded_end < 0 || block <= bounded_end))
+                previous_end = block;
+        }
         walk = skip_trivia(source, previous_end);
     }
     if (optional_coalescing) return owned_text("Int");
@@ -24540,6 +24873,10 @@ typedef enum {
     SCOPE_ORDINARY, SCOPE_CANDIDATES, SCOPE_PATTERNS, SCOPE_ENVIRONMENT
 } ScopeCandidates;
 
+static const char *mc_initializer(const char *, const char *, int64_t);
+static bool mc_pattern_name(const char *, int64_t);
+static char *build_scope_hir_plan(const char *, ScopeCandidates, bool, const char *);
+
 static char *build_scope_hir_candidates(const char *, ScopeCandidates, bool);
 
 static char *build_scope_hir_analysis_mode(
@@ -24558,6 +24895,11 @@ static char *build_scope_hir_candidates(
     ScopeCandidates mode,
     bool scoped_analysis
 ) {
+    return build_scope_hir_plan(source, mode, scoped_analysis, NULL);
+}
+
+static char *build_scope_hir_plan(const char *source, ScopeCandidates mode, bool scoped_analysis,
+                                  const char *plan) {
     bool check_pattern_calls = mode == SCOPE_PATTERNS;
     bool preserve_pattern_candidates = mode != SCOPE_ORDINARY;
     bool declare_patterns = mode == SCOPE_ORDINARY || mode == SCOPE_ENVIRONMENT;
@@ -25230,7 +25572,18 @@ static char *build_scope_hir_candidates(
                  * the analysis-mode walk precedes enum-type resolution, so
                  * parse_value_control's non-enum path would set the end at
                  * the arms' opening brace instead. */
-                if (token_equal(source, initializer, "match")) {
+                const char *site = mc_initializer(source, plan, initializer);
+                if (site) {
+                    if (!annotated) {
+                        free(binding_type);
+                        binding_type = hir_field(site, 0, 4);
+                    }
+                    if (value_control(source, initializer)) {
+                        char *end = hir_field(site, 0, 2);
+                        visible_start = decimal_value(end);
+                        free(end);
+                    } else visible_start = balanced_end(source, initializer, "(", ")");
+                } else if (token_equal(source, initializer, "match")) {
                     visible_start = value_match_scope_end(source, initializer);
                     if (visible_start < 0) {
                         visible_start = token_end(source, initializer);
@@ -25463,7 +25816,7 @@ static char *build_scope_hir_candidates(
              * payload still shadows an outer parameter in guards and bodies.
              */
             if (
-                declare_patterns && token_equal(source, cursor, "match") &&
+                declare_patterns && token_equal(source, cursor, "match") && (!plan || !mc_site(plan, cursor)) &&
                 fixed_let_match_end(source, function_open, cursor) < 0
             ) {
                 int64_t arms_open = pattern_match_open(source, cursor);
@@ -26060,7 +26413,7 @@ static char *build_scope_hir_candidates(
                         stage2_scope_prefix_observe(&hir);
                         unresolved_assignment = true;
                     } else if (
-                        preserve_pattern_candidates &&
+                        (preserve_pattern_candidates || mc_pattern_name(plan, cursor)) &&
                         (!token_equal(source, after, "(") ||
                          (check_pattern_calls && strcmp(name, "take") && propagation_unresolved_callee(source, hir.data, cursor)))
                     ) {
@@ -26283,6 +26636,12 @@ static char *build_scope_hir(const char *source) {
     return build_scope_hir_mode(source, false);
 }
 
+static bool mc_taken(const char *hir, int64_t at) {
+    char key[64];
+    snprintf(key, sizeof(key), "\nao-move|%" PRId64 "|", at);
+    return strstr(hir, key) != NULL;
+}
+
 static char *validate_enum_uses(const char *source, const char *hir) {
     int64_t length = source_length(source);
     char *constructor_names = enum_declaration_names(source, true);
@@ -26392,7 +26751,7 @@ static char *validate_enum_uses(const char *source, const char *hir) {
                     }
                     if (
                         !pattern_token && !initializer_token &&
-                        !declaration_token
+                        !declaration_token && !mc_constructor(hir, cursor)
                     ) {
                         if (binding_enum) {
                             int64_t after = skip_trivia(
@@ -26404,7 +26763,9 @@ static char *validate_enum_uses(const char *source, const char *hir) {
                                 token_equal(source, after, "{");
                             if (
                                 !match_scrutinee &&
-                                !(strcmp(previous, "take") == 0 && strchr(binding_type, '[')) &&
+                                !(token_equal(source, after, "=") && mc_local_update(source, hir, binding_id)) &&
+                                !(strcmp(previous, "take") == 0 && (strchr(binding_type, '[') ||
+                                   mc_taken(hir, cursor))) &&
                                 !int_bit_expression_contains(source, cursor) &&
                                 !enum_value_position(source, cursor, binding_type,
                                     strcmp(previous, "return") == 0)
@@ -26600,7 +26961,8 @@ static int64_t bool_result_end(
  * the false sentinel. Keep the destination in its enclosing lexical scope. */
 static char *emit_bool_store(
     const char *source, const char *hir, const char *id,
-    int64_t start, int64_t end, bool declare, const char *failure_result
+    int64_t start, int64_t end, bool declare, const char *failure_result,
+    bool main, int64_t outer, const char *cleanup, const char *comma
 ) {
     if (end < 0) {
         return declare ? lower_error("E2S15", "initializer type mismatch", start)
@@ -26614,8 +26976,9 @@ static char *emit_bool_store(
             return lower_error("E2S15", "ordered Text comparison", at);
         }
     }
-    char *value = emit_condition_into(
-        source, hir, start, end, "kofun_value", failure_result, "        "
+    char *value = emit_condition_for(
+        source, hir, start, end, "kofun_value", failure_result, "        ",
+        main, outer, cleanup, comma
     );
     if (strncmp(value, "error[", 6) == 0) return value;
     Buffer out;
@@ -26921,7 +27284,7 @@ static char *lower_enum_match(
             guarded = true;
             dense_eligible = false;
             guard_start = skip_trivia(source, token_end(source, arrow));
-            guard_end = condition_end(source, guard_start);
+            guard_end = flat_guard_end(source, guard_start);
             if (guard_end < 0) {
                 free(pattern);
                 return lower_enum_match_error(
@@ -27581,7 +27944,7 @@ static char *parse_value_enum_match(
                 source,
                 token_end(source, arrow)
             );
-            int64_t guard_end = condition_end(source, guard_start);
+            int64_t guard_end = flat_guard_end(source, guard_start);
             if (guard_end < 0) {
                 free(pattern);
                 return parse_value_enum_match_error(
@@ -27763,7 +28126,7 @@ static char *emit_value_enum_match_into(
         if (arrow < end && token_equal(source, arrow, "if")) {
             guarded = true;
             guard_start = skip_trivia(source, token_end(source, arrow));
-            guard_end = condition_end(source, guard_start);
+            guard_end = flat_guard_end(source, guard_start);
             arrow = skip_trivia(source, guard_end);
         }
         int64_t arm_open = skip_trivia(source, token_end(source, arrow));
@@ -28023,6 +28386,18 @@ static char *emit_record_list_value(
     return emit_list_int_value(source, hir, start, end, true);
 }
 
+/* The ordinary emitter has checked this expression. Keep every preceding
+ * operation (and its failure guard) ahead of a later member's match. */
+static char *mc_int_member(const char *source, const char *hir, int64_t at, int64_t end,
+                           const char *value, const char *dest, const McEvaluation *eval) {
+    Buffer guard;
+    buffer_init(&guard);
+    buffer_format(&guard, "    if (kofun_failed) return %s;\n", eval->failure);
+    char *steps = emit_condition_int_operand(source, hir, at, end, value, dest, "    ", guard.data, eval);
+    free(guard.data);
+    return steps;
+}
+
 /*
  * Lower one labelled record construction into a zeroed declaration followed
  * by declaration-safe field assignments in the exact written order.  C does
@@ -28032,7 +28407,7 @@ static char *emit_record_list_value(
 static char *lower_record_binding(
     const char *source,
     const char *hir,
-    int64_t function_open,
+    const McEvaluation *eval,
     int64_t value_start,
     const char *record_type,
     const char *binding_id,
@@ -28084,6 +28459,7 @@ static char *lower_record_binding(
             open
         );
     }
+    bool staged = mc_has_site(hir, open, close);
     char *c_type = record_c_type_name(source, record_type);
     Buffer emitted;
     Buffer covered;
@@ -28190,7 +28566,7 @@ static char *lower_record_binding(
         char *actual = initializer_type(
             source,
             hir,
-            function_open,
+            eval->outer,
             field_start
         );
         bool fixed = strncmp(expected, "Fixed[", 6) == 0;
@@ -28227,6 +28603,25 @@ static char *lower_record_binding(
             free(emitted.data);
             return field_value;
         }
+        if (staged) {
+            char *prep;
+            if (!strcmp(expected, "Int")) {
+                char dest[64];
+                snprintf(dest, sizeof(dest), "kofun_field_%" PRId64, value);
+                prep = mc_int_member(source, hir, value, end, field_value, dest, eval);
+                free(field_value);
+                field_value = copy_span(dest, 0, (int64_t)strlen(dest));
+            } else {
+                prep = mc_condition_prefix(source, hir, value, end, eval->is_main, eval->outer,
+                                           eval->cleanup, eval->comma, eval->failure);
+            }
+            if (!strncmp(prep, "error[", 6)) {
+                free(field_value); free(expected); free(field); free(covered.data); free(emitted.data);
+                return prep;
+            }
+            buffer_append(&emitted, prep);
+            free(prep);
+        }
         char *c_field = record_c_field_name(field);
         buffer_format(
             &emitted,
@@ -28235,6 +28630,8 @@ static char *lower_record_binding(
             c_field,
             field_value
         );
+        if (staged && strcmp(expected, "Int"))
+            buffer_format(&emitted, "    if (kofun_failed) return %s;\n", eval->failure);
         free(c_field);
         free(field_value);
         free(expected);
@@ -28634,14 +29031,18 @@ static int64_t scoped_parallel_member(const char *source, int64_t start)
  * `hir_use_binding_id` reads by offset — this asks the question the other way
  * round, and is the whole of what "is this parameter used" means here.
  */
-static bool binding_has_use(const char *hir, const char *binding_id) {
+/* #1972. A store does not read a local, and C reports one that is only
+ * stored to, so only the other uses count. */
+static bool binding_is_read(const char *hir, const char *binding_id) {
     if (binding_id[0] == '\0') return false;
     int64_t line = hir_record_start(hir, "use", 0);
     while (line >= 0) {
         char *owner = hir_field(hir, line, 4);
-        bool same = strcmp(owner, binding_id) == 0;
+        char *role = hir_field(hir, line, 5);
+        bool read = strcmp(owner, binding_id) == 0 && strcmp(role, "assign") != 0;
+        free(role);
         free(owner);
-        if (same) return true;
+        if (read) return true;
         line = hir_record_start(hir, "use", line + 1);
     }
     return false;
@@ -28652,7 +29053,7 @@ static bool binding_has_use(const char *hir, const char *binding_id) {
 static char *unused_binding_discard(const char *hir, const char *binding_id) {
     Buffer out;
     buffer_init(&out);
-    if (!binding_has_use(hir, binding_id)) {
+    if (!binding_is_read(hir, binding_id)) {
         buffer_format(&out, "    (void)k_b%s;\n", binding_id);
     }
     return out.data;
@@ -30336,6 +30737,56 @@ static void emit_print_value(
     }
 }
 
+static char *emit_scalar_print(
+    const char *source, const char *hir, int64_t function_open, int64_t value_start, int64_t value_end,
+    bool literal, const char *failure_result, Buffer *emitted
+) {
+    char *value = literal ? token_copy(source, value_start) :
+        emit_expression(source, hir, value_start, value_end);
+    /* `print` formatted this straight into the emitted C without the
+     * `error[` check every other statement performs, so a rejected
+     * argument reached the output instead of the caller. */
+    if (strncmp(value, "error[", 6) == 0) {
+        return value;
+    }
+    char *value_type = initializer_type_bounded(
+        source,
+        hir,
+        function_open,
+        value_start,
+        value_end
+    );
+    if (strcmp(value_type, "Bool") == 0 && gf_checked(hir)) {
+        Buffer text;
+        buffer_init(&text);
+        buffer_format(&text, "(%s) ? \"true\" : \"false\"", value);
+        free(value);
+        value = text.data;
+        free(value_type);
+        value_type = owned_text("Text");
+    } else if (strcmp(value_type, "Bool") == 0 && bool_binding_at(source, hir, value_start)) {
+        free(value);
+        free(value_type);
+        return lower_error("E2S15", "cannot print a Bool binding", value_start);
+    }
+    if (strcmp(value_type, "List") == 0 || strcmp(value_type, "List[Text]") == 0) {
+        free(value);
+        free(value_type);
+        return lower_error("E2S15", "print requires a scalar, got List[Text]", value_start);
+    }
+    if (!strcmp(value_type, "Int")) {
+        value = ordered_int_steps(source, hir, value_start, value_end, failure_result, emitted, value);
+        if (!strncmp(value, "error[", 6)) {
+            free(value_type);
+            return value;
+        }
+    }
+    emit_print_value(emitted, value_type, value, failure_result);
+    free(value_type);
+    free(value);
+    return NULL;
+}
+
 static char *lower_body_with_workspace(
     const char *source,
     const char *hir,
@@ -30478,6 +30929,13 @@ static char *lower_body_with_workspace(
             free(emitted.data);
             return lower_error("E2S14", "statement follows `return`", cursor);
         }
+        if (strstr(hir, "\nmc-site|")) {
+            int64_t before = cursor;
+            char *error = mc_statement(source, hir, &cursor, &returned, &emitted, is_main, returns_bool,
+                                       function_open, bytes_cleanup, bytes_comma, failure_result);
+            if (error) { free(emitted.data); return error; }
+            if (cursor != before) continue;
+        }
         if (returns_bool && (token_equal(source, cursor, "return") ||
             (append_default && (token_equal(source, cursor, "true") ||
              token_equal(source, cursor, "false") ||
@@ -30499,8 +30957,9 @@ static char *lower_body_with_workspace(
             }
             if (end >= 0 && (explicit_return ||
                 token_equal(source, skip_trivia(source, end), "}"))) {
-                char *value = emit_condition_into(
-                    source, hir, start, end, "kofun_result", failure_result, "        "
+                char *value = emit_condition_for(
+                    source, hir, start, end, "kofun_result", failure_result, "        ",
+                    is_main, function_open, bytes_cleanup, bytes_comma
                 );
                 if (strncmp(value, "error[", 6) == 0) {
                     free(emitted.data);
@@ -30972,6 +31431,9 @@ static char *lower_body_with_workspace(
                     value,
                     failure_result
                 );
+                char *discard = unused_binding_discard(hir, binding_id);
+                buffer_append(&emitted, discard);
+                free(discard);
                 free(value);
                 free(binding_id);
                 free(name);
@@ -30995,7 +31457,7 @@ static char *lower_body_with_workspace(
                     buffer_format(&workspace->failure_with_release_text, "(%s%s)", bytes_comma, failure_base);
                     failure_result = failure_with_release;
                 }
-                if (mutable) {
+                if (mutable && (record_has_fixed_field(source, record_type) || !mc_local_update(source, hir, binding_id))) {
                     free(record_type);
                     free(enum_type);
                     free(binding_id);
@@ -31048,6 +31510,9 @@ static char *lower_body_with_workspace(
                             value,
                             failure_result
                         );
+                        char *discard = unused_binding_discard(hir, binding_id);
+                        buffer_append(&emitted, discard);
+                        free(discard);
                         free(c_type);
                         free(value);
                         free(record_type);
@@ -31059,10 +31524,11 @@ static char *lower_body_with_workspace(
                     }
                 }
                 int64_t value_end = -1;
+                McEvaluation eval = {is_main, function_open, bytes_cleanup, bytes_comma, failure_result};
                 char *declaration = lower_record_binding(
                     source,
                     hir,
-                    function_open,
+                    &eval,
                     value_start,
                     record_type,
                     binding_id,
@@ -31078,6 +31544,9 @@ static char *lower_body_with_workspace(
                 }
                 buffer_append(&emitted, declaration);
                 free(declaration);
+                char *discard = unused_binding_discard(hir, binding_id);
+                buffer_append(&emitted, discard);
+                free(discard);
                 free(record_type);
                 free(enum_type);
                 free(binding_id);
@@ -31086,7 +31555,7 @@ static char *lower_body_with_workspace(
                 continue;
             }
             if (enum_type != NULL) {
-                if (mutable) {
+                if (mutable && !mc_local_update(source, hir, binding_id)) {
                     free(enum_type);
                     free(binding_id);
                     free(name);
@@ -31368,7 +31837,8 @@ static char *lower_body_with_workspace(
             if (bool_local) {
                 int64_t end = bool_result_end(source, hir, function_open, value_start);
                 char *store = emit_bool_store(
-                    source, hir, binding_id, value_start, end, true, failure_result
+                    source, hir, binding_id, value_start, end, true, failure_result,
+                    is_main, function_open, bytes_cleanup, bytes_comma
                 );
                 free(binding_id);
                 free(name);
@@ -31397,7 +31867,7 @@ static char *lower_body_with_workspace(
                 );
                 continue;
             }
-            if (value_control(source, value_start)) {
+            if (value_control(source, value_start) && !mc_site(hir, value_start)) {
                 int64_t value_end = -1;
                 char *result = parse_value_control(
                     source,
@@ -31437,6 +31907,9 @@ static char *lower_body_with_workspace(
                     binding_id,
                     value_body
                 );
+                char *discard = unused_binding_discard(hir, binding_id);
+                buffer_append(&emitted, discard);
+                free(discard);
                 free(value_body);
                 free(target.data);
                 free(name);
@@ -31638,7 +32111,8 @@ static char *lower_body_with_workspace(
             if (
                 mutable &&
                 strcmp(binding_type, "Int") != 0 &&
-                strcmp(binding_type, "List[Int]") != 0
+                strcmp(binding_type, "List[Int]") != 0 &&
+                (strcmp(binding_type, "Text") || !mc_local_update(source, hir, binding_id))
             ) {
                 bool chars = strcmp(binding_type, "List") == 0;
                 free(record_type_owned);
@@ -31654,6 +32128,17 @@ static char *lower_body_with_workspace(
                     "outside this lowering slice",
                     value_start
                 );
+            }
+            if (!strcmp(binding_type, "Int")) {
+                value = ordered_int_steps(source, hir, value_start, value_end, failure_result, &emitted, value);
+                if (!strncmp(value, "error[", 6)) {
+                    free(record_type_owned);
+                    free(binding_type);
+                    free(binding_id);
+                    free(name);
+                    free(emitted.data);
+                    return value;
+                }
             }
             buffer_format(
                 &emitted,
@@ -31718,7 +32203,7 @@ static char *lower_body_with_workspace(
                 return lower_error("E2S13", "expected `print(`", cursor);
             }
             int64_t value_start = skip_trivia(source, token_end(source, call_open));
-            if (value_control(source, value_start)) {
+            if (value_control(source, value_start) && !mc_site(hir, value_start)) {
                 int64_t value_end = -1;
                 char *result = parse_value_control(
                     source,
@@ -31783,45 +32268,12 @@ static char *lower_body_with_workspace(
                 free(emitted.data);
                 return lower_error("E2S13", "expected `)`", call_close);
             }
-            char *value = literal ? token_copy(source, value_start) :
-                emit_expression(source, hir, value_start, value_end);
-            /* `print` formatted this straight into the emitted C without the
-             * `error[` check every other statement performs, so a rejected
-             * argument reached the output instead of the caller. */
-            if (strncmp(value, "error[", 6) == 0) {
+            char *error = emit_scalar_print(source, hir, function_open, value_start,
+                                            value_end, literal, failure_result, &emitted);
+            if (error) {
                 free(emitted.data);
-                return value;
+                return error;
             }
-            char *value_type = initializer_type_bounded(
-                source,
-                hir,
-                function_open,
-                value_start,
-                value_end
-            );
-            if (strcmp(value_type, "Bool") == 0 && gf_checked(hir)) {
-                Buffer text;
-                buffer_init(&text);
-                buffer_format(&text, "(%s) ? \"true\" : \"false\"", value);
-                free(value);
-                value = text.data;
-                free(value_type);
-                value_type = owned_text("Text");
-            } else if (strcmp(value_type, "Bool") == 0 && bool_binding_at(source, hir, value_start)) {
-                free(value);
-                free(value_type);
-                free(emitted.data);
-                return lower_error("E2S15", "cannot print a Bool binding", value_start);
-            }
-            if (strcmp(value_type, "List") == 0 || strcmp(value_type, "List[Text]") == 0) {
-                free(value);
-                free(value_type);
-                free(emitted.data);
-                return lower_error("E2S15", "print requires a scalar, got List[Text]", value_start);
-            }
-            emit_print_value(&emitted, value_type, value, failure_result);
-            free(value_type);
-            free(value);
             cursor = skip_trivia(source, token_end(source, call_close));
         } else if (token_equal(source, cursor, "if") && !returns_bool &&
                    final_result_if(
@@ -31964,14 +32416,14 @@ static char *lower_body_with_workspace(
                     free(emitted.data);
                     return branch_body;
                 }
-                char *condition = emit_condition_into(
+                char *condition = emit_condition_for(
                     source,
                     hir,
                     condition_start,
                     condition_close,
                     "kofun_condition",
                     failure_result,
-                    "        "
+                    "        ", is_main, function_open, bytes_cleanup, bytes_comma
                 );
                 /* A rejected condition became the statement's C prelude. */
                 if (strncmp(condition, "error[", 6) == 0) {
@@ -32141,14 +32593,14 @@ static char *lower_body_with_workspace(
                 free(emitted.data);
                 return loop_body;
             }
-            char *condition = emit_condition_into(
+            char *condition = emit_condition_for(
                 source,
                 hir,
                 condition_start,
                 condition_close,
                 "kofun_condition",
                 failure_result,
-                "        "
+                "        ", is_main, function_open, bytes_cleanup, bytes_comma
             );
             /* A rejected condition became the statement's C prelude. */
             if (strncmp(condition, "error[", 6) == 0) {
@@ -32436,7 +32888,7 @@ static char *lower_body_with_workspace(
                         source,
                         token_end(source, after_pattern)
                     );
-                    guard_end = condition_end(source, guard_start);
+                    guard_end = flat_guard_end(source, guard_start);
                     if (guard_end < 0) {
                         return lower_match_error(
                             &emitted,
@@ -33181,7 +33633,7 @@ static char *lower_body_with_workspace(
             ) {
                 buffer_format(&emitted, "%s    return 0;\n", bytes_cleanup);
                 cursor = value_start;
-            } else if (value_control(source, value_start)) {
+            } else if (value_control(source, value_start) && !mc_site(hir, value_start)) {
                 int64_t value_end = -1;
                 char *result = parse_value_control(
                     source,
@@ -33249,6 +33701,7 @@ static char *lower_body_with_workspace(
                     value_start,
                     value_end
                 );
+                value = checked_int_steps(source, hir, function_open, value_start, value_end, failure_result, &emitted, value);
                 /* A rejected return expression became the C return value. */
                 if (strncmp(value, "error[", 6) == 0) {
                     free(emitted.data);
@@ -33543,7 +33996,8 @@ static char *lower_body_with_workspace(
                 if (hir_binding_is_bool(hir, binding_id)) {
                     int64_t end = bool_result_end(source, hir, function_open, value_start);
                     char *store = emit_bool_store(
-                        source, hir, binding_id, value_start, end, false, failure_result
+                        source, hir, binding_id, value_start, end, false, failure_result,
+                        is_main, function_open, bytes_cleanup, bytes_comma
                     );
                     free(mutability);
                     free(binding_id);
@@ -33557,7 +34011,7 @@ static char *lower_body_with_workspace(
                     cursor = skip_trivia(source, end);
                     continue;
                 }
-                if (value_control(source, value_start)) {
+                if (value_control(source, value_start) && !mc_site(hir, value_start)) {
                     int64_t value_end = -1;
                     char *result = parse_value_control(
                         source,
@@ -33678,6 +34132,8 @@ static char *lower_body_with_workspace(
                 bool foreign = strcmp(binding_type, "Int") == 0 &&
                     assignment_value_leaves_int(source, hir, function_open, value_start,
                         local_initializer_end(source, value_start, value_end));
+                if (!strcmp(binding_type, "Int"))
+                    value = checked_int_steps(source, hir, function_open, value_start, value_end, failure_result, &emitted, value);
                 free(binding_type);
                 /* The rejected value became the C initializer text here too. */
                 if (strncmp(value, "error[", 6) == 0) {
@@ -33762,6 +34218,12 @@ static char *lower_body_with_workspace(
                         free(name);
                         free(emitted.data);
                         return lower_error("E2S15", "Bool result requires a Bool function", cursor);
+                    }
+                    value = checked_int_steps(source, hir, function_open, cursor, value_end, failure_result, &emitted, value);
+                    if (!strncmp(value, "error[", 6)) {
+                        free(name);
+                        free(emitted.data);
+                        return value;
                     }
                     buffer_format(
                         &emitted,
@@ -34210,13 +34672,12 @@ static char *validate_lambdas(
                 int64_t start = skip_trivia(source, token_end(source, arrow));
                 char *actual = initializer_type_bounded(
                     source, hir, enclosing_function_open(source, start), start, close);
-                bool text = !strcmp(actual, "Text");
-                free(actual);
-                if (text) {
-                    char *error = lower_error("E2S15", "expected an Int result, got Text", start);
-                    stage2_diagnostic_set("E2S15", start, close, true, error);
+                if (other_int_scalar(actual)) {
+                    char *error = int_slot_error("E2S15", "expected an Int result", actual, start, close);
+                    free(actual);
                     return error;
                 }
+                free(actual);
             }
         } else if (close >= 0 && argument_position_lambda(source, previous, before_previous)) {
             char *captures = lambda_captures(source, hir, cursor);
@@ -34572,6 +35033,15 @@ static bool text_operand(
         if (staged) {
             bool text = strcmp(staged, "Text") == 0;
             free(staged);
+            return text;
+        }
+    }
+    if (token_equal(source, cursor, "match")) {
+        const char *site = mc_site(hir, cursor);
+        if (site) {
+            char *ty = pattern_record_field(site, 4);
+            bool text = !strcmp(ty, "Text");
+            free(ty);
             return text;
         }
     }
@@ -35948,18 +36418,24 @@ static bool source_uses_bytes(const char *source, const char *hir) {
     return false;
 }
 
+/* A list literal can infer its carrier without a List[T] token in the source. */
+static bool hir_has_binding_type(const char *hir, const char *wanted) {
+    int64_t line = hir_record_start(hir, "binding", 0);
+    while (line >= 0) {
+        char *type = hir_field(hir, line, 5);
+        bool found = strcmp(type, wanted) == 0;
+        free(type);
+        if (found) return true;
+        line = hir_record_start(hir, "binding", line + 1);
+    }
+    return false;
+}
+
 /* #1803. Whether a source can reach the text-list carrier. The prelude is
  * emitted only for a source that does, so a program with no text list keeps
  * byte-for-byte what it emitted before. */
 static bool source_uses_text_list(const char *source, const char *hir) {
-    int64_t line = hir_record_start(hir, "binding", 0);
-    while (line >= 0) {
-        char *type = hir_field(hir, line, 5);
-        bool text_list = strcmp(type, "List[Text]") == 0;
-        free(type);
-        if (text_list) return true;
-        line = hir_record_start(hir, "binding", line + 1);
-    }
+    if (hir_has_binding_type(hir, "List[Text]")) return true;
     int64_t length = source_length(source);
     int64_t cursor = skip_trivia(source, 0);
     while (cursor < length) {
@@ -36189,8 +36665,15 @@ static char *emit_record_c_declaration(
  * produces exactly one, as before. */
 static bool record_used_as_list_element(
     const char *source,
+    const char *hir,
     const char *record_type
 ) {
+    Buffer list;
+    buffer_init(&list);
+    buffer_format(&list, "List[%s]", record_type);
+    bool inferred = hir_has_binding_type(hir, list.data);
+    free(list.data);
+    if (inferred) return true;
     int64_t length = source_length(source);
     int64_t cursor = 0;
     while (cursor < length) {
@@ -36209,7 +36692,7 @@ static bool record_used_as_list_element(
     return false;
 }
 
-static char *emit_record_c_declarations(const char *source) {
+static char *emit_record_c_declarations(const char *source, const char *hir) {
     bool generic = aggregate_layout_enabled(source, false);
     int64_t length = (int64_t)strlen(source);
     int64_t cursor = after_optional_module_header(source, 0);
@@ -36258,7 +36741,7 @@ static char *emit_record_c_declarations(const char *source) {
                     buffer_append(&declarations,emitted);
                     free(emitted);
                 }
-                if (record_used_as_list_element(source, record_type)) {
+                if (record_used_as_list_element(source, hir, record_type)) {
                     char *list_c_type = record_list_c_type(record_type);
                     buffer_format(
                         &declarations,
@@ -37517,7 +38000,11 @@ static bool borrowed_text_transfer(const char *hir, int64_t target) {
  * use-after-move. For Text, taking a borrowed binding is also E2S122
  * (#1271). The parameter mode comes from the resolved binding.
  */
+static char *mc_join_moves(const char *, const char *);
+static int64_t mc_take_after(const char *, int64_t);
+
 static char *validate_move_uses(const char *source, const char *hir) {
+    char *joined = mc_join_moves(source, hir);
     int64_t length = source_length(source);
     int64_t function_start = next_function_start(source, 0);
     while (function_start < length) {
@@ -37537,6 +38024,9 @@ static char *validate_move_uses(const char *source, const char *hir) {
             bool explicit_move = move_statement_head(source, scan);
             int64_t call_move = move_call_binding(source, hir, scan);
             int64_t argument = explicit_move ? skip_trivia(source, token_end(source, scan)) : scan;
+            int64_t after_join = mc_take_after(joined, argument);
+            if (after_join > 0) call_move = 1;
+            if (after_join < 0) { call_move = -1; scan = argument; }
             if (explicit_move || call_move) {
                 char key[48];
                 snprintf(key, sizeof(key), "ao-move|%" PRId64, argument);
@@ -37633,12 +38123,12 @@ static char *validate_move_uses(const char *source, const char *hir) {
                 }
                 moved = token_copy(source, target);
                 int64_t previous = -1;
-                int64_t use = skip_trivia(source, move_end);
+                int64_t use = skip_trivia(source, after_join > 0 ? after_join : move_end);
                 while (use < function_close) {
                     bool explicit_second = move_statement_head(source, use);
                     bool call_second = move_call_binding(source, hir, use) > 0;
                     int64_t ok_second = move_fixed_ok_payload(source, hir, use);
-                    if (explicit_second || call_second || ok_second >= 0) {
+                    if (explicit_second || call_second || ok_second >= 0 || mc_take_after(joined, use) > 0) {
                         int64_t again = explicit_second
                             ? skip_trivia(source, token_end(source, use))
                             : ok_second >= 0 ? ok_second : use;
@@ -37724,10 +38214,12 @@ static char *validate_move_uses(const char *source, const char *hir) {
                     best.related_start, best.related_end, best.related_label
                 );
             }
+            free(joined);
             return best.message;
         }
         function_start = next_function_start(source, function_close);
     }
+    free(joined);
     return owned_text("ok");
 }
 
@@ -38426,6 +38918,7 @@ typedef struct {
     char *record_result_types[128];
     int64_t record_result_count;
     char *entry_view;
+    char *transfer_view;
     Buffer entry_hir;
 } LowerCWorkspace;
 
@@ -38598,6 +39091,8 @@ static char *authority_entry_arguments(const char *source, const char *view, con
     return owned_text("");
 }
 
+static char *mc_transfer_view(const char *, const char *);
+
 static char *lower_c_body(
     const char *source,
     const char *hir,
@@ -38724,7 +39219,7 @@ static char *lower_c_body(
         return enum_use_check;
     }
     free(enum_use_check);
-    char *record_use_check = validate_record_uses(source);
+    char *record_use_check = validate_record_uses(source, hir);
     if (strncmp(record_use_check, "error[", 6) == 0) {
         return record_use_check;
     }
@@ -38772,19 +39267,21 @@ static char *lower_c_body(
     if (strncmp(pipeline_check, "error[", 6) == 0) return pipeline_check;
     free(pipeline_check);
     int64_t carrier_at = -1;
+    workspace->transfer_view = mc_transfer_view(source, hir);
+    const char *call_source = workspace->transfer_view ? workspace->transfer_view : source;
     if (checking_entry) {
-        workspace->entry_view = authority_entry_view(source, hir);
+        workspace->entry_view = authority_entry_view(call_source, hir);
         buffer_init(&workspace->entry_hir);
         buffer_append(&workspace->entry_hir, "authority-entry-check\n");
         buffer_append(&workspace->entry_hir, hir);
     }
-    const char *body_source = checking_entry ? workspace->entry_view : source;
+    const char *body_source = checking_entry ? workspace->entry_view : call_source;
     const char *body_hir = checking_entry ? workspace->entry_hir.data : hir;
-    char *call_check = validate_core_calls(source, hir, body_source);
+    char *call_check = validate_core_calls(call_source, hir, body_source);
     if (strncmp(call_check, "error[", 6) == 0) return call_check;
     free(call_check);
     if (checking_entry) {
-        char *arguments = authority_entry_arguments(source, body_source, hir);
+        char *arguments = authority_entry_arguments(call_source, body_source, hir);
         if (arguments[0]) return arguments;
         free(arguments);
     }
@@ -39070,6 +39567,19 @@ static char *lower_c_body(
                 "    (void)kofun_bit_shr;\n"
                 "    (void)kofun_bit_rotr;\n"
                 "    (void)kofun_bit_wrapping_add;\n"
+                "    (void)kofun_list_int_view;\n"
+                "    (void)kofun_list_int_value;\n"
+                "    (void)kofun_list_int_value_length;\n"
+                "    (void)kofun_list_int_index;\n"
+                "    (void)kofun_is_digit;\n"
+                "    (void)kofun_is_space;\n"
+                "    (void)kofun_contains;\n"
+                "    (void)kofun_starts_with;\n"
+                "    (void)kofun_unicode_scalar_at;\n"
+                "    (void)kofun_find;\n"
+                "    (void)kofun_text_slice;\n"
+                "    (void)kofun_to_text;\n"
+                "    (void)kofun_text_concat;\n"
             );
             if (uses_command) {
                 buffer_append(
@@ -40195,7 +40705,7 @@ static char *lower_c_body(
         buffer_append(&output, fixed_prelude);
         free(fixed_prelude);
     }
-    char *record_declarations = emit_record_c_declarations(source);
+    char *record_declarations = emit_record_c_declarations(source, hir);
     if (strncmp(record_declarations, "error[", 6) == 0) {
         free(output.data); free(prototypes.data); free(bodies.data);
         return record_declarations;
@@ -40223,6 +40733,7 @@ static char *lower_c_for_entry(const char *source, const char *hir, int64_t root
     char *result = lower_c_body(source, hir, &workspace, root_input);
     function_end_cache = previous;
     free(workspace.entry_view);
+    free(workspace.transfer_view);
     free(workspace.entry_hir.data);
     for (int64_t index = 0; index < workspace.record_result_count; ++index) {
         free(workspace.record_result_types[index]);
@@ -42009,6 +42520,13 @@ static bool stage2_compile_outcome(
     pattern_check = validate_executable_patterns(source);
     char *typed = ac_after_surface(source, pattern_check, &arm_moves);
     if (typed) { free(pattern_check); pattern_check = typed; }
+    else if (arm_moves && strstr(arm_moves, "mc-site|") && !strncmp(pattern_check, "error[E2S24]", 12)) {
+        /* The surface fallback is provisional. The checked path may succeed
+         * or produce a different structured diagnostic. */
+        if (context) context->diagnostic = (Stage2StructuredDiagnostic){0};
+        free(pattern_check);
+        pattern_check = executable_patterns_after(source, arm_moves);
+    }
     if (strncmp(pattern_check, "error[", 6) == 0) {
         result->diagnostic = pattern_check;
         result->exit_class =
@@ -42017,7 +42535,7 @@ static bool stage2_compile_outcome(
     }
     free(pattern_check);
 
-    result->scope_hir = build_scope_hir(source);
+    result->scope_hir = build_scope_hir_plan(source, SCOPE_ORDINARY, false, arm_moves);
     if (strncmp(result->scope_hir, "error[", 6) == 0) {
         char *scope_error = result->scope_hir;
         result->scope_hir = result->scope_prefix_hir;
@@ -42049,8 +42567,7 @@ static bool stage2_compile_outcome(
         Buffer checked = {0};
         if (arm_moves) {
             buffer_init(&checked);
-            buffer_append(&checked, result->scope_hir);
-            buffer_append(&checked, arm_moves);
+            mc_scope(&checked, result->scope_hir, arm_moves);
         }
         const char *private_hir = arm_moves ? checked.data : result->scope_hir;
         lowered = root_input < 0 ? lower_c(source, private_hir) :
@@ -43265,7 +43782,13 @@ static int compile_file_with_bundle(
         char *arm_moves = NULL;
         char *typed = ac_after_surface(source, pattern_check, &arm_moves);
         if (typed) { free(pattern_check); pattern_check = typed; }
-        else write_parse_artifacts(ir_output, ir, tokens_output, tokens);
+        else {
+            write_parse_artifacts(ir_output, ir, tokens_output, tokens);
+            if (arm_moves && strstr(arm_moves, "mc-site|") && !strncmp(pattern_check, "error[E2S24]", 12)) {
+                free(pattern_check);
+                pattern_check = executable_patterns_after(source, arm_moves);
+            }
+        }
         if (strncmp(pattern_check, "error[", 6) == 0) {
             free(arm_moves);
             int status = unsupported_lowering_error(pattern_check) ? 3 : 1;
@@ -43277,7 +43800,7 @@ static int compile_file_with_bundle(
             return status;
         }
         free(pattern_check);
-        char *hir = build_scope_hir(source);
+        char *hir = build_scope_hir_plan(source, SCOPE_ORDINARY, false, arm_moves);
         if (strncmp(hir, "error[", 6) == 0) {
             free(arm_moves);
             /* Scope-prefix facts have already been observed. Keep the public
@@ -43307,9 +43830,8 @@ static int compile_file_with_bundle(
         Buffer checked = {0};
         if (generics || arm_moves) {
             buffer_init(&checked);
-            buffer_append(&checked, hir);
+            mc_scope(&checked, hir, arm_moves);
             if (generics) buffer_append(&checked, "generic-functions|checked\n");
-            if (arm_moves) buffer_append(&checked, arm_moves);
         }
         free(arm_moves);
         const char *private_hir = checked.data ? checked.data : hir;
@@ -54587,6 +55109,17 @@ static void ao_exit(AoArm *arm, AoFlow flow, const char *kind, int64_t at) {
     buffer_format(arm->out, "exit|%s|%s|%" PRId64 "\n", arm->id, kind, at);
 }
 
+static char *ao_reuse(const char *name, bool taking, int64_t start, int64_t end,
+                      int64_t first, int64_t last) {
+    Buffer error;
+    buffer_init(&error);
+    move_reuse_message(&error, name, "by `take`", taking ? "by `take`" : NULL,
+                       start, end, first, last);
+    stage2_diagnostic_set("E2S123", start, end, true, error.data);
+    stage2_diagnostic_related(first, last, taking ? "first moved by `take`" : "moved by `take`");
+    return error.data;
+}
+
 static char *ao_use(AoArm *arm, AoFlow *flow, int64_t at, bool guard, int64_t value, bool nested) {
     const char *source = arm->unit->source;
     AoPlace place = ao_operand(source, arm->start, at, arm->payload);
@@ -54597,13 +55130,8 @@ static char *ao_use(AoArm *arm, AoFlow *flow, int64_t at, bool guard, int64_t va
     bool result = mode == AO_RESULT || (value == place.start && !place.field && ao_whole(source, place.after));
     bool move = mode == AO_TAKE || mode == AO_EDIT || (result && !arm->copy);
     int64_t end = token_end(source, at);
-    if (flow->state == AO_MOVED) {
-        Buffer error;
-        buffer_init(&error);
-        move_reuse_message(&error, arm->name, "by `take`", move ? "by `take`" : NULL,
-                           start, end, flow->first, flow->last);
-        return error.data;
-    }
+    if (flow->state == AO_MOVED)
+        return ao_reuse(arm->name, move, start, end, flow->first, flow->last);
     if (!arm->copy && mode == AO_ALIAS)
         return ao_refuse("cannot alias a non-Copy pattern binding", at);
     if (move) {
@@ -54867,6 +55395,7 @@ static char *ao_sites(const char *source, const char *trace) {
     Buffer sites;
     buffer_init(&sites);
     for (const char *p = trace; *p; p += strcspn(p, "\n") + 1) {
+        if (!strncmp(p, "mc-site|", 8)) { buffer_append(&sites, "mc-plan\n"); buffer_append(&sites, p); break; }
         int64_t at = -1;
         if (!strncmp(p, "snapshot|", 9)) {
             char *mode = pattern_record_field(p, 3);
@@ -54908,6 +55437,13 @@ static char *ao_subject_branch(CheckedPlaceArena *a, const ApUnit *unit,
         else if (token_equal(source, cursor, "match")) {
             int64_t open = pattern_match_open(source, cursor);
             if (open > cursor) stop = balanced_end(source, open, "{", "}");
+        } else if (token_equal(source, cursor, "&&") || token_equal(source, cursor, "||") ||
+                   token_equal(source, cursor, "??")) {
+            /* A lazy operand can own a match in a return or initializer,
+             * outside any enclosing if, loop or match arm. */
+            int64_t next = ap_next(source, cursor);
+            stop = token_equal(source, cursor, "??") ? expression_end(source, next)
+                                                      : condition_span(source, next, 0, 0);
         }
         if (stop > at) {
             Buffer uses, scratch;
@@ -54991,11 +55527,8 @@ static char *ao_subject(CheckedPlaceArena *a, const ApUnit *unit,
                 return ao_refuse("cannot consume a match scrutinee while borrowed", pos);
         } else {
             int64_t start = token_equal(source, before, "take") ? before : pos;
-            Buffer error;
-            buffer_init(&error);
-            move_reuse_message(&error, cp_keep(a, token_copy(source, at)), "by `take`",
-                taking ? "by `take`" : NULL, start, token_end(source, pos), moved.first, moved.last);
-            return error.data;
+            return ao_reuse(cp_keep(a, token_copy(source, at)), taking, start, token_end(source, pos),
+                            moved.first, moved.last);
         }
     }
     return NULL;
@@ -55586,9 +56119,96 @@ static char *ar_join(ArContext *ctx, const char *match, ArSlot slot, int depth, 
     return error;
 }
 
+static bool mc_taking_slot(const char *, const char *, int64_t, int64_t);
+
+static bool mc_marker_spelling(const char *s, const char *hir, int64_t marker, int64_t first) {
+    if (!token_equal(s, first, "(")) return true;
+    char *use = hir_use_binding_id(hir, marker);
+    bool call = first == token_end(s, marker) || function_start_named(s, "take") >= 0 || *use;
+    free(use);
+    return !call;
+}
+
+/* At result checking time the lowering plan does not exist yet. Accept
+ * only checked moves from a selected Text payload to a resolved take slot. */
+static char *ar_call_view(ArContext *ctx, const char *trace) {
+    if (!strstr(trace, "|move|")) return NULL;
+    const char *s = ctx->unit->source, *hir = ctx->unit->hir;
+    CheckedPlaceArena *a = &ctx->arena;
+    char *view = NULL;
+    for (const char *use = strstr(trace, "\nuse|"); use; use = strstr(use + 1, "\nuse|")) {
+        if (strcmp(cp_field(a, use + 1, 0, 2), "move")) continue;
+        const char *key = cp_format(a, "\nbinding|%s|", cp_field(a, use + 1, 0, 1));
+        const char *binding = strstr(trace, key);
+        if (!binding || strcmp(cp_field(a, binding + 1, 0, 5), "take") ||
+            strcmp(ar_payload(ctx, cp_field(a, binding + 1, 0, 3)), "Text")) continue;
+        int64_t target = ap_number(use + 1, 3), from = enclosing_function_open(s, target);
+        AoPlace place = ao_operand(s, from, target, "Text");
+        int64_t marker = ao_previous(s, from, place.start);
+        if (!place.field && token_equal(s, marker, "take") && mc_marker_spelling(s, hir, marker, place.start) &&
+            mc_taking_slot(s, hir, marker, place.after)) {
+            if (!view) view = owned_text(s);
+            memset(view + marker, ' ', 4);
+        }
+    }
+    return view;
+}
+
+/* A match can occur in a nested call or on an early-return edge.
+ * The value if that contains it still has its own slot. Staging a call
+ * also stages its sibling arguments. Check each such if once before the
+ * emitter fills any ABI slot, and keep the selected carrier for moves. */
+static char *ar_branches(ArContext *ctx, int64_t start) {
+    const char *s = ctx->unit->source;
+    int64_t from = enclosing_function_open(s, start);
+    int64_t stop = balanced_end(s, from, "{", "}");
+    for (int64_t at = ap_next(s, from); at < stop; at = ap_next(s, at)) {
+        if (!token_equal(s, at, "if") ||
+            strstr(ctx->inferred.data, cp_format(&ctx->arena, "\nmc-if|%" PRId64 "|", at))) continue;
+        ArSlot slot = ar_position(ctx, at);
+        if (!*slot.position) continue;
+        int64_t end = propagation_block_expression_end(s, at, stop);
+        if (end <= at) continue;
+        if (at > start || end <= start) {
+            if (strcmp(slot.position, "argument")) continue;
+            int64_t arg = at;
+            for (;;) {
+                int64_t left = ao_previous(s, from, arg);
+                if (left <= from || !token_equal(s, left, "(")) break;
+                int64_t head = ao_previous(s, from, left);
+                if (head < from || !strcmp(token_kind(s, head), "identifier") || token_equal(s, head, "]")) break;
+                arg = left;
+            }
+            const char *callee = cp_keep(&ctx->arena, call_argument_parameter_property(s, arg, "callee"));
+            if (!*callee) continue;
+            int64_t open = ap_next(s, decimal_value(callee));
+            if (open >= start || balanced_end(s, open, "(", ")") <= start) continue;
+        }
+        ArValue value = {0};
+        Buffer nested;
+        buffer_init(&nested);
+        char *error = ar_if(ctx, at, end, slot.expected, 0, &value, &nested);
+        free(nested.data);
+        if (error) return error;
+        if (!value.id || (*slot.expected && strcmp(ar_identity(ctx, slot.expected), value.id)))
+            return ar_span("match result does not match its destination type", at, end);
+        if (!strcmp(slot.access, "take") && !strcmp(value.mode, "read"))
+            return ar_span("cannot take a borrowed match result", at, end);
+        if (!strcmp(slot.access, "edit"))
+            return ar_span("a match result cannot supply an edit argument", at, end);
+        if (*slot.target) buffer_format(&ctx->inferred, "joined-type|%s|%s\n", slot.target, value.name);
+        buffer_format(&ctx->inferred, "mc-if|%" PRId64 "|%" PRId64 "|-|%s|%s\n", at, end, value.name, slot.position);
+    }
+    return NULL;
+}
+
 static char *ar_results(const ApUnit *unit, const char *rows, const char *trace,
                         bool projection, int64_t *unsupported) {
+    ApUnit values = *unit;
     ArContext ctx = { .unit = unit, .rows = rows };
+    char *view = ar_call_view(&ctx, trace);
+    if (view) values.source = view;
+    capture_release(&ctx.arena, NULL);
     buffer_init(&ctx.inferred);
     buffer_append(&ctx.inferred, "\n");
     Buffer out;
@@ -55604,8 +56224,17 @@ static char *ar_results(const ApUnit *unit, const char *rows, const char *trace,
         const char *key = cp_format(&ctx.arena, "\nresult|%s|", cp_field(&ctx.arena, rows, at, 1));
         if (*position && !strstr(out.data, key)) {
             ArValue result = {0};
+            ctx.unit = &values;
             error = ar_join(&ctx, rows + at, slot, 0, true, &result, &out);
-            if (!strcmp(position, "argument") && *expected) result.needs_lowering = true;
+            ctx.unit = unit;
+            const char *source = unit->source;
+            int64_t prev = ao_previous(source, enclosing_function_open(source, start), start);
+            bool print = !*expected && token_equal(source, prev, "(") &&
+                token_equal(source, ao_previous(source, enclosing_function_open(source, start), prev), "print") &&
+                token_equal(source, skip_lexical_trivia(source, ap_number(rows + at, 6)), ")");
+            bool requires_plan = !print && (!strcmp(position, "argument") || !strcmp(position, "arm") ||
+                token_equal(source, prev, "(") || expression_end(source, start) > ap_number(rows + at, 6));
+            if (requires_plan) result.needs_lowering = true;
             if (!projection && (error || result.needs_lowering) && !unit->general) {
                 /* Let existing flat syntax, coverage and enum-use checks keep
                  * their diagnostics and parse products on old bad inputs. */
@@ -55621,7 +56250,10 @@ static char *ar_results(const ApUnit *unit, const char *rows, const char *trace,
                 }
                 if (context) context->diagnostic = saved;
                 const char *shape = "error[E2S30]: value-position match arm must";
-                if (prior || (error && !strncmp(error, shape, strlen(shape)))) {
+                /* Only ordinary Int read matches can be rechecked by flat lowering. */
+                bool flat = !requires_plan && (!*expected || !strcmp(expected, "Int")) &&
+                    strcmp(cp_field(&ctx.arena, rows, at, 3), "take");
+                if (prior || (flat && error && !strncmp(error, shape, strlen(shape)))) {
                     free(prior);
                     free(error);
                     error = owned_text("defer-flat");
@@ -55630,8 +56262,19 @@ static char *ar_results(const ApUnit *unit, const char *rows, const char *trace,
             if (!error && *target) buffer_format(&ctx.inferred, "joined-type|%s|%s\n", target, result.name);
             if (!error && result.needs_lowering && *unsupported < 0) *unsupported = start;
         }
+        if (!error) {
+            size_t before = ctx.inferred.length;
+            ctx.unit = &values;
+            error = ar_branches(&ctx, start);
+            ctx.unit = unit;
+            if (before < ctx.inferred.length && *unsupported < 0) *unsupported = start;
+        }
         capture_release(&ctx.arena, NULL);
     }
+    if (!projection && !error)
+        for (const char *p = strstr(ctx.inferred.data, "\nmc-if|"); p; p = strstr(p + 1, "\nmc-if|"))
+            buffer_format(&out, "%.*s\n", (int)strcspn(p + 1, "\n"), p + 1);
+    free(view);
     free(ctx.inferred.data);
     if (error) { free(out.data); return error; }
     /* Reuse the exact rollback, transfer, drop and exit edges, keyed by
@@ -55642,6 +56285,9 @@ static char *ar_results(const ApUnit *unit, const char *rows, const char *trace,
     }
     return out.data;
 }
+
+static bool mc_needs_plan(const char *, const char *, const char *);
+static char *mc_plan(const ApUnit *, const char *, const char *, const char *);
 
 static char *ap_document_view(const char *source, const char *logical_path, bool coverage, bool ownership, bool results) {
     if (!coverage) {
@@ -55705,7 +56351,15 @@ static char *ap_document_view(const char *source, const char *logical_path, bool
                 if (results || !strncmp(joined, "error[", 6) || !strcmp(joined, "defer-flat")) {
                     free(checked);
                     checked = joined;
-                } else free(joined);
+                } else {
+                    if (unsupported >= 0 || mc_needs_plan(source, out.data, joined)) {
+                        char *plan = mc_plan(&unit, out.data, joined, checked);
+                        free(checked);
+                        checked = plan;
+                        unsupported = -1;
+                    }
+                    free(joined);
+                }
             }
             if (!strncmp(checked, "error[", 6)) error = checked;
             else { free(out.data); out.data = checked; }
@@ -55738,6 +56392,1124 @@ static char *ap_document(const char *source, const char *logical_path, bool cove
 
 static char *adt_pattern_document(const char *source, const char *logical_path) {
     return ap_document(source, logical_path, false, false);
+}
+
+/* One terminal per alternative. Follow checked parent links back to
+ * this arm's root, then test parent tags before reading payloads. */
+static int mc_chain(CheckedPlaceArena *a, const char *arm, const char *leaf, int64_t steps[16]) {
+    const char *prefix = cp_format(a, "%s.p", cp_field(a, arm, 0, 1));
+    int count = 0;
+    int64_t before = (int64_t)strlen(arm);
+    const char *id = leaf;
+    while (strcmp(id, "-")) {
+        const char *key = cp_format(a, "node|%s", id);
+        int64_t at = hir_record_start(arm, key, 0);
+        if (at < 0 || at >= before || count >= 16 || strncmp(id, prefix, strlen(prefix)) ||
+            hir_record_start(arm, key, at) >= 0) return 0;
+        steps[count++] = at;
+        before = at;
+        id = cp_field(a, arm, at, 2);
+    }
+    if (count && strcmp(cp_field(a, arm, before, 1), cp_field(a, arm, 0, 2))) return 0;
+    return count;
+}
+
+static const char *mc_literal(CheckedPlaceArena *a, const char *value) {
+    if (!*value || strlen(value) > 20) return NULL;
+    char *end;
+    errno = 0;
+    intmax_t n = strtoimax(value, &end, 10);
+    if (errno || *end || n < INT64_MIN || n > INT64_MAX ||
+        strcmp(value, cp_format(a, "%jd", n))) return NULL;
+    if (n == INT64_MIN) return "INT64_MIN";
+    if (n < 0) return cp_format(a, "(-INT64_C(%s))", value + 1);
+    return cp_format(a, "INT64_C(%s)", value);
+}
+
+static const char *mc_tag_test(CheckedPlaceArena *a, const char *access, const char *tag) {
+    return cp_format(a, "%s.tag == INT64_C(%s)", access, tag);
+}
+
+static const char *mc_alternative(CheckedPlaceArena *a, const char *source, const char *arm,
+                                  const char *leaf, const char *subject, const char *binding,
+                                  const char **header) {
+    int64_t steps[16];
+    int count = mc_chain(a, arm, leaf, steps);
+    if (!count) return NULL;
+    const char *mode = cp_field(a, arm, steps[count - 1], 7);
+    if (strcmp(mode, "read") && strcmp(mode, "take")) return NULL;
+    const char *column = cp_field(a, arm, steps[count - 1], 4), *carrier = subject;
+    const char *path = "-", *access = "kofun_match_value", *role = "-|-", *dense = "-", *test = "";
+    while (count) {
+        int64_t node = steps[--count];
+        const char *kind = cp_field(a, arm, node, 3), *ctor = cp_field(a, arm, node, 5);
+        const char *display = cp_field(a, arm, node, 9), *link = cp_field(a, arm, node, 8);
+        if (strlen(column) != 64 || strcmp(cp_field(a, arm, node, 4), column) ||
+            strcmp(cp_field(a, arm, node, 6), path) || strcmp(cp_field(a, arm, node, 7), mode) ||
+            (strcmp(kind, "constructor") && strcmp(ctor, "-")) ||
+            (strcmp(kind, "binding") && strcmp(link, "-"))) return NULL;
+        if (!count && strcmp(link, binding)) return NULL;
+        const char *check = NULL;
+        if (!strcmp(kind, "constructor")) {
+            int64_t ordinal = enum_constructor_index(source, carrier, display);
+            if (ordinal < 0 || strlen(ctor) < 67) return NULL;
+            const char *tag = ctor + 66;
+            if (strncmp(ctor + 64, ".c", 2) || strcmp(tag, cp_format(a, "%" PRId64, ordinal)) ||
+                (!strchr(carrier, '[') && strncmp(ctor, column, 64))) return NULL;
+            check = mc_tag_test(a, access, tag);
+            const char *payload = cp_keep(a, adt_payload_type(source, carrier, display));
+            if ((!count) != (!*payload)) return NULL;
+            if (!count) {
+                if (!strcmp(cp_field(a, arm, node, 2), "-") && hir_record_start(arm, "guard", 0) < 0)
+                    dense = tag;
+            } else {
+                access = cp_format(a, "%s.payload", access);
+                if (strcmp(payload, "Int") || adt_value_type(source, carrier))
+                    access = cp_format(a, "%s_%s", access, cp_keep(a, c_identifier_name(display)));
+                path = !strcmp(path, "-") ? cp_format(a, "%s:0", ctor) : cp_format(a, "%s,%s:0", path, ctor);
+                carrier = payload;
+                column = cp_field(a, arm, steps[count - 1], 4);
+            }
+        } else if (!strcmp(kind, "parenthesized") || !strcmp(kind, "or")) {
+            if (!count) return NULL;
+        } else if (count) return NULL;
+        else if (!strcmp(kind, "int-literal")) {
+            const char *literal = mc_literal(a, display);
+            if (strcmp(carrier, "Int") || !literal) return NULL;
+            check = cp_format(a, "%s == %s", access, literal);
+        } else if (!strcmp(kind, "binding")) {
+            int64_t row = hir_record_start(arm, cp_format(a, "binding|%s", binding), 0);
+            if (row < 0 || !strcmp(binding, "-") || strcmp(cp_field(a, arm, row, 2), display) ||
+                strcmp(cp_field(a, arm, row, 3), column) || strcmp(cp_field(a, arm, row, 4), path) ||
+                strcmp(cp_field(a, arm, row, 5), mode)) return NULL;
+            role = cp_format(a, "%s|%s", carrier, access);
+        } else if (strcmp(kind, "wildcard")) return NULL;
+        if (check) test = *test ? cp_format(a, "%s && %s", test, check) : check;
+    }
+    const char *next = cp_format(a, "%s|%s", dense, role);
+    if (*header && strcmp(*header, next)) return NULL;
+    *header = next;
+    return *test ? test : "true";
+}
+
+/* The header is shared by all alternatives. Only the enclosing arm
+ * emits the binding, guard and body, once even for overlapping paths. */
+static char *mc_path(const char *source, const char *arm, const char *subject) {
+    CheckedPlaceArena arena = {0}, *a = &arena;
+    const char *owner = cp_field(a, arm, 0, 1), *binding = "-";
+    if (strncmp(arm, "arm|", 4) || !*owner || !ends_with(arm, "\n")) goto invalid;
+    int64_t role = hir_record_start(arm, "binding", 0);
+    if (role >= 0) {
+        binding = cp_format(a, "%s.b0", owner);
+        if (strcmp(cp_field(a, arm, role, 1), binding) ||
+            hir_record_start(arm, "binding", role) >= 0) goto invalid;
+    }
+    for (int64_t site = hir_record_start(arm, "use", 0); site >= 0;
+         site = hir_record_start(arm, "use", site)) {
+        if (!strcmp(binding, "-") || strcmp(cp_field(a, arm, site, 1), binding)) goto invalid;
+    }
+    /* A guard row must account for the gap between the root pattern and the arrow. */
+    int64_t node = hir_record_start(arm, "node", 0);
+    if (node < 0) goto invalid;
+    int64_t tail = ap_number(arm + node, 11);
+    if (tail <= ap_number(arm, 3) || tail >= source_length(source)) goto invalid;
+    tail = skip_lexical_trivia(source, tail);
+    int64_t guard = hir_record_start(arm, "guard", 0);
+    if (guard >= 0) {
+        int64_t end = ap_number(arm + guard, 3);
+        if (strcmp(cp_field(a, arm, guard, 1), cp_format(a, "%s.g0", owner)) ||
+            hir_record_start(arm, "guard", guard) >= 0 || ap_number(arm + guard, 2) != tail ||
+            !token_equal(source, tail, "if") || end <= tail || end >= source_length(source)) goto invalid;
+        tail = skip_lexical_trivia(source, end);
+    }
+    if (!token_equal(source, tail, "=>")) goto invalid;
+    const char *header = NULL, *tests = "";
+    int count = 0;
+    int64_t alternative = hir_record_start(arm, "alternative", 0);
+    while (node >= 0) {
+        int64_t next = hir_record_start(arm, "node", node);
+        const char *id = cp_field(a, arm, node, 1);
+        if (next < 0 || strcmp(cp_field(a, arm, next, 2), id)) {
+            if (alternative < 0 || count >= 8 ||
+                strcmp(cp_field(a, arm, alternative, 1), cp_format(a, "%s.o%d", owner, count)) ||
+                strcmp(cp_field(a, arm, alternative, 2), id) ||
+                strcmp(cp_field(a, arm, alternative, 3), binding)) goto invalid;
+            const char *item = mc_alternative(a, source, arm, id, subject, binding, &header);
+            if (!item) goto invalid;
+            alternative = hir_record_start(arm, "alternative", alternative);
+            if (!count && alternative < 0) tests = item;
+            else tests = cp_format(a, "%s%s(%s)", tests, count ? " || " : "", item);
+            count++;
+        }
+        node = next;
+    }
+    if (!count || alternative >= 0) goto invalid;
+    if (count > 1) tests = cp_format(a, "(%s)", tests);
+    char *result = owned_text(cp_format(a, "%s\n%s", header, tests));
+    capture_release(a, NULL);
+    return result;
+invalid:
+    capture_release(a, NULL);
+    return ap_budget("invalid checked ADT pattern link", ap_number(arm, 3));
+}
+
+
+/* Carry checked links as private lowering data. The public scope and the
+ * three pattern projections do not contain any of this plan. */
+static char *mc_fault(int64_t at) {
+    return lower_error("E2S235", "inconsistent match lowering facts", at);
+}
+
+static const char *mc_row(CheckedPlaceArena *a, const char *doc,
+                          const char *kind, const char *id) {
+    const char *found = strstr(doc, cp_format(a, "\n%s|%s|", kind, id));
+    return found ? found + 1 : NULL;
+}
+
+static const char *mc_type(ArContext *ctx, const char *id) {
+    if (!strncmp(id, "list:", 5))
+        return cp_format(&ctx->arena, "List[%s]", ar_payload(ctx, id + 5));
+    return ar_payload(ctx, id);
+}
+
+static char *mc_arm_plan(ArContext *ctx, const char *arm, const char *subject, int64_t key,
+                         const char *joins, const char *result, const char *trace, Buffer *out) {
+    CheckedPlaceArena *a = &ctx->arena;
+    const char *source = ctx->unit->source;
+    const char *id = cp_field(a, arm, 0, 1);
+    int64_t at = ap_number(arm, 3), end = ap_number(arm, 4);
+    const char *exit = mc_row(a, joins, "arm-result", id);
+    int64_t guard = hir_record_start(arm, "guard", 0);
+    int64_t binding = hir_record_start(arm, "binding", 0);
+    if (!!exit != !!result || !mc_row(a, trace, "select", id) ||
+        (guard >= 0 && !mc_row(a, trace, "rollback", cp_format(a, "%s.g0", id))) ||
+        (exit && !strcmp(cp_field(a, exit, 0, 2), "value") &&
+         (strcmp(cp_field(a, exit, 0, 3), cp_field(a, result, 0, 3)) ||
+          strcmp(cp_field(a, exit, 0, 4), cp_field(a, result, 0, 4))))) return mc_fault(at);
+    char *layout = mc_path(source, arm, subject);
+    if (cp_error_p(layout)) return layout;
+    cp_keep(a, layout);
+    char *test = strchr(layout, '\n');
+    if (!test) return mc_fault(at);
+    *test++ = 0;
+    int64_t start = exit ? ap_number(exit, 5) : ap_next(source, pattern_arm_arrow(source, at, end));
+    int64_t stop = exit ? ap_number(exit, 6) : end;
+    if (start <= at || stop <= start || stop > end) return mc_fault(at);
+    const char *decl = binding < 0 ? "-" : cp_field(a, arm, binding, 6);
+    const char *kind = exit ? cp_field(a, exit, 0, 2) : "statement";
+    if (!exit && strstr(trace, cp_format(a, "\nexit|%s|return|", id)) &&
+        !strstr(trace, cp_format(a, "\nexit|%s|end|", id)) &&
+        !strstr(trace, cp_format(a, "\nexit|%s|value|", id))) kind = "terminal";
+    buffer_format(out, "mc-arm|%" PRId64 "|%" PRId64 "|%" PRId64 "|%" PRId64 "|%" PRId64
+                  "|%s|%" PRId64 "|%" PRId64 "|%s|%s\nmc-test|%" PRId64 "|%s\n",
+                  key, at, end, guard < 0 ? INT64_C(0) : ap_next(source, ap_number(arm + guard, 2)),
+                  guard < 0 ? INT64_C(0) : ap_number(arm + guard, 3),
+                  kind, start, stop, decl, layout, at, test);
+    if (!strcmp(kind, "return"))
+        buffer_format(out, "mc-return|%" PRId64 "|%s|%" PRId64 "\n", start, ar_return_type(ctx, start), ap_next(source, start));
+    if (binding >= 0) {
+        const char *carrier = cp_field(a, layout, 0, 1);
+        if (!strcmp(carrier, "-")) return mc_fault(at);
+        if (strcmp(cp_field(a, arm, binding, 4), "-") && strcmp(carrier, "Int") &&
+            !adt_value_type(source, subject) &&
+            (strchr(carrier, '[') || !enum_payload_record_flat(source, carrier)))
+            return lower_error("E2S32", "unsupported constructor payload", at);
+        buffer_format(out, "mc-binding|%s|%s|%s|%s|%s\n", decl, cp_field(a, arm, binding, 2),
+                      carrier, cp_field(a, arm, binding, 5), cp_field(a, arm, binding, 7));
+        for (int64_t use = hir_record_start(arm, "use", 0); use >= 0;
+             use = hir_record_start(arm, "use", use + 1))
+            buffer_format(out, "mc-use|%s|%s|%s\n", cp_field(a, arm, use, 2),
+                          cp_field(a, arm, use, 3), decl);
+    }
+    return NULL;
+}
+
+static char *mc_plan(const ApUnit *unit, const char *rows, const char *joins, const char *trace) {
+    ArContext ctx = { .unit = unit, .rows = rows };
+    CheckedPlaceArena *a = &ctx.arena;
+    Buffer out;
+    buffer_init(&out);
+    buffer_append(&out, trace);
+    char *error = NULL;
+    for (const char *row = strstr(rows, "\nmatch|"); row && !error; row = strstr(row + 1, "\nmatch|")) {
+        const char *id = cp_field(a, row + 1, 0, 1);
+        const char *subject = mc_type(&ctx, cp_field(a, row + 1, 0, 2));
+        int64_t key = ap_number(row + 1, 5);
+        const char *result = mc_row(a, joins, "result", id);
+        const char *snapshot = mc_row(a, trace, "snapshot", id);
+        const char *binding = cp_field(a, row + 1, 0, 4);
+        const char *carrier = result ? mc_type(&ctx, cp_field(a, result, 0, 3)) : "-";
+        if (!*subject || !*carrier || !snapshot || strcmp(cp_field(a, snapshot, 0, 4), binding) ||
+            ap_number(snapshot, 5) != key || (result && strcmp(cp_field(a, result, 0, 5), binding))) {
+            error = mc_fault(key);
+            break;
+        }
+        buffer_format(&out, "mc-site|%" PRId64 "|%s|%s|%s|%s|%s\n", key, cp_field(a, row + 1, 0, 6),
+                      subject, carrier, result ? cp_field(a, result, 0, 2) : "statement",
+                      cp_field(a, row + 1, 0, 3));
+        const char *limit = strstr(row + 1, "\nmatch|");
+        const char *arm = strstr(row, "\narm|");
+        while (arm && (!limit || arm < limit) && !error) {
+            const char *next = strstr(arm + 1, "\narm|");
+            const char *stop = next;
+            if (!stop || (limit && limit < stop)) stop = limit;
+            char *part = stop ? copy_span(arm, 1, stop + 1 - arm) : owned_text(arm + 1);
+            CheckedPlaceText *mark = a->texts;
+            error = mc_arm_plan(&ctx, part, subject, key, joins, result, trace, &out);
+            capture_release(a, mark);
+            free(part);
+            arm = next;
+        }
+        capture_release(a, NULL);
+    }
+    capture_release(a, NULL);
+    if (error) { free(out.data); return error; }
+    for (const char *p = strstr(joins, "\nmc-if|"); p; p = strstr(p + 1, "\nmc-if|"))
+        buffer_format(&out, "%.*s\n", (int)strcspn(p + 1, "\n"), p + 1);
+    return out.data;
+}
+
+/* Even a flat arm needs an ordered store when a second operation
+ * could run after a checked failure or before an earlier effect. */
+static bool mc_needs_plan(const char *source, const char *rows, const char *joins) {
+    for (const char *p = strstr(joins, "\narm-result|"); p; p = strstr(p + 1, "\narm-result|")) {
+        /* A nested match has its own arm rows. Its branches are alternatives. */
+        int64_t start = ap_number(p + 1, 5);
+        if (!token_equal(source, start, "match") &&
+            condition_needs_steps(source, start, ap_number(p + 1, 6))) return true;
+    }
+    for (const char *p = strstr(rows, "\nmatch|"); p; p = strstr(p + 1, "\nmatch|")) {
+        char *mode = pattern_record_field(p + 1, 3);
+        bool take = !strcmp(mode, "take");
+        free(mode);
+        if (take) return true;
+    }
+    return false;
+}
+
+
+static const char *mc_site(const char *hir, int64_t at) {
+    char key[64];
+    snprintf(key, sizeof(key), "\nmc-site|%" PRId64 "|", at);
+    const char *row = strstr(hir, key);
+    return row ? row + 1 : NULL;
+}
+
+static void mc_scope(Buffer *out, const char *hir, const char *plan) {
+    if (!plan || !strstr(plan, "mc-site|")) {
+        buffer_append(out, hir);
+        if (plan) buffer_append(out, plan);
+        return;
+    }
+    CheckedPlaceArena arena = {0};
+    for (const char *p = hir; *p; ) {
+        const char *stop = strchr(p, '\n');
+        stop = stop ? stop + 1 : p + strlen(p);
+        bool use = !strncmp(p, "use|", 4) || !strncmp(p, "candidate-use|", 14);
+        if (!use || !mc_row(&arena, plan, "mc-use", cp_field(&arena, p, 0, 1)))
+            buffer_format(out, "%.*s", (int)(stop - p), p);
+        capture_release(&arena, NULL);
+        p = stop;
+    }
+    for (const char *b = strstr(plan, "\nmc-binding|"); b; b = strstr(b + 1, "\nmc-binding|")) {
+        const char *id = cp_field(&arena, b + 1, 0, 1);
+        const char *end = cp_field(&arena, b + 1, 0, 5);
+        buffer_format(out, "binding|p%s|-1|%s|immutable|%s|%s|initialized|%s|%s|%s\n", id,
+                      cp_field(&arena, b + 1, 0, 2), cp_field(&arena, b + 1, 0, 3),
+                      cp_field(&arena, b + 1, 0, 4), id, end, end);
+    }
+    for (const char *u = strstr(plan, "\nmc-use|"); u; u = strstr(u + 1, "\nmc-use|"))
+        buffer_format(out, "use|%s|%s|-1|p%s|read\n", cp_field(&arena, u + 1, 0, 1),
+                      cp_field(&arena, u + 1, 0, 2), cp_field(&arena, u + 1, 0, 3));
+    capture_release(&arena, NULL);
+    buffer_append(out, plan);
+}
+
+static const char *mc_destination(const char *s, const char *plan, int64_t start) {
+    while (token_equal(s, start, "(")) start = ap_next(s, start);
+    if (!token_equal(s, start, "if")) return mc_site(plan, start);
+    char key[64];
+    snprintf(key, sizeof(key), "\nmc-if|%" PRId64 "|", start);
+    const char *row = strstr(plan, key);
+    return row ? row + 1 : NULL;
+}
+
+static bool mc_local_update(const char *source, const char *hir, const char *id) {
+    if (!*id || !strstr(hir, "\nmc-site|")) return false;
+    char *pos = hir_binding_field(hir, id, 8);
+    int64_t decl = decimal_value(pos);
+    free(pos);
+    int64_t outer = enclosing_function_open(source, decl);
+    int64_t block = parent_block_open(source, outer, decl);
+    bool found = false;
+    for (const char *p = strstr(hir, "\nuse|"); p; p = strstr(p + 1, "\nuse|")) {
+        char *binding = pattern_record_field(p + 1, 4);
+        char *role = pattern_record_field(p + 1, 5);
+        bool assignment = !strcmp(binding, id) && !strcmp(role, "assign");
+        free(binding);
+        free(role);
+        if (!assignment) continue;
+        int64_t slot = ap_number(p + 1, 1);
+        int64_t start = ap_next(source, ap_next(source, slot));
+        const char *site = mc_destination(source, hir, start);
+        if (!site || parent_block_open(source, outer, slot) != block) return false;
+        char *kind = pattern_record_field(site, 5);
+        bool join = !strcmp(kind, "assign");
+        free(kind);
+        if (!join) return false;
+        found = true;
+    }
+    return found;
+}
+
+static bool mc_constructor(const char *hir, int64_t at) {
+    for (const char *p = strstr(hir, "\nmc-return|"); p; p = strstr(p + 1, "\nmc-return|"))
+        if (ap_number(p + 1, 3) == at) return true;
+    for (const char *p = strstr(hir, "\nmc-arm|"); p; p = strstr(p + 1, "\nmc-arm|")) {
+        if (ap_number(p + 1, 7) != at) continue;
+        char *kind = pattern_record_field(p + 1, 6);
+        bool value = !strcmp(kind, "value");
+        free(kind);
+        if (value) return true;
+    }
+    return false;
+}
+
+static bool mc_pattern_name(const char *plan, int64_t at) {
+    if (!plan) return false;
+    char key[64];
+    snprintf(key, sizeof(key), "\nmc-use|%" PRId64 "|", at);
+    if (strstr(plan, key)) return true;
+    for (const char *p = strstr(plan, "\nmc-arm|"); p; p = strstr(p + 1, "\nmc-arm|")) {
+        int64_t stop = ap_number(p + 1, 4);
+        if (!stop) stop = ap_number(p + 1, 7);
+        if (at >= ap_number(p + 1, 2) && at < stop) return true;
+    }
+    return false;
+}
+
+static bool mc_checked_arm(const char *plan, int64_t match_at, int64_t at) {
+    if (!plan) return false;
+    char key[80];
+    snprintf(key, sizeof(key), "\nmc-arm|%" PRId64 "|%" PRId64 "|", match_at, at);
+    return strstr(plan, key) != NULL;
+}
+
+static const char *mc_initializer(const char *s, const char *plan, int64_t start) {
+    if (!plan) return NULL;
+    const char *site = mc_destination(s, plan, start);
+    if (!site) return NULL;
+    char *position = pattern_record_field(site, 5);
+    bool let = !strcmp(position, "let");
+    free(position);
+    return let ? site : NULL;
+}
+
+
+typedef struct {
+    const char *source, *hir;
+    bool is_main;
+    int64_t outer;
+    const char *cleanup, *comma, *failure;
+    CheckedPlaceArena arena;
+} McBody;
+
+static char *mc_dispatch(McBody *ctx, const char *site, const char *dest, Buffer *out);
+
+static bool mc_int_needs_steps(const char *s, const char *hir, int64_t start, int64_t end) {
+    /* A selected arm or an adjacent argument can itself contain several effects. */
+    if (!mc_has_site(hir, start, end)) return condition_needs_steps(s, start, end);
+    int64_t left = unary_end(s, start);
+    return left > start && left < end && arithmetic_expression_end(s, start) == end &&
+        !text_operand(s, hir, enclosing_function_open(s, start), start);
+}
+
+static int64_t mc_span(const char *s, int64_t at) {
+    return expression_end(s, at);
+}
+
+/* A match in a call can exit the whole function. Fill the ABI slots in
+ * source order, checking failure before starting the next argument. */
+static bool mc_has_site(const char *hir, int64_t start, int64_t end) {
+    for (const char *p = strstr(hir, "\nmc-site|"); p; p = strstr(p + 1, "\nmc-site|")) {
+        int64_t at = ap_number(p + 1, 1);
+        if (at >= start && at < end) return true;
+    }
+    return false;
+}
+
+static bool mc_argument_plan(const char *source, const char *hir, int64_t open, int64_t count) {
+    if (count < 1 || !strstr(hir, "\nmc-site|")) return false;
+    if (count == 1) {
+        int64_t first = labelled_argument_value(source, ap_next(source, open));
+        while (token_equal(source, first, "(")) first = ap_next(source, first);
+        if (!token_equal(source, first, "if")) return false;
+    }
+    return mc_has_site(hir, open, balanced_end(source, open, "(", ")"));
+}
+
+static char *mc_prepare(McBody *, int64_t, int64_t, Buffer *);
+static char *mc_store(McBody *, int64_t, int64_t, const char *, const char *, Buffer *);
+
+static char *mc_arguments(McBody *ctx, int64_t call, int64_t open, int64_t close, Buffer *out) {
+    const char *s = ctx->source, *hir = ctx->hir;
+    CheckedPlaceArena *a = &ctx->arena;
+    const char *name = cp_keep(a, token_copy(s, call));
+    int64_t count = function_arity(s, name);
+    int64_t i = 0;
+    for (int64_t arg = ap_next(s, open); arg < close; i++) {
+        int64_t sep = argument_separator(s, arg, close);
+        if (sep <= arg) return mc_fault(arg);
+        int64_t start = labelled_argument_value(s, arg);
+        int64_t stop = ap_token_stop(s, start, sep);
+        int64_t slot = labelled_argument_slot(s, name, arg, i);
+        if (slot < 0 || slot >= count) return mc_fault(arg);
+        const char *dest = cp_format(a, "kofun_call_arg_%" PRId64 "_%" PRId64, call, slot);
+        const char *ty = cp_keep(a, function_parameter_type(s, name, slot));
+        int64_t first = start;
+        while (token_equal(s, first, "(")) first = ap_next(s, first);
+        if (value_control(s, first) ||
+            (!strcmp(ty, "Int") && mc_int_needs_steps(s, hir, start, stop))) {
+            char *stored = mc_store(ctx, start, stop, ty, dest, out);
+            if (stored) return stored;
+        } else {
+            char *prep = mc_prepare(ctx, start, stop, out);
+            if (prep) return prep;
+            char *value = emit_argument(s, hir, start, stop, name, slot, false);
+            if (cp_error_p(value)) return value;
+            buffer_format(out, "    %s = %s;\n    if (kofun_failed) return %s;\n", dest, value, ctx->failure);
+            free(value);
+        }
+        arg = ap_next(s, sep);
+    }
+    return i == count ? NULL : mc_fault(call);
+}
+
+/* A Text chain that contains a match has to start before the match.
+ * Bound it at the enclosing argument, comparison or grouped expression. */
+static int64_t mc_text_end(const char *s, const char *hir, int64_t start, int64_t end) {
+    if (!strstr(hir, "\nmc-site|")) return -1;
+    int64_t first = product_end(s, start);
+    if (first <= start || first >= end || !token_equal(s, skip_trivia(s, first), "+")) return -1;
+    int64_t stop = arithmetic_expression_end(s, start);
+    if (stop <= first || stop > end || !mc_has_site(hir, start, stop) ||
+        !text_operand(s, hir, enclosing_function_open(s, start), start)) return -1;
+    return stop;
+}
+
+/* Preserve grouping and check each intermediate concatenation before
+ * entering the next operand. A nested match can return from the function. */
+static char *mc_text_steps(McBody *ctx, int64_t start, int64_t end, const char *dest, Buffer *out) {
+    const char *s = ctx->source;
+    while (token_equal(s, start, "(") && balanced_end(s, start, "(", ")") == end) {
+        start = ap_next(s, start);
+        end = ap_token_stop(s, start, end - 1);
+    }
+    int64_t stop = product_end(s, start);
+    if (stop <= start || stop >= end) return mc_store(ctx, start, end, "Text", dest, out);
+    char *error = mc_text_steps(ctx, start, stop, dest, out);
+    while (!error && stop < end) {
+        int64_t op = skip_trivia(s, stop);
+        if (!token_equal(s, op, "+")) return lower_error("E2S155", "only operator `+` is defined on Text", op);
+        int64_t next = ap_next(s, op);
+        stop = product_end(s, next);
+        if (stop <= next || stop > end) return mc_fault(next);
+        const char *right = cp_format(&ctx->arena, "kofun_match_text_%" PRId64, next);
+        buffer_format(out, "        const char *%s = \"\";\n", right);
+        error = mc_text_steps(ctx, next, stop, right, out);
+        if (!error) buffer_format(out, "        %s = kofun_text_concat(%s, %s);\n"
+            "        if (kofun_failed) return %s;\n", dest, dest, right, ctx->failure);
+    }
+    return error;
+}
+
+static char *mc_list_elements(McBody *ctx, int64_t open, int64_t close, Buffer *out) {
+    const char *s = ctx->source, *hir = ctx->hir;
+    CheckedPlaceArena *a = &ctx->arena;
+    for (int64_t at = ap_next(s, open); at < close;) {
+        int64_t end = expression_end(s, at);
+        if (end <= at || end > close) return mc_fault(at);
+        const char *ty = cp_keep(a, initializer_type_bounded(s, hir, ctx->outer, at, end));
+        const char *dest = cp_format(a, "kofun_list_element_%" PRId64, at);
+        if (!strcmp(ty, "Int")) {
+            char *value = emit_expression(s, hir, at, end);
+            if (cp_error_p(value)) return value;
+            McEvaluation eval = {ctx->is_main, ctx->outer, ctx->cleanup, ctx->comma, ctx->failure};
+            char *steps = mc_int_member(s, hir, at, end, value, dest, &eval);
+            free(value);
+            if (cp_error_p(steps)) return steps;
+            buffer_append(out, steps);
+            free(steps);
+        } else {
+            char *prep = mc_prepare(ctx, at, end, out);
+            if (prep) return prep;
+            char *value = emit_expression(s, hir, at, end);
+            if (cp_error_p(value)) return value;
+            buffer_format(out, "    %s%s = %s;\n    if (kofun_failed) return %s;\n",
+                          cp_keep(a, call_slot_declaration_prefix(s, ty)), dest, value, ctx->failure);
+            free(value);
+        }
+        at = ap_next(s, skip_trivia(s, end));
+    }
+    return NULL;
+}
+
+static char *mc_prepare(McBody *ctx, int64_t start, int64_t end, Buffer *out) {
+    const char *s = ctx->source, *hir = ctx->hir;
+    CheckedPlaceArena *a = &ctx->arena;
+    if (!mc_has_site(hir, start, end)) return NULL;
+    for (int64_t at = start; at < end;) {
+        int64_t next = ap_next(s, at);
+        const char *site = token_equal(s, at, "match") ? mc_site(hir, at) : NULL;
+        int64_t text_end = mc_text_end(s, hir, at, end);
+        if (text_end > at) {
+            const char *dest = cp_format(a, "kofun_match_text_%" PRId64, at);
+            buffer_format(out, "        const char *%s = \"\";\n", dest);
+            char *error = mc_text_steps(ctx, at, text_end, dest, out);
+            if (error) return error;
+            next = skip_trivia(s, text_end);
+        } else if (site) {
+            const char *ty = cp_field(a, site, 0, 4);
+            const char *dest = cp_format(a, "kofun_match_result_%" PRId64, at);
+            int64_t close = ap_number(site, 2);
+            if (!strcmp(cp_field(a, site, 0, 5), "statement"))
+                return lower_error("E2S12", "invalid Int expression", at);
+            if (close > end || !strcmp(ty, "-")) return mc_fault(at);
+            buffer_format(out, "    %s%s = %s;\n", cp_keep(a, call_slot_declaration_prefix(s, ty)),
+                          dest, cp_keep(a, call_slot_zero(s, ty)));
+            char *error = mc_dispatch(ctx, site, dest, out);
+            if (error) return error;
+            next = skip_trivia(s, close);
+        } else if (token_equal(s, at, "[") && mc_list_plan(s, hir, at)) {
+            int64_t stop = balanced_end(s, at, "[", "]");
+            if (stop > end) return mc_fault(at);
+            char *error = mc_list_elements(ctx, at, stop - 1, out);
+            if (error) return error;
+            next = skip_trivia(s, stop);
+        } else if (cp_kind(a, s, at, "identifier") && token_equal(s, next, "(") &&
+                   !*cp_keep(a, hir_use_binding_id(hir, at)) &&
+                   mc_argument_plan(s, hir, next, function_arity(s, cp_keep(a, token_copy(s, at))))) {
+            int64_t stop = balanced_end(s, next, "(", ")");
+            if (stop > end) return mc_fault(at);
+            char *args = mc_arguments(ctx, at, next, stop - 1, out);
+            if (args) return args;
+            next = skip_trivia(s, stop);
+        } else if (token_equal(s, next, "(") && cp_kind(a, s, at, "identifier")) {
+            /* The call opener is not a grouped left operand of the following +. */
+            next = ap_next(s, next);
+        }
+        if (next <= at) return mc_fault(at);
+        at = next;
+    }
+    return NULL;
+}
+
+static char *mc_condition_prefix(const char *s, const char *hir, int64_t start, int64_t end,
+                                 bool main, int64_t outer, const char *cleanup, const char *comma,
+                                 const char *failure) {
+    McBody ctx = { s, hir, main, outer, cleanup, comma, failure, {0} };
+    Buffer out;
+    buffer_init(&out);
+    char *error = mc_prepare(&ctx, start, end, &out);
+    capture_release(&ctx.arena, NULL);
+    if (error) { free(out.data); return error; }
+    return out.data;
+}
+
+static char *mc_conditional(McBody *ctx, int64_t start, int64_t end, const char *ty,
+                            const char *dest, Buffer *out) {
+    const char *s = ctx->source;
+    int64_t cond = ap_next(s, start), test = condition_end(s, cond);
+    int64_t middle = if_then_branch_end(s, start);
+    if (test < 0 || middle < 0 || middle >= end)
+        return lower_error("E2S28", "value-position if requires an else branch", start);
+    int64_t mark = skip_lexical_trivia(s, middle);
+    if (!token_equal(s, mark, "else") || propagation_block_expression_end(s, start, end) != end)
+        return lower_error("E2S28", "value-position if requires an else branch", start);
+    int64_t yes = ap_next(s, skip_lexical_trivia(s, test));
+    int64_t no = ap_next(s, mark), limit = end;
+    if (token_equal(s, no, "{")) {
+        no = ap_next(s, no);
+        limit = ap_token_stop(s, no, end - 1);
+    }
+    char *check = emit_condition_for(s, ctx->hir, cond, test, "kofun_match_condition", ctx->failure, "        ",
+                                     ctx->is_main, ctx->outer, ctx->cleanup, ctx->comma);
+    if (cp_error_p(check)) return check;
+    buffer_format(out, "    {\n%s        if (kofun_match_condition) {\n", check);
+    free(check);
+    char *error = mc_store(ctx, yes, ap_token_stop(s, yes, middle - 1), ty, dest, out);
+    if (error) return error;
+    buffer_append(out, "        } else {\n");
+    error = mc_store(ctx, no, limit, ty, dest, out);
+    if (error) return error;
+    buffer_append(out, "        }\n    }\n");
+    return NULL;
+}
+
+static char *mc_exit(McBody *ctx, int64_t start, int64_t end, Buffer *out) {
+    const char *s = ctx->source;
+    CheckedPlaceArena *a = &ctx->arena;
+    const char *ty = cp_keep(a, function_return_type_containing(s, start));
+    const char *temp = cp_format(a, "kofun_match_exit_%" PRId64, start);
+    buffer_format(out, "        %s%s = %s;\n", cp_keep(a, call_slot_declaration_prefix(s, ty)),
+                  temp, cp_keep(a, call_slot_zero(s, ty)));
+    char *error = mc_store(ctx, ap_next(s, start), end, ty, temp, out);
+    if (error) return error;
+    buffer_format(out, "        %sreturn %s;\n", ctx->cleanup, temp);
+    return NULL;
+}
+
+/* Only a continuing result stores into the destination. A return instead
+ * reuses the ordinary block lowerer and the enclosing release funnel. */
+static char *mc_store(McBody *ctx, int64_t start, int64_t end, const char *ty,
+                      const char *dest, Buffer *out) {
+    const char *s = ctx->source, *hir = ctx->hir;
+    CheckedPlaceArena *a = &ctx->arena;
+    start = skip_lexical_trivia(s, start);
+    while (token_equal(s, start, "(") && balanced_end(s, start, "(", ")") == end) {
+        start = ap_next(s, start);
+        end = ap_token_stop(s, start, end - 1);
+    }
+    if (token_equal(s, start, "if")) return mc_conditional(ctx, start, end, ty, dest, out);
+    if (token_equal(s, start, "return")) return mc_exit(ctx, start, end, out);
+    if (token_equal(s, start, "take") && mc_taken(hir, ap_next(s, start))) start = ap_next(s, start);
+    const char *inner = mc_site(hir, start);
+    if (inner && ap_number(inner, 2) == end) {
+        if (strcmp(cp_field(a, inner, 0, 4), ty)) return mc_fault(start);
+        return mc_dispatch(ctx, inner, dest, out);
+    }
+    if (!strcmp(ty, "Int") && mc_int_needs_steps(s, hir, start, end)) {
+        char *checked = emit_expression(s, hir, start, end);
+        if (cp_error_p(checked)) return checked;
+        free(checked);
+        const char *temp = cp_format(a, "kofun_match_sum_%" PRId64, start);
+        const char *guard = cp_format(a, "        if (kofun_failed) return %s;\n", ctx->failure);
+        McEvaluation eval = {ctx->is_main, ctx->outer, ctx->cleanup, ctx->comma, ctx->failure};
+        char *steps = emit_condition_int_steps(s, hir, start, end, temp, "        ", guard, 0, &eval);
+        if (cp_error_p(steps)) return steps;
+        buffer_format(out, "%s        %s = %s;\n", steps, dest, temp);
+        free(steps);
+        return NULL;
+    }
+    if (record_declaration_start(s, ty) >= 0 &&
+        record_declaration_start(s, cp_keep(a, token_copy(s, start))) >= 0) {
+        const char *temp = cp_format(a, "r%" PRId64, start);
+        int64_t stop = -1;
+        McEvaluation eval = {ctx->is_main, ctx->outer, ctx->cleanup, ctx->comma, ctx->failure};
+        char *init = lower_record_binding(s, hir, &eval, start, ty, temp, &stop);
+        if (cp_error_p(init)) return init;
+        buffer_format(out, "%s        %s = k_b%s;\n", init, dest, temp);
+        free(init);
+        return NULL;
+    }
+    if (!strcmp(ty, "Bool")) {
+        char *cond = emit_condition_for(s, hir, start, end, "kofun_match_test", ctx->failure,
+                                        "        ", ctx->is_main, ctx->outer, ctx->cleanup, ctx->comma);
+        if (cp_error_p(cond)) return cond;
+        buffer_format(out, "%s        %s = kofun_match_test;\n", cond, dest);
+        free(cond);
+        return NULL;
+    }
+    char *prep = mc_prepare(ctx, start, end, out);
+    if (prep) return prep;
+    char *value;
+    if (!strcmp(ty, "List[Int]")) value = emit_list_int_value(s, hir, start, end, true);
+    else if (enum_constructor_count(s, ty) >= 0) value = emit_enum_value(s, hir, start, end, ty);
+    else if (record_declaration_start(s, ty) >= 0) {
+        value = emit_record_value(s, hir, start, end, ty);
+    } else if (!strcmp(ty, "Int") || !strcmp(ty, "Text")) value = emit_expression(s, hir, start, end);
+    else return mc_fault(start);
+    if (cp_error_p(value)) return value;
+    buffer_format(out, "        %s = %s;\n        if (kofun_failed) return %s;\n", dest, value, ctx->failure);
+    free(value);
+    return NULL;
+}
+
+static bool mc_terminal(const char *hir, int64_t at) {
+    char key[64];
+    snprintf(key, sizeof(key), "\nmc-arm|%" PRId64 "|", at);
+    const char *row = strstr(hir, key);
+    if (!row) return false;
+    for (; row; row = strstr(row + 1, key)) {
+        char *kind = pattern_record_field(row + 1, 6);
+        bool terminal = !strcmp(kind, "terminal");
+        free(kind);
+        if (!terminal) return false;
+    }
+    return true;
+}
+
+static char *mc_dispatch(McBody *ctx, const char *site, const char *dest, Buffer *out) {
+    CheckedPlaceArena *a = &ctx->arena;
+    const char *source = ctx->source, *hir = ctx->hir;
+    int64_t at = ap_number(site, 1);
+    const char *subject = cp_field(a, site, 0, 3), *result = cp_field(a, site, 0, 4);
+    int64_t input = ap_next(source, at);
+    const char *mode = cp_field(a, site, 0, 6);
+    bool taking = !strcmp(mode, "take");
+    if (taking) input = ap_next(source, input);
+    const char *id = cp_keep(a, hir_use_binding_id(hir, input));
+    if (!*id || taking != mc_taken(hir, input) || (!taking && strcmp(mode, "read")) ||
+        strcmp(subject, cp_keep(a, hir_binding_field(hir, id, 5)))) return mc_fault(input);
+    /* Walk only the separators. Losing an arm would leave a gap in the
+     * checked spans and turn an exhaustive match into a partial dispatch. */
+    int64_t next_arm = ap_next(source, ap_next(source, input));
+    const char *key = cp_format(a, "\nmc-arm|%" PRId64 "|", at);
+    const char *arm = strstr(hir, key);
+    if (!arm) return mc_fault(at);
+    bool terminal = mc_terminal(hir, at);
+    bool dense = true;
+    for (const char *row = arm; row; row = strstr(row + 1, key))
+        if (!strcmp(cp_field(a, row + 1, 0, 10), "-")) { dense = false; break; }
+    buffer_format(out, "    {\n        const %s kofun_match_value = k_b%s;\n",
+                  cp_keep(a, enum_c_type_name(source, subject)), id);
+    if (dense) buffer_append(out, "        switch (kofun_match_value.tag) {\n");
+    else if (terminal) buffer_append(out, "        (void)kofun_match_value;\n");
+    else buffer_append(out, "        (void)kofun_match_value;\n        bool kofun_match_selected = false;\n");
+    for (; arm; arm = strstr(arm, key)) {
+        arm++;
+        int64_t start = ap_number(arm, 7), end = ap_number(arm, 8), guard = ap_number(arm, 4);
+        CheckedPlaceText *mark = a->texts;
+        const char *test = mc_row(a, hir, "mc-test", cp_field(a, arm, 0, 2));
+        const char *decl = cp_field(a, arm, 0, 9), *tag = cp_field(a, arm, 0, 10);
+        int64_t close = ap_number(arm, 5), stop = ap_number(arm, 3);
+        const char *cond = test ? strchr(test + 8, '|') : NULL;
+        if (!cond || ap_number(arm, 2) != next_arm || stop <= next_arm || stop >= source_length(source) ||
+            ((guard || close) && (guard <= next_arm || close <= guard || close >= start))) return mc_fault(start);
+        ++cond;
+        size_t width = strcspn(cond, "\n");
+        if (!width) return mc_fault(start);
+        if (strcmp(tag, "-")) {
+            const char *plain = mc_tag_test(a, "kofun_match_value", tag);
+            if (guard || strcmp(decl, "-") || width != strlen(plain) || memcmp(cond, plain, width))
+                return mc_fault(start);
+        }
+        bool last = terminal && !strstr(arm, key);
+        if (last && guard > 0) return mc_fault(start);
+        if (dense) {
+            buffer_format(out, "        case INT64_C(%s):%s {\n", tag, last ? " default:" : "");
+        } else {
+            if (last) buffer_append(out, "        {\n");
+            else buffer_format(out, "        if (%s%.*s) {\n", terminal ? "" : "!kofun_match_selected && ",
+                               (int)width, cond);
+            if (strcmp(decl, "-")) {
+                const char *carrier = cp_field(a, arm, 0, 11);
+                const char *binding = mc_row(a, hir, "mc-binding", decl);
+                int64_t declared = decimal_value(decl);
+                if (!binding || declared < next_arm || declared >= start ||
+                    strcmp(cp_field(a, binding, 0, 3), carrier) ||
+                    strcmp(cp_field(a, binding, 0, 4), mode)) return mc_fault(start);
+                buffer_format(out, "            %sk_bp%s = %s;\n            (void)k_bp%s;\n",
+                              cp_keep(a, call_slot_declaration_prefix(source, carrier)), decl,
+                              cp_field(a, arm, 0, 12), decl);
+            }
+            if (guard > 0) {
+                if (condition_end(source, guard) != close)
+                    return lower_error("E2S29", "match guard must be Bool or an Int comparison", guard);
+                char *code = emit_condition_into(source, hir, guard, close,
+                                                 "kofun_match_guard", ctx->failure, "            ");
+                if (cp_error_p(code)) return code;
+                buffer_format(out, "%s            if (kofun_match_guard) {\n", code);
+                free(code);
+            }
+            if (!terminal) buffer_append(out, "            kofun_match_selected = true;\n");
+        }
+        const char *kind = cp_field(a, arm, 0, 6);
+        if (!strcmp(kind, "value")) {
+            char *error = mc_store(ctx, start, end, result, dest, out);
+            if (error) return error;
+        } else if (!strcmp(kind, "return") && token_equal(source, start, "return")) {
+            const char *info = mc_row(a, hir, "mc-return", cp_format(a, "%" PRId64, start));
+            if (!info || !token_equal(source, start, "return")) return mc_fault(start);
+            const char *ty = cp_field(a, info, 0, 2);
+            const char *temp = cp_format(a, "kofun_match_exit_%" PRId64, start);
+            buffer_format(out, "        %s%s = %s;\n", cp_keep(a, call_slot_declaration_prefix(source, ty)),
+                          temp, cp_keep(a, call_slot_zero(source, ty)));
+            char *error = mc_store(ctx, ap_number(info, 3), end, ty, temp, out);
+            if (error) return error;
+            buffer_format(out, "        %sreturn %s;\n", ctx->cleanup, temp);
+        } else {
+            int64_t open = !strcmp(kind, "return") ? ao_previous(source, ctx->outer, start) : start;
+            if (open < 0 || !token_equal(source, open, "{")) return mc_fault(start);
+            char *body = lower_body(source, hir, open, ctx->is_main, false, ctx->outer, ctx->cleanup, ctx->comma);
+            if (cp_error_p(body)) return body;
+            buffer_append(out, body);
+            free(body);
+        }
+        if (dense) buffer_append(out, "            break;\n");
+        if (guard > 0) buffer_append(out, "            }\n");
+        buffer_append(out, "        }\n");
+        next_arm = skip_lexical_trivia(source, stop);
+        if (token_equal(source, next_arm, ",")) next_arm = ap_next(source, next_arm);
+        capture_release(a, mark);
+    }
+    if (next_arm + 1 != ap_number(site, 2)) return mc_fault(at);
+    if (dense) buffer_append(out, "        }\n");
+    buffer_append(out, "    }\n");
+    return NULL;
+}
+
+
+/* No change to cursor means this is an ordinary statement. */
+static char *mc_execute(McBody *ctx, int64_t *cursor, bool *returned, Buffer *out, bool returns_bool) {
+    const char *s = ctx->source, *hir = ctx->hir;
+    CheckedPlaceArena *a = &ctx->arena;
+    int64_t from = *cursor, at = from;
+    bool returning = token_equal(s, from, "return"), let = token_equal(s, from, "let");
+    bool statement = token_equal(s, from, "match");
+    const char *binding = "";
+    if (returning) at = ap_next(s, from);
+    else if (let) {
+        int64_t eq = propagation_let_head_end(s, from, source_length(s));
+        if (!token_equal(s, eq, "=")) return NULL;
+        int64_t decl = ap_next(s, from);
+        if (token_equal(s, decl, "mut")) decl = ap_next(s, decl);
+        binding = cp_keep(a, hir_definition_id_at(hir, decl));
+        at = ap_next(s, eq);
+    } else if (!statement) {
+        int64_t eq = ap_next(s, from);
+        if (token_equal(s, eq, "=")) {
+            binding = cp_keep(a, hir_use_binding_id(hir, from));
+            at = ap_next(s, eq);
+        } else if (!token_equal(s, eq, "(") ||
+                   (!token_equal(s, from, "print") && strcmp(token_kind(s, from), "identifier"))) return NULL;
+    }
+    int64_t end = mc_span(s, at);
+    if (end <= at) return NULL;
+    /* A record constructor prepares each field at its assignment. */
+    if (let && *binding && mc_has_site(hir, at, end)) {
+        const char *ty = cp_keep(a, hir_binding_field(hir, binding, 5));
+        if (record_declaration_start(s, ty) >= 0 &&
+            !strcmp(ty, cp_keep(a, annotation_type_text(s, at)))) return NULL;
+    }
+    int64_t value = at;
+    int64_t stop = end;
+    while (token_equal(s, value, "(") && balanced_end(s, value, "(", ")") == stop) {
+        value = ap_next(s, value);
+        stop = ap_token_stop(s, value, stop - 1);
+    }
+    /* A predicate may span many operands. Its emitter schedules each match
+     * inside the operand that actually evaluates it. */
+    if (!value_control(s, value) &&
+        (hir_binding_is_bool(hir, binding) || (returns_bool &&
+         (returning || (at == from && bool_result_end(s, hir, ctx->outer, from) >= 0))))) return NULL;
+    bool staged = mc_has_site(hir, at, end) &&
+                  (token_equal(s, value, "if") || mc_int_needs_steps(s, hir, value, stop));
+    if (returning && staged) {
+        char *error = mc_exit(ctx, from, end, out);
+        if (error) return error;
+        *returned = true;
+        *cursor = skip_trivia(s, end);
+        return NULL;
+    }
+    const char *site = mc_site(hir, value);
+    bool choose = *binding && staged;
+    if (!choose && (!site || ap_number(site, 2) != stop))
+        return mc_prepare(ctx, at, end, out);
+    at = value;
+    const char *ty = choose ? cp_keep(a, hir_binding_field(hir, binding, 5)) : cp_field(a, site, 0, 4);
+    if (!let && *binding && strcmp(cp_keep(a, hir_binding_field(hir, binding, 4)), "mutable"))
+        return assignment_error("cannot assign to immutable binding", cp_keep(a, token_copy(s, from)),
+                                from, "declare it with `let mut`");
+    const char *target = "", *tail = "";
+    if (!statement) {
+        target = cp_format(a, "kofun_match_result_%" PRId64, at);
+        buffer_format(out, "    %s%s = %s;\n", cp_keep(a, call_slot_declaration_prefix(s, ty)),
+                      target, cp_keep(a, call_slot_zero(s, ty)));
+        if (returning) tail = cp_format(a, "    %sreturn %s;\n", ctx->cleanup, target);
+        else {
+            if (!*binding) return mc_fault(from);
+            const char *prefix = let ? cp_keep(a, call_slot_declaration_prefix(s, ty)) : "";
+            tail = cp_format(a, "    %sk_b%s = %s;\n    (void)k_b%s;\n", prefix, binding, target, binding);
+        }
+    }
+    char *error = choose ? mc_store(ctx, at, stop, ty, target, out) :
+                          mc_dispatch(ctx, site, target, out);
+    if (error) return error;
+    buffer_append(out, tail);
+    *cursor = skip_trivia(s, end);
+    *returned = returning || (statement && token_equal(s, *cursor, "}") && mc_terminal(hir, at));
+    return NULL;
+}
+
+static char *mc_statement(const char *source, const char *hir, int64_t *cursor,
+                          bool *returned, Buffer *out, bool main, bool returns_bool, int64_t outer,
+                          const char *cleanup, const char *comma, const char *failure) {
+    McBody body = { source, hir, main, outer, cleanup, comma, failure, {0} };
+    char *error = mc_execute(&body, cursor, returned, out, returns_bool);
+    capture_release(&body.arena, NULL);
+    return error;
+}
+
+
+/* #1287. A take slot transfers a whole argument. A following operator
+ * instead computes a new value. Strip only complete argument groups. */
+static bool mc_taking_slot(const char *s, const char *hir, int64_t start, int64_t stop) {
+    int64_t from = enclosing_function_open(s, start), at = start;
+    int64_t after = skip_lexical_trivia(s, stop);
+    while (token_equal(s, after, ")")) {
+        int64_t left = ao_previous(s, from, at);
+        if (left <= from || !token_equal(s, left, "(")) break;
+        int64_t head = ao_previous(s, from, left);
+        if (head < from || !strcmp(token_kind(s, head), "identifier") || token_equal(s, head, "]")) break;
+        at = left;
+        after = ap_next(s, after);
+    }
+    if (!token_equal(s, after, ")") && !token_equal(s, after, ",")) return false;
+    char *mode = call_argument_expected_mode(s, at);
+    bool take = !strcmp(mode, "take");
+    free(mode);
+    if (!take) return false;
+    if (token_equal(s, start, "take")) {
+        char *ty = call_argument_expected_type(s, at);
+        bool text = !strcmp(ty, "Text");
+        free(ty);
+        if (!text) return false;
+    }
+    char *callee = call_argument_parameter_property(s, at, "callee");
+    char *binding = *callee ? hir_use_binding_id(hir, decimal_value(callee)) : NULL;
+    bool resolved = binding && !*binding;
+    free(binding);
+    free(callee);
+    return resolved;
+}
+
+/* The original span identifies the transferred owner. Reuse begins only
+ * at the outer join, past sibling guards, values and terminating arms. */
+static void mc_take_values(Buffer *out, const char *s, const char *hir,
+                           int64_t at, int64_t end, int64_t root, int64_t stop) {
+    bool explicit_take = false;
+    while (at < end) {
+        if (token_equal(s, at, "(") && balanced_end(s, at, "(", ")") == end) {
+            at = ap_next(s, at);
+            end = ap_token_stop(s, at, end - 1);
+        } else if (!explicit_take && token_equal(s, at, "take") && token_end(s, at) < end) {
+            explicit_take = true;
+            at = ap_next(s, at);
+        } else break;
+    }
+    if (at >= end) return;
+    const char *site = mc_site(hir, at);
+    if (site && ap_number(site, 2) == end) {
+        char key[64];
+        snprintf(key, sizeof(key), "\nmc-arm|%" PRId64 "|", at);
+        for (const char *p = strstr(hir, key); p; p = strstr(p + 1, key)) {
+            const char *row = p + 1;
+            char *kind = pattern_record_field(row, 6);
+            if (!strcmp(kind, "value"))
+                mc_take_values(out, s, hir, ap_number(row, 7), ap_number(row, 8), root, stop);
+            free(kind);
+        }
+        return;
+    }
+    if (token_equal(s, at, "if") && propagation_block_expression_end(s, at, end) == end) {
+        int64_t test = condition_end(s, ap_next(s, at)), middle = if_then_branch_end(s, at);
+        if (test < 0 || middle <= test || middle >= end) return;
+        int64_t mark = skip_lexical_trivia(s, middle);
+        if (!token_equal(s, mark, "else")) return;
+        int64_t yes = ap_next(s, skip_lexical_trivia(s, test)), no = ap_next(s, mark);
+        if (token_equal(s, no, "{")) {
+            no = ap_next(s, no);
+            end = ap_token_stop(s, no, end - 1);
+        }
+        mc_take_values(out, s, hir, yes, ap_token_stop(s, yes, middle - 1), root, stop);
+        mc_take_values(out, s, hir, no, end, root, stop);
+        return;
+    }
+    if (token_end(s, at) != end || strcmp(token_kind(s, at), "identifier")) return;
+    char *id = hir_use_binding_id(hir, at);
+    if (*id && *id != 'p') {
+        char *ty = hir_binding_field(hir, id, 5);
+        if (!strcmp(ty, "Text") || move_positional_owner(s, hir, id)) {
+            int64_t next = fixed_ok_move_position(s, hir, id, root) ? stop : -1;
+            buffer_format(out, "\nmc-take|%" PRId64 "|%" PRId64, at, next);
+        }
+        free(ty);
+    }
+    free(id);
+}
+
+/* Both a direct match and a value if can own the call argument. */
+static char *mc_join_moves(const char *s, const char *hir) {
+    if (!strstr(hir, "\nmc-site|")) return NULL;
+    Buffer out;
+    buffer_init(&out);
+    for (const char *p = strstr(hir, "\nmc-"); p; p = strstr(p + 1, "\nmc-")) {
+        if (strncmp(p + 1, "mc-site|", 8) && strncmp(p + 1, "mc-if|", 6)) continue;
+        const char *row = p + 1;
+        char *kind = pattern_record_field(row, 5);
+        int64_t start = ap_number(row, 1), stop = ap_number(row, 2);
+        if (!strcmp(kind, "argument") && mc_taking_slot(s, hir, start, stop))
+            mc_take_values(&out, s, hir, start, stop, start, stop);
+        free(kind);
+    }
+    return out.data;
+}
+
+static int64_t mc_take_after(const char *moves, int64_t at) {
+    if (!moves || !*moves) return 0;
+    char key[64];
+    snprintf(key, sizeof(key), "\nmc-take|%" PRId64 "|", at);
+    const char *row = strstr(moves, key);
+    return row ? ap_number(row + 1, 2) : 0;
+}
+
+/* Preserve byte spans during ownership validation. Only a checked
+ * whole Text transfer can authorize the explicit call argument. */
+static bool mc_transfer_marker(const char *s, const char *hir, const char *joined, int64_t marker) {
+    int64_t first = ap_next(s, marker), target = first;
+    if (!mc_marker_spelling(s, hir, marker, first)) return false;
+    while (token_equal(s, target, "(")) target = ap_next(s, target);
+    char *id = hir_use_binding_id(hir, target);
+    char *type = *id ? hir_binding_field(hir, id, 5) : NULL;
+    bool text = type && !strcmp(type, "Text");
+    free(type);
+    if (!text) { free(id); return false; }
+    if (mc_take_after(joined, target) > 0) { free(id); return true; }
+    char key[64];
+    snprintf(key, sizeof(key), "\nmc-use|%" PRId64 "|", target);
+    const char *use = strstr(hir, key);
+    char *decl = use ? pattern_record_field(use + 1, 3) : NULL;
+    char *mode = hir_binding_field(hir, id, 6);
+    bool binding = decl && *id == 'p' && !strcmp(id + 1, decl) && !strcmp(mode, "take");
+    free(mode);
+    free(decl);
+    free(id);
+    snprintf(key, sizeof(key), "\nao-move|%" PRId64 "|checked\n", target);
+    if (!binding || !strstr(hir, key)) return false;
+    AoPlace place = ao_operand(s, enclosing_function_open(s, target), target, "Text");
+    if (place.start != first || place.field) return false;
+    if (mc_taking_slot(s, hir, marker, place.after)) return true;
+    if (!token_equal(s, first, "(")) return false;
+    for (const char *row = strstr(hir, "\nmc-arm|"); row; row = strstr(row + 1, "\nmc-arm|")) {
+        int64_t at = ap_number(row + 1, 7), end = ap_number(row + 1, 8);
+        if (at > marker || target >= end) continue;
+        char *kind = pattern_record_field(row + 1, 6);
+        bool value = !strcmp(kind, "value");
+        free(kind);
+        if (!value) continue;
+        while (token_equal(s, at, "(") && balanced_end(s, at, "(", ")") == end) {
+            at = ap_next(s, at);
+            end = ap_token_stop(s, at, end - 1);
+        }
+        if (at == marker && skip_lexical_trivia(s, end) == place.after) return true;
+    }
+    return false;
+}
+
+/* Only the private call view omits a checked ownership marker. */
+static char *mc_transfer_view(const char *s, const char *hir) {
+    if (!strstr(hir, "\nmc-site|") || !strstr(s, "take")) return NULL;
+    char *joined = mc_join_moves(s, hir), *out = NULL;
+    int64_t length = source_length(s);
+    for (int64_t at = skip_lexical_trivia(s, 0); at < length; at = ap_next(s, at)) {
+        if (token_equal(s, at, "take") && mc_transfer_marker(s, hir, joined, at)) {
+            if (!out) out = owned_text(s);
+            memset(out + at, ' ', 4);
+        }
+    }
+    free(joined);
+    return out;
 }
 
 static char *ac_checked(const char *source, char **moves) {
@@ -62336,14 +64108,56 @@ static char *gr_build_layout(const char *source, const char *identity, int64_t a
     return error;
 }
 
+/* #1287. The flat carrier cannot store another enum by value. A named
+ * payload only needs a concrete layout when a function uses the outer type. */
+static bool adt_layout_used(const char *source, int64_t decl) {
+    char *name = type_name(source, decl);
+    bool used = false;
+    for (int64_t at = next_function_start(source, 0); !used && at < source_length(source);) {
+        int64_t end = function_end(source, at);
+        if (end <= at) break;
+        while (at < end && !used) {
+            bool typed = token_equal(source, at, ":") || token_equal(source, at, "->");
+            at = skip_trivia(source, token_end(source, at));
+            used = typed && token_equal(source, at, name);
+        }
+        at = next_function_start(source, end);
+    }
+    free(name);
+    return used;
+}
+
+static bool needs_adt_layout(const char *source, int64_t decl) {
+    if (decl < 0 || !adt_declaration_at(source, decl)) return false;
+    if (type_parameter_open(source, decl) >= 0) return ga_executable_decl(source, decl);
+    int64_t pipe = skip_trivia(source, token_end(source, type_equals_token(source, decl)));
+    int64_t end = type_declaration_end(source, decl);
+    while (pipe < end && token_equal(source, pipe, "|")) {
+        int64_t ctor = skip_trivia(source, token_end(source, pipe));
+        int64_t next = enum_constructor_token_end(source, ctor);
+        int64_t open = skip_trivia(source, token_end(source, ctor));
+        if (open < next) {
+            int64_t member = skip_trivia(source, token_end(source, open));
+            int64_t typed = payload_member_type_token(source, member, next);
+            if (typed > member && !admissible_composite_member_token(source, typed)) {
+                char *name = token_copy(source, typed);
+                int64_t nested = adt_declaration_start(source, name);
+                free(name);
+                if (nested >= 0) return adt_layout_used(source, decl);
+            }
+        }
+        pipe = skip_trivia(source, next);
+    }
+    return false;
+}
+
 static bool aggregate_layout_enabled(const char *source, bool adt_only) {
-    if (!strchr(source,'[') || !strstr(source,"type")) return false;
+    if (!strstr(source,"type") || (!strchr(source,'[') && !strchr(source,'|'))) return false;
     int64_t length = source_length(source);
     for (int64_t at = after_optional_module_header(source,0); at < length;) {
         int64_t decl = type_declaration_start(source,at);
         if (!adt_only && gr_executable_decl(source, decl)) return true;
-        /* #1270: an executable generic ADT enables the layout pass too. */
-        if (ga_executable_decl(source, decl)) return true;
+        if (needs_adt_layout(source, decl)) return true;
         int64_t end = top_level_end(source,at);
         if (end <= at) break;
         at = skip_trivia(source,end);
@@ -62366,7 +64180,7 @@ static char *gr_executable_layouts(const char *source, bool emitting) {
             !adt_declaration_at(source, decl)) {
             return type_parameter_list_error(source, decl);
         }
-        if (ga_executable_decl(source, decl)) has_adt = true;
+        if (needs_adt_layout(source, decl)) has_adt = true;
         int64_t end = top_level_end(source, at);
         if (end <= at) break;
         at = skip_trivia(source, end);
