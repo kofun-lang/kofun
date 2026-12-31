@@ -354,6 +354,9 @@ Family runners own status, stdout/stderr channel, spans, artifact policy, and
 exact fixtures. Read `tests/diagnostics/README.md` before changing a public
 diagnostic or using the bless workflow.
 
+`tests/diagnostics/explanations.tsv` holds the cause and fix for a code, and
+[`DIAGNOSTICS.md`](DIAGNOSTICS.md) is generated from it.
+
 ### Fuzzing
 
 `tests/fuzz/` contains deterministic bounded generators and independent

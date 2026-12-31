@@ -938,7 +938,7 @@
     "tests/conformance/records/stage2_unsupported_field.kofun": "3a2a267549694c0ccf71e682b37992d94ff5b0a59b1b6438726b5384d3c46e82",
     "tests/conformance/scoped-parallelism-production/reject_capture_conflict.kofun": "71b6571266379592aeec398192d95827a648cfec6c931c5e2f5bce974fb6bc23",
     "tests/conformance/syntax/issues_35_47/enum_payload_unsupported_field.kofun": "e1b4ce6cda998dac0a955ed016c8eb2f81a9effaed91b823011572cf68f6c59e",
-    "tests/diagnostics/README.md": "0c915028a977e49a363c31304fec0e0e4635f0c814cb0cce5cfd4cabca6ff70e",
+    "tests/diagnostics/README.md": "5ae2141ed8b120ddaaa3a6ddaa57b889acfde35021e3604f599341ceaa9aaade",
     "tests/diagnostics/registry.tsv": "45bdb679ecdac0effe034ac8bdfd392602ea263a0fea2030824f682b6c2cf8ea",
     "tests/diagnostics/stage2/e2s10_unsupported_statement.kofun": "664c4d3b0d4bcd9265fee34b3ae60d8bf0eb58c9ce5c2b504579c1249aa16f2d",
     "tests/diagnostics/visibility-api-leaks.sh": "5c65b941bec961bc7b814e3979170af630df34fa8812d0fa650639e159ea755a",
