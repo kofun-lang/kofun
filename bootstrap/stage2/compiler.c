@@ -4010,7 +4010,11 @@ static char *constructor_owned_path(
         int64_t typed = payload_member_type_token(source, member, close);
         int64_t next = next_payload_member(source, typed, close);
         if (next < 0) break;
-        char *type = token_copy(source, typed);
+        /* Use the applied record identity for field substitution. */
+        int64_t end = gr_application_end(source, typed);
+        char *type = end > typed
+            ? gr_substitute_tokens(source, typed, end, "", "")
+            : token_copy(source, typed);
         char *nested = walk_owned_type(source, type, seen);
         free(type);
         if (nested) {
@@ -4132,6 +4136,8 @@ static bool payload_list_element_declared(const char *source, const char *elemen
     return declaration >= 0 && type_parameter_open(source, declaration) < 0;
 }
 
+static char *payload_application_error(const char *, int64_t, int64_t);
+
 static char *payload_member_error(
     const char *source, int64_t member, int64_t close, const char *constructor, int64_t ordinal
 ) {
@@ -4170,7 +4176,7 @@ static char *payload_member_error(
             }
             free(element);
         } else if (admissible_payload_type_token(source, typed, close)) {
-            return NULL;
+            return payload_application_error(source, typed, close);
         }
         buffer_init(&error);
         char *spelling = token_copy(source, at);
@@ -51621,6 +51627,31 @@ static bool ga_reserved_binder(const char *names) {
     return reserved;
 }
 
+static char *ga_declaration_row(const char *path, const char *name, const char *kind,
+                                int64_t start, const char *binders, const char *visibility) {
+    char *id = ga_type_id(path, name, kind);
+    Buffer row;
+    buffer_init(&row);
+    buffer_format(&row, "%s\t%s\t%" PRId64 "\t%s\t%s\t%s",
+        name, kind, start, binders, id, visibility);
+    free(id);
+    return row.data;
+}
+
+/* #1952. Resolve only the referenced declaration. A complete HIR table
+ * would diagnose unrelated declarations ahead of the unit walker. */
+static char *payload_type_row(const char *source, const char *name) {
+    int64_t decl = record_declaration_start(source, name);
+    if (decl < 0) decl = enum_declaration_start(source, name);
+    if (decl < 0) return owned_text("");
+    const char *kind = ga_kind(source, decl);
+    char *binders = ga_binder_names(source, decl, kind);
+    if (strncmp(binders, "error[", 6) == 0) return binders;
+    char *row = ga_declaration_row("main.kofun", name, kind, decl, binders, "private");
+    free(binders);
+    return row;
+}
+
 /* The declaration table, or an `error[...]`. Every record and ADT declaration
  * is read, listed or not, so the 64-declaration bound applies to all of them. */
 static char *ga_table_for(const char *source, const char *path, bool nominal) {
@@ -51673,10 +51704,11 @@ static char *ga_table_for(const char *source, const char *path, bool nominal) {
                 free(name); free(binders); free(out.data);
                 return gr_refusal("E2S217", "more than 64 record and ADT declarations", start);
             }
-            char *type_id = ga_type_id(path, name, kind);
-            buffer_format(&out, "\n%s\t%s\t%" PRId64 "\t%s\t%s\t%s",
-                name, kind, start, binders, type_id, visibility_level(source, cursor));
-            free(type_id); free(binders); free(name);
+            char *row = ga_declaration_row(path, name, kind, start, binders,
+                visibility_level(source, cursor));
+            buffer_append(&out, "\n");
+            buffer_append(&out, row);
+            free(row); free(binders); free(name);
         }
         if (end == -2) {
             free(out.data);
@@ -51754,8 +51786,13 @@ static char *ga_type_for(const char *source, const char *table, int64_t at, int6
         free(token);
         return out.data;
     }
-    char *row = ga_row(table, token);
-    if (*view && *row && strcmp(view, "private")) {
+    bool payload = !strcmp(view, "payload");
+    char *row = payload ? payload_type_row(source, token) : ga_row(table, token);
+    if (payload && *row && strncmp(row, "error[", 6) == 0) {
+        free(token);
+        return row;
+    }
+    if (!payload && *view && *row && strcmp(view, "private")) {
         char *visibility = ga_field(row, 5);
         bool hidden = !strcmp(visibility, "private") ||
             (!strcmp(view, "public") && strcmp(visibility, "public"));
@@ -51765,8 +51802,10 @@ static char *ga_type_for(const char *source, const char *table, int64_t at, int6
             return gr_refusal("E2S213", "nominal reference crosses a visibility boundary", at);
         }
     }
+    /* Const arguments have already been checked. They are not TypeRefs. */
     if (strcmp(token_kind(source, at), "identifier") == 0 &&
-        after < limit && token_equal(source, after, "[")) {
+        after < limit && token_equal(source, after, "[") &&
+        !(payload && *row && type_takes_const_argument(source, token))) {
         if (row[0] == '\0') {
             Buffer message;
             buffer_init(&message);
@@ -51774,6 +51813,13 @@ static char *ga_type_for(const char *source, const char *table, int64_t at, int6
             char *error = gr_refusal("E2S207", message.data, at);
             free(message.data); free(row); free(token);
             return error;
+        }
+        char *binders = ga_field(row, 3);
+        int64_t wanted = gr_comma_count(binders);
+        free(binders);
+        if (payload && wanted == 0) {
+            free(row); free(token);
+            return gr_refusal("E2S213", "type does not take arguments", at);
         }
         int64_t close = balanced_end(source, after, "[", "]");
         if (close < 0) {
@@ -51812,9 +51858,6 @@ static char *ga_type_for(const char *source, const char *table, int64_t at, int6
                 return gr_refusal("E2S213", "expected comma between arguments", cursor);
             }
         }
-        char *binders = ga_field(row, 3);
-        int64_t wanted = gr_comma_count(binders);
-        free(binders);
         if (count != wanted) {
             Buffer message;
             buffer_init(&message);
@@ -51877,6 +51920,22 @@ static char *ga_type(const char *source, const char *table, int64_t at, int64_t 
                      const char *names, const char *owner, const char *args_json,
                      const char *args_hex, int64_t depth) {
     return ga_type_for(source, table, at, limit, names, owner, args_json, args_hex, depth, "");
+}
+
+/* Application discovery skips declarations, including unused variants.
+ * Direct scalars and authorities are admitted above but cannot be applied. */
+static char *payload_application_error(const char *source, int64_t typed, int64_t close) {
+    if (admissible_composite_member_token(source, typed)) {
+        int64_t after = skip_trivia(source, token_end(source, typed));
+        if (after < close && token_equal(source, after, "[")) {
+            return gr_refusal("E2S213", "type does not take arguments", typed);
+        }
+        return NULL;
+    }
+    char *checked = ga_type_for(source, "", typed, close, "", "", "", "", 0, "payload");
+    if (strncmp(checked, "error[", 6) == 0) return checked;
+    free(checked);
+    return NULL;
 }
 
 static char *ga_fields_for(const char *source, const char *table, int64_t decl,

@@ -3341,7 +3341,13 @@ fn constructor_owned_path(
         let typed = payload_member_type_token(source, member, close)
         let next = next_payload_member(source, typed, close)
         if next < 0 { return visited }
-        let nested = walk_owned_type(source, token_text(source, typed), visited)
+        # A record field's ownership can come from the substituted argument.
+        let end = executable_record_application_end(source, typed)
+        let mut identity = token_text(source, typed)
+        if end > typed {
+            identity = executable_record_substitute(source, typed, end, "", "")
+        }
+        let nested = walk_owned_type(source, identity, visited)
         if !starts_with(nested, "|") {
             let mut field = "#" + to_text(ordinal)
             if member != typed { field = "." + token_text(source, member) }
@@ -3406,7 +3412,7 @@ fn payload_member_error(
             "(section 10 forbids relying on finalizers) at byte " + to_text(at)
         }
     } else if admissible_payload_type_token(source, typed, close) {
-        return ""
+        return payload_application_error(source, typed, close)
     }
     return "error[E2S31]: enum constructor `" + constructor + "` payload " +
     to_text(ordinal) + " has undeclared type `" + token_text(source, at) +
@@ -41610,6 +41616,25 @@ fn generic_adt_reserved_binder(names: Text) -> Bool {
     reserved_type_name(text_slice(names, comma + 1, len(names)))
 }
 
+fn generic_adt_declaration_row(
+    path: Text, name: Text, kind: Text, start: Int, binders: Text, visibility: Text
+) -> Text {
+    return name + "\t" + kind + "\t" + to_text(start) + "\t" + binders +
+    "\t" + generic_adt_type_id(path, name, kind) + "\t" + visibility
+}
+
+# #1952. Resolve only the referenced declaration. Building the entire HIR
+# table here would diagnose unrelated declarations ahead of the unit walker.
+fn payload_type_row(source: Text, name: Text) -> Text {
+    let mut decl = record_declaration_start(source, name)
+    if decl < 0 { decl = enum_declaration_start(source, name) }
+    if decl < 0 { return "" }
+    let kind = generic_adt_kind(source, decl)
+    let binders = generic_adt_binder_names(source, decl, kind)
+    if starts_with(binders, "error[") { return binders }
+    return generic_adt_declaration_row("main.kofun", name, kind, decl, binders, "private")
+}
+
 # The declaration table, or an `error[...]`. Every record and ADT declaration is
 # read, listed or not, so the 64-declaration bound applies to all of them.
 fn generic_adt_table_for(source: Text, path: Text, nominal: Bool) -> Text {
@@ -41648,8 +41673,9 @@ fn generic_adt_table_for(source: Text, path: Text, nominal: Bool) -> Text {
             if count > 64 {
                 return generic_record_refusal("E2S217", "more than 64 record and ADT declarations", start)
             }
-            out = out + "\n" + name + "\t" + kind + "\t" + to_text(start) + "\t" + binders +
-            "\t" + generic_adt_type_id(path, name, kind) + "\t" + visibility_level(source, cursor)
+            out = out + "\n" + generic_adt_declaration_row(
+                path, name, kind, start, binders, visibility_level(source, cursor)
+            )
         }
         if end == -2 {
             return generic_record_refusal("E2S217", "an ADT declares more than 64 constructors", cursor)
@@ -41724,17 +41750,27 @@ fn generic_adt_type_for(
         let id = generic_record_parameter_id(owner, ordinal)
         return "{\"id\":\"" + id + "\",\"tag\":\"parameter\"}\n" + "02" + id
     }
-    let row = generic_adt_row(table, token)
-    if len(view) > 0 && len(row) > 0 && view != "private" {
+    let mut row = generic_adt_row(table, token)
+    if view == "payload" {
+        row = payload_type_row(source, token)
+        if starts_with(row, "error[") { return row }
+    } else if len(view) > 0 && len(row) > 0 && view != "private" {
         let visibility = generic_adt_field(row, 5)
         if visibility == "private" || (view == "public" && visibility != "public") {
             return generic_record_refusal("E2S213", "nominal reference crosses a visibility boundary", at)
         }
     }
+    # A validated const argument selects the same declaration and is not
+    # a TypeRef. The enclosing walk still consumes the bracketed spelling.
     if token_kind(source, at) == "identifier" &&
-       after < limit && token_text(source, after) == "[" {
+       after < limit && token_text(source, after) == "[" &&
+       !(view == "payload" && len(row) > 0 && type_takes_const_argument(source, token)) {
         if len(row) == 0 {
             return generic_record_refusal("E2S207", "unknown nominal type `" + token + "`", at)
+        }
+        let wanted = generic_record_comma_count(generic_adt_field(row, 3))
+        if view == "payload" && wanted == 0 {
+            return generic_record_refusal("E2S213", "type does not take arguments", at)
         }
         let close = balanced_end(source, after, "[", "]")
         if close < 0 {
@@ -41779,7 +41815,6 @@ fn generic_adt_type_for(
                 return generic_record_refusal("E2S213", "expected comma between arguments", cursor)
             }
         }
-        let wanted = generic_record_comma_count(generic_adt_field(row, 3))
         if count != wanted {
             return generic_record_refusal(
                 "E2S206",
@@ -41823,6 +41858,22 @@ fn generic_adt_type(
     depth: Int
 ) -> Text {
     return generic_adt_type_for(source, table, at, limit, names, owner, args_json, args_hex, depth, "")
+}
+
+# Executable application discovery skips declarations. Check even an
+# unused variant here. Simple scalars and direct authorities were admitted
+# above, while an applied spelling needs its own check.
+fn payload_application_error(source: Text, typed: Int, close: Int) -> Text {
+    if admissible_composite_member_token(source, typed) {
+        let after = skip_trivia(source, token_end(source, typed))
+        if after < close && token_text(source, after) == "[" {
+            return generic_record_refusal("E2S213", "type does not take arguments", typed)
+        }
+        return ""
+    }
+    let checked = generic_adt_type_for(source, "", typed, close, "", "", "", "", 0, "payload")
+    if starts_with(checked, "error[") { return checked }
+    return ""
 }
 
 fn generic_adt_fields_for(
