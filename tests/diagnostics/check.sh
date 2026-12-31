@@ -8,6 +8,8 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 REGISTRY=${KOFUN_DIAGNOSTIC_REGISTRY:-"$ROOT/tests/diagnostics/registry.tsv"}
 ADAPTERS=${KOFUN_DIAGNOSTIC_ADAPTERS:-"$ROOT/tests/diagnostics/adapters.tsv"}
 OBSERVED=${KOFUN_DIAGNOSTIC_OBSERVED:-}
+EXPLANATIONS=${KOFUN_DIAGNOSTIC_EXPLANATIONS:-"$ROOT/tests/diagnostics/explanations.tsv"}
+PAGE=${KOFUN_DIAGNOSTIC_PAGE:-"$ROOT/docs/DIAGNOSTICS.md"}
 MODE=${1:-check}
 
 fail() {
@@ -234,12 +236,65 @@ cmp "$WORK/covered.sorted" "$WORK/observed.sorted" >/dev/null || {
     exit 1
 }
 
+# The cause and fix texts, and the page generated from them. They live here
+# because a new shell file would be a new `shell-build-driver` use.
+test -f "$EXPLANATIONS" || fail "missing explanations: $EXPLANATIONS"
+awk -F '\t' '
+    FNR == 1 { file++ }
+    /^#/ || NF == 0 { next }
+    file == 1 {
+        registered[$1] = 1
+        # The families whose codes must all be explained.
+        if ($2 ~ /^stage2-/) required[$1] = 1
+        next
+    }
+    function refuse(text) {
+        printf "diagnostic explanations: %s\n", text > "/dev/stderr"
+        failed = 1
+    }
+    NF != 3 { refuse("row " FNR " has " NF " fields; expected 3"); next }
+    $1 == "" || $2 == "" || $3 == "" { refuse("empty field at row " FNR); next }
+    !($1 in registered) { refuse("unregistered code: " $1) }
+    previous != "" && $1 <= previous { refuse("unsorted or duplicate code: " $1) }
+    { previous = $1; explained[$1] = 1 }
+    END {
+        for (code in required)
+            if (!(code in explained)) refuse("no entry for " code)
+        exit failed
+    }
+' "$REGISTRY" "$EXPLANATIONS" || exit 1
+
+{
+    printf '%s\n' \
+        '# Diagnostic codes' \
+        '' \
+        'Why a compiler diagnostic was raised and what to change. `at byte N` in a' \
+        'message is a UTF-8 byte offset into the source. This page covers the' \
+        '`stage2-*` families of `tests/diagnostics/registry.tsv`.' \
+        '' \
+        'Generated from `tests/diagnostics/explanations.tsv` by' \
+        '`sh tests/diagnostics/check.sh --write-page`; edit that file, not this one.'
+    awk -F '\t' '
+        /^#/ || NF == 0 { next }
+        { printf "\n## %s\n\n%s\n\n**Fix:** %s\n", $1, $2, $3 }
+    ' "$EXPLANATIONS"
+} >"$WORK/page.md"
+
+if test "$MODE" = --write-page; then
+    cp "$WORK/page.md" "$PAGE"
+else
+    cmp -s "$WORK/page.md" "$PAGE" || fail \
+        "stale page: $PAGE; run sh tests/diagnostics/check.sh --write-page"
+fi
+
 count=$(wc -l <"$WORK/registry.codes" | tr -d ' ')
 covered_count=$(wc -l <"$WORK/covered.codes" | tr -d ' ')
 gap_count=$(wc -l <"$WORK/gaps" | tr -d ' ')
 printf '%s\n' \
     "diagnostic registry: $count stable codes; $covered_count registered adapter observations agree; $gap_count explicit evidence gaps"
 
-if test "$MODE" != check && test "$MODE" != --registry-only; then
+if test "$MODE" != check && test "$MODE" != --registry-only &&
+   test "$MODE" != --write-page
+then
     fail "unknown mode: $MODE"
 fi

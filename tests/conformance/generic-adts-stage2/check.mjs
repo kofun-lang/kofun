@@ -172,6 +172,15 @@ unsupportedRecord("reused-row", maybe + row + boxed +
     argument.replace("Opt[Row]", "Opt[Box[Row]]") + plainMain,
     "Opt[Box[Row]]", "Box[Row]");
 
+// Any generic ADT declaration sends every enum through this layout, so a
+// concrete enum that only declares such a record is refused beside one.
+// Without it the declaration stays accepted, and constructing it is E2S32.
+const holder = row + "type Holder = | Empty | Full(value: Row)\n" +
+    "fn main() -> Int { print(1) return 0 }\n";
+execute("declared-record-enum", "1\n", holder);
+unsupportedRecord("concrete-enum-record", "type Flag[T] = | On | Off\n" + holder,
+    "type Holder", "Row");
+
 // The carrier check runs after the existing layout, type and ownership
 // checks. Each of these programs had its own diagnostic before #1954.
 const priorCheck = maybe + row + argument + plainMain;
