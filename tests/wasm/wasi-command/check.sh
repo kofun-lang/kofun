@@ -1,5 +1,5 @@
 #!/bin/sh
-# Gate the wasm32-wasi-command1 target's minimal command shape.
+# Gate the wasm32-wasi-command1 module and its checked entrypoint.
 #
 # #1296 says the focused gate "must execute the module, inspect its binary
 # sections independently, mutate manifest/import/profile bytes, and assert no
@@ -10,13 +10,9 @@
 # -- including a forced LATE write failure and an output path that is a
 # directory -- is shown to leave no artifact, not merely to exit non-zero.
 #
-# WHAT THIS DOES NOT COVER, because the profile says it cannot yet: a program
-# that reaches a checked operation. #1293 §"The binding constraint" has `build`
-# refuse the root/environment carrier until #1242-#1246 exist, so every host
-# operation is refused here, at the operation's span, and the import projection
-# for reachable operations is the adapter issues' (#1297-#1301) once that
-# carrier lands. A gate that accepted a `print` today would be accepting the
-# ambient-builtin Option B the contract rejected.
+# #1953 exercises the private main and the invocation-local root on the
+# operation-free subset. Resource operations and proc_exit have separate
+# adapters. A manifest grant alone must never admit an ambient operation.
 #
 # The load-bearing assertion is the *absence* of an import section. #1293's
 # projection contract states that a program reaching no checked operation emits
@@ -89,7 +85,7 @@ cmp "$WORK/command.wasm" "$WORK/again.wasm"
 
 # Execution on a real Preview 1 host, which is the half a section reader cannot
 # stand in for: a structurally valid module that traps on entry is still broken.
-node "$ROOT/tests/wasm/wasi-command/run.mjs" "$WORK/command.wasm" \
+node "$ROOT/tests/wasm/wasi-command/run.mjs" "$WORK/command.wasm" --entrypoints \
     >"$WORK/run.txt" 2>&1 ||
     {
         printf '%s\n' "FAIL: wasi command: the module did not run: $(cat "$WORK/run.txt")" >&2
@@ -97,6 +93,8 @@ node "$ROOT/tests/wasm/wasi-command/run.mjs" "$WORK/command.wasm" \
     }
 assert_grep "the host reports no imports" -Fx "imports 0" "$WORK/run.txt"
 assert_grep "_start returns cleanly" -Fx "exit 0" "$WORK/run.txt"
+assert_grep "the checked main runs exactly once per invocation" \
+    -Fx "checked command entrypoints" "$WORK/run.txt"
 
 # Refusals leave no artifact. A half-written module is worse than none: it is a
 # file a later step will happily read.
@@ -266,4 +264,4 @@ assert_grep "wasm32 still imports its host functions" -Fx "section import" \
     "$WORK/legacy.txt"
 
 printf '%s\n' \
-    "PASS: a wasm32-wasi-command1 command satisfies #1098's normative validator, imports nothing, runs on a Preview 1 host, refuses each malformed or non-canonical manifest by name, refuses a host operation at its span, leaves no artifact on a late write failure, and binds the manifest into its bytes"
+    "PASS: a wasm32-wasi-command1 command satisfies #1098's normative validator, imports nothing, calls the checked main on a Preview 1 host, refuses each malformed or non-canonical manifest by name, refuses a host operation at its span, leaves no artifact on a late write failure, and binds the manifest into its bytes"
