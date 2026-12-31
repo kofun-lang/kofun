@@ -6,7 +6,7 @@
     "VERSION": "bc9e78987ea0db86da387f9e15219de9a9dc1f73aa17151f78c87e8f62e1c41a",
     "release/claims.json": "dad586291f15d37cb1593ed7bb9e952024e2bc7bc8242f8947a76245e7d55d1e",
     "spec/release-claim.schema.json": "06af4520ca7f4e5d364d5d795a8eeab6ea4dba6185f005c2bd29f778fd5d5366",
-    "bootstrap/manifest.json": "61c468a3413a1ab255f7d965282fbc5c37bc55f9a0be7f7b8ec2bd7d72e5c972"
+    "bootstrap/manifest.json": "49220d18069943d3590df4c6dcaadba52809b3186c5ecfbd155d532336203f08"
   },
   "states": {
     "checkpoint": 45,
@@ -900,7 +900,7 @@
     "docs/SECURITY.md": "630dd512b406ba9db360d75e051c2421eb6f611550bad839d197eec25ea750aa",
     "docs/SELF_HOSTING.md": "0590e703ebc49f189216a66cc497c02ac849451ea456c99a3a87381d0d21a4a3",
     "docs/SEMANTICS.md": "f178ed622ba40cbba7cfaf31effb25bb07027502e260101a6461499cc6aaf20a",
-    "docs/STAGE2_EMISSION.md": "0d7c8d4890d0b3eda5bf6b553fd9168fa59c839438c05d23ec33f6bc69a4cda1",
+    "docs/STAGE2_EMISSION.md": "fe083ffedb124b38f22dbc0be6a851daa4bffab8206d79155f7a5ed8187d3f13",
     "docs/TYPE_SYSTEM.md": "2c10871793f242b0c7d58e72f623271eb268a46f698c53d6a6e77f9b791e404d",
     "examples/rust-shim/check.sh": "487dfa45e0a090f56550678fc6224c84780fbb750563b8fafcd3dd2fc34b4c01",
     "examples/wasm_arithmetic.kofun": "ea73b3ee6b5172a4c8080ed5b4540fb23288d31000dd6ccd59a473e97836c246",
