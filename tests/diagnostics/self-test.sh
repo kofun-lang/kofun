@@ -119,7 +119,7 @@ expect_explanation_rejection() {
     set +e
     KOFUN_DIAGNOSTIC_EXPLANATIONS="$source" \
     KOFUN_DIAGNOSTIC_PAGE="$page" \
-        sh "$ROOT/tests/diagnostics/explain.sh" \
+        sh "$ROOT/tests/diagnostics/check.sh" --registry-only \
         >"$WORK/$name.stdout" 2>"$WORK/$name.stderr"
     status=$?
     set -e

@@ -54,8 +54,8 @@ code in a `stage2-*` family must have an entry; other registered codes may.
 `docs/DIAGNOSTICS.md` is generated from it:
 
 ```sh
-sh tests/diagnostics/explain.sh          # check entries and the page
-sh tests/diagnostics/explain.sh write    # regenerate the page
+sh tests/diagnostics/check.sh                 # also checks entries and the page
+sh tests/diagnostics/check.sh --write-page    # regenerate the page
 ```
 
 Write the cause from every site that emits the code, not from its fixture

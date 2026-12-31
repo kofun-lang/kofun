@@ -5,7 +5,7 @@ message is a UTF-8 byte offset into the source. This page covers the
 `stage2-*` families of `tests/diagnostics/registry.tsv`.
 
 Generated from `tests/diagnostics/explanations.tsv` by
-`sh tests/diagnostics/explain.sh write`; edit that file, not this one.
+`sh tests/diagnostics/check.sh --write-page`; edit that file, not this one.
 
 ## E2S01
 
