@@ -1815,6 +1815,9 @@ tests/move-assertion/arm_nested_loop.kofun
 tests/move-assertion/borrowed_parameter.kofun
 tests/move-assertion/branch_mismatch.kofun
 tests/move-assertion/copy_value.kofun
+tests/move-assertion/declared_len_alias.kofun
+tests/move-assertion/declared_print_alias.kofun
+tests/move-assertion/declared_scalar.kofun
 tests/move-assertion/escaping_capture.kofun
 tests/move-assertion/last_use.kofun
 tests/move-assertion/later_use.kofun

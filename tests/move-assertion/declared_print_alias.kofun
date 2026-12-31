@@ -1,0 +1,7 @@
+fn print(s: Text) -> Text { return s }
+fn main() -> Int {
+    let a: Text = "abc"
+    let b: Text = print(a)
+    compiler.ensure_move(a)
+    return len(b) - 3
+}

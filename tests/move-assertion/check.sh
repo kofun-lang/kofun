@@ -68,7 +68,7 @@ require_line "$ROOT/tests/diagnostics/reports/stage2.tsv" 'E2S146	stage2' \
 # --------------------------------------------------- provable last uses
 
 for stem in last_use scoped_last_use terminal_both_arms \
-    terminal_arm_quiet_sibling
+    terminal_arm_quiet_sibling declared_scalar
 do
     source="$CASES/$stem.kofun"
     expected="$CASES/$stem.stdout"
@@ -183,6 +183,11 @@ expect_rejected later_use 'later use' \
     'error[E2S146]: unstable `compiler.ensure_move`: `banner` is used again at byte 217 (later use) at byte 199'
 expect_rejected possible_alias 'possible alias' \
     'error[E2S146]: unstable `compiler.ensure_move`: the read of `banner` at byte 296 may create an alias (possible alias) at byte 328'
+# #1947. The call can retain a Text even when its name matches a builtin.
+expect_rejected declared_print_alias 'possible alias' \
+    'error[E2S146]: unstable `compiler.ensure_move`: the read of `a` at byte 106 may create an alias (possible alias) at byte 134'
+expect_rejected declared_len_alias 'possible alias' \
+    'error[E2S146]: unstable `compiler.ensure_move`: the read of `a` at byte 102 may create an alias (possible alias) at byte 130'
 expect_rejected branch_mismatch 'branch mismatch' \
     'error[E2S146]: unstable `compiler.ensure_move`: the assertion is inside a conditional arm that `banner` outlives (branch mismatch) at byte 346'
 expect_rejected arm_fallthrough 'branch mismatch' \

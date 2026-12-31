@@ -312,7 +312,9 @@ cmp "$CASES/accept.expected" "$WORK/accept.report" ||
 
 # A named function contributes a may-call edge in both kinds of slot.
 # The positional double is pure. The labelled noisy makes relay and main io.
-for stem in callable_argument_pure callable_labelled_io; do
+# #1947. A unit that declares print and read_text publishes only pure
+# functions here. Both identifiers resolve to the unit's own declarations.
+for stem in callable_argument_pure callable_labelled_io host_declared; do
     "$WORK/kofun-stage2-semantic-events" \
         "$CASES/$stem.kofun" "src/$stem.kofun" "$WORK/$stem.kse" 1
     node "$ROOT/tooling/typed-sidecar/emit-stage2.mjs" \

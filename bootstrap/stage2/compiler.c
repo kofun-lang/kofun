@@ -13042,7 +13042,8 @@ static char *emit_primary(
         }
         if (
             open < end && token_equal(source, open, "(") &&
-            strcmp(name, "len") == 0
+            strcmp(name, "len") == 0 &&
+            call_resolves_to_builtin(source, hir, cursor, name)
         ) {
             int64_t value = skip_trivia(source, token_end(source, open));
             int64_t value_end = argument_end(source, value);
@@ -13355,7 +13356,8 @@ static char *emit_primary(
         }
         if (
             open < end && token_equal(source, open, "(") &&
-            strcmp(name, "to_text") == 0
+            strcmp(name, "to_text") == 0 &&
+            call_resolves_to_builtin(source, hir, cursor, name)
         ) {
             int64_t value = skip_trivia(source, token_end(source, open));
             char *emitted = emit_expression(
@@ -13377,7 +13379,8 @@ static char *emit_primary(
         }
         if (
             open < end && token_equal(source, open, "(") &&
-            strcmp(name, "text_slice") == 0
+            strcmp(name, "text_slice") == 0 &&
+            call_resolves_to_builtin(source, hir, cursor, name)
         ) {
             int64_t value = skip_trivia(source, token_end(source, open));
             int64_t value_end = argument_end(source, value);
@@ -16424,6 +16427,12 @@ static bool fixed_result_arm_pattern(const char *source, int64_t cursor) {
         token_equal(source, arrow, "if");
 }
 
+/* Print has its own syntax outside the builtin arity table. A declared
+ * function goes through ordinary validation and discard checking. */
+static bool builtin_print_head(const char *source, int64_t at) {
+    return token_equal(source, at, "print") && function_start_named(source, "print") < 0;
+}
+
 static char *validate_core_calls(const char *source, const char *hir, const char *values) {
     int64_t length = source_length(source);
     int64_t cursor = next_function_start(source, 0);
@@ -16462,7 +16471,7 @@ static char *validate_core_calls(const char *source, const char *hir, const char
             if (
                 strcmp(previous, "fn") != 0 &&
                 strcmp(previous, ".") != 0 &&
-                strcmp(name, "print") != 0 &&
+                !builtin_print_head(source, cursor) &&
                 !pure_callable_requirement_at(source, cursor) &&
                 !constructor_application &&
                 !fixed_result_constructor &&
@@ -19649,7 +19658,7 @@ static char *value_if_branch_end(
     int64_t *end
 ) {
     int64_t cursor = skip_trivia(source, start);
-    if (token_equal(source, cursor, "print")) {
+    if (builtin_print_head(source, cursor)) {
         return lower_error(
             "E2S28",
             "value-position if branch must produce Int, not Void",
@@ -24018,7 +24027,7 @@ static char *propagation_operand_type(
             return owned_text("");
         }
         int64_t open = skip_trivia(source, after_head);
-        if (token_equal(source, operand, "print") && open < operand_end &&
+        if (builtin_print_head(source, operand) && open < operand_end &&
             token_equal(source, open, "(")) {
             return owned_text("Void");
         }
@@ -25852,7 +25861,7 @@ static char *build_scope_hir_candidates(
                 bool lambda_token = lambda_declaration_syntax_token_mode(source, function_open, cursor, scoped_analysis);
                 /* A print statement owns its syntax errors (E2S13). A value
                  * named print goes through ordinary lexical resolution. */
-                bool print_head = strcmp(name, "print") == 0 &&
+                bool print_head = builtin_print_head(source, cursor) &&
                     (token_equal(source, skip_trivia(source, token_end(source, cursor)), "(") ||
                      bytes_private_result_statement_boundary(source, preceding, cursor));
                 /* A typed enum initializer in an arm may read its payload.
@@ -27228,7 +27237,7 @@ static char *parse_value_arm(
         free(result);
         arm_end = nested.end;
     } else {
-        if (token_equal(source, arm_start, "print")) {
+        if (builtin_print_head(source, arm_start)) {
             return lower_error(
                 "E2S30",
                 "value-position match arm must produce Int, not Void",
@@ -31629,7 +31638,7 @@ static char *lower_body_with_workspace(
             free(name);
             free(binding_id);
             cursor = skip_trivia(source, value_end);
-        } else if (token_equal(source, cursor, "print")) {
+        } else if (builtin_print_head(source, cursor)) {
             int64_t call_open = skip_trivia(source, token_end(source, cursor));
             if (call_open >= length || !token_equal(source, call_open, "(")) {
                 free(emitted.data);
@@ -35087,7 +35096,7 @@ static char *validate_authority_reads(const char *source, const char *hir) {
                         token_end(source, cursor)
                     );
                     if (
-                        strcmp(text, "print") == 0 &&
+                        builtin_print_head(source, cursor) &&
                         open < function_close &&
                         token_equal(source, open, "(")
                     ) {
@@ -36366,9 +36375,10 @@ static bool move_assertion_callee_is_alias_free(
     const char *source,
     const char *name
 ) {
-    if (strcmp(name, "print") == 0) return true;
     if (strcmp(name, "ensure_move") == 0) return true;
-    const char *builtin = builtin_return_type(name);
+    bool declared = function_start_named(source, name) >= 0;
+    if (!declared && strcmp(name, "print") == 0) return true;
+    const char *builtin = declared ? NULL : builtin_return_type(name);
     if (builtin != NULL) {
         return strcmp(builtin, "Int") == 0 ||
                strcmp(builtin, "Bool") == 0 ||
@@ -36976,7 +36986,7 @@ static char *validate_fixed_value_positions(const char *source, const char *hir)
                 bool after_operator = cp_shape_operator(after);
                 bool prior_operator = cp_shape_operator(prior);
                 bool bang = strcmp(prior, "!") == 0;
-                bool printed = strcmp(prior, "(") == 0 && before >= 0 && token_equal(source, before, "print");
+                bool printed = strcmp(prior, "(") == 0 && before >= 0 && builtin_print_head(source, before);
                 if (printed) {
                     free(prior); free(after); free(type); free(binding);
                     return lower_error("E2S15", "this value has no direct print form in the Stage 2 Fixed carrier profile", value);
@@ -54965,7 +54975,7 @@ static char *ar_value(ArContext *ctx, int64_t start, int64_t end, const char *ex
         }
         return ar_bool(ctx, at, end, expected, depth, value, nested);
     }
-    if (token_equal(s, at, "print")) return ar_error("value-position match arm must produce Int, not Void", at);
+    if (builtin_print_head(s, at)) return ar_error("value-position match arm must produce Int, not Void", at);
     int64_t open = enclosing_function_open(s, at);
     bool take = token_equal(s, at, "take");
     if (take) {

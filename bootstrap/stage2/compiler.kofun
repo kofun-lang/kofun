@@ -6769,6 +6769,12 @@ fn call_resolves_to_builtin(
     function_start_named(source, name) < 0 && builtin_arity(name) >= 0
 }
 
+# The print statement has its own syntax outside the builtin arity
+# table. A top-level declaration uses ordinary call and discard rules.
+fn builtin_print_head(source: Text, at: Int) -> Bool {
+    return token_text(source, at) == "print" && function_start_named(source, "print") < 0
+}
+
 # #1559. These eight outcomes are implementation carriers, not Kofun values.
 # `len`, `capacity`, and `byte_at` deliberately stay outside: their Int
 # result is the source-visible observation surface of the bounded Bytes
@@ -8968,7 +8974,8 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             if starts_with(value_text, "error[") { return value_text }
             return "kofun_write_text(" + path_text + ", " + value_text + ")"
         }
-        if open < end && token_text(source, open) == "(" && name == "len" {
+        if open < end && token_text(source, open) == "(" && name == "len" &&
+           call_resolves_to_builtin(source, hir, cursor, name) {
             let value = skip_trivia(source, token_end(source, open))
             let value_end = argument_end(source, value)
             let len_type = initializer_type(
@@ -9150,8 +9157,8 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
         }
         # `to_text(Int)` lowers beside `len`, the other one-argument builtin
         # the ordinary Core path emits directly.
-        if open < end && token_text(source, open) == "(" &&
-           name == "to_text" {
+        if open < end && token_text(source, open) == "(" && name == "to_text" &&
+           call_resolves_to_builtin(source, hir, cursor, name) {
             let value = skip_trivia(source, token_end(source, open))
             let rendered = emit_expression(
                 source, hir, value, argument_end(source, value))
@@ -9160,8 +9167,8 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             }
             return "kofun_to_text(" + rendered + ")"
         }
-        if open < end && token_text(source, open) == "(" &&
-           name == "text_slice" {
+        if open < end && token_text(source, open) == "(" && name == "text_slice" &&
+           call_resolves_to_builtin(source, hir, cursor, name) {
             let value = skip_trivia(source, token_end(source, open))
             let value_end = argument_end(source, value)
             let first_separator = skip_trivia(source, value_end)
@@ -11342,7 +11349,7 @@ fn validate_core_calls(source: Text, hir: Text, values: Text) -> Text {
                     "Result[Fixed["
                 )
             }
-            if previous != "fn" && previous != "." && name != "print" &&
+            if previous != "fn" && previous != "." && !builtin_print_head(source, cursor) &&
                !pure_callable_requirement_at(source, cursor) &&
                !constructor_application &&
                !fixed_result_constructor &&
@@ -14388,7 +14395,7 @@ fn validate_value_if(source: Text, hir: Text, start: Int) -> Text {
         }
         then_end = value_match_end(source, then_start)
     } else {
-        if token_text(source, then_start) == "print" {
+        if builtin_print_head(source, then_start) {
             return "error[E2S28]: value-position if branch must produce Int, not Void at byte " +
             to_text(then_start)
         }
@@ -14435,7 +14442,7 @@ fn validate_value_if(source: Text, hir: Text, start: Int) -> Text {
         }
         else_end = value_match_end(source, else_start)
     } else {
-        if token_text(source, else_start) == "print" {
+        if builtin_print_head(source, else_start) {
             return "error[E2S28]: value-position if branch must produce Int, not Void at byte " +
             to_text(else_start)
         }
@@ -14496,7 +14503,7 @@ fn validate_value_arm(source: Text, hir: Text, arm_open: Int) -> Text {
         }
         arm_end = value_match_end(source, arm_start)
     } else {
-        if token_text(source, arm_start) == "print" {
+        if builtin_print_head(source, arm_start) {
             return "error[E2S30]: value-position match arm must produce Int, not Void at byte " +
             to_text(arm_start)
         }
@@ -17753,7 +17760,7 @@ fn propagation_operand_type(
             return ""
         }
         let open = skip_trivia(source, after_head)
-        if head == "print" && open < operand_end &&
+        if builtin_print_head(source, operand) && open < operand_end &&
            token_text(source, open) == "(" {
             return "Void"
         }
@@ -19003,7 +19010,7 @@ fn build_scope_hir_candidates(
                 let lambda_token = lambda_declaration_syntax_token_mode(source, function_open, cursor, scoped_analysis)
                 # A print statement owns its syntax errors (E2S13). A value
                 # named print goes through ordinary lexical resolution.
-                let print_head = name == "print" &&
+                let print_head = builtin_print_head(source, cursor) &&
                     (token_text(source, skip_trivia(source, token_end(source, cursor))) == "(" ||
                      bytes_private_result_statement_boundary(source, preceding, cursor))
                 # Ordinary lowering checks typed enum initializers separately.
@@ -21961,7 +21968,7 @@ fn lower_body(
                 "    if (kofun_failed) return " + failure_result + ";\n"
                 cursor = skip_trivia(source, value_end)
             }
-        } else if statement == "print" {
+        } else if builtin_print_head(source, cursor) {
             let call_open = skip_trivia(source, token_end(source, cursor))
             if call_open >= len(source) ||
                token_text(source, call_open) != "(" {
@@ -24016,7 +24023,7 @@ fn validate_authority_reads(source: Text, hir: Text) -> Text {
                      previous != ")" && previous != "]")
                 if head {
                     let open = skip_trivia(source, token_end(source, cursor))
-                    if text == "print" && open < function_close &&
+                    if builtin_print_head(source, cursor) && open < function_close &&
                        token_text(source, open) == "(" {
                         let argument = skip_trivia(
                             source,
@@ -25834,7 +25841,7 @@ fn validate_fixed_value_positions(source: Text, hir: Text) -> Text {
                         }
                     }
                 }
-                if previous == "(" && before == "print" {
+                if previous == "(" && builtin_print_head(source, before_at) {
                     return lower_error("E2S15", "this value has no direct print form in the Stage 2 Fixed carrier profile", value)
                 }
                 if value != cursor && previous == "=" && following != "?" {
@@ -44698,7 +44705,7 @@ fn ar_value(source: Text, hir: Text, types: Text, rows: Text,
         }
         return ar_bool(source, hir, types, rows, at, end, expected, depth)
     }
-    if token_text(source, at) == "print" { return ar_error("value-position match arm must produce Int, not Void", at) }
+    if builtin_print_head(source, at) { return ar_error("value-position match arm must produce Int, not Void", at) }
     let open = enclosing_function_open(source, at)
     let moving = token_text(source, at) == "take"
     if moving {
