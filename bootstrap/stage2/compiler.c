@@ -3998,7 +3998,8 @@ static int64_t next_payload_member(const char *source, int64_t typed, int64_t cl
 /* #1243, #1923. Look for the first Owned leaf in declaration order.
  * A single visited set per search handles cycles and avoids exploring
  * shared Managed subgraphs once per path. */
-static char *walk_owned_type(const char *source, const char *name, Buffer *seen);
+static char *gr_refusal(const char *code, const char *message, int64_t at);
+static char *walk_owned_type(const char *source, const char *name, Buffer *seen, int64_t at);
 
 static char *constructor_owned_path(
     const char *source, int64_t constructor, int64_t open, Buffer *seen
@@ -4015,8 +4016,9 @@ static char *constructor_owned_path(
         char *type = end > typed
             ? gr_substitute_tokens(source, typed, end, "", "")
             : token_copy(source, typed);
-        char *nested = walk_owned_type(source, type, seen);
+        char *nested = walk_owned_type(source, type, seen, typed);
         free(type);
+        if (nested && strncmp(nested, "error[", 6) == 0) return nested;
         if (nested) {
             Buffer result;
             buffer_init(&result);
@@ -4049,6 +4051,7 @@ static char *enum_owned_path(const char *source, const char *enum_type, Buffer *
         int64_t open = skip_trivia(source, token_end(source, constructor));
         if (open < end && token_equal(source, open, "(")) {
             char *nested = constructor_owned_path(source, constructor, open, seen);
+            if (nested && strncmp(nested, "error[", 6) == 0) return nested;
             if (nested) {
                 Buffer result;
                 buffer_init(&result);
@@ -4062,7 +4065,10 @@ static char *enum_owned_path(const char *source, const char *enum_type, Buffer *
     return NULL;
 }
 
-static char *walk_owned_type(const char *source, const char *name, Buffer *seen) {
+static char *walk_owned_type(const char *source, const char *name, Buffer *seen, int64_t at) {
+    /* A growing substitution never repeats an identity. Match gr_build_layout. */
+    if (name && strlen(name) > 128 && strchr(name, '['))
+        return gr_refusal("E2S198", "constructed TypeRef exceeds its display bound", at);
     if (!name || !*name) return NULL;
     if (authority_type_is_owned(name)) return owned_text(name);
     Buffer needle;
@@ -4076,8 +4082,9 @@ static char *walk_owned_type(const char *source, const char *name, Buffer *seen)
     if (fields < 0) return enum_owned_path(source, name, seen);
     for (int64_t index = 0; index < fields; ++index) {
         char *type = record_field_text(source, name, index, true);
-        char *nested = walk_owned_type(source, type, seen);
+        char *nested = walk_owned_type(source, type, seen, at);
         free(type);
+        if (nested && strncmp(nested, "error[", 6) == 0) return nested;
         if (nested) {
             Buffer result;
             buffer_init(&result);
@@ -4095,7 +4102,7 @@ static char *owned_component_path(const char *source, const char *name, const ch
     Buffer seen;
     buffer_init(&seen);
     buffer_format(&seen, "|%s", visited);
-    char *path = walk_owned_type(source, name, &seen);
+    char *path = walk_owned_type(source, name, &seen, -1);
     free(seen.data);
     return path ? path : owned_text("");
 }
@@ -4157,6 +4164,10 @@ static char *payload_member_error(
             char *element = token_copy(source, at);
             if (payload_list_element_declared(source, element)) {
                 char *path = owned_component_path(source, element, "");
+                if (strncmp(path, "error[", 6) == 0) {
+                    free(element);
+                    return path;
+                }
                 if (!*path) {
                     free(element);
                     free(path);
@@ -51935,6 +51946,18 @@ static char *payload_application_error(const char *source, int64_t typed, int64_
     char *checked = ga_type_for(source, "", typed, close, "", "", "", "", 0, "payload");
     if (strncmp(checked, "error[", 6) == 0) return checked;
     free(checked);
+    int64_t end = gr_application_end(source, typed);
+    if (end > typed) {
+        char *identity = gr_substitute_tokens(source, typed, end, "", "");
+        Buffer seen;
+        buffer_init(&seen);
+        buffer_append(&seen, "|");
+        char *path = walk_owned_type(source, identity, &seen, typed);
+        free(seen.data);
+        free(identity);
+        if (path && strncmp(path, "error[", 6) == 0) return path;
+        free(path);
+    }
     return NULL;
 }
 

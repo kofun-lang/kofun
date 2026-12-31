@@ -185,6 +185,15 @@ atMarker("stored-list", stored + "\ntype Batch = | Many(List[@Pack])", "E362",
 example("phantom", stored.replace("item: T", "item: Int") + copy);
 example("unused-owner", stored);
 
+const grow = "type Grow[A] = { next: Grow[Box[A]], x: A }\n";
+for (const [name, type] of [["direct", "Grow[Int]"], ["wrapped", "Box[Grow[Int]]"]]) {
+    atMarker("growing-" + name, grow + pack("item: @" + type) + copy,
+        "E2S198", "constructed TypeRef exceeds its display bound");
+}
+example("phantom-growth", grow + pack("Skip[Grow[Int]]") + "\ntype Skip[T] = { n: Int }" + copy);
+atMarker("boxed-list", pack("Box[@List[Int]]"), "E2S207", "unknown nominal type `List`");
+atMarker("boxed-bytes", pack("Box[@Bytes]"), "E2S205", "unbound type parameter `Bytes`");
+
 function run(tool, args, sample) {
     const r = spawnSync(tool, args, { encoding: "utf8" });
     if (r.error) throw r.error;

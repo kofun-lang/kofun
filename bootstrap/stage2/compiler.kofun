@@ -3298,7 +3298,12 @@ fn next_payload_member(source: Text, typed: Int, close: Int) -> Int {
 # search returns the first path to an Owned leaf. Otherwise it returns the
 # set of visited names (always prefixed by "|") for the next sibling. This
 # also visits a shared Managed subgraph only once per query.
-fn walk_owned_type(source: Text, name: Text, seen: Text) -> Text {
+fn walk_owned_type(source: Text, name: Text, seen: Text, at: Int) -> Text {
+    # Substitution can grow a fresh identity on every recursive edge.
+    # Enforce the same display bound as executable_record_visit.
+    if len(name) > 128 && contains(name, "[") {
+        return generic_record_refusal("E2S198", "constructed TypeRef exceeds its display bound", at)
+    }
     if len(name) == 0 || contains(seen, "|" + name + "|") { return seen }
     if authority_type_is_owned(name) { return name }
     let mut visited = seen + name + "|"
@@ -3307,7 +3312,8 @@ fn walk_owned_type(source: Text, name: Text, seen: Text) -> Text {
     let mut index = 0
     while index < fields {
         let field_type = record_field_text(source, name, index, true)
-        let nested = walk_owned_type(source, field_type, visited)
+        let nested = walk_owned_type(source, field_type, visited, at)
+        if starts_with(nested, "error[") { return nested }
         if !starts_with(nested, "|") {
             return name + "." + record_field_text(source, name, index, false) +
             " -> " + nested
@@ -3319,7 +3325,7 @@ fn walk_owned_type(source: Text, name: Text, seen: Text) -> Text {
 }
 
 fn owned_component_path(source: Text, name: Text, visited: Text) -> Text {
-    let path = walk_owned_type(source, name, "|" + visited)
+    let path = walk_owned_type(source, name, "|" + visited, -1)
     if starts_with(path, "|") { return "" }
     return path
 }
@@ -3347,7 +3353,8 @@ fn constructor_owned_path(
         if end > typed {
             identity = executable_record_substitute(source, typed, end, "", "")
         }
-        let nested = walk_owned_type(source, identity, visited)
+        let nested = walk_owned_type(source, identity, visited, typed)
+        if starts_with(nested, "error[") { return nested }
         if !starts_with(nested, "|") {
             let mut field = "#" + to_text(ordinal)
             if member != typed { field = "." + token_text(source, member) }
@@ -3372,6 +3379,7 @@ fn enum_owned_path(source: Text, enum_type: Text, seen: Text) -> Text {
         let open = skip_trivia(source, token_end(source, constructor))
         if open < end && token_text(source, open) == "(" {
             let nested = constructor_owned_path(source, constructor, open, visited)
+            if starts_with(nested, "error[") { return nested }
             if !starts_with(nested, "|") { return enum_type + "." + nested }
             visited = nested
         }
@@ -3406,6 +3414,7 @@ fn payload_member_error(
         let element = token_text(source, at)
         if payload_list_element_declared(source, element) {
             let path = owned_component_path(source, element, "")
+            if starts_with(path, "error[") { return path }
             if len(path) == 0 { return "" }
             return "error[E362]: List[" + element + "]#1 -> " + path +
             " is owned. v1 has no deterministic element cleanup " +
@@ -41873,6 +41882,12 @@ fn payload_application_error(source: Text, typed: Int, close: Int) -> Text {
     }
     let checked = generic_adt_type_for(source, "", typed, close, "", "", "", "", 0, "payload")
     if starts_with(checked, "error[") { return checked }
+    let end = executable_record_application_end(source, typed)
+    if end > typed {
+        let identity = executable_record_substitute(source, typed, end, "", "")
+        let path = walk_owned_type(source, identity, "|", typed)
+        if starts_with(path, "error[") { return path }
+    }
     return ""
 }
 
