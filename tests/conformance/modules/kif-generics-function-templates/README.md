@@ -104,3 +104,24 @@ template identities. Two changed implementations demonstrate that the
 gate observes a missing open-type check and a missing binder-slot check.
 This profile does not enable facade imports, callable labels, general
 module resolution, dictionary lowering or runtime execution.
+
+## Isolating reader checks
+
+The count tests use 129 unary functions to cross only the function
+limit. With at most two binders per function, a 257th binder cannot be
+used by 128 functions. The extra binder must hit the limit before the
+orphan check. A smaller file exercises the orphan check separately.
+The largest accepted file has 128 functions, 256 binders and 512 values.
+
+Record cost includes both sections. Padding a signature to the exact
+1 MiB charge reaches the trailing-byte check (`malformed`). Adding one
+wire byte increases the charge by two and must produce `limit`. Edits to
+counts preserve the following bytes. These deliberately inconsistent
+frames have fresh envelope digests but may have stale body digests, so
+a later digest failure does not count as the expected refusal.
+
+The slot just beyond the last parameter sits at the result type in the
+wire signature. Its mode position coincides with the first effects byte.
+Matching those bytes and omitting the result mask bits prevents the
+other comparisons from hiding a missing slot check. Duplicate bodies
+are tested in both ID orders so that neither first nor last wins.
