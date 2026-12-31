@@ -58,7 +58,28 @@ const shaCompiler=loadCompiler({print:value=>{shaOutput+=text(value)+'\n';}});
 assert.equal(shaCompiler.sha256_selftest(),0n);
 const shaReference=run(native,['--sha256-selftest']);
 assert.equal(shaReference.status,0);assert.equal(shaOutput,shaReference.stdout);
+// The ordinary compiler builds the checked pattern plan before lowering.
+// The private scope-only entry point cannot exercise nested payload tests.
+function matchOutput(engine,test) {
+  const input=path.join(work,`${test.name}.kofun`);
+  fs.writeFileSync(input,test.source);
+  const products=['.c','.ir','.tokens'].map(ext=>input+ext);
+  for(const file of products)fs.rmSync(file,{force:true});
+  const args=[input,...products];
+  if(typeof engine==='string') {
+    const result=run(engine,['--compile-outcome',...args]);
+    assert.equal(result.status,0,result.stdout+result.stderr);
+  } else {
+    assert.equal(Number(engine.compile_file(...args.map(bytes))),0,test.name);
+  }
+  return fs.readFileSync(products[0],'utf8');
+}
 function nativeLower(binary,test) {
+  if(test.name==='match-value-payload') {
+    const output=matchOutput(binary,test);
+    if(binary===native && production!==native)assert.equal(matchOutput(production,test),output);
+    return output;
+  }
   const input=path.join(work,`${test.name}.kofun`);fs.writeFileSync(input,test.source);
   const result=run(binary,['--pair-lower',input]);
   assert.equal(result.status,0,result.stderr);
@@ -78,6 +99,7 @@ function nativeLower(binary,test) {
   return result.stdout;
 }
 function kofunLower(side,test) {
+  if(test.name==='match-value-payload')return matchOutput(side,test);
   const source=bytes(test.source), hir=side.build_scope_hir(source);
   return text(hir).startsWith('error[') ? text(hir) : text(side.lower_c(source,hir));
 }
@@ -106,7 +128,7 @@ for (const [input, name] of spellings) {
   assert.equal(actual.stdout, name + '\n', `C spelling of ${input}`);
   assert.equal(text(compiler.c_identifier_name(bytes(input))), name, `Kofun spelling of ${input}`);
 }
-for (const funnel of ['ascii-escape', 'ascii-field-escape', 'generic-adt-payload']) assert(covered.has(funnel), funnel);
+for (const funnel of ['ascii-escape', 'ascii-field-escape', 'generic-adt-payload', 'match-value-payload']) assert(covered.has(funnel), funnel);
 const expected = new Map();
 for(const test of fixture.cases) {
   const output=nativeLower(native,test);
@@ -115,6 +137,10 @@ for(const test of fixture.cases) {
   if (test.name === 'generic-adt-payload') {
     assert.match(output, /int64_t payload_k_u0053E4;/);
     assert.match(output, /int64_t payload_k_ux0053E4;/);
+  }
+  if (test.name === 'match-value-payload') {
+    assert.match(output, /kofun_match_value\.payload_k_u0053E4 == INT64_C\(42\)/);
+    assert.match(output, /kofun_match_value\.payload_k_ux0053E4 == INT64_C\(50\)/);
   }
   expected.set(test.name,output);
   const input=path.join(work,`${test.name}.kofun`);

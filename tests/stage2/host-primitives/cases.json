@@ -121,6 +121,15 @@
       ],
       "source": "type 値[T] = | 古(中身: T) | k_u0053E4(中身: T)\nfn 読む(項目: 値[Int]) -> Int {\n    match 項目 {\n        古(数) => { return 数 },\n        k_u0053E4(数) => { return 数 + 1 },\n    }\n    return 0\n}\nfn main() -> Int {\n    let 一: 値[Int] = 古(42)\n    print(読む(一))\n    print(読む(k_u0053E4(50)))\n    return 0\n}\n",
       "output": "42\n51\n"
+    },
+    {
+      "name": "match-value-payload",
+      "covers": [
+        "match-value-payload",
+        "ascii-field-escape"
+      ],
+      "source": "type 値[T] = | 古(中身: T) | k_u0053E4(中身: T)\nfn 読む(項目: 値[Int]) -> Int {\n    return match 項目 {\n        古(42) => { 7 },\n        古(_) => { 0 },\n        k_u0053E4(50) => { 11 },\n        k_u0053E4(_) => { 1 },\n    }\n}\nfn main() -> Int {\n    let 一: 値[Int] = 古(42)\n    print(読む(一))\n    print(読む(k_u0053E4(50)))\n    return 0\n}\n",
+      "output": "7\n11\n"
     }
   ]
 }

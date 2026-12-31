@@ -53,7 +53,15 @@ parameter. A same-named function cannot mask the constructor selected by
 the expected enum type.
 
 The gate checks repeatability, relocation, the public API's primary
-span and cold and existing output paths. The original Int lowering stays
-available. A checked form that still needs new C lowering stops at
-`E2S24` pending #1287. A mismatch stops at `E2S30` before publication.
+span and cold and existing output paths. Accepted results produce the
+same C, IR and tokens across builds. A result mismatch still stops at
+`E2S30` before any artifact is published. Run `task adt-match-c11` for
+execution, dispatch and cleanup checks.
+
+Eight typed examples exercise separate Core limits. Five functions have
+a Bool parameter (`E2S15`), one returns `List[Text]` (`E2S157`), one
+constructs a record directly in a list (`E2S32`), and one uses `?` on
+an optional (`E2S190`). Their result rows and ownership edges remain
+checked. Ordinary compilation keeps its IR and tokens, reports the exact
+diagnostic and leaves the C destination unchanged.
 Earlier syntax, coverage and ownership failures keep their precedence.

@@ -13,7 +13,7 @@ round-tripping the Kofun file does not execute its lowering logic.
 
 | Change | Shared implementation point | Focused gate |
 | --- | --- | --- |
-| Whether a binding is used | `binding_has_use` reads resolved HIR BindingIds | `task unused-function` |
+| Whether a binding is read | `binding_is_read` excludes assignment targets when scanning resolved HIR BindingIds | `task unused-function` |
 | C references for unused parameters and scalar/constructor locals | `unused_binding_discard`; callers retain initializer evaluation and cleanup | `task unused-function` |
 | A lambda binding used as a value | `emit_primary` selects its lifted function symbol | `task unused-function hm-levels call-arguments` |
 | Whole-carrier Bytes return | `emit_bytes_return` owns failure cleanup, transfer, then success cleanup | `task bytes-carrier bytes-mutation` |

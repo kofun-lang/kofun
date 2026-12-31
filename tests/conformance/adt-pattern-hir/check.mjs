@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { bytes, loadCompiler, text } from "../../../bootstrap/stage2/host-driver.mjs";
 import { expected, ownerId } from "./expected.mjs";
+import { checkOutput, withCalls } from "./execute.mjs";
 import { budget, genericSubject, refusals } from "./refusals.mjs";
 import { genericCases, checkGeneric } from "./generic.mjs";
 import { genericDiagnostic, genericLimits, genericRefusals } from "./generic-refusals.mjs";
@@ -118,7 +119,6 @@ for (const [name, spelling, value] of [
     assert.equal(source.slice(Number(literal[10]), Number(literal[11])), spelling);
 }
 
-// Both ordinary compilation paths keep their executable boundary.
 // A leading comment containing "match" must not claim the first lambda arrow.
 fs.writeFileSync(local("comment.kofun"), `# match
 type Signal = | First | Second
@@ -193,9 +193,13 @@ for (const sample of genericCases()) {
     if (name === "generic-swap") {
         duplicate(name, source, "(Hold(Right(n)))");
         const complete = source.replace(" | (Hold(Right(n)))", "");
-        fs.writeFileSync(local("general.kofun"), complete);
-        ordinary("general", 3, "error[E2S24]: general pattern syntax is parsed but not executable in Stage 2 Core at byte " +
-            complete.indexOf("Hold(Right") + "\n");
+        const checks = [
+            ["read_one(Hold(Right(13)))", 13], ["read_one(Hold(Right(0)))", 0],
+            ["swapped(Hold(Left(29)))", 29], ["swapped(Empty)", 0],
+        ];
+        fs.writeFileSync(local("general.kofun"), withCalls(complete, checks));
+        ordinary("general", 0);
+        checkOutput(local("general.c"), checks);
     }
 }
 // Generic HIR lists written closed terms. Pattern resolution also counts

@@ -1,17 +1,24 @@
 // #1946. Mark the exact offending expression in the source template. A
 // syntactically reachable branch must type-check even when never selected.
-const messages = {
-  E2S28: 'value-position if branch must produce Int, got Text',
-  E2S30: 'value-position match arm must produce Int, got Text',
-  E2S15: 'expected an Int result, got Text',
-};
+function messageFor(code, type, start) {
+  const where = ' at byte ' + start;
+  if (code === 'E2S101') return 'binding `x` is Int but its value is ' + type + where + '; convert explicitly';
+  const messages = {
+    E2S12: 'integer literal outside Int range',
+    E2S28: 'value-position if branch must produce Int, got ' + type,
+    E2S30: 'value-position match arm must produce Int, got ' + type,
+    E2S15: 'expected an Int result, got ' + type,
+  };
+  if (!messages[code]) throw new Error(code);
+  return messages[code] + where;
+}
 const apply = 'fn apply(value: Int, action: Int -> Int) -> Int { return action(value) }';
 const label = 'fn label(n: Int) -> Text { return to_text(n) }';
 const size = 'fn size(read word: Text) -> Int { return len(word) }';
 
 export function cases() {
   const samples = [];
-  function add(name, body, answer, helpers = [], forward = false, text = '') {
+  function add(name, body, answer, helpers = [], forward = false, type = 'Text', text = '') {
     const sample = 'fn sample() -> Int { ' + body + ' }';
     const code = typeof answer === 'string' ? answer : '';
     const main = code ? 'fn main() -> Int { return sample() }' :
@@ -23,11 +30,11 @@ export function cases() {
       return;
     }
     const parts = template.split('§');
-    if (parts.length !== 3 || !parts[1] || !(text || messages[code])) throw new Error(name);
+    if (parts.length !== 3 || !parts[1]) throw new Error(name);
     const [prefix, value, suffix] = parts;
     const start = Buffer.byteLength(prefix);
     const end = start + Buffer.byteLength(value);
-    const message = 'error[' + code + ']: ' + (text || messages[code]) + ' at byte ' + start + '\n';
+    const message = 'error[' + code + ']: ' + (text ? text + ' at byte ' + start : messageFor(code, type, start)) + '\n';
     samples.push({name, source: prefix + value + suffix, expected: {code, message, start, end}});
   }
 
@@ -102,13 +109,13 @@ export function cases() {
   add('nested-lambda', 'let f = (n: Int) => apply(n, (m) => len(to_text(m))) return f(1234)', 4, [apply]);
   // Syntax, existing branch diagnostics and errors in other statements
   // retain their original location, even when a later lambda returns Text.
-  function keep(name, line, code, reason, helpers = []) {
+  function keep(name, line, code, reason, helpers = [], suffix = '') {
     const template = [...helpers, 'fn sample() -> Int { ' + line + ' }',
       'fn main() -> Int { print(sample()) return 0 }'].join('\n') + '\n';
     const parts = template.split('§');
     if (parts.length !== 2) throw new Error(name);
     const start = Buffer.byteLength(parts[0]);
-    const message = 'error[' + code + ']: ' + reason + ' at byte ' + start + '\n';
+    const message = 'error[' + code + ']: ' + reason + ' at byte ' + start + suffix + '\n';
     samples.push({name, source: parts.join(''), expected: {code, message, earlier: true}});
   }
   keep('earlier-if', 'let x = if true { 3 } §let f = n => to_text(n) return x',
@@ -159,13 +166,12 @@ export function cases() {
     ['local', 'let word = "w" ', 'word', []],
     ['call', '', 'label(1)', [label]],
     ['concat', '', '"c" + "d"', []],
-    ['decimal', '', '1.5', []],
     ['list', '', '[3]', []],
     ['chars', '', 'chars("ab")', []],
     ['bytes', '', 'stage2_bytes_empty()', []],
   ]) {
     add('assign-' + name, 'let mut x = 0 ' + setup + 'x = §' + value + '§ return x',
-      'E2S15', helpers, false, 'assignment type mismatch');
+      'E2S15', helpers, false, undefined, 'assignment type mismatch');
   }
   for (const [name, body] of [
     ['unreached', 'let mut x = 0 if false { x = §"b"§ } return x'],
@@ -175,7 +181,7 @@ export function cases() {
     ['to-bool', 'let mut f = false f = §1 + 2§ return 0'],
     ['to-list', 'let mut xs = [1] xs = §"b"§ return 0'],
   ]) {
-    add('assign-' + name, body, 'E2S15', [], false, 'assignment type mismatch');
+    add('assign-' + name, body, 'E2S15', [], false, undefined, 'assignment type mismatch');
   }
   // The type is asked about only after the value lowers, so a form that is
   // not supported keeps its own diagnostic.
@@ -190,5 +196,112 @@ export function cases() {
   add('assign-from-text', 'let mut x = 0 x = len("ab") return x', 2);
   add('assign-from-list', 'let xs = [4] let mut x = 0 x = xs[0] return x', 4);
 
+  add('assign-decimal', 'let mut x = 0 x = §1.5§ return x', 'E2S15', [], false, 'Decimal');
+
+  // #1963. An Int destination cannot accept a fractional value, even if
+  // its value happens to be integral or the branch will not be selected.
+  for (const [type, literal, expr] of [
+    ['Decimal', '1.75', '1.75 * 2.0 + 1.0'],
+    ['Float', '1.75f64', '1.75f64 * 2f64 + 1f64'],
+  ]) {
+    function wrong(site, body, code = 'E2S15', helpers = []) {
+      add(type.toLowerCase() + '-' + site, body, code, helpers, false, type);
+    }
+    const bad = '§' + expr + '§';
+    const alias = 'let price = ' + literal + ' let copy = price ';
+    wrong('return', 'return ' + bad);
+    wrong('implicit', '§(' + expr + ')§');
+    wrong('update', 'let mut x = 1 x = ' + bad + ' return x');
+    // E2S101 already points at the first token of the annotated initializer.
+    wrong('annotated', 'let x: Int = §' + literal + '§' + expr.slice(literal.length) + ' return x', 'E2S101');
+    wrong('then', 'return if true { ' + bad + ' } else { 0 }', 'E2S28');
+    wrong('arm', 'return match true { true => { ' + bad + ' }, false => { 0 }, }', 'E2S30');
+    wrong('signed', 'return §-((' + literal + '))§');
+    wrong('alias', alias + 'return §copy§');
+    wrong('alias-update', alias + 'let mut x = 0 x = §copy§ return x');
+    wrong('else', alias + 'let x = if true { 1 } else { §copy§ } return x', 'E2S28');
+    wrong('wildcard', alias + 'return match false { false => { 2 }, _ => { §((copy))§ }, }', 'E2S30');
+    wrong('lambda', 'let f = (n: Int) => ' + bad + ' return f(7)');
+    wrong('capture', alias + 'let f = n => §copy§ return 7');
+    wrong('inline', 'return apply(7, n => §-((' + literal + '))§)', 'E2S15', [apply]);
+    wrong('trailing', 'return 7 |> apply() fn(n: Int) => ' + bad, 'E2S15', [apply]);
+  }
+  add('decimal-from-int', 'return apply(7, n => §Decimal.from_int(n)§)', 'E2S15', [apply], false, 'Decimal');
+  keep('numeric-name', 'return if true { 1.0 } else { §missing() }',
+    'E2S16', 'unknown Core function `missing`');
+  keep('numeric-arity', 'return §identity(1.0, 2)',
+    'E2S17', 'Core function `identity` expects 1 arguments, got 2', [identity]);
+  keep('numeric-operator', 'let f = n => 1f64 §+ 2 return f(1)',
+    'E2S100', 'operator `+` mixes Float and Int', [], '; no conversion between them exists');
+  keep('numeric-purity', 'return 0', 'E2S176', '`pure fn compute` reaches `print` directly',
+    ['pure §fn compute() -> Int { print(1) return 1.5 }']);
+
+  add('above-max', 'return §9223372036854775808§', 'E2S12');
+  add('below-min', 'print(-§9_223_372_036_854_775_809§) return 0', 'E2S12');
+  add('huge', 'let x = 1 + §10000000000000000000000000000000000§ return x', 'E2S12');
+  add('minimum', 'return -9_223_372_036_854_775_808', -9223372036854775808n);
+  add('min-remainder', 'return -9223372036854775808 % -1', 0);
+  add('leading-zeroes', 'return 0008 + 010 + 0_0', 18);
+  // The ordered Int path must leave other numeric operations to their own
+  // emitters. In particular, grouping must not truncate intermediate values.
+  for (const [kind, expr, output] of [
+    ['decimal', '1.75 * 2.0 + 1.0', '45e-1'],
+    ['float', '1.75f64 * 2f64 + 1f64', '4.5'],
+  ]) {
+    samples.push({
+      name: 'order-' + kind,
+      source: 'fn main() -> Int { let n = ' + expr + ' print(n) print((' + expr + ')) return 0 }\n',
+      expected: {output: output + '\n' + output + '\n'},
+    });
+  }
+  return samples.concat(orderedResults());
+}
+
+// #1960. Output records order and multiplicity. print suppresses output on
+// failure, so each call also creates a file on entry, before it can return.
+function orderedResults() {
+  const helpers = [
+    'fn mark(n: Int) -> Int { write_text(to_text(n), "hit") print(n) return n }',
+    'fn trap() -> Int { write_text("trap", "hit") return 1 // 0 }',
+    'fn pair(a: Int, b: Int) -> Int { write_text("pair", "hit") print(7) return a * 10 + b }',
+  ];
+  const division = 'error[R010]: operator `//` failed: division by zero\n';
+  const overflow = 'error[R010]: integer overflow in operator `+`\n';
+  const samples = [];
+  function add(name, expr, output, markers, stderr = '') {
+    const files = Object.fromEntries(markers.map(marker => [marker, 'hit']));
+    for (const [site, body] of [
+      ['return', 'return ' + expr],
+      ['let', 'let x: Int = ' + expr + ' return x'],
+      ['assign', 'let mut x = 0 x = ' + expr + ' return x'],
+      ['print', 'print(' + expr + ') return 0'],
+      // The implicit result syntax admits groups, including an initial unary minus.
+      ['final', '(' + expr + ')'],
+      ['if', 'return if true { ' + expr + ' } else { mark(9) }'],
+      ['match', 'return match true { true => { ' + expr + ' }, false => { mark(9) }, }'],
+    ]) {
+      const lines = site === 'print' ? ['fn main() -> Int { ' + body + ' }'] :
+        ['fn sample() -> Int { ' + body + ' }', 'fn main() -> Int { print(sample()) return 0 }'];
+      samples.push({
+        name: 'order-' + site + '-' + name,
+        source: [...helpers, ...lines].join('\n') + '\n',
+        expected: {output, files, stderr, status: stderr ? 1 : 0},
+      });
+    }
+  }
+  add('precedence', 'mark(3) * 10 + mark(2)', '3\n2\n32\n', ['3', '2']);
+  add('arguments', 'pair(-mark(3), mark(2))', '3\n2\n7\n-28\n', ['3', '2', 'pair']);
+  add('divide', 'mark(3) // 0 + mark(2)', '3\n', ['3'], division);
+  add('first', 'pair(trap(), mark(2))', '', ['trap'], division);
+  add('second', 'pair(mark(3), trap())', '3\n', ['3', 'trap'], division);
+  add('nested', 'pair(mark(3), -(mark(2) // 0)) + mark(4)', '3\n2\n', ['3', '2'], division);
+  add('overflow', '-(9223372036854775807 + mark(1)) + mark(2)', '1\n', ['1'], overflow);
+  // Both operands fail with distinct operators. Only the left diagnostic survives.
+  const high = '9223372036854775807 + 1';
+  const low = '-9223372036854775808 - 1';
+  add('high-first', 'pair(' + high + ', ' + low + ')', '', [], overflow);
+  add('low-first', 'pair(' + low + ', ' + high + ')', '', [], overflow.replace('+', '-'));
+  add('negate-min', '-(-9223372036854775808) + mark(2)', '', [],
+    'error[R010]: integer overflow in unary operator `-`\n');
   return samples;
 }

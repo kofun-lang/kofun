@@ -116,8 +116,16 @@ binding catch-all may be re-matched. A concrete-enum match also produces one
 `Int` in `let`, `print`, assignment, and `return`, under the same coverage
 rules and the same `E2S30` arm rule the Bool value match uses; the scrutinee is
 read once before any arm is tested and only the selected arm's result
-expression runs. Generic enums, wider/nested payloads, and enum-valued match
-results remain outside this executable slice.
+expression runs.
+
+For [checked ADT matches](../../tests/conformance/adt-match-c11/README.md),
+Stage 2 also uses concrete generic layouts, nested constructor paths,
+ordered alternatives, guards and whole-payload moves. Continuing value
+arms must agree on type and access. A terminating arm returns its own
+function result. Run `task adt-match-c11` for the C11 execution and
+cleanup checks and `task adt-match-results` for the result rules and
+remaining Core limits.
+
 Record values are untagged per-type structs rather than the enum
 tag-plus-payload representation. Generated `offsetof`/`sizeof` assertions pin
 their LP64 layout to AggregateLayout v1. Direct construction is lowered only

@@ -9,6 +9,7 @@
 # stale pin. Regenerate by copying the verify list plus `roadmap`.
 adt
 adt-exhaustiveness
+adt-match-c11
 adt-match-results
 adt-match-v2-contract
 adt-pattern-hir

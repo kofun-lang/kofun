@@ -1051,6 +1051,11 @@ tasks:
     cmds:
       - "sh spec/adt-match-v2/check.sh"
 
+  adt-match-c11:
+    desc: "Run checked ADT matches under strict C11 and compare ordered traces, transfers and cleanup"
+    cmds:
+      - "sh tests/conformance/adt-match-c11/check.sh"
+
   adt-match-results:
     desc: "Check ADT match result types, ownership modes, nested joins and terminating arms"
     cmds:
@@ -1970,6 +1975,7 @@ tasks:
             wasi-command-backend-shell \
             wasi-command-memory \
             adt-match-v2-contract \
+            adt-match-c11 \
             adt-match-results \
             adt-pattern-hir \
             adt-pattern-ownership \

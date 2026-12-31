@@ -18,8 +18,8 @@ const executable = path.join(work, 'example');
 let printed = '';
 const hosted = loadCompiler({print(value) { printed += text(value) + '\n'; }, validate() { return ''; }});
 
-function run(command, args, expectedStatus, env = process.env) {
-  const r = spawnSync(command, args, {encoding: 'utf8', env});
+function run(command, args, expectedStatus, env = process.env, cwd) {
+  const r = spawnSync(command, args, {encoding: 'utf8', env, cwd});
   assert.ifError(r.error);
   assert.equal(r.status, expectedStatus, [command, ...args, r.stdout, r.stderr].join(' '));
   return r;
@@ -108,9 +108,15 @@ export function check(label, samples, cliNames) {
       for (const opt of ['-O0', '-O2']) {
         run(cc, ['-std=c11', '-pedantic', '-Wall', '-Wextra', '-Werror', opt,
           '-I' + path.join(root, 'bootstrap/stage2'), output[0], '-o', executable], 0);
-        const r = run(executable, [], 0);
-        assert.equal(r.stdout, expected.output, name);
-        assert.equal(r.stderr, '', name);
+        const cwd = expected.files ? fs.mkdtempSync(path.join(work, 'effects-')) : undefined;
+        const r = run(executable, [], expected.status ?? 0, process.env, cwd);
+        const context = name + ' ' + opt;
+        assert.equal(r.stdout, expected.output, context);
+        assert.equal(r.stderr, expected.stderr ?? '', context);
+        if (cwd) {
+          const files = fs.readdirSync(cwd).map(f => [f, fs.readFileSync(path.join(cwd, f), 'utf8')]);
+          assert.deepEqual(Object.fromEntries(files), expected.files, context);
+        }
       }
       ++accepted;
     }

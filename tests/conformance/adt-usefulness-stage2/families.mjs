@@ -1,5 +1,4 @@
 // Source counterparts of the unary matrices in adt-usefulness-v2/fixtures.
-// A complete general match still stops at the Stage 2 execution boundary.
 import assert from "node:assert/strict";
 
 const inner = "type Inner = | Left | Right";
@@ -17,10 +16,17 @@ const generic = [
     "type Opt[T] = | Some(item: T) | None",
 ];
 
+// Each successful family gives its expected arm numbers in this input order.
+const inputs = {
+    Outer: ["Wrap(Left)", "Wrap(Right)", "Empty"],
+    Level1: ["W1(W2(A3))", "W1(W2(B3))", "W1(E2)", "E1"],
+    "Opt[Choice[Int]]": ["None", "Some(One(1000))", "Some(Zero)", "Some(One(1001))"],
+};
+
 // Mark the range while assembling the source. Explicit § pairs delimit just
 // the unreachable alternative, even when the same spelling occurred earlier.
 function sample(name, [type, ...types], patterns, options = {}) {
-    const { witness, arm, first = 0, alias, expression } = options;
+    const { witness, arm, results, alias, expression } = options;
     const rows = patterns.map((pattern, i) =>
         pattern + " => " + (expression ? i : `{ return ${i} }`));
     let outcome;
@@ -31,9 +37,6 @@ function sample(name, [type, ...types], patterns, options = {}) {
         outcome = { code: "E2S26", part: "arm" };
     } else if (patterns.some(pattern => pattern.includes("§"))) {
         outcome = { code: "E2S26", part: "alternative" };
-    } else {
-        rows[first] = "§§" + rows[first];
-        outcome = { code: "E2S24" };
     }
 
     const subject = alias ? "alias" : "value";
@@ -45,6 +48,12 @@ function sample(name, [type, ...types], patterns, options = {}) {
     const statement = witness ? `§${match}§` : match;
     lines.push(expression ? `    return ${statement}` : `    ${statement}`, "}", "fn main() {}", "");
     const parts = lines.join("\n").split("§");
+    if (!outcome) {
+        assert.equal(parts.length, 1, name);
+        assert.equal(results?.length, inputs[type].length, name);
+        const checks = inputs[type].map((value, i) => [`classify(${value})`, results[i]]);
+        return { name, type, source: parts[0], checks };
+    }
     assert.equal(parts.length, 3, name);
     const start = Buffer.byteLength(parts[0]);
     const end = start + Buffer.byteLength(parts[1]);
@@ -53,7 +62,7 @@ function sample(name, [type, ...types], patterns, options = {}) {
 
 export function families() {
     return [
-        sample("nested-exhaustive", nested, ["Wrap(Left)", "Wrap(Right)", "Empty"]),
+        sample("nested-exhaustive", nested, ["Wrap(Left)", "Wrap(Right)", "Empty"], { results: [0, 1, 2] }),
         sample("nested-missing", nested, ["Wrap(Left)", "Empty"], { witness: "Wrap(Right)" }),
         // Parentheses route this through the general pattern checker. A
         // payload never visited by the search stays closed in the witness.
@@ -66,9 +75,9 @@ export function families() {
         sample("nested-redundant-nested", nested,
             ["Wrap(Left)", "Wrap(Left)", "Wrap(Right)", "Empty"], { arm: 1 }),
         sample("nested-redundant-whole", nested, ["Wrap(_)", "Wrap(Left)", "Empty"], { arm: 1 }),
-        sample("reordered-arms", nested, ["Wrap(Left)", "Wrap(_)", "Empty"]),
+        sample("reordered-arms", nested, ["Wrap(Left)", "Wrap(_)", "Empty"], { results: [0, 1, 2] }),
         sample("reordered-declarations", ["Outer", outer, inner],
-            ["Empty", "Wrap(Left)", "Wrap(Right)"], { first: 1 }),
+            ["Empty", "Wrap(Left)", "Wrap(Right)"], { results: [1, 2, 0] }),
         sample("renamed", ["Renamed", inner, "type Renamed = | Boxed(item: Inner) | Empty"],
             ["Boxed(Left)", "Empty"], { witness: "Boxed(Right)" }),
 
@@ -80,19 +89,19 @@ export function families() {
             ["Wrap( Beta )", "Empty"], { witness: "Wrap(Alpha)" }),
 
         sample("depth-three-exhaustive", deep,
-            ["W1(W2(A3))", "W1(W2(B3))", "W1(E2)", "E1"], { expression: true }),
+            ["W1(W2(A3))", "W1(W2(B3))", "W1(E2)", "E1"], { expression: true, results: [0, 1, 2, 3] }),
         sample("depth-three-missing", deep, ["W1(W2(A3))", "W1(E2)", "E1"],
             { witness: "W1(W2(B3))" }),
         sample("depth-three-redundant", deep, ["W1(W2(_))", "W1(W2(A3))", "W1(E2)", "E1"],
             { arm: 1 }),
-        sample("depth-three-guarded", deep, ["W1(W2(A3)) if true", "W1(_)", "E1"]),
+        sample("depth-three-guarded", deep, ["W1(W2(A3)) if true", "W1(_)", "E1"], { results: [0, 1, 1, 2] }),
 
         sample("guarded-not-covering", nested, ["Wrap(Left) if true", "Wrap(Left)", "Empty"],
             { witness: "Wrap(Right)" }),
         sample("guarded-wildcard-not-covering", nested, ["_ if true", "Wrap(Left)", "Empty"],
             { witness: "Wrap(Right)" }),
-        sample("guarded-then-wildcard", nested, ["(_) if true", "_"]),
-        sample("or-exhaustive", nested, ["Wrap(Left | Right) | Empty"]),
+        sample("guarded-then-wildcard", nested, ["(_) if true", "_"], { results: [0, 0, 0] }),
+        sample("or-exhaustive", nested, ["Wrap(Left | Right) | Empty"], { results: [0, 0, 0] }),
         sample("or-previous-arm", nested, ["Wrap(Left)", "Wrap(Right | §Left§) | Empty"]),
         sample("or-same-arm", nested, ["Wrap((Left | Right) | §Left§ | Right)", "Empty"]),
 
@@ -104,7 +113,7 @@ export function families() {
             ["Some(One(n)) if n > 0", "Some(One(0))", "Some(Zero)", "None"],
             { alias: true, witness: "Some(One(_))" }),
         sample("literal-covered", generic,
-            ["None", "Some(One(1_000))", "Some(Zero)", "Some(One(n))"], { first: 1 }),
+            ["None", "Some(One(1_000))", "Some(Zero)", "Some(One(n))"], { results: [0, 1, 2, 3] }),
         sample("literal-equality", generic,
             ["Some(One(1_000) | One(0 | §1000§))", "_"]),
     ];

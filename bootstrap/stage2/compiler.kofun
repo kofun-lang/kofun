@@ -1224,8 +1224,25 @@ fn pattern_arm_arrow(source: Text, start: Int, match_close: Int) -> Int {
 }
 
 fn parse_pattern_trees(source: Text) -> Text {
-    let mut tree = "kofun-pattern-tree/v1\n" +
-    "limits|depth|32|nodes-per-compilation|256\n"
+    return pattern_listing(source, "")
+}
+
+# On the executable path, a checked ADT match already has a 512-node
+# budget of its own. Keep global occurrence IDs and charge only other
+# patterns to the ordinary file limit. Syntax views always use that limit.
+fn pattern_listing(source: Text, plan: Text) -> Text {
+    let mut tree = "kofun-pattern-tree/v1\n"
+    if plan == "" {
+        tree = tree + "limits|depth|32|nodes-per-compilation|256\n"
+    } else {
+        let mut budget = pattern_node_limit()
+        let mut site = th_row(plan, "mc-site", 0)
+        while site >= 0 {
+            budget = budget + 512
+            site = th_row(plan, "mc-site", site)
+        }
+        tree = tree + "limits|depth|32|nodes-per-compilation|" + to_text(budget) + "\n"
+    }
     let mut cursor = skip_lexical_trivia(source, 0)
     let mut match_id = 0
     let mut next_id = 0
@@ -1247,9 +1264,12 @@ fn parse_pattern_trees(source: Text) -> Text {
                     source,
                     token_end(source, open)
                 )
+                let own_limit = plan != "" && mc_at(plan, cursor) != ""
                 let mut arm_id = 0
                 while arm_cursor < close &&
                       token_text(source, arm_cursor) != "}" {
+                    let shared = nodes
+                    if own_limit { nodes = 0 }
                     let checkpoint_next = next_id
                     let checkpoint_nodes = nodes
                     let checkpoint_errors = errors
@@ -1283,6 +1303,7 @@ fn parse_pattern_trees(source: Text) -> Text {
                     }
                     next_id = pattern_result_int(pattern, 2)
                     nodes = pattern_result_int(pattern, 3)
+                    if own_limit { nodes = shared }
                     errors = pattern_result_int(pattern, 4)
                     limit_id = pattern_result_int(pattern, 7)
                     arms = arms + pattern_result_records(pattern)
@@ -1487,6 +1508,10 @@ fn executable_constructor_pattern(source: Text, arm: Int) -> Bool {
 }
 
 fn validate_executable_patterns(source: Text) -> Text {
+    return executable_patterns_after(source, "")
+}
+
+fn executable_patterns_after(source: Text, plan: Text) -> Text {
     let mut cursor = skip_trivia(source, 0)
     while cursor < len(source) {
         if token_text(source, cursor) == "match" {
@@ -1515,7 +1540,7 @@ fn validate_executable_patterns(source: Text) -> Text {
                     (kind == "LiteralPattern" &&
                      (token_text(source, arm) == "true" ||
                       token_text(source, arm) == "false"))
-                    if !executable {
+                    if !executable && th_row(plan, "mc-arm|" + to_text(cursor) + "|" + to_text(arm), 0) < 0 {
                         return "error[E2S24]: general pattern syntax is parsed " +
                         "but not executable in Stage 2 Core at byte " +
                         to_text(arm)
@@ -4431,8 +4456,14 @@ fn parse_program_for(source: Text, executable: Bool) -> Text {
         let first = hir_record_start(patterns, "pattern-diagnostic", 0)
         if executable && first >= 0 && (hir_field(patterns, first, 2) == "node-limit" ||
             hir_field(patterns, first, 2) == "depth-limit") {
-            let checked = ac_projection(source)
-            if checked != "" { return checked }
+            let checked = ac_checked(source)
+            if starts_with(checked, "error[") { return checked }
+            if hir_field(patterns, first, 2) == "node-limit" && contains(checked, "mc-site|") {
+                let listing = pattern_listing(source, checked)
+                let refused = pattern_first_error(listing)
+                if refused != "" { return refused }
+                return ir + listing
+            }
         }
         return pattern_error
     }
@@ -5119,10 +5150,36 @@ fn call_postfix_end(source: Text, close: Int) -> Int {
     return field_postfix_end(source, after_close)
 }
 
+# A value if may enclose a match or supply a sibling argument.
+# Ignore names, comments, strings and matches in other functions.
+fn function_has_match(source: Text, position: Int) -> Bool {
+    if !contains(source, "match") { return false }
+    let open = enclosing_function_open(source, position)
+    if open < 0 { return false }
+    let end = balanced_end(source, open, "{", "}")
+    let mut at = open
+    while at < end {
+        if token_text(source, at) == "match" { return true }
+        let next = adt_pattern_next(source, at)
+        if next <= at { return false }
+        at = next
+    }
+    return false
+}
+
 fn primary_end(source: Text, start: Int) -> Int {
     let cursor = skip_trivia(source, start)
     if cursor >= len(source) {
         return -1
+    }
+    if token_text(source, cursor) == "if" && function_has_match(source, cursor) &&
+       if_has_else(source, cursor) {
+        return propagation_block_expression_end(source, cursor, len(source))
+    }
+    if token_text(source, cursor) == "match" {
+        let open = pattern_match_open(source, cursor)
+        if open < 0 { return -1 }
+        return balanced_end(source, open, "{", "}")
     }
     if token_text(source, cursor) == "[" {
         let mut element = skip_trivia(source, token_end(source, cursor))
@@ -6102,6 +6159,12 @@ fn emit_record_value(
     to_text(cursor)
 }
 
+# #1963. The Int carriers in Core cannot convert Decimal or Float.
+# Bool and aggregate slots have their own earlier diagnostics.
+fn other_int_scalar(actual: Text) -> Bool {
+    return actual == "Text" || actual == "Decimal" || actual == "Float"
+}
+
 # One argument's C expression.
 #
 # The three function-value forms are lowered here rather than in
@@ -6119,14 +6182,25 @@ fn emit_argument(
     start: Int,
     end: Int,
     callee: Text,
-    argument_index: Int
+    argument_index: Int,
+    lexical: Bool
 ) -> Text {
     let cursor = skip_trivia(source, start)
-    let expected_type = function_parameter_type(
-        source,
-        callee,
-        argument_index
-    )
+    if token_text(source, cursor) == "match" {
+        let site = mc_at(hir, cursor)
+        if site != "" && ao_number(site, 0, 2) == end {
+            return "kofun_match_result_" + to_text(cursor)
+        }
+    }
+    if value_control(token_text(source, cursor)) && mc_at(hir, cursor) == "" {
+        return lower_error("E2S12", "invalid Int expression", cursor)
+    }
+    # Both local lambdas and callable parameters have an Int domain.
+    # A shadowed declaration contributes no slots to their calls.
+    let mut expected_type = "Int"
+    if !lexical {
+        expected_type = function_parameter_type(source, callee, argument_index)
+    }
     if expected_type == "Bool" && gf_checked(hir) &&
        (token_text(source, cursor) == "true" || token_text(source, cursor) == "false") {
         return token_text(source, cursor)
@@ -6229,14 +6303,14 @@ fn emit_argument(
     let scalar_pair = (actual_type == "Int" || actual_type == "Bool" || actual_type == "Text") &&
         (expected_type == "Int" || expected_type == "Bool" || expected_type == "Text")
     # A standalone literal outside the Int expression grammar keeps E2S12.
-    let text_in_int = expected_type == "Int" && actual_type == "Text"
-    if text_in_int && !authority_entry_checking(hir) {
+    let mismatched_int = expected_type == "Int" && other_int_scalar(actual_type)
+    if mismatched_int && !authority_entry_checking(hir) {
         # Check the argument itself before rejecting its type. Errors
         # inside a nested call still belong to that inner argument.
         let checked = emit_expression(source, hir, start, end)
         if starts_with(checked, "error[") { return checked }
     }
-    if text_in_int ||
+    if mismatched_int ||
        (authority_entry_checking(hir) && expected_type != actual_type &&
         (authority_type_name(expected_type) || authority_type_name(actual_type) || scalar_pair)) ||
        (actual_type == "Bool" && len(expected_type) > 0 && expected_type != "Bool" &&
@@ -6462,6 +6536,7 @@ fn fixed_slot_call_shape(
     # argument, which the ordinary unsequenced call cannot express — so it joins
     # the labelled mode in using the full carrier matrix and in not needing a
     # `List[Int]` to justify the slots.
+    if mc_argument_plan(source, hir, open, count) { return true }
     let piped = call_is_pipeline_target(source, call_start)
     if (labelled || piped) &&
        !call_slot_carried(source, function_return_type(source, callee)) {
@@ -6624,18 +6699,16 @@ fn bytes_parameter_releases(
     return out
 }
 
-# #1548. Whether any use in the typed HIR resolves to this binding.
-#
-# The `use` record carries its BindingId in field 4, which is the same field
-# `hir_use_binding_id` reads by offset -- this asks the question the other way
-# round, and is the whole of what "is this parameter used" means here.
-fn binding_has_use(hir: Text, binding_id: Text) -> Bool {
+# #1548, #1972. Whether any use in the typed HIR reads this binding. The
+# `use` record carries its BindingId in field 4 and its role in field 5. A
+# store does not read a local, and C reports one that is only stored to.
+fn binding_is_read(hir: Text, binding_id: Text) -> Bool {
     if len(binding_id) == 0 {
         return false
     }
     let mut line = hir_record_start(hir, "use", 0)
     while line >= 0 {
-        if hir_field(hir, line, 4) == binding_id {
+        if hir_field(hir, line, 4) == binding_id && hir_field(hir, line, 5) != "assign" {
             return true
         }
         line = hir_record_start(hir, "use", line + 1)
@@ -6646,7 +6719,7 @@ fn binding_has_use(hir: Text, binding_id: Text) -> Bool {
 # One discard policy for parameters and local carriers. Initializers and
 # ownership cleanup remain the caller's responsibility.
 fn unused_binding_discard(hir: Text, binding_id: Text) -> Text {
-    if binding_has_use(hir, binding_id) {
+    if binding_is_read(hir, binding_id) {
         return ""
     }
     return "    (void)k_b" + binding_id + ";\n"
@@ -7618,6 +7691,7 @@ fn emit_fixed_slot_call(
     let parameter_count_value = parameter_count(source, declaration)
     let mut emitted = "("
     let mut argument = skip_trivia(source, token_end(source, open))
+    if mc_argument_plan(source, hir, open, parameter_count_value) { argument = end }
     let mut source_index = 0
     # The subject is assigned before anything inside the parentheses, because
     # that is where it is written. Doing it here rather than in a pipeline-only
@@ -7636,7 +7710,8 @@ fn emit_fixed_slot_call(
                 pipeline_pipe_for_call(source, call_start)
             ),
             callee,
-            0
+            0,
+            false
         )
         if starts_with(subject_value, "error[") {
             return subject_value
@@ -7672,7 +7747,8 @@ fn emit_fixed_slot_call(
             value_start,
             bound,
             callee,
-            slot
+            slot,
+            false
         )
         if starts_with(value, "error[") {
             return value
@@ -7941,6 +8017,20 @@ fn record_list_c_type(record_type: Text) -> Text {
     return "KofunRecordList_" + record_type
 }
 
+# A list literal and an index read both evaluate the expressions
+# between brackets before using their values.
+fn mc_list_plan(source: Text, hir: Text, open: Int) -> Bool {
+    if !contains(hir, "\nmc-site|") { return false }
+    let end = balanced_end(source, open, "[", "]")
+    return mc_has_site(hir, open, end) && token_text(source, skip_trivia(source, end)) != "=" &&
+        list_int_literal_count(source, open) > 0
+}
+
+fn mc_list_value(source: Text, hir: Text, at: Int, end: Int, staged: Bool) -> Text {
+    if !staged { return emit_expression(source, hir, at, end) }
+    return "kofun_list_element_" + to_text(at)
+}
+
 # #1695. A bracketed literal whose elements are one declared nominal record,
 # stored by value in a capacity-128 carrier.
 fn emit_list_record_literal(
@@ -7975,6 +8065,7 @@ fn emit_list_record_literal(
     let list_type = record_list_c_type(element_type)
     let mut emitted = "((" + list_type + "){UINT64_C(" + to_text(count) + "), {"
     let mut element = first
+    let staged = mc_list_plan(source, hir, open)
     let mut index = 0
     while index < count {
         let bound = expression_end(source, element)
@@ -7988,7 +8079,7 @@ fn emit_list_record_literal(
             return "error[E2S157]: record-list element must have type " +
             element_type + ", got " + actual + " at byte " + to_text(element)
         }
-        let value = emit_expression(source, hir, element, bound)
+        let value = mc_list_value(source, hir, element, bound, staged)
         if starts_with(value, "error[") {
             return value
         }
@@ -8134,6 +8225,7 @@ fn emit_list_int_literal(
     "uint64_t length; int64_t elements[" + to_text(count) +
     "]; }){UINT64_C(" + to_text(count) + "), {"
     let mut element = skip_trivia(source, token_end(source, open))
+    let staged = mc_list_plan(source, hir, open)
     let mut index = 0
     while index < count {
         let bound = expression_end(source, element)
@@ -8147,7 +8239,7 @@ fn emit_list_int_literal(
             return "error[E2S157]: List[Int] element must have type Int, got " +
             actual + " at byte " + to_text(element)
         }
-        let value = emit_expression(source, hir, element, bound)
+        let value = mc_list_value(source, hir, element, bound, staged)
         if starts_with(value, "error[") {
             return value
         }
@@ -8187,6 +8279,7 @@ fn emit_text_list_literal(
     }
     let mut emitted = "((KofunTextList){UINT64_C(" + to_text(count) + "), {"
     let mut element = skip_trivia(source, token_end(source, open))
+    let staged = mc_list_plan(source, hir, open)
     let mut index = 0
     while index < count {
         let bound = expression_end(source, element)
@@ -8204,7 +8297,7 @@ fn emit_text_list_literal(
             return "error[E2S157]: List[Text] element must have type Text, got " +
             actual + " at byte " + to_text(element)
         }
-        let value = emit_expression(source, hir, element, bound)
+        let value = mc_list_value(source, hir, element, bound, staged)
         if starts_with(value, "error[") {
             return value
         }
@@ -8220,16 +8313,24 @@ fn emit_text_list_literal(
     return emitted + "}})"
 }
 
+# A list literal can infer its carrier without a List[T] token in the source.
+fn hir_has_binding_type(hir: Text, wanted: Text) -> Bool {
+    let mut line = hir_record_start(hir, "binding", 0)
+    while line >= 0 {
+        if hir_field(hir, line, 5) == wanted {
+            return true
+        }
+        line = hir_record_start(hir, "binding", line + 1)
+    }
+    return false
+}
+
 # #1803. Whether a source can reach the text-list carrier. The prelude is
 # emitted only for a source that does, so a program with no text list keeps
 # byte-for-byte what it emitted before.
 fn source_uses_text_list(source: Text, hir: Text) -> Bool {
-    let mut line = hir_record_start(hir, "binding", 0)
-    while line >= 0 {
-        if hir_field(hir, line, 5) == "List[Text]" {
-            return true
-        }
-        line = hir_record_start(hir, "binding", line + 1)
+    if hir_has_binding_type(hir, "List[Text]") {
+        return true
     }
     let mut cursor = skip_trivia(source, 0)
     while cursor < len(source) {
@@ -8377,7 +8478,7 @@ fn emit_list_int_subscript(
             " at byte " + to_text(index_start)
         }
     }
-    return emit_expression(source, hir, index_start, index_end)
+    return mc_list_value(source, hir, index_start, index_end, mc_list_plan(source, hir, open))
 }
 
 fn emit_list_int_index_value(
@@ -8747,8 +8848,29 @@ fn unlowered_member_error(source: Text, hir: Text, cursor: Int, end: Int) -> Tex
     )
 }
 
+# Normalize decimal spellings before C can interpret a leading zero as octal.
+fn int_literal_digits(source: Text, start: Int, end: Int) -> Text {
+    return const_argument_digits(replace(text_slice(source, start, end), "_", ""))
+}
+
+# Only the direct operand of unary minus may have this magnitude. It
+# cannot be materialized as a positive Int, even for a single step.
+fn int_min_operand(source: Text, start: Int, end: Int) -> Bool {
+    return token_kind(source, start) == "integer" && token_end(source, start) == end &&
+        int_literal_digits(source, start, end) == "9223372036854775808"
+}
+
 fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
     let cursor = skip_trivia(source, start)
+    if token_text(source, cursor) == "match" {
+        let site = mc_at(hir, cursor)
+        if site != "" && ao_number(site, 0, 2) == end {
+            return "kofun_match_result_" + to_text(cursor)
+        }
+    }
+    if value_control(token_text(source, cursor)) && mc_at(hir, cursor) == "" {
+        return lower_error("E2S12", "invalid Int expression", cursor)
+    }
     # A bit-operation chain owns the whole span, so it is dispatched before any
     # receiver form is examined: the receiver may be a literal, a binding, a
     # record field, a call result, or a parenthesised expression, and none of
@@ -8825,8 +8947,11 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
         to_text(len(literal)) + ")"
     }
     if kind == "integer" {
-        return "INT64_C(" +
-        replace(text_slice(source, cursor, end), "_", "") + ")"
+        let digits = int_literal_digits(source, cursor, end)
+        if decimal_digits_exceed(digits, "9223372036854775807") {
+            return lower_error("E2S12", "integer literal outside Int range", cursor)
+        }
+        return "INT64_C(" + digits + ")"
     }
     if kind == "string" {
         return text_literal_c_form(source, cursor)
@@ -9348,9 +9473,8 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
                 # record, and a field read on that element is a borrowed read.
                 let index_start = skip_trivia(source, token_end(source, open))
                 let index_end = expression_end(source, index_start)
-                let index_value = emit_expression(
-                    source, hir, index_start, index_end
-                )
+                let index_value = mc_list_value(source, hir, index_start, index_end,
+                                                mc_list_plan(source, hir, open))
                 if starts_with(index_value, "error[") {
                     return index_value
                 }
@@ -9606,7 +9730,8 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
                 argument,
                 bound,
                 name,
-                arguments
+                arguments,
+                lambda_open >= 0 || indirect
             )
             # Every other lowering site propagates an `error[` result. This one
             # appended it, so a rejected argument became C source: the
@@ -9671,6 +9796,7 @@ fn emit_unary(source: Text, hir: Text, start: Int, end: Int) -> Text {
     }
     if token == "-" {
         let value_start = skip_trivia(source, token_end(source, cursor))
+        if int_min_operand(source, value_start, end) { return "INT64_MIN" }
         let value = emit_unary(source, hir, value_start, end)
         if starts_with(value, "error[") { return value }
         let function_open = enclosing_function_open(source, cursor)
@@ -10039,6 +10165,10 @@ fn emit_arithmetic_expression(
         left_is_text = left_is_text && right_is_text
         cursor = right_end
         operator_start = skip_trivia(source, cursor)
+    }
+    # Keep ordinary operand checks even when the match plan owns evaluation.
+    if left_is_text && mc_text_end(source, hir, start, end) == end {
+        return "kofun_match_text_" + to_text(skip_trivia(source, start))
     }
     return emitted
 }
@@ -10465,6 +10595,21 @@ fn newline_between(source: Text, start: Int, finish: Int) -> Bool {
 # byte for byte for `if`); value returns must not confidently mismatch
 # the declared result type. Match guards, value-position `if`, and
 # value-control operands are skipped rather than guessed.
+fn mc_int_comparison(source: Text, hir: Text, start: Int, end: Int) -> Bool {
+    let at = expression_end(source, start)
+    if at <= start || at >= end || !comparison_operator(token_text(source, skip_trivia(source, at))) ||
+       primary_is_text(source, hir, start) { return false }
+    let ty = numeric_primary_type(source, hir, enclosing_function_open(source, start), start)
+    return ty != "Decimal" && ty != "Float"
+}
+
+fn mc_comparison(source: Text, hir: Text, start: Int) -> Bool {
+    if !contains(hir, "\nmc-site|") { return false }
+    let end = expression_end(source, start)
+    return end > start && mc_has_site(hir, start, end) &&
+        comparison_operator(token_text(source, skip_trivia(source, end))) && condition_end(source, start) >= 0
+}
+
 fn validate_core_types(source: Text, hir: Text, checking_entry: Bool) -> Text {
     let mut function_start = next_function_start(source, 0)
     while function_start < len(source) {
@@ -10525,7 +10670,8 @@ fn validate_core_types(source: Text, hir: Text, checking_entry: Bool) -> Text {
                            condition_type == "Text" ||
                            condition_type == "List" ||
                            condition_type == "List[Int]") &&
-                           !(token_text(source, condition) == "(" && condition_end(source, condition) >= 0) {
+                           !(token_text(source, condition) == "(" && condition_end(source, condition) >= 0) &&
+                           !mc_comparison(source, hir, condition) {
                             if keyword == "if" {
                                 return "error[E2S23]: if condition must be Bool or an Int comparison at byte " +
                                 to_text(condition)
@@ -11115,7 +11261,7 @@ fn call_has_labelled_argument(source: Text, open: Int) -> Bool {
     return false
 }
 
-fn validate_record_uses(source: Text) -> Text {
+fn validate_record_uses(source: Text, hir: Text) -> Text {
     let mut function_start = next_function_start(source, 0)
     while function_start < len(source) {
         let function_close = function_end(source, function_start)
@@ -11145,7 +11291,7 @@ fn validate_record_uses(source: Text) -> Text {
                 if open < function_close &&
                    token_text(source, open) == "(" &&
                    record_declaration_start(source, name) >= 0 &&
-                   !record_initializer_constructor_token(
+                   !mc_constructor(hir, cursor) && !record_initializer_constructor_token(
                        source,
                        function_open,
                        cursor
@@ -12008,7 +12154,10 @@ fn const_digit_greater(actual: Text, allowed: Text) -> Bool {
 # digit strings position by position is exactly numeric comparison, which is
 # why no integer parse is needed here.
 fn const_argument_over_budget(digits: Text) -> Bool {
-    let limit = "65535"
+    return decimal_digits_exceed(digits, "65535")
+}
+
+fn decimal_digits_exceed(digits: Text, limit: Text) -> Bool {
     let width = len(digits)
     if width > len(limit) {
         return true
@@ -13854,6 +14003,18 @@ fn condition_span(source: Text, start: Int, level: Int, depth: Int) -> Int {
     return -1
 }
 
+# The flat guard grammar cannot prepare a value block. A nested arrow
+# belongs to that block and must never stand in for the outer arm arrow.
+fn flat_guard_end(source: Text, start: Int) -> Int {
+    let end = condition_end(source, start)
+    let mut at = start
+    while at < end {
+        if value_control(token_text(source, at)) { return -1 }
+        at = skip_lexical_trivia(source, token_end(source, at))
+    }
+    return end
+}
+
 fn condition_end(source: Text, start: Int) -> Int {
     return condition_span(source, start, 2, 0)
 }
@@ -13912,14 +14073,8 @@ fn condition_int_call(source: Text, hir: Text, start: Int, end: Int) -> Bool {
        len(hir_use_binding_id(hir, start)) > 0 { return false }
     let name = token_text(source, start)
     let declaration = function_start_named(source, name)
-    if declaration < 0 || function_return_type(source, name) != "Int" { return false }
-    let count = parameter_count(source, declaration)
-    let mut slot = 0
-    while slot < count {
-        if function_parameter_type(source, name, slot) != "Int" { return false }
-        slot = slot + 1
-    }
-    return count > 0
+    return declaration >= 0 && parameter_count(source, declaration) > 0 &&
+        int_callable_signature(source, name)
 }
 
 fn condition_int_operation(op: Text) -> Text {
@@ -13933,15 +14088,27 @@ fn condition_int_operation(op: Text) -> Text {
 
 # The usual expression emitter has already checked the full operand. Keep
 # a flat sum or product iterative. Each call takes only completed values.
+# A preceding ? and its explicit match have different source lengths.
+# Name initializer temporaries by binding and offset within that expression.
+fn int_step_name(prefix: Text, binding: Text, origin: Int, at: Int) -> Text {
+    if binding == "" { return prefix + to_text(at) }
+    return prefix + "b" + binding + "_" + to_text(at - origin)
+}
+
 fn emit_condition_int_steps(
     source: Text, hir: Text, start: Int, end: Int, target: Text,
-    indent: Text, guard: Text, level: Int
+    indent: Text, guard: Text, level: Int, binding: Text, origin: Int,
+    main: Bool, outer: Int, cleanup: Text, comma: Text, failure: Text
 ) -> Text {
-    if level < 2 && (level == 1 || arithmetic_expression_end(source, start) == end) {
+    # Check arguments at their own expression boundary. An Int parameter
+    # does not change the arithmetic used to produce the argument.
+    let integer = level != 0 ||
+        initializer_type_bounded(source, hir, enclosing_function_open(source, start), start, end) == "Int"
+    if integer && level < 2 && (level == 1 || arithmetic_expression_end(source, start) == end) {
         let mut stop = unary_end(source, start)
         if level == 0 { stop = product_end(source, start) }
         if stop <= start || stop > end { return lower_error("E2S12", "invalid Int expression", start) }
-        let mut out = emit_condition_int_steps(source, hir, start, stop, target, indent, guard, level + 1)
+        let mut out = emit_condition_int_steps(source, hir, start, stop, target, indent, guard, level + 1, binding, origin, main, outer, cleanup, comma, failure)
         if starts_with(out, "error[") { return out }
         while stop < end {
             let op = skip_trivia(source, stop)
@@ -13952,8 +14119,8 @@ fn emit_condition_int_steps(
             if operation == "" || stop <= right || stop > end {
                 return lower_error("E2S12", "invalid Int expression", op)
             }
-            let operand = "kofun_operand_" + to_text(op)
-            let steps = emit_condition_int_steps(source, hir, right, stop, operand, indent, guard, level + 1)
+            let operand = int_step_name("kofun_operand_", binding, origin, op)
+            let steps = emit_condition_int_steps(source, hir, right, stop, operand, indent, guard, level + 1, binding, origin, main, outer, cleanup, comma, failure)
             if starts_with(steps, "error[") { return steps }
             out = out + steps + indent + target + " = " + operation + "(" + target + ", " + operand + ");\n" + guard
         }
@@ -13961,14 +14128,14 @@ fn emit_condition_int_steps(
     }
     let first = token_text(source, start)
     let next = skip_trivia(source, token_end(source, start))
-    if first == "(" && balanced_end(source, start, "(", ")") == end {
+    if integer && first == "(" && balanced_end(source, start, "(", ")") == end {
         let inner = expression_end(source, next)
         if inner > next && inner < end {
-            return emit_condition_int_steps(source, hir, next, inner, target, indent, guard, 0)
+            return emit_condition_int_steps(source, hir, next, inner, target, indent, guard, 0, binding, origin, main, outer, cleanup, comma, failure)
         }
     }
-    if level == 2 && (first == "-" || first == "+") {
-        let value = emit_condition_int_steps(source, hir, next, end, target, indent, guard, 2)
+    if level == 2 && (first == "+" || (first == "-" && !int_min_operand(source, next, end))) {
+        let value = emit_condition_int_steps(source, hir, next, end, target, indent, guard, 2, binding, origin, main, outer, cleanup, comma, failure)
         if starts_with(value, "error[") || first == "+" { return value }
         return value + indent + target + " = kofun_neg(" + target + ");\n" + guard
     }
@@ -13976,7 +14143,8 @@ fn emit_condition_int_steps(
     # already declared in the function prologue for an all-Int call.
     let mut declaration = "int64_t "
     if starts_with(target, "kofun_call_arg_") { declaration = "" }
-    if condition_int_call(source, hir, start, end) {
+    let checked_match = outer >= 0 && mc_has_site(hir, start, end)
+    if integer && !checked_match && condition_int_call(source, hir, start, end) {
         let slots = scalar_call_needs_slots(source, next)
         let mut index = 0
         let mut argument = skip_trivia(source, token_end(source, next))
@@ -13987,10 +14155,10 @@ fn emit_condition_int_steps(
             if bound <= argument || bound >= end {
                 return lower_error("E2S12", "invalid Int expression", argument)
             }
-            let mut local = "kofun_argument_" + to_text(argument)
+            let mut local = int_step_name("kofun_argument_", binding, origin, argument)
             if slots { local = "kofun_call_arg_" + to_text(start) + "_" + to_text(index) }
             index = index + 1
-            let steps = emit_condition_int_steps(source, hir, argument, bound, local, indent, guard, 0)
+            let steps = emit_condition_int_steps(source, hir, argument, bound, local, indent, guard, 0, binding, origin, main, outer, cleanup, comma, failure)
             if starts_with(steps, "error[") { return steps }
             prefix = prefix + steps
             if arguments != "" { arguments = arguments + ", " }
@@ -14012,15 +14180,54 @@ fn emit_condition_int_steps(
         leaf = emit_expression(source, hir, start, end)
     }
     if starts_with(leaf, "error[") { return leaf }
-    return indent + declaration + target + " = " + leaf + ";\n" + guard
+    let mut prep = ""
+    if checked_match {
+        prep = mc_prepare(source, hir, start, end, main, outer, cleanup, comma, failure)
+        if starts_with(prep, "error[") { return prep }
+    }
+    return prep + indent + declaration + target + " = " + leaf + ";\n" + guard
+}
+
+# #1960. Ordinary Int results follow the same evaluation order as comparison
+# operands. A match with its own plan has already prepared the selected path.
+fn ordered_int_name(start: Int) -> Text {
+    return "kofun_ordered_" + to_text(start)
+}
+
+fn ordered_int_steps(source: Text, hir: Text, start: Int, end: Int, ty: Text, failure: Text, binding: Text) -> Text {
+    if ty != "Int" || !condition_needs_steps(source, start, end) ||
+       mc_has_site(hir, start, end) || arithmetic_expression_end(source, start) != end { return "" }
+    let guard = "    if (kofun_failed) return " + failure + ";\n"
+    return emit_condition_int_steps(source, hir, start, end, int_step_name("kofun_ordered_", binding, start, start),
+                                    "    ", guard, 0, binding, start, false, -1, "", "", failure)
+}
+
+# Print, initializers and branches already know the expression type.
+# For a return or assignment the destination alone cannot tell us that.
+fn checked_int_steps(
+    source: Text, hir: Text, function_open: Int, start: Int, end: Int, destination: Text, failure: Text
+) -> Text {
+    if destination != "Int" { return "" }
+    let actual = initializer_type_bounded(source, hir, function_open, start, end)
+    if actual == "Decimal" || actual == "Float" {
+        return lower_error("E2S15", "expected an Int result, got " + actual, start)
+    }
+    return ordered_int_steps(source, hir, start, end, actual, failure, "")
+}
+
+fn ordered_int_value(value: Text, start: Int, steps: Text) -> Text {
+    if steps == "" { return value }
+    return ordered_int_name(start)
 }
 
 fn emit_condition_int_operand(
     source: Text, hir: Text, start: Int, end: Int, value: Text,
-    target: Text, indent: Text, guard: Text
+    target: Text, indent: Text, guard: Text,
+    main: Bool, outer: Int, cleanup: Text, comma: Text, failure: Text
 ) -> Text {
-    if condition_needs_steps(source, start, end) {
-        return emit_condition_int_steps(source, hir, start, end, target, indent, guard, 0)
+    if condition_needs_steps(source, start, end) || (outer >= 0 && mc_has_site(hir, start, end)) {
+        return emit_condition_int_steps(source, hir, start, end, target, indent, guard, 0, "", 0,
+                                        main, outer, cleanup, comma, failure)
     }
     return indent + "int64_t " + target + " = " + value + ";\n" + guard
 }
@@ -14059,14 +14266,19 @@ fn local_initializer_end(source: Text, start: Int, left_end: Int) -> Int {
     return end
 }
 
-fn emit_condition_into(
+fn emit_condition_into(source: Text, hir: Text, start: Int, end: Int,
+        target: Text, failure_result: Text, indent: Text) -> Text {
+    return emit_condition_for(source, hir, start, end, target, failure_result, indent, false, -1, "", "")
+}
+
+fn emit_condition_for(
     source: Text,
     hir: Text,
     start: Int,
     end: Int,
     target: Text,
     failure_result: Text,
-    indent: Text
+    indent: Text, main: Bool, outer: Int, cleanup: Text, comma: Text
 ) -> Text {
     let cursor = skip_trivia(source, start)
     let first = token_text(source, cursor)
@@ -14076,7 +14288,8 @@ fn emit_condition_into(
         if close < 0 || token_end(source, skip_trivia(source, close)) != end {
             return lower_error("E2S23", "expected grouped Bool condition", cursor)
         }
-        return emit_condition_into(source, hir, inner, close, target, failure_result, indent)
+        return emit_condition_for(source, hir, inner, close, target, failure_result, indent,
+                                  main, outer, cleanup, comma)
     }
     # Split at || first. Each disjunct then lowers its && operands in order.
     # Every term gets a block for its temporaries. Only the first runs
@@ -14103,7 +14316,8 @@ fn emit_condition_into(
             if bound <= part || bound > end {
                 return lower_error("E2S23", "expected Bool operand", part)
             }
-            let value = emit_condition_into(source, hir, part, bound, local, failure_result, nested)
+            let value = emit_condition_for(source, hir, part, bound, local, failure_result, nested,
+                                           main, outer, cleanup, comma)
             if starts_with(value, "error[") { return value }
             out = out + indent
             if part != cursor { out = out + "if (" + test + ") " }
@@ -14115,6 +14329,23 @@ fn emit_condition_into(
         }
         return lower_error("E2S23", "expected Bool operand", part)
     }
+    # Prepare a checked argument only in the block that evaluates it.
+    let mut prep = ""
+    if outer >= 0 && mc_has_site(hir, cursor, end) &&
+       !mc_int_comparison(source, hir, cursor, end) {
+        prep = mc_prepare(source, hir, cursor, end, main, outer, cleanup, comma, failure_result)
+        if starts_with(prep, "error[") { return prep }
+    }
+    let atom = emit_condition_atom(source, hir, cursor, end, target, failure_result, indent,
+                                   main, outer, cleanup, comma)
+    if starts_with(atom, "error[") { return atom }
+    return prep + atom
+}
+
+fn emit_condition_atom(source: Text, hir: Text, cursor: Int, end: Int,
+        target: Text, failure_result: Text, indent: Text,
+        main: Bool, outer: Int, cleanup: Text, comma: Text) -> Text {
+    let first = token_text(source, cursor)
     if first == "true" || first == "false" {
         return indent + "bool " + target + " = " + first + ";\n"
     }
@@ -14217,10 +14448,10 @@ fn emit_condition_into(
     let guard = indent + "if (kofun_failed) return " + failure_result + ";\n"
     if scalar == "int64_t " {
         let lhs = emit_condition_int_operand(source, hir, cursor, left_end, left,
-            "kofun_condition_left", indent, guard)
+            "kofun_condition_left", indent, guard, main, outer, cleanup, comma, failure_result)
         if starts_with(lhs, "error[") { return lhs }
         let rhs = emit_condition_int_operand(source, hir, right_start, end, right,
-            "kofun_condition_right", indent, guard)
+            "kofun_condition_right", indent, guard, main, outer, cleanup, comma, failure_result)
         if starts_with(rhs, "error[") { return rhs }
         return lhs + rhs + indent + "bool " + target + " = kofun_condition_left " +
             operator + " kofun_condition_right;\n"
@@ -14679,7 +14910,7 @@ fn validate_value_enum_match(
         if arrow < len(source) && token_text(source, arrow) == "if" {
             guarded = true
             let guard_start = skip_trivia(source, token_end(source, arrow))
-            let guard_end = condition_end(source, guard_start)
+            let guard_end = flat_guard_end(source, guard_start)
             if guard_end < 0 {
                 return "error[E2S29]: match guard must be Bool or an Int comparison at byte " +
                 to_text(guard_start)
@@ -14801,7 +15032,7 @@ fn validate_value_match(source: Text, hir: Text, start: Int, values: Bool) -> Te
         if arrow < len(source) && token_text(source, arrow) == "if" {
             guarded = true
             let guard_start = skip_trivia(source, token_end(source, arrow))
-            let guard_end = condition_end(source, guard_start)
+            let guard_end = flat_guard_end(source, guard_start)
             if guard_end < 0 {
                 return "error[E2S29]: match guard must be Bool or an Int comparison at byte " +
                 to_text(guard_start)
@@ -14924,11 +15155,17 @@ fn emit_value_branch_into(
         if actual == "Bool" {
             return "error[E2S15]: expected an Int result, got Bool at byte " + to_text(cursor)
         }
-        if actual == "Text" {
+        if other_int_scalar(actual) {
             if match_arm {
-                return lower_error("E2S30", "value-position match arm must produce Int, got Text", cursor)
+                return lower_error("E2S30", "value-position match arm must produce Int, got " + actual, cursor)
             }
-            return lower_error("E2S28", "value-position if branch must produce Int, got Text", cursor)
+            return lower_error("E2S28", "value-position if branch must produce Int, got " + actual, cursor)
+        }
+        let ordered = ordered_int_steps(source, hir, cursor, end, actual, failure_result, "")
+        if starts_with(ordered, "error[") { return ordered }
+        if ordered != "" {
+            return ordered + "    " + target + " = " + ordered_int_name(cursor) + ";\n" +
+                "    if (kofun_failed) return " + failure_result + ";\n"
         }
         return "    " + target + " = " + value + ";\n" +
         "    if (kofun_failed) return " + failure_result + ";\n"
@@ -15047,7 +15284,7 @@ fn emit_value_enum_match_into(
         if arrow < end && token_text(source, arrow) == "if" {
             guarded = true
             guard_start = skip_trivia(source, token_end(source, arrow))
-            guard_end = condition_end(source, guard_start)
+            guard_end = flat_guard_end(source, guard_start)
             arrow = skip_trivia(source, guard_end)
         }
         let arm_open = skip_trivia(source, token_end(source, arrow))
@@ -15193,7 +15430,7 @@ fn emit_value_match_into(
         if arrow < end && token_text(source, arrow) == "if" {
             guarded = true
             guard_start = skip_trivia(source, token_end(source, arrow))
-            guard_end = condition_end(source, guard_start)
+            guard_end = flat_guard_end(source, guard_start)
             arrow = skip_trivia(source, guard_end)
         }
         let arm_open = skip_trivia(source, token_end(source, arrow))
@@ -15641,6 +15878,17 @@ fn scoped_arrow_end(source: Text, start: Int) -> Int {
     return last
 }
 
+# Shorthand arrows take expressions. A following brace cannot start one,
+# so this common match arm needs no scan for an enclosing match.
+# Scoped analysis still spans unchecked canonical fn arrows on its own.
+fn lambda_arrow_end(source: Text, arrow: Int, scoped: Bool) -> Int {
+    let body = skip_trivia(source, token_end(source, arrow))
+    if !scoped && token_text(source, body) == "{" { return -1 }
+    if match_arm_pattern_start(source, arrow) >= 0 { return -1 }
+    if scoped { return scoped_arrow_end(source, body) }
+    return expression_end(source, body)
+}
+
 fn lambda_parameters_end_mode(source: Text, previous: Int, open: Int, scoped_analysis: Bool) -> Int {
     if token_text(source, open) != "(" {
         # The bare single-parameter form `x => e` decided in #547. It is a
@@ -15657,11 +15905,7 @@ fn lambda_parameters_end_mode(source: Text, previous: Int, open: Int, scoped_ana
            token_text(source, bare_arrow) != "=>" {
             return -1
         }
-        if match_arm_pattern_start(source, bare_arrow) >= 0 { return -1 }
-        return expression_end(
-            source,
-            skip_trivia(source, token_end(source, bare_arrow))
-        )
+        return lambda_arrow_end(source, bare_arrow, false)
     }
     if previous >= 0 && token_kind(source, previous) == "identifier" {
         return -1
@@ -15691,11 +15935,7 @@ fn lambda_parameters_end_mode(source: Text, previous: Int, open: Int, scoped_ana
     if token_text(source, arrow) != "=>" {
         return -1
     }
-    if match_arm_pattern_start(source, arrow) >= 0 { return -1 }
-    if scoped_analysis && lambda_fn_keyword_before(source, open) {
-        return scoped_arrow_end(source, skip_trivia(source, token_end(source, arrow)))
-    }
-    return expression_end(source, skip_trivia(source, token_end(source, arrow)))
+    return lambda_arrow_end(source, arrow, scoped_analysis && lambda_fn_keyword_before(source, open))
 }
 
 fn lambda_parameters_end(source: Text, previous: Int, open: Int) -> Int {
@@ -15727,6 +15967,11 @@ fn lambda_scope_open(source: Text, function_open: Int, target: Int) -> Int {
 # when a lambda reads any List[Int]-typed binding; this covers whole carriers,
 # len, and indexing without pretending the scalar capture can transport one.
 fn validate_list_int_lambda_uses(source: Text, hir: Text) -> Text {
+    # E2S157 requires a literal, a List annotation or a List[Int] binding.
+    # Avoid reconstructing lambda scopes at every token when none is possible.
+    if !contains(source, "[") && !contains(source, "List") && !contains(hir, "List[Int]") {
+        return "ok"
+    }
     let mut cursor = skip_trivia(source, 0)
     let mut previous = -1
     while cursor < len(source) {
@@ -16471,6 +16716,10 @@ fn hir_resolve_binding(
     use_start: Int,
     name: Text
 ) -> Text {
+    if contains(hir, "\nmc-use|") {
+        let use = ac_row(hir, "mc-use|" + to_text(use_start))
+        if use != "" { return "p" + mc_part(use, 0, 3) }
+    }
     let mut scope_id = current_scope
     while len(scope_id) > 0 && scope_id != "-1" {
         let mut resolved = ""
@@ -17003,6 +17252,10 @@ fn initializer_type_bounded(
     initializer: Int,
     bounded_end: Int
 ) -> Text {
+    if token_text(source, initializer) == "match" {
+        let site = mc_at(hir, initializer)
+        if site != "" { return mc_part(site, 0, 4) }
+    }
     if fixed_conversion_head(source, initializer) {
         let clone = fixed_clone_type(source, hir, function_open, initializer, true)
         if len(clone) > 0 { return clone }
@@ -17075,6 +17328,14 @@ fn initializer_type_bounded(
                 exact_decimal_division = true
             }
             previous_end = token_end(source, walk)
+            # An argument's arm braces are inside this operand. Resume the
+            # comparison walk after the whole checked block.
+            if depth > 0 && value_control(walk_text) {
+                let block = primary_end(source, walk)
+                if block > walk && (bounded_end < 0 || block <= bounded_end) {
+                    previous_end = block
+                }
+            }
             walk = skip_trivia(source, previous_end)
         }
     }
@@ -18105,6 +18366,10 @@ fn build_scope_hir_candidates(
     mode: Text,
     scoped_analysis: Bool
 ) -> Text {
+    return build_scope_hir_plan(source, mode, scoped_analysis, "")
+}
+
+fn build_scope_hir_plan(source: Text, mode: Text, scoped_analysis: Bool, plan: Text) -> Text {
     let check_pattern_calls = mode == "patterns"
     let preserve_pattern_candidates = mode != "ordinary"
     let declare_patterns = mode == "ordinary" || mode == "environment"
@@ -18560,7 +18825,12 @@ fn build_scope_hir_candidates(
                     token_end(source, after_name)
                 )
                 let mut visible_start = value_end(source, initializer)
-                if !value_control(token_text(source, initializer)) {
+                let site = mc_initializer(source, plan, initializer)
+                if site != "" {
+                    if !annotated { binding_type = mc_part(site, 0, 4) }
+                    if value_control(token_text(source, initializer)) { visible_start = ao_number(site, 0, 2) }
+                    else { visible_start = balanced_end(source, initializer, "(", ")") }
+                } else if !value_control(token_text(source, initializer)) {
                     visible_start = local_initializer_end(source, initializer, visible_start)
                     if !annotated {
                         binding_type = initializer_type_bounded(
@@ -18661,8 +18931,8 @@ fn build_scope_hir_candidates(
             # The ADT adapter resolves candidates itself. The environment
             # checker needs unresolved operation names too, but an ordinary
             # payload still shadows an outer parameter in guards and bodies.
-            if declare_patterns &&
-               token_text(source, cursor) == "match" && fixed_let_match_end(source, function_open, cursor) < 0 {
+            if declare_patterns && token_text(source, cursor) == "match" &&
+               mc_at(plan, cursor) == "" && fixed_let_match_end(source, function_open, cursor) < 0 {
                 let arms_open = pattern_match_open(source, cursor)
                 let mut arms_end = -1
                 if arms_open >= 0 {
@@ -19134,7 +19404,7 @@ fn build_scope_hir_candidates(
                         to_text(token_end(source, cursor)) + "|" +
                         scope_id + "|-1|assign\n"
                         unresolved_assignment = true
-                    } else if preserve_pattern_candidates &&
+                    } else if (preserve_pattern_candidates || mc_pattern_name(plan, cursor)) &&
                               (token_text(source, after) != "(" ||
                                (check_pattern_calls && name != "take" && propagation_unresolved_callee(source, hir, cursor))) {
                         use_count = use_count + 1
@@ -19319,7 +19589,7 @@ fn validate_enum_uses(source: Text, hir: Text) -> Text {
                         to_text(cursor)
                     }
                     if !pattern_token && !initializer_token &&
-                       !declaration_token {
+                       !declaration_token && !mc_constructor(hir, cursor) {
                         if binding_enum {
                             let after = skip_trivia(
                                 source,
@@ -19328,7 +19598,8 @@ fn validate_enum_uses(source: Text, hir: Text) -> Text {
                             let match_scrutinee = previous == "match" &&
                             token_text(source, after) == "{"
                             if !match_scrutinee &&
-                               !(previous == "take" && contains(binding_type, "[")) &&
+                           !(token_text(source, after) == "=" && mc_local_update(source, hir, binding_id)) &&
+                               !(previous == "take" && (contains(binding_type, "[") || th_row(hir, "ao-move|" + to_text(cursor), 0) >= 0)) &&
                                !int_bit_expression_contains(source, cursor) &&
                                !enum_value_position(source, cursor, binding_type, previous == "return") {
                                 return "error[E2S32]: concrete enum binding `" +
@@ -19531,7 +19802,7 @@ fn lower_enum_match(
             guarded = true
             dense_eligible = false
             guard_start = skip_trivia(source, token_end(source, arrow))
-            guard_end = condition_end(source, guard_start)
+            guard_end = flat_guard_end(source, guard_start)
             if guard_end < 0 {
                 return "error[E2S29]: match guard must be Bool or an Int comparison at byte " +
                 to_text(guard_start)
@@ -19718,6 +19989,15 @@ fn emit_record_list_value(
     return emit_list_int_value(source, hir, start, end, true)
 }
 
+# The ordinary emitter has checked this expression. Keep every preceding
+# operation (and its failure guard) ahead of a later member's match.
+fn mc_int_member(source: Text, hir: Text, at: Int, end: Int, value: Text, dest: Text,
+                 main: Bool, outer: Int, cleanup: Text, comma: Text, failure: Text) -> Text {
+    let guard = "    if (kofun_failed) return " + failure + ";\n"
+    return emit_condition_int_operand(source, hir, at, end, value, dest, "    ", guard,
+                                     main, outer, cleanup, comma, failure)
+}
+
 # Lower a labelled construction as separate field assignments so the C output
 # preserves the written evaluation order required by records-v1.
 fn lower_record_binding(
@@ -19726,7 +20006,8 @@ fn lower_record_binding(
     function_open: Int,
     value_start: Int,
     record_type: Text,
-    binding_id: Text
+    binding_id: Text,
+    main: Bool, cleanup: Text, comma: Text, failure: Text
 ) -> Text {
     if value_start >= len(source) ||
        token_kind(source, value_start) != "identifier" {
@@ -19749,6 +20030,7 @@ fn lower_record_binding(
         return "error[E2S32]: unterminated nominal record construction at byte " +
         to_text(open)
     }
+    let staged = mc_has_site(hir, open, close)
     let mut emitted = "    " + record_c_type_name(source, record_type) +
     " k_b" + binding_id + " = {0};\n"
     let mut covered = "|"
@@ -19820,8 +20102,22 @@ fn lower_record_binding(
             field_value = emit_expression(source, hir, value, end)
         }
         if starts_with(field_value, "error[") { return field_value }
+        if staged {
+            let mut prep = ""
+            if expected == "Int" {
+                let dest = "kofun_field_" + to_text(value)
+                prep = mc_int_member(source, hir, value, end, field_value, dest,
+                                     main, function_open, cleanup, comma, failure)
+                field_value = dest
+            } else {
+                prep = mc_prepare(source, hir, value, end, main, function_open, cleanup, comma, failure)
+            }
+            if starts_with(prep, "error[") { return prep }
+            emitted = emitted + prep
+        }
         emitted = emitted + "    k_b" + binding_id + "." +
         record_c_field_name(field) + " = " + field_value + ";\n"
+        if staged && expected != "Int" { emitted = emitted + "    if (kofun_failed) return " + failure + ";\n" }
         let separator = skip_trivia(source, end)
         if separator < close && token_text(source, separator) == "," {
             cursor = skip_trivia(source, token_end(source, separator))
@@ -20928,6 +21224,41 @@ fn emit_print_value(value_type: Text, value: Text, failure_result: Text) -> Text
     "    }\n"
 }
 
+fn emit_scalar_print(
+    source: Text, hir: Text, function_open: Int, value_start: Int, value_end: Int,
+    literal: Bool, failure_result: Text
+) -> Text {
+    let mut value = token_text(source, value_start)
+    if !literal { value = emit_expression(source, hir, value_start, value_end) }
+    # `print` formatted this straight into the emitted C without
+    # the `error[` check every other statement performs, so a
+    # rejected argument reached the output instead of the caller.
+    if starts_with(value, "error[") {
+        return value
+    }
+    let mut value_type = initializer_type_bounded(
+        source,
+        hir,
+        function_open,
+        value_start,
+        value_end
+    )
+    if value_type == "Bool" && gf_checked(hir) {
+        value_type = "Text"
+        value = "(" + value + ") ? \"true\" : \"false\""
+    } else if value_type == "Bool" && bool_binding_at(source, hir, value_start) {
+        return lower_error("E2S15", "cannot print a Bool binding", value_start)
+    }
+    if value_type == "List" || value_type == "List[Text]" {
+        return "error[E2S15]: print requires a scalar, got List[Text] at byte " +
+            to_text(value_start)
+    }
+    let ordered = ordered_int_steps(source, hir, value_start, value_end, value_type, failure_result, "")
+    if starts_with(ordered, "error[") { return ordered }
+    value = ordered_int_value(value, value_start, ordered)
+    return ordered + emit_print_value(value_type, value, failure_result)
+}
+
 # A terminal chain must have a final else. Pass the result obligation down
 # every arm so each exit is checked as a Bool, including early returns.
 fn final_bool_if(source: Text, start: Int) -> Bool {
@@ -20960,7 +21291,7 @@ fn bool_result_end(source: Text, hir: Text, function_open: Int, start: Int) -> I
 # survives it and receives a new value only after evaluation succeeds.
 fn emit_bool_store(
     source: Text, hir: Text, id: Text, start: Int, end: Int,
-    declare: Bool, failure_result: Text
+    declare: Bool, failure_result: Text, main: Bool, outer: Int, cleanup: Text, comma: Text
 ) -> Text {
     if end < 0 {
         if declare { return lower_error("E2S15", "initializer type mismatch", start) }
@@ -20974,8 +21305,9 @@ fn emit_bool_store(
             return lower_error("E2S15", "ordered Text comparison", at)
         }
     }
-    let value = emit_condition_into(
-        source, hir, start, end, "kofun_value", failure_result, "        "
+    let value = emit_condition_for(
+        source, hir, start, end, "kofun_value", failure_result, "        ",
+        main, outer, cleanup, comma
     )
     if starts_with(value, "error[") { return value }
     let mut output = ""
@@ -21066,7 +21398,7 @@ fn lower_bool_match(
                 source,
                 token_end(source, arrow)
             )
-            guard_end = condition_end(source, guard_start)
+            guard_end = flat_guard_end(source, guard_start)
             if guard_end < 0 {
                 return "error[E2S29]: match guard must be Bool or an Int comparison at byte " +
                 to_text(guard_start)
@@ -21303,6 +21635,19 @@ fn lower_body(
             to_text(cursor)
         }
         let statement = token_text(source, cursor)
+        if contains(hir, "\nmc-site|") {
+            let match_code = mc_statement(source, hir, cursor, is_main, returns_bool, function_open,
+                                          bytes_cleanup, bytes_comma, failure_result)
+            if starts_with(match_code, "error[") { return match_code }
+            if match_code != "" {
+                emitted = emitted + capture_tail(match_code)
+                if mc_part(match_code, 0, 1) != "prefix" {
+                    returned = mc_part(match_code, 0, 1) == "return"
+                    cursor = skip_trivia(source, ao_number(match_code, 0, 0))
+                    continue
+                }
+            }
+        }
         if returns_bool && (statement == "return" ||
            (append_default && (statement == "true" || statement == "false" ||
             token_kind(source, cursor) == "identifier" || statement == "("))) {
@@ -21319,8 +21664,9 @@ fn lower_body(
             }
             if end >= 0 && (statement == "return" ||
                token_text(source, skip_trivia(source, end)) == "}") {
-                let value = emit_condition_into(
-                    source, hir, start, end, "kofun_result", failure_result, "        "
+                let value = emit_condition_for(
+                    source, hir, start, end, "kofun_result", failure_result, "        ",
+                    is_main, function_open, bytes_cleanup, bytes_comma
                 )
                 if starts_with(value, "error[") { return value }
                 emitted = emitted + "    {\n" + value +
@@ -21609,7 +21955,8 @@ fn lower_body(
                 }
                 emitted = emitted + "    KofunOptionalInt " + storage +
                 " = " + value + ";\n" +
-                "    if (kofun_failed) return " + failure_result + ";\n"
+                "    if (kofun_failed) return " + failure_result + ";\n" +
+                unused_binding_discard(hir, binding_id)
                 cursor = skip_trivia(source, value_end)
             # #1570. `List[Int]` belongs in this exclusion, and its absence
             # was a divergence rather than a limitation: the annotation check
@@ -21643,7 +21990,7 @@ fn lower_body(
                !starts_with(binding_type, "Fixed[") &&
                !starts_with(binding_type, "Result[Fixed[") {
                 if record_declaration_start(source, binding_type) >= 0 {
-                    if mutable {
+                    if mutable && (record_has_fixed_field(source, binding_type) || !mc_local_update(source, hir, binding_id)) {
                         return "error[E2S32]: nominal record bindings are immutable in this slice at byte " +
                         to_text(value_start)
                     }
@@ -21674,7 +22021,8 @@ fn lower_body(
                         emitted = emitted + "    " +
                         record_c_type_name(source, binding_type) + " " + storage +
                         " = " + value + ";\n" +
-                        "    if (kofun_failed) return " + failure_result + ";\n"
+                        "    if (kofun_failed) return " + failure_result + ";\n" +
+                        unused_binding_discard(hir, binding_id)
                         cursor = skip_trivia(source, value_end)
                     } else {
                         let record_body = lower_record_binding(
@@ -21683,12 +22031,14 @@ fn lower_body(
                             function_open,
                             value_start,
                             binding_type,
-                            binding_id
+                            binding_id,
+                            is_main, bytes_cleanup, bytes_comma, failure_result
                         )
                         if starts_with(record_body, "error[") {
                             return record_body
                         }
-                        emitted = emitted + record_body
+                        emitted = emitted + record_body +
+                        unused_binding_discard(hir, binding_id)
                         let record_open = skip_trivia(
                             source,
                             annotation_type_end(source, value_start)
@@ -21699,7 +22049,7 @@ fn lower_body(
                         )
                     }
                 } else {
-                if mutable {
+                if mutable && !mc_local_update(source, hir, binding_id) {
                     return "error[E2S32]: concrete enum bindings are immutable in this Core slice at byte " +
                     to_text(value_start)
                 }
@@ -21824,7 +22174,8 @@ fn lower_body(
             } else if hir_binding_is_bool(hir, binding_id) {
                 let end = bool_result_end(source, hir, function_open, value_start)
                 let store = emit_bool_store(
-                    source, hir, binding_id, value_start, end, true, failure_result
+                    source, hir, binding_id, value_start, end, true, failure_result,
+                    is_main, function_open, bytes_cleanup, bytes_comma
                 )
                 if starts_with(store, "error[") { return store }
                 emitted = emitted + store
@@ -21841,7 +22192,7 @@ fn lower_body(
                         source,
                         -1,
                         lambda_initializer_open(source, value_start)))
-            } else if value_control(token_text(source, value_start)) {
+            } else if value_control(token_text(source, value_start)) && mc_at(hir, value_start) == "" {
                 let value_check = validate_value_control(source, hir, value_start)
                 if starts_with(value_check, "error[") {
                     return value_check
@@ -21860,7 +22211,8 @@ fn lower_body(
                     return produced
                 }
                 emitted = emitted + "    int64_t " + storage +
-                " = INT64_C(0);\n" + produced
+                " = INT64_C(0);\n" + produced +
+                unused_binding_discard(hir, binding_id)
                 cursor = skip_trivia(source, value_scope_end)
             } else {
                 let value_end = expression_end(source, value_start)
@@ -21981,10 +22333,15 @@ fn lower_body(
                         to_text(value_start)
                 }
                 if mutable && inferred_type != "Int" &&
-                   inferred_type != "List[Int]" {
+                   inferred_type != "List[Int]" &&
+                   !(inferred_type == "Text" && mc_local_update(source, hir, binding_id)) {
                     return "error[E2S144]: mutable Decimal, DecimalResult, Float, and Text bindings are outside this lowering slice at byte " +
                     to_text(value_start)
                 }
+                let ordered = ordered_int_steps(source, hir, value_start, value_end, inferred_type, failure_result, binding_id)
+                if starts_with(ordered, "error[") { return ordered }
+                emitted = emitted + ordered
+                if ordered != "" { initializer = int_step_name("kofun_ordered_", binding_id, value_start, value_start) }
                 emitted = emitted + "    " + c_type + " " + storage + " = " +
                 initializer + ";\n"
                 # #1628. Preserve initializer failure and effects.
@@ -22012,7 +22369,7 @@ fn lower_body(
                 to_text(cursor)
             }
             let value_start = skip_trivia(source, token_end(source, call_open))
-            if value_control(token_text(source, value_start)) {
+            if value_control(token_text(source, value_start)) && mc_at(hir, value_start) == "" {
                 let value_check = validate_value_control(source, hir, value_start)
                 if starts_with(value_check, "error[") {
                     return value_check
@@ -22057,32 +22414,10 @@ fn lower_body(
                     return "error[E2S13]: expected `)` at byte " +
                     to_text(call_close)
                 }
-                let mut value = token_text(source, value_start)
-                if !literal { value = emit_expression(source, hir, value_start, value_end) }
-                # `print` formatted this straight into the emitted C without
-                # the `error[` check every other statement performs, so a
-                # rejected argument reached the output instead of the caller.
-                if starts_with(value, "error[") {
-                    return value
-                }
-                let mut value_type = initializer_type_bounded(
-                    source,
-                    hir,
-                    function_open,
-                    value_start,
-                    value_end
-                )
-                if value_type == "Bool" && gf_checked(hir) {
-                    value_type = "Text"
-                    value = "(" + value + ") ? \"true\" : \"false\""
-                } else if value_type == "Bool" && bool_binding_at(source, hir, value_start) {
-                    return lower_error("E2S15", "cannot print a Bool binding", value_start)
-                }
-                if value_type == "List" || value_type == "List[Text]" {
-                    return "error[E2S15]: print requires a scalar, got List[Text] at byte " +
-                        to_text(value_start)
-                }
-                emitted = emitted + emit_print_value(value_type, value, failure_result)
+                let printed = emit_scalar_print(source, hir, function_open, value_start,
+                                                value_end, literal, failure_result)
+                if starts_with(printed, "error[") { return printed }
+                emitted = emitted + printed
                 cursor = skip_trivia(source, token_end(source, call_close))
             }
         } else if statement == "if" && !returns_bool &&
@@ -22184,14 +22519,14 @@ fn lower_body(
                 if starts_with(branch_body, "error[") {
                     return branch_body
                 }
-                let condition = emit_condition_into(
+                let condition = emit_condition_for(
                     source,
                     hir,
                     condition_start,
                     condition_close,
                     "kofun_condition",
                     failure_result,
-                    "        "
+                    "        ", is_main, function_open, bytes_cleanup, bytes_comma
                 )
                 # A rejected condition became the statement's C prelude.
                 if starts_with(condition, "error[") {
@@ -22299,14 +22634,14 @@ fn lower_body(
             if starts_with(loop_body, "error[") {
                 return loop_body
             }
-            let condition = emit_condition_into(
+            let condition = emit_condition_for(
                 source,
                 hir,
                 condition_start,
                 condition_close,
                 "kofun_condition",
                 failure_result,
-                "        "
+                "        ", is_main, function_open, bytes_cleanup, bytes_comma
             )
             # A rejected condition became the statement's C prelude.
             if starts_with(condition, "error[") {
@@ -22705,7 +23040,7 @@ fn lower_body(
                token_text(source, value_start) == "}" {
                 emitted = emitted + bytes_cleanup + "    return 0;\n"
                 cursor = value_start
-            } else if value_control(token_text(source, value_start)) {
+            } else if value_control(token_text(source, value_start)) && mc_at(hir, value_start) == "" {
                 let value_check = validate_value_control(source, hir, value_start)
                 if starts_with(value_check, "error[") {
                     return value_check
@@ -22741,7 +23076,7 @@ fn lower_body(
                     return "error[E2S12]: invalid return expression at byte " +
                     to_text(value_start)
                 }
-                let returned_value = emit_expression(
+                let mut returned_value = emit_expression(
                     source,
                     hir,
                     value_start,
@@ -22755,6 +23090,10 @@ fn lower_body(
                    initializer_type_bounded(source, hir, function_open, value_start, value_end) == "Bool" {
                     return "error[E2S15]: expected an Int result, got Bool at byte " + to_text(value_start)
                 }
+                let ordered = checked_int_steps(source, hir, function_open, value_start, value_end, "Int", failure_result)
+                if starts_with(ordered, "error[") { return ordered }
+                emitted = emitted + ordered
+                returned_value = ordered_int_value(returned_value, value_start, ordered)
                 emitted = emitted +
                 "    {\n" +
                 "        int64_t kofun_result = " +
@@ -22889,12 +23228,13 @@ fn lower_body(
                 if hir_binding_is_bool(hir, binding_id) {
                     let end = bool_result_end(source, hir, function_open, value_start)
                     let store = emit_bool_store(
-                        source, hir, binding_id, value_start, end, false, failure_result
+                        source, hir, binding_id, value_start, end, false, failure_result,
+                        is_main, function_open, bytes_cleanup, bytes_comma
                     )
                     if starts_with(store, "error[") { return store }
                     emitted = emitted + store
                     cursor = skip_trivia(source, end)
-                } else if value_control(token_text(source, value_start)) {
+                } else if value_control(token_text(source, value_start)) && mc_at(hir, value_start) == "" {
                     let value_check = validate_value_control(source, hir, value_start)
                     if starts_with(value_check, "error[") {
                         return value_check
@@ -22969,12 +23309,16 @@ fn lower_body(
                     if starts_with(replacement, "error[") {
                         return replacement
                     }
+                    let ordered = checked_int_steps(source, hir, function_open, value_start, value_end, binding_type, failure_result)
+                    if starts_with(ordered, "error[") { return ordered }
+                    emitted = emitted + ordered
                     if binding_type == "Int" &&
                        assignment_value_leaves_int(source, hir, function_open, value_start,
                            local_initializer_end(source, value_start, value_end)) {
                         return "error[E2S15]: assignment type mismatch at byte " +
                         to_text(value_start)
                     }
+                    replacement = ordered_int_value(replacement, value_start, ordered)
                     emitted = emitted +
                     "    {\n" +
                     "        " + replacement_type + " kofun_replacement = " +
@@ -23006,7 +23350,7 @@ fn lower_body(
                 # host compiler reported an undeclared `error` at a byte
                 # offset in generated C. Every other caller of
                 # `emit_expression` already tests this; these two did not.
-                let statement_value = emit_expression(
+                let mut statement_value = emit_expression(
                     source,
                     hir,
                     cursor,
@@ -23024,6 +23368,10 @@ fn lower_body(
                     if initializer_type_bounded(source, hir, function_open, cursor, value_end) == "Bool" {
                         return "error[E2S15]: Bool result requires a Bool function at byte " + to_text(cursor)
                     }
+                    let ordered = checked_int_steps(source, hir, function_open, cursor, value_end, "Int", failure_result)
+                    if starts_with(ordered, "error[") { return ordered }
+                    emitted = emitted + ordered
+                    statement_value = ordered_int_value(statement_value, cursor, ordered)
                     emitted = emitted +
                     "    {\n" +
                     "        int64_t kofun_result = " +
@@ -23330,7 +23678,7 @@ fn argument_lambda_capture_error(at: Int) -> Text {
         " captures an enclosing binding; pass a lambda that reads only its parameters"
 }
 
-# Captures must be known before lifting. A Text result uses the same
+# Captures must be known before lifting. A scalar result uses the same
 # lambda boundaries, but is checked after the enclosing statements so
 # an invalid call, branch or pattern keeps its original diagnostic.
 fn validate_lambdas(source: Text, hir: Text, results: Bool) -> Text {
@@ -23346,9 +23694,10 @@ fn validate_lambdas(source: Text, hir: Text, results: Bool) -> Text {
                 let arrow = skip_trivia(source, after)
                 if token_text(source, arrow) == "=>" {
                     let start = skip_trivia(source, token_end(source, arrow))
-                    if initializer_type_bounded(source, hir, enclosing_function_open(source, start),
-                                                start, close) == "Text" {
-                        return lower_error("E2S15", "expected an Int result, got Text", start)
+                    let actual = initializer_type_bounded(source, hir, enclosing_function_open(source, start),
+                                                          start, close)
+                    if other_int_scalar(actual) {
+                        return lower_error("E2S15", "expected an Int result, got " + actual, start)
                     }
                 }
             } else if argument_position_lambda(source, previous, before_previous) {
@@ -23459,6 +23808,10 @@ fn text_operand(
         if cursor >= len(source) { return false }
         let staged = initializer_pipeline_type(source, hir, function_open, cursor, len(source))
         if staged != "" { return staged == "Text" }
+    }
+    if token_text(source, cursor) == "match" {
+        let site = mc_at(hir, cursor)
+        if site != "" { return mc_part(site, 0, 4) == "Text" }
     }
     if token_kind(source, cursor) == "string" {
         return true
@@ -24959,7 +25312,10 @@ fn record_align_up(value: Int, alignment: Int) -> Int {
 # One struct per emitted type. A const-parameterized declaration produces one
 # per distinct literal, which is the specialization itself; every other record
 # produces exactly one, as before.
-fn record_used_as_list_element(source: Text, record_type: Text) -> Bool {
+fn record_used_as_list_element(source: Text, hir: Text, record_type: Text) -> Bool {
+    if hir_has_binding_type(hir, "List[" + record_type + "]") {
+        return true
+    }
     let mut cursor = 0
     while cursor < len(source) {
         if token_text(source, cursor) == "List" {
@@ -24975,7 +25331,7 @@ fn record_used_as_list_element(source: Text, record_type: Text) -> Bool {
     return false
 }
 
-fn emit_record_c_declarations(source: Text) -> Text {
+fn emit_record_c_declarations(source: Text, hir: Text) -> Text {
     let generic = aggregate_layout_enabled(source, false)
     let mut declarations = ""
     if generic {
@@ -25011,7 +25367,7 @@ fn emit_record_c_declarations(source: Text) -> Text {
                 if !generic {
                     declarations = declarations + emit_record_c_declaration(source, record_type, c_type)
                 }
-                if record_used_as_list_element(source, record_type) {
+                if record_used_as_list_element(source, hir, record_type) {
                     let list_c_type = record_list_c_type(record_type)
                     declarations = declarations +
                     "typedef struct { uint64_t length; " + c_type +
@@ -26113,6 +26469,7 @@ fn moved_authority_parameter(hir: Text, target: Int) -> Bool {
 # statements cannot overlap, so the lowest is the one a statement walk would
 # have reached first — which is what the standalone frontend reports.
 fn validate_move_uses(source: Text, hir: Text) -> Text {
+    let joined = mc_join_moves(source, hir)
     let mut function_start = next_function_start(source, 0)
     while function_start < len(source) {
         let function_close = function_end(source, function_start)
@@ -26133,12 +26490,15 @@ fn validate_move_uses(source: Text, hir: Text) -> Text {
         let mut scan = skip_trivia(source, token_end(source, body))
         while scan < function_close {
             let explicit_move = move_statement_head(source, scan)
-            let call_move = move_call_binding(source, hir, scan)
+            let mut call_move = move_call_binding(source, hir, scan)
             # #1755. An `Ok(owner)` transfer spans `Ok(...)`, as a `take`
             # statement spans the statement, and is named for what it is.
             let ok_move = move_fixed_ok_payload(source, hir, scan)
             let mut argument = scan
             if explicit_move { argument = skip_trivia(source, token_end(source, scan)) }
+            let after_join = mc_take_after(joined, argument)
+            if after_join > 0 { call_move = 1 }
+            if after_join < 0 { call_move = -1 scan = argument }
             if (explicit_move || call_move != 0) &&
                hir_record_start(hir, "ao-move|" + to_text(argument), 0) >= 0 {
                 scan = fixed_match_next(source, argument)
@@ -26196,6 +26556,7 @@ fn validate_move_uses(source: Text, hir: Text) -> Text {
                     let moved = token_text(source, target)
                     let mut previous = -1
                     let mut use_at = skip_trivia(source, move_end)
+                    if after_join > 0 { use_at = skip_trivia(source, after_join) }
                     while use_at < function_close {
                         let explicit_second = move_statement_head(
                             source,
@@ -26211,7 +26572,7 @@ fn validate_move_uses(source: Text, hir: Text) -> Text {
                             hir,
                             use_at
                         )
-                        if explicit_second || call_second > 0 || ok_second >= 0 {
+                        if explicit_second || call_second > 0 || ok_second >= 0 || mc_take_after(joined, use_at) > 0 {
                             let mut again = use_at
                             let mut again_end = token_end(source, use_at)
                             let mut again_how = "by `take`"
@@ -26743,7 +27104,7 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
     if starts_with(enum_use_check, "error[") {
         return enum_use_check
     }
-    let record_use_check = validate_record_uses(source)
+    let record_use_check = validate_record_uses(source, hir)
     if starts_with(record_use_check, "error[") {
         return record_use_check
     }
@@ -26786,18 +27147,19 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
         return pipeline_check
     }
     let mut carrier_at = -1
-    let mut body_source = source
+    let call_source = mc_transfer_view(source, hir)
+    let mut body_source = call_source
     let mut body_hir = hir
     if checking_entry {
-        body_source = authority_entry_view(source, hir)
+        body_source = authority_entry_view(call_source, hir)
         body_hir = "authority-entry-check\n" + hir
     }
-    let call_check = validate_core_calls(source, hir, body_source)
+    let call_check = validate_core_calls(call_source, hir, body_source)
     if starts_with(call_check, "error[") {
         return call_check
     }
     if checking_entry {
-        let slot_check = authority_entry_arguments(source, body_source, hir)
+        let slot_check = authority_entry_arguments(call_source, body_source, hir)
         if slot_check != "" { return slot_check }
     }
     let list_lambda_check = validate_list_int_lambda_uses(source, hir)
@@ -26950,6 +27312,19 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
             "    (void)kofun_bit_shr;\n" +
             "    (void)kofun_bit_rotr;\n" +
             "    (void)kofun_bit_wrapping_add;\n" +
+            "    (void)kofun_list_int_view;\n" +
+            "    (void)kofun_list_int_value;\n" +
+            "    (void)kofun_list_int_value_length;\n" +
+            "    (void)kofun_list_int_index;\n" +
+            "    (void)kofun_is_digit;\n" +
+            "    (void)kofun_is_space;\n" +
+            "    (void)kofun_contains;\n" +
+            "    (void)kofun_starts_with;\n" +
+            "    (void)kofun_unicode_scalar_at;\n" +
+            "    (void)kofun_find;\n" +
+            "    (void)kofun_text_slice;\n" +
+            "    (void)kofun_to_text;\n" +
+            "    (void)kofun_text_concat;\n" +
             command_main_setup +
             emit_declaration_references(source) +
             emit_lambda_references(source, hir) +
@@ -27163,7 +27538,7 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
     if uses_fixed {
         fixed_declarations = fixed_carrier_prelude(source)
     }
-    let record_declarations = emit_record_c_declarations(source)
+    let record_declarations = emit_record_c_declarations(source, hir)
     if starts_with(record_declarations, "error[") { return record_declarations }
     return "/* Generated by the Kofun-written Stage 2 Core lowerer. */\n" +
     "#include <inttypes.h>\n" +
@@ -32398,7 +32773,12 @@ fn compile_file_outputs(
         let mut pattern_check = validate_executable_patterns(source)
         let typed = ac_after_surface(source, pattern_check)
         if starts_with(typed, "error[") { pattern_check = typed }
-        else { write_parse_artifacts(ir_path, ir, tokens_path, tokens) }
+        else {
+            write_parse_artifacts(ir_path, ir, tokens_path, tokens)
+            if starts_with(pattern_check, "error[E2S24]") && contains(typed, "mc-site|") {
+                pattern_check = executable_patterns_after(source, typed)
+            }
+        }
         if starts_with(pattern_check, "error[") {
             print(pattern_check)
             if unsupported_lowering_error(pattern_check) {
@@ -32406,7 +32786,7 @@ fn compile_file_outputs(
             }
             return 1
         }
-        let hir = build_scope_hir(source)
+        let hir = build_scope_hir_plan(source, "ordinary", false, typed)
         if starts_with(hir, "error[") {
             # A scope error may occur after its partial facts were observed.
             # Unsupported list annotations still own the public compile
@@ -32421,7 +32801,7 @@ fn compile_file_outputs(
         }
         let mut root_input = -1
         if authority_check != "ok" { root_input = decimal_value(authority_check) }
-        let c_source = lower_c_body(source, hir + generic_check + typed, root_input)
+        let c_source = lower_c_body(source, mc_scope(hir, typed) + generic_check, root_input)
         if starts_with(c_source, "error[") {
             print(c_source)
             if unsupported_lowering_error(c_source) {
@@ -44534,6 +44914,7 @@ fn ao_sites(source: Text, trace: Text) -> Text {
     let mut sites = ""
     while row < len(trace) {
         let kind = hir_field(trace, row, 0)
+        if kind == "mc-site" { return sites + "mc-plan\n" + text_slice(trace, row, len(trace)) }
         let mut at = -1
         if kind == "snapshot" && hir_field(trace, row, 3) == "take" {
             let take_at = adt_pattern_next(source, ao_number(trace, row, 5))
@@ -44582,6 +44963,12 @@ fn ao_subject_branch(source: Text, hir: Text, rows: Text, binding: Text, subject
         } else if token == "match" {
             let open = pattern_match_open(source, cursor)
             if open > cursor { stop = balanced_end(source, open, "{", "}") }
+        } else if token == "&&" || token == "||" || token == "??" {
+            # A lazy operand can own a match in a return or initializer,
+            # outside any enclosing if, loop or match arm.
+            let next = adt_pattern_next(source, cursor)
+            if token == "??" { stop = expression_end(source, next) }
+            else { stop = condition_span(source, next, 0, 0) }
         }
         if stop > at {
             let name = hir_binding_field(hir, binding, 3)
@@ -45216,6 +45603,87 @@ fn ar_join(source: Text, hir: Text, types: Text, rows: Text, at: Int,
         "|" + to_text(begin) + "|" + hir_field(rows, at, 6) + "\n" + arms
 }
 
+# The result pass runs before the private lowering plan exists. A selected
+# arm's checked move, its typed binding and its resolved argument slot are
+# sufficient to recognize an explicit transfer without changing any span.
+fn ar_call_view(source: Text, hir: Text, types: Text, trace: Text) -> Text {
+    if !contains(trace, "|move|") { return source }
+    let mut view = source
+    let mut use = hir_record_start(trace, "use", 0)
+    while use >= 0 {
+        if hir_field(trace, use, 2) == "move" {
+            let binding = adt_pattern_row(trace, "binding|" + hir_field(trace, use, 1))
+            let payload = adt_pattern_row(types, "id|" + hir_field(binding, 0, 3))
+            if hir_field(binding, 0, 5) == "take" && hir_field(payload, 0, 2) == "Text" {
+                let target = ao_number(trace, use, 3)
+                let from = enclosing_function_open(source, target)
+                let place = ao_operand(source, from, target, "Text")
+                let first = ao_number(place, 0, 0)
+                let marker = ao_previous(source, from, first)
+                if hir_field(place, 0, 2) == "whole" && token_text(source, marker) == "take" &&
+                   mc_marker_spelling(source, hir, marker, first) &&
+                   mc_taking_slot(source, hir, marker, ao_number(place, 0, 1)) {
+                    view = text_slice(view, 0, marker) + "    " + text_slice(view, marker + 4, len(view))
+                }
+            }
+        }
+        use = hir_record_start(trace, "use", use + 1)
+    }
+    return view
+}
+
+# A match under a call or a return has its own slot. When the emitter
+# stages a call it also evaluates its sibling arguments, in source order.
+# Check each value if sharing this evaluation before filling any ABI slot.
+fn ar_sibling(source: Text, from: Int, start: Int, branch: Int) -> Bool {
+    let mut arg = branch
+    let mut left = ao_previous(source, from, arg)
+    while left > from && token_text(source, left) == "(" {
+        let head = ao_previous(source, from, left)
+        if head < from || token_kind(source, head) == "identifier" || token_text(source, head) == "]" { break }
+        arg = left
+        left = head
+    }
+    let callee = call_argument_parameter_property(source, arg, "callee")
+    if callee == "" { return false }
+    let open = adt_pattern_next(source, decimal_value(callee))
+    return open < start && balanced_end(source, open, "(", ")") > start
+}
+
+fn ar_branches(source: Text, hir: Text, types: Text, rows: Text, start: Int) -> Text {
+    let from = enclosing_function_open(source, start)
+    let stop = balanced_end(source, from, "{", "}")
+    let mut at = adt_pattern_next(source, from)
+    let mut known = rows
+    while at < stop {
+        if token_text(source, at) == "if" && !contains(known, "\nmc-if|" + to_text(at) + "|") {
+            let slot = ar_position(source, hir, known, at)
+            let end = propagation_block_expression_end(source, at, stop)
+            if slot != "" && end > at && ((at < start && end > start) ||
+               (ac_first(slot) == "argument" && ar_sibling(source, from, start, at))) {
+                let expected = hir_field(slot, 0, 1)
+                let target = hir_field(slot, 0, 2)
+                let access = hir_field(slot, 0, 3)
+                let value = ar_if(source, hir, types, known, at, end, expected, 0)
+                if starts_with(value, "error[") { return value }
+                let identity = hir_field(value, 0, 1)
+                if identity == "" || (expected != "" && ar_identity(source, types, expected) != identity) {
+                    return ar_error("match result does not match its destination type", at)
+                }
+                if access == "take" && hir_field(value, 0, 2) == "read" {
+                    return ar_error("cannot take a borrowed match result", at)
+                }
+                if access == "edit" { return ar_error("a match result cannot supply an edit argument", at) }
+                let ty = hir_field(value, 0, 0)
+                if target != "" { known = known + "joined-type|" + target + "|" + ty + "\n" }
+                known = known + "mc-if|" + to_text(at) + "|" + to_text(end) + "|-|" + ty + "|" + ac_first(slot) + "\n"
+            }
+        }
+        at = adt_pattern_next(source, at)
+    }
+    return known
+}
+
 fn ar_results(source: Text, hir: Text, types: Text, rows: Text, trace: Text,
     earlier: Text, projection: Bool, prior: Text) -> Text {
     let file = hir_record_start(rows, "file", 0)
@@ -45223,14 +45691,21 @@ fn ar_results(source: Text, hir: Text, types: Text, rows: Text, trace: Text,
     let mut at = hir_record_start(rows, "match", 0)
     let mut unsupported = -1
     let mut known = rows
+    let values = ar_call_view(source, hir, types, trace)
     while at >= 0 {
         let start = ao_number(rows, at, 5)
         let slot = ar_slot(source, hir, known, start)
         if slot != "" && !contains(out, "\nresult|" + hir_field(rows, at, 1) + "|") {
             let expected = hir_field(slot, 0, 1)
-            let result = ar_join(source, hir, types, known, at, slot, expected, 0, false, true)
+            let result = ar_join(values, hir, types, known, at, slot, expected, 0, false, true)
             let failed = starts_with(result, "error[")
-            let pending = hir_field(result, 0, 3) == "pending"
+            let previous = ao_previous(source, enclosing_function_open(source, start), start)
+            let plain_print = expected == "" && token_text(source, previous) == "(" &&
+                token_text(source, ao_previous(source, enclosing_function_open(source, start), previous)) == "print" &&
+                token_text(source, skip_lexical_trivia(source, ao_number(rows, at, 6))) == ")"
+            let pending = hir_field(result, 0, 3) == "pending" || (!plain_print && (ac_first(slot) == "arm" ||
+                ac_first(slot) == "argument" || token_text(source, previous) == "(" ||
+                expression_end(source, start) > ao_number(rows, at, 6)))
             if !projection && earlier != "" && (failed || pending) {
                 let mut stop = hir_record_start(rows, "match", at + 1)
                 if stop < 0 { stop = len(rows) }
@@ -45239,7 +45714,11 @@ fn ar_results(source: Text, hir: Text, types: Text, rows: Text, trace: Text,
                 if failed && expected == "Int" && starts_with(validate_enum_uses(source, hir), "error[E2S32]") {
                     return "defer-flat"
                 }
-                if starts_with(result, "error[E2S30]: value-position match arm must") { return "defer-flat" }
+                # Only ordinary read matches yielding Int have a flat fallback.
+                # An inferred let can still lack a declared destination type.
+                if !pending && (expected == "" || expected == "Int") &&
+                   hir_field(rows, at, 3) != "take" &&
+                   starts_with(result, "error[E2S30]: value-position match arm must") { return "defer-flat" }
             }
             if failed { return result }
             let target = hir_field(slot, 0, 2)
@@ -45247,14 +45726,25 @@ fn ar_results(source: Text, hir: Text, types: Text, rows: Text, trace: Text,
             if pending && unsupported < 0 { unsupported = start }
             out = out + capture_tail(result)
         }
+        let before = len(known)
+        known = ar_branches(values, hir, types, known, start)
+        if starts_with(known, "error[") { return known }
+        if len(known) > before && unsupported < 0 { unsupported = start }
         at = hir_record_start(rows, "match", at + 1)
     }
     # Share rollback, transfer and cleanup edges by identity. Reconstructing
     # the edges from a type would conflate an owned payload with a fresh value.
     if projection { return out + capture_tail(capture_tail(trace)) }
-    if starts_with(prior, "error[") { return prior }
-    if unsupported >= 0 {
-        return lower_error("E2S24", "general pattern syntax is parsed but not executable in Stage 2 Core", unsupported)
+    if starts_with(prior, "error[") && !starts_with(prior, "error[E2S24]") { return prior }
+    if unsupported >= 0 || starts_with(prior, "error[E2S24]") || mc_needs_plan(source, rows, out) {
+        let mut branch = hir_record_start(known, "mc-if", 0)
+        while branch >= 0 {
+            out = out + text_slice(known, branch, capture_line_end(known, branch) + 1)
+            branch = hir_record_start(known, "mc-if", branch + 1)
+        }
+        let plan = mc_plan(source, types, rows, out, trace)
+        if starts_with(plan, "error[") { return plan }
+        return trace + plan
     }
     return trace
 }
@@ -45402,6 +45892,1131 @@ fn adt_pattern_ownership(source: Text, logical_path: Text) -> Text {
 
 fn adt_pattern_document(source: Text, logical_path: Text, cell_limit: Int) -> Text {
     return adt_pattern_projection(source, logical_path, cell_limit, false, 0)
+}
+
+# Pattern rows can contain sixteen long field-path IDs. Split on the
+# actual delimiters rather than walking every byte of each prefix.
+fn mc_part(rows: Text, start: Int, column: Int) -> Text {
+    let mut value = text_slice(rows, start, len(rows))
+    let end = find(value, "\n")
+    if end >= 0 { value = text_slice(value, 0, end) }
+    let mut i = 0
+    while i < column {
+        value = ac_rest(value)
+        i = i + 1
+    }
+    return ac_first(value)
+}
+
+# Each alternative names one terminal. Follow the checked parent links
+# back to this arm's root, then test parent tags before reading payloads.
+fn mc_chain(arm: Text, leaf: Text) -> Text {
+    let prefix = mc_part(arm, 0, 1) + ".p"
+    let mut id = leaf
+    let mut nodes = ""
+    let mut depth = 0
+    let mut before = len(arm)
+    while id != "-" {
+        let key = "node|" + id
+        let at = th_row(arm, key, 0)
+        if at < 0 || at >= before || depth >= 16 || !starts_with(id, prefix) ||
+           th_row(arm, key, at) >= 0 { return "" }
+        nodes = ac_line(text_slice(arm, at, len(arm))) + "\n" + nodes
+        id = mc_part(arm, at, 2)
+        before = at
+        depth = depth + 1
+    }
+    if mc_part(nodes, 0, 1) != mc_part(arm, 0, 2) { return "" }
+    return nodes
+}
+
+fn mc_literal(value: Text) -> Text {
+    if value == "" || len(value) > 20 ||
+       checked_place_constant(value, 0, len(value)) != value { return "" }
+    if value == "-9223372036854775808" { return "INT64_MIN" }
+    if starts_with(value, "-") { return "(-INT64_C(" + text_slice(value, 1, len(value)) + "))" }
+    return "INT64_C(" + value + ")"
+}
+
+fn mc_tag_test(access: Text, tag: Text) -> Text {
+    return access + ".tag == INT64_C(" + tag + ")"
+}
+
+fn mc_alternative(source: Text, arm: Text, leaf: Text, subject: Text, binding: Text) -> Text {
+    let mut nodes = mc_chain(arm, leaf)
+    if nodes == "" { return "" }
+    let mode = mc_part(nodes, 0, 7)
+    if mode != "read" && mode != "take" { return "" }
+    let mut column = mc_part(nodes, 0, 4)
+    let mut carrier = subject
+    let mut path = "-"
+    let mut access = "kofun_match_value"
+    let mut role = "-|-"
+    let mut dense = "-"
+    let mut test = ""
+    while nodes != "" {
+        let node = ac_line(nodes)
+        nodes = capture_tail(nodes)
+        let kind = mc_part(node, 0, 3)
+        let ctor = mc_part(node, 0, 5)
+        let display = mc_part(node, 0, 9)
+        let terminal = nodes == ""
+        if len(column) != 64 || mc_part(node, 0, 4) != column ||
+           mc_part(node, 0, 6) != path || mc_part(node, 0, 7) != mode ||
+           (kind != "constructor" && ctor != "-") ||
+           (kind != "binding" && mc_part(node, 0, 8) != "-") { return "" }
+        if terminal && mc_part(node, 0, 8) != binding { return "" }
+        let mut check = ""
+        if kind == "constructor" {
+            let ordinal = enum_constructor_index(source, carrier, display)
+            if ordinal < 0 || len(ctor) < 67 { return "" }
+            let tag = text_slice(ctor, 66, len(ctor))
+            if text_slice(ctor, 64, 66) != ".c" || tag != to_text(ordinal) ||
+               (!contains(carrier, "[") && text_slice(ctor, 0, 64) != column) { return "" }
+            check = mc_tag_test(access, tag)
+            let payload = adt_payload_type(source, carrier, display)
+            if terminal != (payload == "") { return "" }
+            if terminal {
+                if mc_part(node, 0, 2) == "-" && th_row(arm, "guard", 0) < 0 { dense = tag }
+            } else {
+                access = access + ".payload"
+                if payload != "Int" || adt_value_type(source, carrier) {
+                    access = access + "_" + c_identifier_name(display)
+                }
+                if path == "-" { path = ctor + ":0" } else { path = path + "," + ctor + ":0" }
+                carrier = payload
+                column = mc_part(nodes, 0, 4)
+            }
+        } else if kind == "parenthesized" || kind == "or" {
+            if terminal { return "" }
+        } else if !terminal { return "" }
+        else if kind == "int-literal" {
+            let literal = mc_literal(display)
+            if carrier != "Int" || literal == "" { return "" }
+            check = access + " == " + literal
+        } else if kind == "binding" {
+            let row = ac_row(arm, "binding|" + binding)
+            if binding == "-" || mc_part(row, 0, 2) != display || mc_part(row, 0, 3) != column ||
+               mc_part(row, 0, 4) != path || mc_part(row, 0, 5) != mode { return "" }
+            role = carrier + "|" + access
+        } else if kind != "wildcard" { return "" }
+        if check != "" {
+            if test != "" { test = test + " && " }
+            test = test + check
+        }
+    }
+    if test == "" { test = "true" }
+    return dense + "|" + role + "\n" + test
+}
+
+# The header is shared by all alternatives. Only the enclosing arm
+# emits the binding, guard and body, once even for overlapping paths.
+fn mc_path(source: Text, arm: Text, subject: Text) -> Text {
+    let error = adt_pattern_budget("invalid checked ADT pattern link", ao_number(arm, 0, 3))
+    let owner = mc_part(arm, 0, 1)
+    if !starts_with(arm, "arm|") || owner == "" || !ends_with(arm, "\n") { return error }
+    let mut binding = "-"
+    let role = th_row(arm, "binding", 0)
+    if role >= 0 {
+        binding = owner + ".b0"
+        if mc_part(arm, role, 1) != binding || th_row(arm, "binding", role) >= 0 { return error }
+    }
+    let mut site = th_row(arm, "use", 0)
+    while site >= 0 {
+        if binding == "-" || mc_part(arm, site, 1) != binding { return error }
+        site = th_row(arm, "use", site)
+    }
+    # A guard row must account for the gap between the root pattern and the arrow.
+    let mut node = th_row(arm, "node", 0)
+    if node < 0 { return error }
+    let mut tail = decimal_value(mc_part(arm, node, 11))
+    if tail <= ao_number(arm, 0, 3) || tail >= len(source) { return error }
+    tail = skip_lexical_trivia(source, tail)
+    let guard = th_row(arm, "guard", 0)
+    if guard >= 0 {
+        let end = ao_number(arm, guard, 3)
+        if mc_part(arm, guard, 1) != owner + ".g0" || th_row(arm, "guard", guard) >= 0 ||
+           ao_number(arm, guard, 2) != tail || token_text(source, tail) != "if" ||
+           end <= tail || end >= len(source) { return error }
+        tail = skip_lexical_trivia(source, end)
+    }
+    if token_text(source, tail) != "=>" { return error }
+    let mut header = ""
+    let mut tests = ""
+    let mut count = 0
+    let mut alternative = th_row(arm, "alternative", 0)
+    while node >= 0 {
+        let next = th_row(arm, "node", node)
+        let id = mc_part(arm, node, 1)
+        if next < 0 || mc_part(arm, next, 2) != id {
+            if alternative < 0 || count >= 8 ||
+               mc_part(arm, alternative, 1) != owner + ".o" + to_text(count) ||
+               mc_part(arm, alternative, 2) != id ||
+               mc_part(arm, alternative, 3) != binding { return error }
+            let item = mc_alternative(source, arm, id, subject, binding)
+            if item == "" { return error }
+            if count == 0 { header = ac_line(item) }
+            if ac_line(item) != header { return error }
+            alternative = th_row(arm, "alternative", alternative)
+            if count == 0 && alternative < 0 { tests = capture_tail(item) }
+            else {
+                if count > 0 { tests = tests + " || " }
+                tests = tests + "(" + capture_tail(item) + ")"
+            }
+            count = count + 1
+        }
+        node = next
+    }
+    if count == 0 || alternative >= 0 { return error }
+    if count > 1 { tests = "(" + tests + ")" }
+    return header + "\n" + tests
+}
+
+# The lowering consumes the same node, result and exit identities as the
+# projections. Keep its rows private: a pattern use is not a lexical use.
+fn mc_type(types: Text, id: Text) -> Text {
+    if starts_with(id, "list:") {
+        return "List[" + mc_type(types, text_slice(id, 5, len(id))) + "]"
+    }
+    return hir_field(ac_row(types, "id|" + id), 0, 2)
+}
+
+fn mc_fault(at: Int) -> Text {
+    return lower_error("E2S235", "inconsistent match lowering facts", at)
+}
+
+fn mc_arm_plan(source: Text, arm: Text, subject: Text, key: Text, joins: Text,
+               result: Text, trace: Text) -> Text {
+    let id = hir_field(arm, 0, 1)
+    let at = ao_number(arm, 0, 3)
+    let end = ao_number(arm, 0, 4)
+    let exit = ac_row(joins, "arm-result|" + id)
+    let guard = hir_record_start(arm, "guard", 0)
+    let binding = hir_record_start(arm, "binding", 0)
+    let choice = ac_row(trace, "select|" + id)
+    if (exit == "") != (result == "") || choice == "" ||
+       (guard >= 0 && ac_row(trace, "rollback|" + id + ".g0") == "") ||
+       (hir_field(exit, 0, 2) == "value" &&
+        (hir_field(exit, 0, 3) != hir_field(result, 0, 3) ||
+         hir_field(exit, 0, 4) != hir_field(result, 0, 4))) {
+        return mc_fault(at)
+    }
+    let layout = mc_path(source, arm, subject)
+    if starts_with(layout, "error[") { return layout }
+    let path = ac_line(layout)
+    let mut start = adt_pattern_next(source, pattern_arm_arrow(source, at, end))
+    let mut stop = end
+    let mut kind = "statement"
+    if exit == "" && contains(trace, "\nexit|" + id + "|return|") &&
+       !contains(trace, "\nexit|" + id + "|end|") && !contains(trace, "\nexit|" + id + "|value|") {
+        kind = "terminal"
+    }
+    if exit != "" {
+        kind = hir_field(exit, 0, 2)
+        start = ao_number(exit, 0, 5)
+        stop = ao_number(exit, 0, 6)
+    }
+    if start <= at || stop <= start || stop > end { return mc_fault(at) }
+    let mut early = ""
+    if kind == "return" {
+        early = "mc-return|" + to_text(start) + "|" + ar_return_type(source, start) + "|" +
+            to_text(adt_pattern_next(source, start)) + "\n"
+    }
+    let mut condition = "0|0"
+    if guard >= 0 {
+        condition = to_text(adt_pattern_next(source, ao_number(arm, guard, 2))) +
+            "|" + hir_field(arm, guard, 3)
+    }
+    let mut decl = "-"
+    let mut aliases = ""
+    if binding >= 0 {
+        decl = hir_field(arm, binding, 6)
+        let carrier = hir_field(path, 0, 1)
+        if carrier == "-" { return mc_fault(at) }
+        if hir_field(arm, binding, 4) != "-" && carrier != "Int" && !adt_value_type(source, subject) &&
+           (contains(carrier, "[") || !enum_payload_record_flat(source, carrier)) {
+            return lower_error("E2S32", "unsupported constructor payload", at)
+        }
+        aliases = "mc-binding|" + decl + "|" + hir_field(arm, binding, 2) +
+            "|" + hir_field(path, 0, 1) + "|" + hir_field(arm, binding, 5) +
+            "|" + hir_field(arm, binding, 7) + "\n"
+        let mut use = hir_record_start(arm, "use", 0)
+        while use >= 0 {
+            aliases = aliases + "mc-use|" + hir_field(arm, use, 2) + "|" +
+                hir_field(arm, use, 3) + "|" + decl + "\n"
+            use = hir_record_start(arm, "use", use + 1)
+        }
+    }
+    return "mc-arm|" + key + "|" + to_text(at) + "|" + to_text(end) + "|" + condition +
+        "|" + kind + "|" + to_text(start) + "|" + to_text(stop) + "|" + decl + "|" + path + "\n" +
+        "mc-test|" + to_text(at) + "|" + capture_tail(layout) + "\n" + aliases + early
+}
+
+fn mc_plan(source: Text, types: Text, rows: Text, joins: Text, trace: Text) -> Text {
+    let mut output = ""
+    let mut at = hir_record_start(rows, "match", 0)
+    while at >= 0 {
+        let next = hir_record_start(rows, "match", at + 1)
+        let id = hir_field(rows, at, 1)
+        let subject = mc_type(types, hir_field(rows, at, 2))
+        let key = hir_field(rows, at, 5)
+        let result = ac_row(joins, "result|" + id)
+        let snapshot = ac_row(trace, "snapshot|" + id)
+        if subject == "" || snapshot == "" ||
+           hir_field(snapshot, 0, 4) != hir_field(rows, at, 4) ||
+           hir_field(snapshot, 0, 5) != key ||
+           (result != "" && hir_field(result, 0, 5) != hir_field(rows, at, 4)) {
+            return mc_fault(decimal_value(key))
+        }
+        let mut carrier = "-"
+        let mut position = "statement"
+        if result != "" {
+            carrier = mc_type(types, hir_field(result, 0, 3))
+            if carrier == "" { return mc_fault(decimal_value(key)) }
+            position = hir_field(result, 0, 2)
+        }
+        output = output + "mc-site|" + key + "|" + hir_field(rows, at, 6) + "|" + subject +
+            "|" + carrier + "|" + position + "|" + hir_field(rows, at, 3) + "\n"
+        let mut arm = hir_record_start(rows, "arm", at)
+        while arm >= 0 && (next < 0 || arm < next) {
+            let following = hir_record_start(rows, "arm", arm + 1)
+            let mut limit = following
+            if limit < 0 || (next >= 0 && next < limit) { limit = next }
+            if limit < 0 { limit = len(rows) }
+            let plan = mc_arm_plan(source, text_slice(rows, arm, limit), subject, key, joins, result, trace)
+            if starts_with(plan, "error[") { return plan }
+            output = output + plan
+            arm = following
+        }
+        at = next
+    }
+    let mut branch = hir_record_start(joins, "mc-if", 0)
+    while branch >= 0 {
+        output = output + text_slice(joins, branch, capture_line_end(joins, branch) + 1)
+        branch = hir_record_start(joins, "mc-if", branch + 1)
+    }
+    return output
+}
+
+# Even a flat arm needs an ordered store when a second operation
+# could run after a checked failure or before an earlier effect.
+fn mc_needs_plan(source: Text, rows: Text, joins: Text) -> Bool {
+    let mut a = hir_record_start(joins, "arm-result", 0)
+    while a >= 0 {
+        # A nested match has its own arm rows. Its branches are alternatives.
+        let start = ao_number(joins, a, 5)
+        if token_text(source, start) != "match" &&
+           condition_needs_steps(source, start, ao_number(joins, a, 6)) { return true }
+        a = hir_record_start(joins, "arm-result", a + 1)
+    }
+    let mut m = hir_record_start(rows, "match", 0)
+    while m >= 0 {
+        if mc_part(rows, m, 3) == "take" { return true }
+        m = hir_record_start(rows, "match", m + 1)
+    }
+    return false
+}
+
+# A pattern binder is shared across alternatives, including uses in the
+# guard. Replace shadowed lexical uses only in the lowering environment.
+fn mc_scope(hir: Text, plan: Text) -> Text {
+    if !contains(plan, "mc-site|") { return hir + plan }
+    let index = "\n" + plan
+    let mut out = ""
+    let mut line = 0
+    while line < len(hir) {
+        let tag = mc_part(hir, line, 0)
+        let mut omit = false
+        if tag == "use" || tag == "candidate-use" {
+            omit = th_row(index, "mc-use|" + mc_part(hir, line, 1), 0) >= 0
+        }
+        let next = capture_line_end(hir, line) + 1
+        if !omit { out = out + text_slice(hir, line, next) }
+        line = next
+    }
+    line = th_row(index, "mc-binding", 0)
+    while line >= 0 {
+        let id = mc_part(index, line, 1)
+        out = out + "binding|p" + id + "|-1|" + mc_part(index, line, 2) + "|immutable|" +
+            mc_part(index, line, 3) + "|" + mc_part(index, line, 4) + "|initialized|" +
+            id + "|" + mc_part(index, line, 5) + "|" + mc_part(index, line, 5) + "\n"
+        line = th_row(index, "mc-binding", line)
+    }
+    line = th_row(index, "mc-use", 0)
+    while line >= 0 {
+        out = out + "use|" + mc_part(index, line, 1) + "|" + mc_part(index, line, 2) +
+            "|-1|p" + mc_part(index, line, 3) + "|read\n"
+        line = th_row(index, "mc-use", line)
+    }
+    return out + plan
+}
+
+fn mc_at(hir: Text, start: Int) -> Text {
+    return ac_row(hir, "mc-site|" + to_text(start))
+}
+
+
+fn mc_destination(source: Text, plan: Text, start: Int) -> Text {
+    let mut at = start
+    while token_text(source, at) == "(" { at = adt_pattern_next(source, at) }
+    if token_text(source, at) == "if" { return ac_row(plan, "mc-if|" + to_text(at)) }
+    return mc_at(plan, at)
+}
+
+# The loop text arena rolls back after each iteration. A joined Text
+# can replace a mutable binding only inside the block that declares it.
+fn mc_local_update(source: Text, hir: Text, id: Text) -> Bool {
+    if id == "" || !contains(hir, "\nmc-site|") { return false }
+    let decl = decimal_value(hir_binding_field(hir, id, 8))
+    let outer = enclosing_function_open(source, decl)
+    let block = parent_block_open(source, outer, decl)
+    let mut row = th_row(hir, "use", 0)
+    let mut found = false
+    while row >= 0 {
+        if mc_part(hir, row, 4) == id && mc_part(hir, row, 5) == "assign" {
+            let slot = ao_number(hir, row, 1)
+            let eq = adt_pattern_next(source, slot)
+            let site = mc_destination(source, hir, adt_pattern_next(source, eq))
+            if mc_part(site, 0, 5) != "assign" ||
+               parent_block_open(source, outer, slot) != block { return false }
+            found = true
+        }
+        row = th_row(hir, "use", row)
+    }
+    return found
+}
+
+# A constructor or binder in a checked pattern is not an unresolved
+# variable. Outside these spans, keep the ordinary lexical diagnostic.
+fn mc_pattern_name(plan: Text, at: Int) -> Bool {
+    if plan == "" { return false }
+    if th_row(plan, "mc-use|" + to_text(at), 0) >= 0 { return true }
+    let mut arm = th_row(plan, "mc-arm", 0)
+    while arm >= 0 {
+        let mut stop = ao_number(plan, arm, 4)
+        if stop == 0 { stop = ao_number(plan, arm, 7) }
+        if at >= ao_number(plan, arm, 2) && at < stop { return true }
+        arm = th_row(plan, "mc-arm", arm)
+    }
+    return false
+}
+
+fn mc_initializer(source: Text, plan: Text, start: Int) -> Text {
+    if plan == "" { return "" }
+    let site = mc_destination(source, plan, start)
+    if site != "" && mc_part(site, 0, 5) == "let" { return site }
+    return ""
+}
+
+# Lower each side separately. A joined value belongs to the chosen
+# continuation, so none of its calls or exit edges may be hoisted.
+fn mc_conditional(source: Text, hir: Text, start: Int, end: Int, ty: Text, dest: Text,
+        main: Bool, outer: Int, cleanup: Text, comma: Text, failure: Text) -> Text {
+    let cond = adt_pattern_next(source, start)
+    let test = condition_end(source, cond)
+    let middle = if_then_branch_end(source, start)
+    if test < 0 || middle < 0 || middle >= end {
+        return lower_error("E2S28", "value-position if requires an else branch", start)
+    }
+    let mark = skip_lexical_trivia(source, middle)
+    if token_text(source, mark) != "else" || propagation_block_expression_end(source, start, end) != end {
+        return lower_error("E2S28", "value-position if requires an else branch", start)
+    }
+    let yes = adt_pattern_next(source, skip_lexical_trivia(source, test))
+    let mut no = adt_pattern_next(source, mark)
+    let mut limit = end
+    if token_text(source, no) == "{" {
+        no = adt_pattern_next(source, no)
+        limit = adt_pattern_trim(source, no, end - 1)
+    }
+    let check = emit_condition_for(source, hir, cond, test, "kofun_match_condition", failure, "        ",
+                                    main, outer, cleanup, comma)
+    if starts_with(check, "error[") { return check }
+    let first = mc_store(source, hir, yes, adt_pattern_trim(source, yes, middle - 1),
+                         ty, dest, main, outer, cleanup, comma, failure)
+    if starts_with(first, "error[") { return first }
+    let second = mc_store(source, hir, no, limit, ty, dest, main, outer, cleanup, comma, failure)
+    if starts_with(second, "error[") { return second }
+    return "    {\n" + check + "        if (kofun_match_condition) {\n" + first +
+        "        } else {\n" + second + "        }\n    }\n"
+}
+
+fn mc_exit(source: Text, hir: Text, start: Int, end: Int, main: Bool, outer: Int,
+           cleanup: Text, comma: Text, failure: Text) -> Text {
+    let ty = ar_return_type(source, start)
+    let value = adt_pattern_next(source, start)
+    let temp = "kofun_match_exit_" + to_text(start)
+    let stored = mc_store(source, hir, value, end, ty, temp, main, outer, cleanup, comma, failure)
+    if starts_with(stored, "error[") { return stored }
+    return "        " + call_slot_declaration_prefix(source, ty) + temp + " = " +
+        call_slot_zero(source, ty) + ";\n" + stored + "        " + cleanup + "return " + temp + ";\n"
+}
+
+# Only a checked result can be stored. Aggregate arms use the normal layout
+# and initializer routines. An early exit instead lowers the original block,
+# with the enclosing function's cleanup obligations.
+fn mc_store(source: Text, hir: Text, start: Int, end: Int, ty: Text, dest: Text,
+    main: Bool, outer: Int, cleanup: Text, comma: Text, failure: Text) -> Text {
+    let mut at = skip_lexical_trivia(source, start)
+    let mut stop = end
+    while token_text(source, at) == "(" && balanced_end(source, at, "(", ")") == stop {
+        at = adt_pattern_next(source, at)
+        stop = adt_pattern_trim(source, at, stop - 1)
+    }
+    if token_text(source, at) == "if" {
+        return mc_conditional(source, hir, at, stop, ty, dest, main, outer, cleanup, comma, failure)
+    }
+    if token_text(source, at) == "return" {
+        return mc_exit(source, hir, at, stop, main, outer, cleanup, comma, failure)
+    }
+    if token_text(source, at) == "take" {
+        let value = adt_pattern_next(source, at)
+        if th_row(hir, "ao-move|" + to_text(value), 0) >= 0 { at = value }
+    }
+    let inner = mc_at(hir, at)
+    if inner != "" && ao_number(inner, 0, 2) == stop {
+        if mc_part(inner, 0, 4) != ty { return mc_fault(at) }
+        return mc_dispatch(source, hir, inner, dest, main, outer, cleanup, comma, failure)
+    }
+    if ty == "Int" && mc_int_needs_steps(source, hir, at, stop) {
+        let checked = emit_expression(source, hir, at, stop)
+        if starts_with(checked, "error[") { return checked }
+        let temp = "kofun_match_sum_" + to_text(at)
+        let guard = "        if (kofun_failed) return " + failure + ";\n"
+        let steps = emit_condition_int_steps(source, hir, at, stop, temp, "        ", guard, 0, "", 0,
+                                             main, outer, cleanup, comma, failure)
+        if starts_with(steps, "error[") { return steps }
+        return steps + "        " + dest + " = " + temp + ";\n"
+    }
+    if record_declaration_start(source, ty) >= 0 &&
+       record_declaration_start(source, token_text(source, at)) >= 0 {
+        let temp = "r" + to_text(at)
+        let init = lower_record_binding(source, hir, outer, at, ty, temp, main, cleanup, comma, failure)
+        if starts_with(init, "error[") { return init }
+        return init + "        " + dest + " = k_b" + temp + ";\n"
+    }
+    if ty == "Bool" {
+        let test = emit_condition_for(source, hir, at, stop, "kofun_match_test", failure,
+                                      "        ", main, outer, cleanup, comma)
+        if starts_with(test, "error[") { return test }
+        return test + "        " + dest + " = kofun_match_test;\n"
+    }
+    let prep = mc_prepare(source, hir, at, stop, main, outer, cleanup, comma, failure)
+    if starts_with(prep, "error[") { return prep }
+    let mut value = ""
+    if ty == "List[Int]" {
+        value = emit_list_int_value(source, hir, at, stop, true)
+    } else if enum_constructor_count(source, ty) >= 0 {
+        value = emit_enum_value(source, hir, at, stop, ty)
+    } else if record_declaration_start(source, ty) >= 0 {
+        value = emit_record_value(source, hir, at, stop, ty)
+    } else if ty == "Int" || ty == "Text" {
+        value = emit_expression(source, hir, at, stop)
+    } else {
+        return mc_fault(at)
+    }
+    if starts_with(value, "error[") { return value }
+    return prep + "        " + dest + " = " + value + ";\n" +
+        "        if (kofun_failed) return " + failure + ";\n"
+}
+
+# Only a verified return on every edge can close the enclosing block.
+fn mc_terminal(hir: Text, at: Int) -> Bool {
+    let key = "mc-arm|" + to_text(at)
+    let mut arm = th_row(hir, key, 0)
+    if arm < 0 { return false }
+    while arm >= 0 {
+        if mc_part(hir, arm, 6) != "terminal" { return false }
+        arm = th_row(hir, key, arm)
+    }
+    return true
+}
+
+fn mc_dispatch(source: Text, hir: Text, site: Text, dest: Text, main: Bool, outer: Int,
+    cleanup: Text, comma: Text, failure: Text) -> Text {
+    let at = ao_number(site, 0, 1)
+    let subject = mc_part(site, 0, 3)
+    let result = mc_part(site, 0, 4)
+    let mut input = adt_pattern_next(source, at)
+    let mode = mc_part(site, 0, 6)
+    let taking = mode == "take"
+    if taking { input = adt_pattern_next(source, input) }
+    let id = hir_use_binding_id(hir, input)
+    if id == "" || taking != (th_row(hir, "ao-move|" + to_text(input), 0) >= 0) ||
+       (!taking && mode != "read") || mc_part(ac_row(hir, "binding|" + id), 0, 5) != subject {
+        return mc_fault(input)
+    }
+    # Walk only the separators. Losing an arm would leave a gap in the
+    # checked spans and turn an exhaustive match into a partial dispatch.
+    let mut next_arm = adt_pattern_next(source, adt_pattern_next(source, input))
+    let key = "mc-arm|" + to_text(at)
+    let mut arm = th_row(hir, key, 0)
+    if arm < 0 { return mc_fault(at) }
+    let mut ordered = ""
+    let mut cases = ""
+    let mut dense = true
+    let terminal = mc_terminal(hir, at)
+    while arm >= 0 {
+        let last = terminal && th_row(hir, key, arm) < 0
+        let start = ao_number(hir, arm, 7)
+        let end = ao_number(hir, arm, 8)
+        let kind = mc_part(hir, arm, 6)
+        let decl = mc_part(hir, arm, 9)
+        let tag = mc_part(hir, arm, 10)
+        let test = ac_row(hir, "mc-test|" + mc_part(hir, arm, 2))
+        let guard = ao_number(hir, arm, 4)
+        let close = ao_number(hir, arm, 5)
+        let condition = ac_rest(ac_rest(test))
+        let stop = ao_number(hir, arm, 3)
+        if condition == "" || ao_number(hir, arm, 2) != next_arm ||
+           stop <= next_arm || stop >= len(source) ||
+           ((guard != 0 || close != 0) &&
+            (guard <= next_arm || close <= guard || close >= start)) { return mc_fault(start) }
+        if tag != "-" && (guard > 0 || decl != "-" ||
+           condition != mc_tag_test("kofun_match_value", tag)) { return mc_fault(start) }
+        if decl != "-" {
+            let binding = ac_row(hir, "mc-binding|" + decl)
+            let declared = decimal_value(decl)
+            if binding == "" || declared < next_arm || declared >= start ||
+               mc_part(binding, 0, 3) != mc_part(hir, arm, 11) ||
+               mc_part(binding, 0, 4) != mode { return mc_fault(start) }
+        }
+        let mut guard_code = ""
+        if guard > 0 {
+            if condition_end(source, guard) != close {
+                return lower_error("E2S29", "match guard must be Bool or an Int comparison", guard)
+            }
+            guard_code = emit_condition_into(source, hir, guard, close,
+                "kofun_match_guard", failure, "            ")
+            if starts_with(guard_code, "error[") { return guard_code }
+        }
+        let mut body = ""
+        if kind == "value" {
+            body = mc_store(source, hir, start, end, result, dest, main, outer, cleanup, comma, failure)
+        } else if kind == "return" && token_text(source, start) == "return" {
+            let info = ac_row(hir, "mc-return|" + to_text(start))
+            if info == "" || token_text(source, start) != "return" { return mc_fault(start) }
+            let ty = mc_part(info, 0, 2)
+            let value = ao_number(info, 0, 3)
+            let exit = "kofun_match_exit_" + to_text(start)
+            let stored = mc_store(source, hir, value, end, ty, exit, main, outer, cleanup, comma, failure)
+            if starts_with(stored, "error[") { return stored }
+            body = "        " + call_slot_declaration_prefix(source, ty) + exit + " = " +
+                call_slot_zero(source, ty) + ";\n" + stored + "        " + cleanup + "return " + exit + ";\n"
+        } else {
+            let mut open = start
+            if kind == "return" { open = ao_previous(source, outer, start) }
+            if token_text(source, open) != "{" { return mc_fault(start) }
+            body = lower_body(source, hir, open, main, false, outer, cleanup, comma)
+        }
+        if starts_with(body, "error[") { return body }
+        if tag == "-" { dense = false }
+        if dense {
+            let mut label = ""
+            if last { label = " default:" }
+            cases = cases + "        case INT64_C(" + tag + "):" + label + " {\n" + body +
+                "            break;\n        }\n"
+        }
+        if last {
+            if guard > 0 { return mc_fault(start) }
+            ordered = ordered + "        {\n"
+        } else if terminal {
+            ordered = ordered + "        if (" + condition + ") {\n"
+        } else {
+            ordered = ordered + "        if (!kofun_match_selected && " + condition + ") {\n"
+        }
+        if decl != "-" {
+            let carrier = mc_part(hir, arm, 11)
+            ordered = ordered + "            " + call_slot_declaration_prefix(source, carrier) +
+                "k_bp" + decl + " = " + mc_part(hir, arm, 12) + ";\n            (void)k_bp" + decl + ";\n"
+        }
+        if guard > 0 {
+            ordered = ordered + guard_code + "            if (kofun_match_guard) {\n"
+        }
+        if !terminal { ordered = ordered + "            kofun_match_selected = true;\n" }
+        ordered = ordered + body
+        if guard > 0 { ordered = ordered + "            }\n" }
+        ordered = ordered + "        }\n"
+        next_arm = skip_lexical_trivia(source, stop)
+        if token_text(source, next_arm) == "," { next_arm = adt_pattern_next(source, next_arm) }
+        arm = th_row(hir, key, arm)
+    }
+    if next_arm + 1 != ao_number(site, 0, 2) { return mc_fault(at) }
+    let head = "    {\n        const " + enum_c_type_name(source, subject) +
+        " kofun_match_value = k_b" + id + ";\n"
+    if dense {
+        return head + "        switch (kofun_match_value.tag) {\n" + cases + "        }\n    }\n"
+    }
+    let mut selected = ""
+    if !terminal { selected = "        bool kofun_match_selected = false;\n" }
+    return head + "        (void)kofun_match_value;\n" + selected + ordered + "    }\n"
+}
+
+# Evaluate the operands of a checked sum or product as individual steps.
+# A failed or returning left operand cannot start the next match.
+fn mc_int_needs_steps(source: Text, hir: Text, start: Int, end: Int) -> Bool {
+    # A selected arm or an adjacent argument can itself contain several effects.
+    if !mc_has_site(hir, start, end) { return condition_needs_steps(source, start, end) }
+    let left = unary_end(source, start)
+    return left > start && left < end && arithmetic_expression_end(source, start) == end &&
+        !text_operand(source, hir, enclosing_function_open(source, start), start)
+}
+
+fn mc_span(source: Text, at: Int) -> Int {
+    return expression_end(source, at)
+}
+
+# A match inside a call may leave the enclosing function. Store each
+# argument at its source position before advancing, then let the ordinary
+# call emitter read the checked ABI vector.
+fn mc_has_site(hir: Text, start: Int, end: Int) -> Bool {
+    let mut p = th_row(hir, "mc-site", 0)
+    while p >= 0 {
+        let at = ao_number(hir, p, 1)
+        if at >= start && at < end { return true }
+        p = th_row(hir, "mc-site", p)
+    }
+    return false
+}
+
+fn mc_argument_plan(source: Text, hir: Text, open: Int, count: Int) -> Bool {
+    if count < 1 || !contains(hir, "\nmc-site|") { return false }
+    if count == 1 {
+        let mut first = labelled_argument_value(source, adt_pattern_next(source, open))
+        while token_text(source, first) == "(" { first = adt_pattern_next(source, first) }
+        if token_text(source, first) != "if" { return false }
+    }
+    return mc_has_site(hir, open, balanced_end(source, open, "(", ")"))
+}
+
+fn mc_arguments(source: Text, hir: Text, call: Int, open: Int, close: Int,
+        main: Bool, outer: Int, cleanup: Text, comma: Text, failure: Text) -> Text {
+    let name = token_text(source, call)
+    let count = function_arity(source, name)
+    let mut code = ""
+    let mut arg = adt_pattern_next(source, open)
+    let mut i = 0
+    while arg < close {
+        let sep = argument_separator(source, arg, close)
+        if sep <= arg { return mc_fault(arg) }
+        let start = labelled_argument_value(source, arg)
+        let stop = adt_pattern_trim(source, start, sep)
+        let slot = labelled_argument_slot(source, name, arg, i)
+        if slot < 0 || slot >= count { return mc_fault(arg) }
+        let dest = "kofun_call_arg_" + to_text(call) + "_" + to_text(slot)
+        let ty = function_parameter_type(source, name, slot)
+        let mut first = start
+        while token_text(source, first) == "(" { first = adt_pattern_next(source, first) }
+        if value_control(token_text(source, first)) ||
+           (ty == "Int" && mc_int_needs_steps(source, hir, start, stop)) {
+            let stored = mc_store(source, hir, start, stop, ty, dest, main, outer, cleanup, comma, failure)
+            if starts_with(stored, "error[") { return stored }
+            code = code + stored
+        } else {
+            let prep = mc_prepare(source, hir, start, stop, main, outer, cleanup, comma, failure)
+            if starts_with(prep, "error[") { return prep }
+            let value = emit_argument(source, hir, start, stop, name, slot, false)
+            if starts_with(value, "error[") { return value }
+            code = code + prep + "    " + dest + " = " + value + ";\n" +
+                "    if (kofun_failed) return " + failure + ";\n"
+        }
+        i = i + 1
+        arg = adt_pattern_next(source, sep)
+    }
+    if i != count { return mc_fault(call) }
+    return code
+}
+
+# A Text chain that contains a match has to start before the match.
+# Bound it at the enclosing argument, comparison or grouped expression.
+fn mc_text_end(source: Text, hir: Text, start: Int, end: Int) -> Int {
+    if !contains(hir, "\nmc-site|") { return -1 }
+    let first = product_end(source, start)
+    if first <= start || first >= end || token_text(source, skip_trivia(source, first)) != "+" { return -1 }
+    let stop = arithmetic_expression_end(source, start)
+    if stop <= first || stop > end || !mc_has_site(hir, start, stop) ||
+        !text_operand(source, hir, enclosing_function_open(source, start), start) { return -1 }
+    return stop
+}
+
+# Preserve grouping and check each intermediate concatenation before
+# entering the next operand. A nested match can return from the function.
+fn mc_text_steps(source: Text, hir: Text, start: Int, end: Int, dest: Text,
+                  main: Bool, outer: Int, cleanup: Text, comma: Text, failure: Text) -> Text {
+    let mut at = start
+    let mut limit = end
+    while token_text(source, at) == "(" && balanced_end(source, at, "(", ")") == limit {
+        at = adt_pattern_next(source, at)
+        limit = adt_pattern_trim(source, at, limit - 1)
+    }
+    let mut stop = product_end(source, at)
+    if stop <= at || stop >= limit {
+        return mc_store(source, hir, at, limit, "Text", dest, main, outer, cleanup, comma, failure)
+    }
+    let mut code = mc_text_steps(source, hir, at, stop, dest, main, outer, cleanup, comma, failure)
+    if starts_with(code, "error[") { return code }
+    while stop < limit {
+        let op = skip_trivia(source, stop)
+        if token_text(source, op) != "+" { return lower_error("E2S155", "only operator `+` is defined on Text", op) }
+        let next = adt_pattern_next(source, op)
+        stop = product_end(source, next)
+        if stop <= next || stop > limit { return mc_fault(next) }
+        let right = "kofun_match_text_" + to_text(next)
+        let term = mc_text_steps(source, hir, next, stop, right, main, outer, cleanup, comma, failure)
+        if starts_with(term, "error[") { return term }
+        code = code + "        const char *" + right + " = \"\";\n" + term +
+            "        " + dest + " = kofun_text_concat(" + dest + ", " + right + ");\n" +
+            "        if (kofun_failed) return " + failure + ";\n"
+    }
+    return code
+}
+
+fn mc_list_elements(source: Text, hir: Text, open: Int, close: Int, main: Bool, outer: Int,
+                    cleanup: Text, comma: Text, failure: Text) -> Text {
+    let mut code = ""
+    let mut at = adt_pattern_next(source, open)
+    while at < close {
+        let end = expression_end(source, at)
+        if end <= at || end > close { return mc_fault(at) }
+        let ty = initializer_type_bounded(source, hir, outer, at, end)
+        let dest = "kofun_list_element_" + to_text(at)
+        if ty == "Int" {
+            let value = emit_expression(source, hir, at, end)
+            if starts_with(value, "error[") { return value }
+            let steps = mc_int_member(source, hir, at, end, value, dest, main, outer, cleanup, comma, failure)
+            if starts_with(steps, "error[") { return steps }
+            code = code + steps
+        } else {
+            let prep = mc_prepare(source, hir, at, end, main, outer, cleanup, comma, failure)
+            if starts_with(prep, "error[") { return prep }
+            let value = emit_expression(source, hir, at, end)
+            if starts_with(value, "error[") { return value }
+            code = code + prep + "    " + call_slot_declaration_prefix(source, ty) + dest + " = " + value + ";\n" +
+                "    if (kofun_failed) return " + failure + ";\n"
+        }
+        at = adt_pattern_next(source, skip_trivia(source, end))
+    }
+    return code
+}
+
+fn mc_prepare(source: Text, hir: Text, start: Int, end: Int, main: Bool, outer: Int,
+              cleanup: Text, comma: Text, failure: Text) -> Text {
+    if !mc_has_site(hir, start, end) { return "" }
+    let mut code = ""
+    let mut at = start
+    while at < end {
+        let mut next = adt_pattern_next(source, at)
+        let text_end = mc_text_end(source, hir, at, end)
+        if text_end > at {
+            let dest = "kofun_match_text_" + to_text(at)
+            let steps = mc_text_steps(source, hir, at, text_end, dest, main, outer, cleanup, comma, failure)
+            if starts_with(steps, "error[") { return steps }
+            code = code + "        const char *" + dest + " = \"\";\n" + steps
+            next = skip_trivia(source, text_end)
+        } else if token_text(source, at) == "match" && mc_at(hir, at) != "" {
+            let site = mc_at(hir, at)
+            let ty = mc_part(site, 0, 4)
+            let dest = "kofun_match_result_" + to_text(at)
+            let close = ao_number(site, 0, 2)
+            if mc_part(site, 0, 5) == "statement" { return lower_error("E2S12", "invalid Int expression", at) }
+            if close > end || ty == "-" { return mc_fault(at) }
+            let body = mc_dispatch(source, hir, site, dest, main, outer, cleanup, comma, failure)
+            if starts_with(body, "error[") { return body }
+            code = code + "    " + call_slot_declaration_prefix(source, ty) + dest + " = " +
+                call_slot_zero(source, ty) + ";\n" + body
+            next = skip_trivia(source, close)
+        } else if token_text(source, at) == "[" && mc_list_plan(source, hir, at) {
+            let stop = balanced_end(source, at, "[", "]")
+            if stop > end { return mc_fault(at) }
+            let elements = mc_list_elements(source, hir, at, stop - 1, main, outer, cleanup, comma, failure)
+            if starts_with(elements, "error[") { return elements }
+            code = code + elements
+            next = skip_trivia(source, stop)
+        } else if token_kind(source, at) == "identifier" && token_text(source, next) == "(" &&
+                  hir_use_binding_id(hir, at) == "" &&
+                  mc_argument_plan(source, hir, next, function_arity(source, token_text(source, at))) {
+            let stop = balanced_end(source, next, "(", ")")
+            if stop > end { return mc_fault(at) }
+            let args = mc_arguments(source, hir, at, next, stop - 1, main, outer, cleanup, comma, failure)
+            if starts_with(args, "error[") { return args }
+            code = code + args
+            next = skip_trivia(source, stop)
+        } else if token_text(source, next) == "(" && token_kind(source, at) == "identifier" {
+            # The call opener is not a grouped left operand of the following +.
+            next = adt_pattern_next(source, next)
+        }
+        if next <= at { return mc_fault(at) }
+        at = next
+    }
+    return code
+}
+
+fn mc_statement(source: Text, hir: Text, from: Int, main: Bool, returns_bool: Bool, outer: Int,
+                 cleanup: Text, comma: Text, failure: Text) -> Text {
+    let word = token_text(source, from)
+    let mut at = from
+    let mut binding = ""
+    let mut target = ""
+    if word == "return" {
+        at = adt_pattern_next(source, from)
+    } else if word == "let" {
+        let eq = propagation_let_head_end(source, from, len(source))
+        if token_text(source, eq) != "=" { return "" }
+        let mut decl = adt_pattern_next(source, from)
+        if token_text(source, decl) == "mut" { decl = adt_pattern_next(source, decl) }
+        binding = hir_definition_id_at(hir, decl)
+        at = adt_pattern_next(source, eq)
+    } else if word != "match" {
+        let eq = adt_pattern_next(source, from)
+        if token_text(source, eq) == "=" {
+            binding = hir_use_binding_id(hir, from)
+            at = adt_pattern_next(source, eq)
+        } else if token_text(source, eq) != "(" || (word != "print" && token_kind(source, from) != "identifier") { return "" }
+    }
+    let end = mc_span(source, at)
+    if end <= at { return "" }
+    # A record constructor prepares each field at its assignment.
+    if word == "let" && binding != "" && mc_has_site(hir, at, end) {
+        let record = hir_binding_field(hir, binding, 5)
+        if record_declaration_start(source, record) >= 0 &&
+           annotation_type_text(source, at) == record { return "" }
+    }
+    let mut value = at
+    let mut stop = end
+    while token_text(source, value) == "(" && balanced_end(source, value, "(", ")") == stop {
+        value = adt_pattern_next(source, value)
+        stop = adt_pattern_trim(source, value, stop - 1)
+    }
+    # A predicate may span many operands. Its emitter schedules each match
+    # inside the operand that actually evaluates it.
+    if !value_control(token_text(source, value)) &&
+       (hir_binding_is_bool(hir, binding) || (returns_bool &&
+        (word == "return" || (at == from && bool_result_end(source, hir, outer, from) >= 0)))) {
+        return ""
+    }
+    let staged = mc_has_site(hir, at, end) &&
+        (token_text(source, value) == "if" || mc_int_needs_steps(source, hir, value, stop))
+    if word == "return" && staged {
+        let result = mc_exit(source, hir, from, end, main, outer, cleanup, comma, failure)
+        if starts_with(result, "error[") { return result }
+        return to_text(end) + "|return\n" + result
+    }
+    let site = mc_at(hir, value)
+    let choose = binding != "" && staged
+    if !choose && (site == "" || ao_number(site, 0, 2) != stop) {
+        let prep = mc_prepare(source, hir, at, end, main, outer, cleanup, comma, failure)
+        if prep == "" || starts_with(prep, "error[") { return prep }
+        return to_text(from) + "|prefix\n" + prep
+    }
+    at = value
+    let mut ty = mc_part(site, 0, 4)
+    if choose { ty = hir_binding_field(hir, binding, 5) }
+    if word != "let" && binding != "" && hir_binding_field(hir, binding, 4) != "mutable" {
+        return "error[E2S22]: cannot assign to immutable binding `" + word + "` at byte " +
+            to_text(from) + "; declare it with `let mut`"
+    }
+    let mut code = ""
+    let mut tail = ""
+    if word != "match" {
+        target = "kofun_match_result_" + to_text(at)
+        code = "    " + call_slot_declaration_prefix(source, ty) + target + " = " +
+            call_slot_zero(source, ty) + ";\n"
+        if word == "return" {
+            tail = "    " + cleanup + "return " + target + ";\n"
+        } else {
+            if binding == "" { return mc_fault(from) }
+            let mut prefix = ""
+            if word == "let" { prefix = call_slot_declaration_prefix(source, ty) }
+            tail = "    " + prefix + "k_b" + binding + " = " + target + ";\n    (void)k_b" + binding + ";\n"
+        }
+    }
+    let mut body = ""
+    if choose {
+        body = mc_store(source, hir, at, stop, ty, target, main, outer, cleanup, comma, failure)
+    } else {
+        body = mc_dispatch(source, hir, site, target, main, outer, cleanup, comma, failure)
+    }
+    if starts_with(body, "error[") { return body }
+    if word == "match" && token_text(source, skip_trivia(source, end)) == "}" && mc_terminal(hir, at) {
+        return to_text(end) + "|return\n" + body
+    }
+    return to_text(end) + "|" + word + "\n" + code + body + tail
+}
+
+fn mc_constructor(hir: Text, at: Int) -> Bool {
+    let mut early = th_row(hir, "mc-return", 0)
+    while early >= 0 {
+        if ao_number(hir, early, 3) == at { return true }
+        early = th_row(hir, "mc-return", early)
+    }
+    let mut arm = th_row(hir, "mc-arm", 0)
+    while arm >= 0 {
+        if ao_number(hir, arm, 7) == at && mc_part(hir, arm, 6) == "value" { return true }
+        arm = th_row(hir, "mc-arm", arm)
+    }
+    return false
+}
+
+# #1287. Only a whole argument supplies its owner's identity. Confirm
+# grouping on both sides so a following operator still derives a new value.
+fn mc_taking_slot(source: Text, hir: Text, start: Int, stop: Int) -> Bool {
+    let from = enclosing_function_open(source, start)
+    let mut at = start
+    let mut after = skip_lexical_trivia(source, stop)
+    while token_text(source, after) == ")" {
+        let left = ao_previous(source, from, at)
+        if left <= from || token_text(source, left) != "(" { break }
+        let head = ao_previous(source, from, left)
+        if head < from || token_kind(source, head) == "identifier" || token_text(source, head) == "]" { break }
+        at = left
+        after = adt_pattern_next(source, after)
+    }
+    if token_text(source, after) != ")" && token_text(source, after) != "," { return false }
+    if call_argument_expected_mode(source, at) != "take" { return false }
+    if token_text(source, start) == "take" && call_argument_expected_type(source, at) != "Text" { return false }
+    let callee = call_argument_parameter_property(source, at, "callee")
+    return callee != "" && hir_use_binding_id(hir, decimal_value(callee)) == ""
+}
+
+# Keep the span of the transferred identifier. The next possible use
+# begins after the whole argument, including nested sibling alternatives.
+fn mc_take_values(source: Text, hir: Text, start: Int, limit: Int, root: Int, stop: Int) -> Text {
+    let mut at = start
+    let mut end = limit
+    let mut explicit = false
+    while at < end {
+        if token_text(source, at) == "(" && balanced_end(source, at, "(", ")") == end {
+            at = adt_pattern_next(source, at)
+            end = adt_pattern_trim(source, at, end - 1)
+        } else if !explicit && token_text(source, at) == "take" && token_end(source, at) < end {
+            explicit = true
+            at = adt_pattern_next(source, at)
+        } else { break }
+    }
+    if at >= end { return "" }
+    let site = mc_at(hir, at)
+    if site != "" && ao_number(site, 0, 2) == end {
+        let key = "mc-arm|" + to_text(at)
+        let mut row = th_row(hir, key, 0)
+        let mut output = ""
+        while row >= 0 {
+            if mc_part(hir, row, 6) == "value" {
+                output = output + mc_take_values(source, hir, ao_number(hir, row, 7),
+                    ao_number(hir, row, 8), root, stop)
+            }
+            row = th_row(hir, key, row)
+        }
+        return output
+    }
+    if token_text(source, at) == "if" && propagation_block_expression_end(source, at, end) == end {
+        let test = condition_end(source, adt_pattern_next(source, at))
+        let middle = if_then_branch_end(source, at)
+        if test < 0 || middle <= test || middle >= end { return "" }
+        let mark = skip_lexical_trivia(source, middle)
+        if token_text(source, mark) != "else" { return "" }
+        let yes = adt_pattern_next(source, skip_lexical_trivia(source, test))
+        let mut no = adt_pattern_next(source, mark)
+        if token_text(source, no) == "{" {
+            no = adt_pattern_next(source, no)
+            end = adt_pattern_trim(source, no, end - 1)
+        }
+        return mc_take_values(source, hir, yes, adt_pattern_trim(source, yes, middle - 1), root, stop) +
+            mc_take_values(source, hir, no, end, root, stop)
+    }
+    if token_end(source, at) != end || token_kind(source, at) != "identifier" { return "" }
+    let id = hir_use_binding_id(hir, at)
+    if id == "" || starts_with(id, "p") ||
+       (hir_binding_field(hir, id, 5) != "Text" && !move_positional_owner(source, hir, id)) { return "" }
+    let mut next = stop
+    if !fixed_ok_move_position(source, hir, id, root) { next = -1 }
+    return "\nmc-take|" + to_text(at) + "|" + to_text(next)
+}
+
+# Both a direct match and a value if can own the call argument.
+fn mc_argument_moves(source: Text, hir: Text, tag: Text) -> Text {
+    let mut output = ""
+    let mut row = th_row(hir, tag, 0)
+    while row >= 0 {
+        let start = ao_number(hir, row, 1)
+        let stop = ao_number(hir, row, 2)
+        if mc_part(hir, row, 5) == "argument" && mc_taking_slot(source, hir, start, stop) {
+            output = output + mc_take_values(source, hir, start, stop, start, stop)
+        }
+        row = th_row(hir, tag, row)
+    }
+    return output
+}
+
+fn mc_join_moves(source: Text, hir: Text) -> Text {
+    return mc_argument_moves(source, hir, "mc-site") + mc_argument_moves(source, hir, "mc-if")
+}
+
+fn mc_take_after(moves: Text, at: Int) -> Int {
+    if moves == "" { return 0 }
+    let row = th_row(moves, "mc-take|" + to_text(at), 0)
+    if row < 0 { return 0 }
+    return ao_number(moves, row, 2)
+}
+
+fn mc_marker_spelling(source: Text, hir: Text, marker: Int, first: Int) -> Bool {
+    return token_text(source, first) != "(" || (first != token_end(source, marker) &&
+        function_start_named(source, "take") < 0 && hir_use_binding_id(hir, marker) == "")
+}
+
+# Keep the original spans through all ownership checks. A move of the
+# selected Text payload can supply a declared take argument. A subject
+# snapshot, a projection, or a read slot cannot authorize this spelling.
+fn mc_transfer_marker(source: Text, hir: Text, joined: Text, marker: Int) -> Bool {
+    let first = adt_pattern_next(source, marker)
+    if !mc_marker_spelling(source, hir, marker, first) { return false }
+    let mut target = first
+    while token_text(source, target) == "(" { target = adt_pattern_next(source, target) }
+    let id = hir_use_binding_id(hir, target)
+    if id == "" || hir_binding_field(hir, id, 5) != "Text" { return false }
+    if mc_take_after(joined, target) > 0 { return true }
+    let use = ac_row(hir, "mc-use|" + to_text(target))
+    let move = ac_row(hir, "ao-move|" + to_text(target))
+    if use == "" || "p" + mc_part(use, 0, 3) != id || hir_binding_field(hir, id, 6) != "take" ||
+       mc_part(move, 0, 2) != "checked" { return false }
+    let place = ao_operand(source, enclosing_function_open(source, target), target, "Text")
+    if ao_number(place, 0, 0) != first || hir_field(place, 0, 2) != "whole" { return false }
+    let after = ao_number(place, 0, 1)
+    if mc_taking_slot(source, hir, marker, after) { return true }
+    # A grouped arm result can already transfer its own payload.
+    if token_text(source, first) != "(" { return false }
+    let mut row = th_row(hir, "mc-arm", 0)
+    while row >= 0 {
+        let mut at = ao_number(hir, row, 7)
+        let mut end = ao_number(hir, row, 8)
+        if at <= marker && target < end && mc_part(hir, row, 6) == "value" {
+            while token_text(source, at) == "(" && balanced_end(source, at, "(", ")") == end {
+                at = adt_pattern_next(source, at)
+                end = adt_pattern_trim(source, at, end - 1)
+            }
+            if at == marker && skip_lexical_trivia(source, end) == after { return true }
+        }
+        row = th_row(hir, "mc-arm", row)
+    }
+    return false
+}
+
+# The call reader sees the value in its original position. Both the
+# lexical and public observation documents still refer to the input.
+fn mc_transfer_view(source: Text, hir: Text) -> Text {
+    if !contains(hir, "\nmc-site|") || !contains(source, "take") { return source }
+    let joined = mc_join_moves(source, hir)
+    let mut out = ""
+    let mut keep = 0
+    let mut at = skip_lexical_trivia(source, 0)
+    while at < len(source) {
+        if token_text(source, at) == "take" && mc_transfer_marker(source, hir, joined, at) {
+            out = out + text_slice(source, keep, at) + "    "
+            keep = token_end(source, at)
+        }
+        at = adt_pattern_next(source, at)
+    }
+    if keep == 0 { return source }
+    return out + text_slice(source, keep, len(source))
 }
 
 fn ac_checked(source: Text) -> Text {
@@ -48582,6 +50197,45 @@ fn executable_adt_visit(source: Text, identity: Text, rows: Text, stack: Text, a
     return aggregate_append_instance(result, identity, decl, "E2S208")
 }
 
+# #1287. The flat carrier cannot store another enum by value. A named
+# payload only needs a concrete layout when a function uses the outer type.
+fn adt_layout_used(source: Text, name: Text) -> Bool {
+    let mut at = next_function_start(source, 0)
+    while at < len(source) {
+        let end = function_end(source, at)
+        if end <= at { return false }
+        while at < end {
+            let token = token_text(source, at)
+            at = skip_trivia(source, token_end(source, at))
+            if (token == ":" || token == "->") && token_text(source, at) == name { return true }
+        }
+        at = next_function_start(source, end)
+    }
+    return false
+}
+
+fn needs_adt_layout(source: Text, decl: Int) -> Bool {
+    if decl < 0 || !adt_declaration_at(source, decl) { return false }
+    if type_parameter_open(source, decl) >= 0 { return executable_adt_generic(source, decl) }
+    let mut pipe = skip_trivia(source, token_end(source, type_equals_token(source, decl)))
+    let end = type_declaration_end(source, decl)
+    while pipe < end && token_text(source, pipe) == "|" {
+        let ctor = skip_trivia(source, token_end(source, pipe))
+        let next = enum_constructor_token_end(source, ctor)
+        let open = skip_trivia(source, token_end(source, ctor))
+        if open < next {
+            let member = skip_trivia(source, token_end(source, open))
+            let typed = payload_member_type_token(source, member, next)
+            if typed > member && !admissible_composite_member_token(source, typed) {
+                let nested = adt_declaration_start(source, token_text(source, typed))
+                if nested >= 0 { return adt_layout_used(source, type_name(source, decl)) }
+            }
+        }
+        pipe = skip_trivia(source, next)
+    }
+    return false
+}
+
 # The first pass checks layout. Require an owning payload transfer only
 # when emitting C, after the original type and ownership diagnostics.
 fn executable_record_instances(source: Text, emitting: Bool) -> Text {
@@ -48600,7 +50254,7 @@ fn executable_record_instances(source: Text, emitting: Bool) -> Text {
         if start >= 0 && type_parameter_open(source, start) >= 0 && !record_declaration_at(source, start) && !adt_declaration_at(source, start) {
             return type_parameter_list_error(source, start)
         }
-        if start >= 0 && executable_adt_generic(source, start) { has_adt = true }
+        if needs_adt_layout(source, start) { has_adt = true }
         let end = top_level_end(source, declaration)
         if end <= declaration { break }
         declaration = skip_trivia(source, end)
@@ -48680,13 +50334,12 @@ fn executable_record_instances(source: Text, emitting: Bool) -> Text {
 }
 
 fn aggregate_layout_enabled(source: Text, adt_only: Bool) -> Bool {
-    if !contains(source, "[") || !contains(source, "type") { return false }
+    if !contains(source, "type") || (!contains(source, "[") && !contains(source, "|")) { return false }
     let mut cursor = after_optional_module_header(source, 0)
     while cursor < len(source) {
         let start = type_declaration_start(source, cursor)
         if !adt_only && executable_record_generic(source, start) { return true }
-        # #1270: an executable generic ADT enables the layout pass too.
-        if executable_adt_generic(source, start) { return true }
+        if needs_adt_layout(source, start) { return true }
         let end = top_level_end(source, cursor)
         if end <= cursor { return false }
         cursor = skip_trivia(source, end)

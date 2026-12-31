@@ -480,14 +480,13 @@ for (const [name, input, at] of [
     ["mixed", positions.replace("fn make()", "type Color = | Red | Blue\nfn make()"), 199],
 ]) {
     compare(fixture(name + "-value", input));
+    execute(name + "-match-take", "9\n", input.replace(inspect, inspect.replace("match a", "match take a")));
     for (const [label, statement, diagnostic, byte] of [
         ["binding", "print(a)", "concrete enum binding `a` is match-only in this Core slice", at],
         ["empty", "print(None)", "concrete enum constructor `None` " + onlyTyped, at],
         ["full", "print(Some(1))", "concrete enum constructor `Some` " + onlyTyped, at],
         ["call", "print(make())", "enum call requires an enum value position", at],
         ["argument", "print(echo(make()))", "enum call requires an enum value position", at + 5],
-        ["match-take", inspect.replace("match a", "match take a"),
-            "`match take` scrutinee must be the bounded Result[Fixed[S], DecimalError]", at + 5],
     ]) {
         reject(input, name + "-bad-" + label, inspect, statement,
             "error[E2S32]: " + diagnostic + " at byte " + byte);
