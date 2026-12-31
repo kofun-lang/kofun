@@ -6305,6 +6305,8 @@ static char *bytes_access_error(
  * is above the definitions; the set membership and the family lowering are
  * the two the call site needs. */
 static bool bytes_mutation_builtin(const char *name);
+static bool builtin_print_call(const char *source, int64_t at);
+static char *unknown_lexical_binding(const char *source, int64_t cursor);
 static bool bytes_family_builtin(const char *name);
 static bool call_resolves_to_builtin(
     const char *source,
@@ -10654,15 +10656,8 @@ static char *emit_argument(
                 free(value_binding);
                 return output.data;
             }
-            /* A module constant lowers to its own file-scope C constant. */
-            if (constant_is_declared(source, name)) {
-                char *c_name = c_identifier_name(name);
-                char *lowered = constant_c_name(c_name);
-                free(c_name);
-                free(name);
-                free(value_binding);
-                return lowered;
-            }
+            /* Let emit_primary lower module constants. The name may only
+             * start the argument, as in keep(n + 1) or keep(print(n)). */
             free(name);
         }
         free(value_binding);
@@ -12972,6 +12967,13 @@ static char *emit_primary(
         free(conversion);
         char *name = token_copy(source, cursor);
         int64_t open = skip_trivia(source, token_end(source, cursor));
+        if (open < end && builtin_print_call(source, cursor)) {
+            free(name);
+            int64_t close = balanced_end(source, open, "(", ")");
+            char *error = lower_error("E2S15", "builtin `print` returns Void and cannot be used as a value", cursor);
+            stage2_diagnostic_set("E2S15", cursor, close > cursor ? close : end, true, error);
+            return error;
+        }
         if (open < end && token_equal(source, open, "(") &&
             strcmp(name, "validate_unicode_source") == 0 && call_resolves_to_builtin(source, hir, cursor, name)) {
             int64_t argument = skip_trivia(source, token_end(source, open));
@@ -13908,6 +13910,12 @@ static char *emit_primary(
                 free(name);
                 free(output.data);
                 return lowered;
+            }
+            if (binding_id[0] == '\0' && strcmp(name, "print") == 0) {
+                free(binding_id);
+                free(name);
+                free(output.data);
+                return unknown_lexical_binding(source, cursor);
             }
             if (binding_id[0] == '\0' && function_result_is_bool(source, name)) {
                 free(binding_id);
@@ -16431,6 +16439,24 @@ static bool fixed_result_arm_pattern(const char *source, int64_t cursor) {
  * function goes through ordinary validation and discard checking. */
 static bool builtin_print_head(const char *source, int64_t at) {
     return token_equal(source, at, "print") && function_start_named(source, "print") < 0;
+}
+
+/* Only a call yields Void. A bare name in a value arm is a read. */
+static bool builtin_print_call(const char *source, int64_t at) {
+    return builtin_print_head(source, at) &&
+        token_equal(source, skip_trivia(source, token_end(source, at)), "(");
+}
+
+/* Preserve E2S13 for malformed statements, but let the normal assignment
+ * checker handle a resolved target, including an indexed one. */
+static bool builtin_print_statement(const char *source, const char *hir, int64_t at) {
+    if (!builtin_print_head(source, at)) return false;
+    int64_t next = skip_trivia(source, token_end(source, at));
+    if (!token_equal(source, next, "=") && !token_equal(source, next, "[")) return true;
+    char *binding = hir_use_binding_id(hir, at);
+    bool unresolved = !binding[0] || !strcmp(binding, "-1");
+    free(binding);
+    return unresolved;
 }
 
 static char *validate_core_calls(const char *source, const char *hir, const char *values) {
@@ -19658,7 +19684,7 @@ static char *value_if_branch_end(
     int64_t *end
 ) {
     int64_t cursor = skip_trivia(source, start);
-    if (builtin_print_head(source, cursor)) {
+    if (builtin_print_call(source, cursor)) {
         return lower_error(
             "E2S28",
             "value-position if branch must produce Int, not Void",
@@ -23051,6 +23077,10 @@ static char *initializer_type_bounded(
                 return constructor_type;
             }
             free(constructor_type);
+            if (!lexical && !strcmp(name, "print")) {
+                free(name);
+                return owned_text("Void");
+            }
             const char *builtin =
                 !lexical && call_resolves_to_builtin(
                     source,
@@ -25859,11 +25889,8 @@ static char *build_scope_hir_candidates(
                     cursor
                 );
                 bool lambda_token = lambda_declaration_syntax_token_mode(source, function_open, cursor, scoped_analysis);
-                /* A print statement owns its syntax errors (E2S13). A value
-                 * named print goes through ordinary lexical resolution. */
-                bool print_head = builtin_print_head(source, cursor) &&
-                    (token_equal(source, skip_trivia(source, token_end(source, cursor)), "(") ||
-                     bytes_private_result_statement_boundary(source, preceding, cursor));
+                /* A branch can begin with a read of a binding named print. */
+                bool print_head = builtin_print_call(source, cursor);
                 /* A typed enum initializer in an arm may read its payload.
                  * Ordinary lowering checks these tokens separately. */
                 bool arm_value = check_pattern_calls && preceding >= 0 &&
@@ -26144,8 +26171,11 @@ static char *build_scope_hir_candidates(
                                 if (bit_error != NULL) return bit_error;
                                 return unknown_lexical_binding(source, cursor);
                             }
-                            /* Preserve E2S218 for print in a pure callable slot. */
-                            if (unbound_print < 0) unbound_print = cursor;
+                            /* Leave malformed statement heads to E2S13 and
+                             * give pure callable slots their earlier E2S218. */
+                            if (unbound_print < 0 &&
+                                !bytes_private_result_statement_boundary(source, preceding, cursor))
+                                unbound_print = cursor;
                         }
                         free(owner);
                     }
@@ -27237,7 +27267,7 @@ static char *parse_value_arm(
         free(result);
         arm_end = nested.end;
     } else {
-        if (builtin_print_head(source, arm_start)) {
+        if (builtin_print_call(source, arm_start)) {
             return lower_error(
                 "E2S30",
                 "value-position match arm must produce Int, not Void",
@@ -31638,7 +31668,7 @@ static char *lower_body_with_workspace(
             free(name);
             free(binding_id);
             cursor = skip_trivia(source, value_end);
-        } else if (builtin_print_head(source, cursor)) {
+        } else if (builtin_print_statement(source, hir, cursor)) {
             int64_t call_open = skip_trivia(source, token_end(source, cursor));
             if (call_open >= length || !token_equal(source, call_open, "(")) {
                 free(emitted.data);
@@ -38233,9 +38263,24 @@ static char *emit_int_bit_c_runtime(void) {
  * generated symbol global to fix a warning, which is a linking change for a
  * diagnostic problem.
  */
-static char *emit_function_references(const char *source) {
+static char *emit_declaration_references(const char *source) {
     Buffer references;
     buffer_init(&references);
+    /* A call may use the builtin even when a constant shares its name.
+     * Give every file-scope constant the same reference as a static function. */
+    int64_t constant = next_constant_start(source, 0);
+    while (constant < source_length(source)) {
+        char *name = constant_name(source, constant);
+        char *identifier = c_identifier_name(name);
+        char *symbol = constant_c_name(identifier);
+        buffer_format(&references, "    (void)%s;\n", symbol);
+        free(symbol);
+        free(identifier);
+        free(name);
+        int64_t end = constant_declaration_end(source, constant);
+        if (end < 0) break;
+        constant = next_constant_start(source, end);
+    }
     int64_t cursor = next_function_start(source, 0);
     int64_t length = source_length(source);
     while (cursor < length) {
@@ -38983,7 +39028,7 @@ static char *lower_c_body(
                 );
             }
             {
-                char *references = emit_function_references(source);
+                char *references = emit_declaration_references(source);
                 buffer_append(&bodies, references);
                 free(references);
             }
@@ -40240,6 +40285,9 @@ static bool names_function_value(const char *source, int64_t cursor) {
         return false;
     }
     if (names_other_root_value(source, cursor)) return false;
+    /* A module constant has no use row in scope HIR. Passing its Int
+     * value does not reach the print root. Direct calls are checked separately. */
+    if (token_equal(source, cursor, "print") && constant_is_declared(source, "print")) return false;
     return call_argument_position(source, cursor);
 }
 
@@ -55081,7 +55129,7 @@ static char *ar_value(ArContext *ctx, int64_t start, int64_t end, const char *ex
         }
         return ar_bool(ctx, at, end, expected, depth, value, nested);
     }
-    if (builtin_print_head(s, at)) return ar_error("value-position match arm must produce Int, not Void", at);
+    if (builtin_print_call(s, at)) return ar_error("value-position match arm must produce Int, not Void", at);
     int64_t open = enclosing_function_open(s, at);
     bool take = token_equal(s, at, "take");
     if (take) {

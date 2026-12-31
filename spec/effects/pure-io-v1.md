@@ -130,6 +130,10 @@ own summary and not as a root.
 Lexical resolution looks up a bare argument in the program's bindings.
 `let args = [x, x]` followed by `len(args)` reads a local (`host_local_name`).
 A parameter or local named `print` also keeps its value (`print_bindings`).
+The same holds for a module constant (`host_module_print`, #1950). Passing
+that constant as an argument reads its Int value. Calling `print(...)` in
+the same unit still reaches the builtin. An assignment to a local named
+`print` goes through the usual mutability checks, including indexed writes.
 Builtins have no first-class value in this profile. An unbound `print` in
 `apply(x, print)` gives `E2S35` at that identifier before any C is emitted
 (`e2s35_print_value`, #1869). `task pure-boundary` checks the other eleven

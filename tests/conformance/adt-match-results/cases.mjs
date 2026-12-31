@@ -117,6 +117,7 @@ function extraCases() {
         focused("field-conflict", "Int", "p.n == 2", "0", { ...projecting, error: [conflict, 1] }),
         focused("value-if", "Int", "1", "2", { ...inside, flat: true }),
         focused("value-if-conflict", "Int", "1", '"x"', { ...inside, error: [conflict, 1] }),
+        focused("print-parameter", "Int", "print", "0", { params: ", print: Int", flat: true }),
         focused("declared-print", "Int", "print(3)", "0", {
             extra: "fn print(n: Int) -> Int { return n + 7 }", flat: true,
         }),

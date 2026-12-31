@@ -424,9 +424,13 @@ QUOTED
 
     # Leaving a helper unused, or removing its declaration check, must
     # invalidate the statement-form exemption even if other uses survive.
-    sed 's/else if (builtin_print_head(source, cursor))/else if (false)/' \
+    sed 's/else if (builtin_print_statement(source, hir, cursor))/else if (false)/' \
         "$CC_SRC" >"$PROVE/unused-head.c"
     prove_case unused-head 1 "$SRC" "$LED" "$PROVE/unused-head.c" \
+        "no longer parses 'print' as a statement head"
+    sed 's/if (!builtin_print_head(source, at)) return false;/if (false) return false;/' \
+        "$CC_SRC" >"$PROVE/detached-head.c"
+    prove_case detached-head 1 "$SRC" "$LED" "$PROVE/detached-head.c" \
         "no longer parses 'print' as a statement head"
     sed 's/ && function_start_named(source, "print") < 0;/;/' \
         "$CC_SRC" >"$PROVE/unguarded-head.c"
@@ -614,15 +618,17 @@ inside && /"/ {
 require_nonempty "keywords" "$WORK/keywords.txt"
 
 # The statement form goes through the declaration-aware print predicate.
-# Require both the token test there and its use in statement lowering. A
-# helper left behind after a syntax change cannot justify an exemption.
+# Follow both calls from statement lowering through target resolution to
+# the token test. An unused helper cannot justify the exemption.
 if awk '
 /^static bool builtin_print_head\(/ { head = 1 }
+/^static bool builtin_print_statement\(/ { handler = 1 }
 /^static char \*lower_body_with_workspace\(/ { lower = 1 }
-/^}/ { head = lower = 0 }
+/^}/ { head = handler = lower = 0 }
 head && /return token_equal\(source, at, "print"\) && function_start_named\(source, "print"\) < 0;/ { token = 1 }
-lower && /else if \(builtin_print_head\(source, cursor\)\)/ { statement = 1 }
-END { exit !(token && statement) }
+handler && /if \(!builtin_print_head\(source, at\)\) return false;/ { guard = 1 }
+lower && /else if \(builtin_print_statement\(source, hir, cursor\)\)/ { statement = 1 }
+END { exit !(token && guard && statement) }
 ' "$C_HALF"; then
     echo print >"$WORK/statement-forms.txt"
 else
