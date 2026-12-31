@@ -14,6 +14,7 @@ const dir = fs.mkdtempSync(path.resolve(work, "payloads-"));
 const main = "fn main() -> Int { return 0 }\n";
 const cases = [];
 function example(name, program, error = null, span = null) {
+    assert.ok(!cases.some(test => test.name === name), "duplicate fixture " + name);
     cases.push({ name, source: program + "\n" + main, error, span });
 }
 function owned(name, element, trace, { before = "", after = "", payload, use = "" } = {}) {
@@ -126,6 +127,73 @@ example("generic-adt", "type Opt[T] = | None | Some(value: T) fn f(x: Opt[RootAu
 example("direct", "type Hold = | Nope | Some(value: RootAuthority) fn f(x: Hold) -> Int { return 0 }",
     "error[E353]: Hold.Some.value -> RootAuthority is owned and cannot be copied; pass it with `take` or borrow it at byte 53");
 
+// #1952. A concrete enum's payload can be the only application in the
+// file. Mark its expected primary location independently of the compiler.
+// TypeRef diagnostics use a point. Delimiters and list elements use ranges.
+function atMarker(name, marked, code, detail, width = 0) {
+    const [prefix, suffix, ...rest] = marked.split("@");
+    assert.ok(suffix && !rest.length, name);
+    const start = Buffer.byteLength(prefix);
+    example(name, prefix + suffix, "error[" + code + "]: " + detail + " at byte " + start,
+        [start, start + width]);
+}
+const box = "type Box[T] = { item: T }\n";
+const pair = "type Pair[T,U] = { first: T, second: U }\n";
+const point = "type Point = { n: Int }\n";
+const scaled = "type Scaled[const scale: Int] = { value: Int }\n";
+const pack = payload => "# 型\n" + box + pair + point + "type Pack = | Empty | Carry(" + payload + ")";
+const copy = "\nfn f(x: Pack) -> Int { return 1 }";
+for (const type of ["RootAuthority", "EnvironmentAuthority", "Missing"]) {
+    const message = "unbound type parameter `" + type + "`";
+    atMarker("boxed-" + type, pack("item: Box[@" + type + "]") + copy, "E2S205", message);
+    atMarker("later-" + type, pack("Pair[Int,Bool], Box[Box[@" + type + "]]?"), "E2S205", message);
+}
+atMarker("forward-generic", "# 未使用\ntype Pack = | Carry(item: Box[@Missing])\n" + box,
+    "E2S205", "unbound type parameter `Missing`");
+atMarker("unknown-application", pack("Box[@Missing[Int]]"), "E2S207", "unknown nominal type `Missing`");
+for (const [name, member] of [["bare", "@Box"], ["empty", "@Box[]"], ["nested", "Box[@Box]"]]) {
+    atMarker("arity-" + name, pack(member), "E2S206", "`Box` expects 1 arguments, got 0");
+}
+atMarker("extra-actual", pack("@Box[Int,Bool]"), "E2S206", "`Box` expects 1 arguments, got 2");
+for (const [name, member] of [
+    ["scalar", "@Int[Missing]"], ["nominal", "@Point[Missing]"],
+    ["nested-scalar", "Box[@Bool[Int]]"], ["empty-nominal", "Box[@Point[]]"],
+]) atMarker("non-generic-" + name, pack(member), "E2S213", "type does not take arguments");
+atMarker("missing-type-comma", pack("Pair[Int @Bool]"), "E2S213", "expected comma between arguments");
+atMarker("empty-member", pack("Box[@,Int]"), "E2S182", "empty member in type declaration", 1);
+atMarker("depth", pack("Box[".repeat(9) + "@Int" + "]".repeat(9)),
+    "E2S209", "constructed TypeRef depth above eight");
+example("valid-slots", pack("Pair[Int,Bool], Box[Point]?, Box[Box[Int]], Int") + copy);
+example("valid-const", scaled + pack("Scaled[2], Box[Scaled[3]]") + copy);
+atMarker("const-actual", scaled + pack("Scaled[@RootAuthority]"),
+    "E2S149", "const argument to `Scaled` is not an integer literal; const expressions are out of scope");
+atMarker("duplicate-after", pack("Box[Int]") + "\n@type Pack = | Other",
+    "E2S31", "duplicate concrete enum type `Pack`");
+atMarker("constant-after", pack("Box[Int]") + '\n@let k = "x"',
+    "E2S159", "module constant must be `let NAME = <integer literal>`", 3);
+
+// Substitution matters only along stored fields. A phantom argument carries
+// no authority. A repeated application must retain its own field type.
+const holder = "type Grant = | Absent | Full(root: RootAuthority)\n";
+const stored = holder + pack("first: Box[Int], next: Box[Box[Grant]]?");
+const trace = "Pack.Carry.next -> Box[Box[Grant]].item -> Box[Grant].item -> Grant.Full.root -> RootAuthority";
+atMarker("stored-copy", stored + copy.replace("x:", "@x:"), "E353",
+    trace + " is owned and cannot be copied; pass it with `take` or borrow it");
+atMarker("stored-list", stored + "\ntype Batch = | Many(List[@Pack])", "E362",
+    "List[Pack]#1 -> " + trace + " is owned. v1 has no deterministic element cleanup " +
+    "(section 10 forbids relying on finalizers)", 4);
+example("phantom", stored.replace("item: T", "item: Int") + copy);
+example("unused-owner", stored);
+
+const grow = "type Grow[A] = { next: Grow[Box[A]], x: A }\n";
+for (const [name, type] of [["direct", "Grow[Int]"], ["wrapped", "Box[Grow[Int]]"]]) {
+    atMarker("growing-" + name, grow + pack("item: @" + type) + copy,
+        "E2S198", "constructed TypeRef exceeds its display bound");
+}
+example("phantom-growth", grow + pack("Skip[Grow[Int]]") + "\ntype Skip[T] = { n: Int }" + copy);
+atMarker("boxed-list", pack("Box[@List[Int]]"), "E2S207", "unknown nominal type `List`");
+atMarker("boxed-bytes", pack("Box[@Bytes]"), "E2S205", "unbound type parameter `Bytes`");
+
 function run(tool, args, sample) {
     const r = spawnSync(tool, args, { encoding: "utf8" });
     if (r.error) throw r.error;
@@ -190,4 +258,4 @@ for (const pass of ["first", "remapped"]) {
         check(sample, input, prefix);
     }
 }
-console.log("PASS: " + cases.length + " list element and authority controls, " + mode + ", twice with path remap");
+console.log("PASS: " + cases.length + " payload type and authority controls, " + mode + ", twice with path remap");
