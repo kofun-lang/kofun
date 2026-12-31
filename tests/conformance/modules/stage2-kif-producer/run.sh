@@ -257,7 +257,7 @@ printf '%s\n' \
 
 # Share the production binary, old reader and CLI build across both schemas.
 "$CC" -std=c11 -O0 -Wall -Wextra -Werror -pedantic \
-    "$ROOT/tests/concurrency/captures-direct/driver.c" -o "$WORK/validator"
+    "$ROOT/tests/conformance/modules/kif-generics-function-templates/provider.c" -o "$WORK/validator"
 NOMINAL=$(mktemp -d "$WORK/nominal.XXXXXX")
 KOFUN_STAGE2_KIF_BUILD_DIR="$WORK/cli-build" \
     node "$ROOT/tests/conformance/modules/kif-generics-nominal-producer/check.mjs" \
@@ -265,10 +265,11 @@ KOFUN_STAGE2_KIF_BUILD_DIR="$WORK/cli-build" \
 
 READER=$(mktemp -d "$WORK/reader.XXXXXX")
 # Reuse the validated O2 members already selected for the older reader.
-# The O0 driver and the three mutations have their own local object set.
+# The O0 readers and their mutation controls share local driver objects.
 KOFUN_STAGE2_COMMON_LINK_ID=stage2-kif-producer/nominal-reader \
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
     -I"$ROOT/bootstrap/stage2" \
+    "$ROOT/bootstrap/stage2/kif_function.c" \
     "$ROOT/bootstrap/stage2/kif_nominal.c" \
     "$ROOT/tests/conformance/modules/kif-generics-nominal-reader/driver.c" \
     "$KOFUN_STAGE2_COMMON_KIF_V1_INPUT" \
@@ -276,3 +277,10 @@ KOFUN_STAGE2_COMMON_LINK_ID=stage2-kif-producer/nominal-reader \
     "$KOFUN_STAGE2_COMMON_SHA256_INPUT" \
     -o "$READER/reader-O2"
 sh "$ROOT/tests/conformance/modules/kif-generics-nominal-reader/check.sh" "$READER" "$PRODUCER"
+
+FUNCTIONS=$(mktemp -d "$WORK/functions.XXXXXX")
+KOFUN_STAGE2_KIF_BUILD_DIR="$WORK/cli-build" \
+    node "$ROOT/tests/conformance/modules/kif-generics-function-templates/provider.mjs" \
+    "$FUNCTIONS" "$PRODUCER" "$KIF_TOOL" "$WORK/validator" "$ROOT/bin/kofun"
+node "$ROOT/tests/conformance/modules/kif-generics-function-templates/check.mjs" \
+    "$FUNCTIONS" "$READER" "$PRODUCER"

@@ -42793,7 +42793,7 @@ static bool gf_check_leaves(GfProgram *p) {
     return ok;
 }
 
-static char *gf_check(GfProgram *p) {
+static char *gf_tokenize(GfProgram *p) {
     const char *s = p->source;
     int64_t length = source_length(s);
     for (int64_t at = skip_lexical_trivia(s, 0); at < length;) {
@@ -42810,6 +42810,12 @@ static char *gf_check(GfProgram *p) {
         at = skip_lexical_trivia(s, t->end);
     }
     p->t[p->nt] = (GfToken){.start = length, .end = length, .word = ""};
+    return NULL;
+}
+
+static char *gf_check(GfProgram *p) {
+    const char *s = p->source;
+    if (gf_tokenize(p)) return p->error;
     while (p->at < p->nt) {
         int64_t type = type_declaration_start(s, p->t[p->at].start);
         if (type >= 0) {
@@ -42837,14 +42843,18 @@ static char *gf_check(GfProgram *p) {
     return gf_emit(p);
 }
 
+static void gf_destroy(GfProgram *p) {
+    for (int i = 0; i < p->nt; i++) free(p->t[i].word);
+    for (int i = 0; i < p->ni; i++) free(p->instances[i].symbol);
+    free(p);
+}
+
 static char *gf_specialize(const char *source) {
     GfProgram *p = allocate(sizeof(*p));
     memset(p, 0, sizeof(*p));
     p->source = source;
     char *result = gf_check(p);
-    for (int i = 0; i < p->nt; i++) free(p->t[i].word);
-    for (int i = 0; i < p->ni; i++) free(p->instances[i].symbol);
-    free(p);
+    gf_destroy(p);
     return result;
 }
 
@@ -52655,6 +52665,102 @@ static char *kif_nominal_document(const char *source, const char *path) {
     char *result = owned_text(kn_document(&k, source, path));
     free(k.instances.data);
     free(k.constructors.data);
+    free(k.rows.data);
+    capture_release(&k.arena, NULL);
+    return result;
+}
+/* #1949. The provider has no entrypoint. Check each header and its
+ * terminal return before the ordinary specializer can drop an unused body.
+ * No parameter spelling, source offsets or generated symbol enter a record. */
+static char *th_symbol(const char *path, const char *origin, const char *kind, const char *name);
+
+static void kf_declaration(NominalInterface *k, const GfProgram *p,
+                           const char *path, const char *view, int selected) {
+    const GfDecl *d = &p->decl[p->owner];
+    CheckedPlaceArena *a = &k->arena;
+    const char *owner = cp_keep(a, th_symbol(path, "local", "function", p->t[d->name].word));
+    bool exported = !strcmp(view, "public");
+    const char *binders[2];
+    const char *signature = cp_format(a, "%02x%04x", exported ? 2u : 1u, (unsigned)d->arity);
+    const char *map = cp_format(a, "%04x", (unsigned)d->arity);
+    for (int i = 0; i < d->arity; ++i) {
+        binders[i] = cp_keep(a, gr_parameter_id(owner, i));
+        kn_record(k, view, binders[i], "0101", cp_format(a, "%s01%04x", owner, (unsigned)i));
+        signature = cp_format(a, "%s%s", signature, binders[i]);
+        map = cp_format(a, "%s%s%04x", map, binders[i], (unsigned)i);
+    }
+    signature = cp_format(a, "%s%04x", signature, (unsigned)d->count);
+    const char *modes = cp_format(a, "%04x", (unsigned)d->count);
+    const char *result = "", *mode = "";
+    unsigned layout = 0, cleanup = 0;
+    for (int i = 0; i < d->count; ++i) {
+        const GfBinding *param = &p->params[d->parameters + i];
+        unsigned bits = (1u << i) | (i == selected ? 256u : 0u);
+        bool open = param->type >= GF_PARAMETER;
+        if (open) layout |= bits;
+        if (open || param->type == GF_TEXT) cleanup |= bits;
+        const char *ref = open
+            ? cp_format(a, "02%s", binders[(param->type - GF_PARAMETER) % GF_ARITY])
+            : cp_format(a, "01%s", cp_keep(a, gr_primitive_id(gf_display(p, param->type))));
+        const char *access = param->mode == GF_READ ? "02" : param->mode == GF_TAKE ? "03" : "01";
+        signature = cp_format(a, "%s%s", signature, ref);
+        modes = cp_format(a, "%s%s", modes, access);
+        if (i == selected) { result = ref; mode = access; }
+    }
+    /* gf_body proved that the result has the selected parameter's open
+     * type. A direct return has no effects and no dictionary requirements. */
+    signature = cp_format(a, "%s%s%s00000000%s", signature, result, modes, exported ? "01" : "02");
+    kn_record(k, view, owner, "0104", signature);
+    const char *core = cp_format(a, "0101%04x%s%s", (unsigned)selected, mode, result);
+    const char *inputs = cp_format(a, "%08zx%s%s%04x0000%04x", strlen(core) / 2, core, map, layout, cleanup);
+    const char *digest = cp_keep(a, scoped_hir_hash_frame(
+        "kofun.digest.generic-body/v3", owner, signature, inputs, ""));
+    const char *id = cp_keep(a, scoped_hir_hash_frame(
+        "kofun.id.generic-body/v3", owner, digest, "", ""));
+    kn_record(k, view, id, "0109", cp_format(a, "%s%s%s", owner, inputs, digest));
+}
+
+static bool kf_rows(NominalInterface *k, GfProgram *p, const char *path) {
+    if (gf_tokenize(p) || !p->nt) return false;
+    while (p->at < p->nt) {
+        const char *view = "private";
+        if (gf_take(p, "pub")) view = "public";
+        else if (gf_take(p, "internal")) view = "internal";
+        else gf_take(p, "private");
+        if (!gf_header(p)) return false;
+        const GfDecl *d = &p->decl[p->owner];
+        if (!d->arity || d->arity > 2 || !d->count) return false;
+        int length = d->last - d->body;
+        if ((length != 2 && !(length == 3 && !strcmp(p->t[d->body + 2].word, ";"))) ||
+            strcmp(p->t[d->body].word, "return") || !gf_body(p)) return false;
+        const GfBinding *returned = p->t[d->body + 1].use;
+        if (!returned) return false;
+        int selected = (int)(returned - (p->params + d->parameters));
+        CheckedPlaceText *mark = k->arena.texts;
+        if (strcmp(view, "private")) kf_declaration(k, p, path, view, selected);
+        capture_release(&k->arena, mark);
+        if (k->rows.length > 1048576) return false;
+        p->at = d->last + 1;
+    }
+    return true;
+}
+
+static char *kif_function_document(const char *source, const char *path) {
+    if (!scoped_hir_logical_path(path) || strlen(source) > 65536)
+        return owned_text("error[EKI02]: unsupported provider input");
+    char *tokens = lex_source(source);
+    if (cp_error_p(tokens)) return tokens;
+    free(tokens);
+    NominalInterface k = {0};
+    buffer_init(&k.rows);
+    GfProgram *p = allocate(sizeof(*p));
+    memset(p, 0, sizeof(*p));
+    p->source = source;
+    bool checked = kf_rows(&k, p, path);
+    free(p->error);
+    gf_destroy(p);
+    char *result = owned_text(checked ? kn_envelope(&k.arena, path, k.rows.data)
+                                     : "error[EKI02]: unsupported function template");
     free(k.rows.data);
     capture_release(&k.arena, NULL);
     return result;

@@ -386,6 +386,14 @@ void kofun_kif_framed_hash(
     framed_hash(domain, payload, length, digest);
 }
 
+void kofun_kif_function_symbol_id(
+    const uint8_t module[32], const char *name, uint16_t length, uint8_t digest[32]
+) {
+    uint8_t value_namespace[32];
+    compute_namespace_id(0, "value", value_namespace);
+    compute_symbol_id_for_kind(module, value_namespace, "function", name, length, digest);
+}
+
 void kofun_kif_type_symbol_id(
     const uint8_t module[32], bool adt, const char *name, uint16_t length, uint8_t digest[32]
 ) {

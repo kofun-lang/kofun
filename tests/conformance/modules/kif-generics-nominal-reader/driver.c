@@ -51,8 +51,12 @@ static void publish(const char *path, const KofunKifNominalAnswer *a) {
     free(bytes);
 }
 
+#include "../kif-generics-function-templates/driver.h"
+
 int main(int argc, char **argv) {
-    if (argc < 9 || argc > 12) return 2;
+    if (argc < 8) return 2;
+    bool function = !strcmp(argv[6], "function");
+    if (!function && (argc < 9 || argc > 12)) return 2;
     if (kofun_file_destination(argv[2]) || kofun_file_alias(argv[1], argv[2])) return 2;
     FILE *file = fopen(argv[1], "rb");
     assert(file && !fseek(file, 0, SEEK_END));
@@ -63,6 +67,11 @@ int main(int argc, char **argv) {
     assert(bytes && fread(bytes, 1, (size_t)size, file) == (size_t)size);
     assert(!fclose(file));
 
+    if (function) {
+        int status = functions(argc, argv, bytes, (size_t)size);
+        free(bytes);
+        return status;
+    }
     KofunKifNominalQuery query = {0};
     assert(unhex(query.provider_package, 32, argv[3]) == 32);
     assert(unhex(query.provider_module, 32, argv[4]) == 32);

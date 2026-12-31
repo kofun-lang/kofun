@@ -1308,6 +1308,35 @@ static void check_nominal_sequence(void) {
     free(second);
 }
 
+/* Recycle equal-length inputs, including a failed check between
+ * two valid providers. Renaming a parameter preserves the full artifact.
+ * Picking the other value with the same open type changes it. */
+static void check_function_sequence(void) {
+    static const char a[] = "pub fn pick[T](ab:T,c:T)->T{return c}";
+    static const char b[] = "pub fn pick[T](x:T,y:T)->T{return y }";
+    static const char c[] = "pub fn pick[T](x:T,y:T)->T{return x }";
+    static const char bad[] = "pub fn pick[T](x:T,y:T)->T{return z }";
+    CHECK(sizeof(a) == sizeof(b) && sizeof(b) == sizeof(c) && sizeof(c) == sizeof(bad));
+    size_t n = 0, m = 0, rejected = 37;
+    uint8_t *first = kofun_stage2_function_envelope(
+        (const uint8_t *)a, sizeof(a) - 1, "provider.kofun", &n);
+    CHECK(first != NULL && n > 0);
+    CHECK(kofun_stage2_function_envelope(
+        (const uint8_t *)bad, sizeof(bad) - 1, "provider.kofun", &rejected) == NULL);
+    CHECK(kofun_stage2_nominal_envelope(
+        (const uint8_t *)b, sizeof(b) - 1, "provider.kofun", &rejected) == NULL);
+    CHECK(rejected == 37);
+    uint8_t *renamed = kofun_stage2_function_envelope(
+        (const uint8_t *)b, sizeof(b) - 1, "provider.kofun", &m);
+    CHECK(renamed != NULL && n == m && !memcmp(first, renamed, n));
+    free(renamed);
+    uint8_t *other = kofun_stage2_function_envelope(
+        (const uint8_t *)c, sizeof(c) - 1, "provider.kofun", &m);
+    CHECK(other != NULL && n == m && memcmp(first, other, n));
+    free(other);
+    free(first);
+}
+
 int main(int argc, char **argv) {
     static const char *valid_paths[] = {
         "src/main.kofun",
@@ -1334,6 +1363,7 @@ int main(int argc, char **argv) {
     unsigned phase;
     CHECK(argc == 10);
     check_nominal_sequence();
+    check_function_sequence();
     valid_source = read_file(argv[1], &valid_length);
     invalid_source = read_file(argv[2], &invalid_length);
 

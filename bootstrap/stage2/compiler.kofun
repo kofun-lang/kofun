@@ -42568,6 +42568,123 @@ fn kif_nominal_document(source: Text, path: Text) -> Text {
     return kif_nominal_envelope(path, rows)
 }
 
+# #1949. Keep the open signature. Two different parameters can have the
+# same concrete type at a call, and a body chooses a value slot independently
+# of the order of its type arguments.
+fn kif_function_rows(header: Text, path: Text, view: Text, selected: Int) -> Text {
+    if view == "private" { return "" }
+    let owner = th_symbol(path, "local", "function", hir_field(header, 0, 0))
+    let arity = generic_record_comma_count(hir_field(header, 0, 3))
+    let types = hir_field(header, 0, 5)
+    let count = generic_record_comma_count(types)
+    let mut visibility = "01"
+    let mut availability = "02"
+    if view == "public" { visibility = "02" availability = "01" }
+    let mut map = scoped_hir_hex(arity, 4)
+    let mut signature = visibility + map
+    let mut rows = ""
+    let mut i = 0
+    while i < arity {
+        let binder = generic_record_parameter_id(owner, i)
+        rows = rows + kif_record(view, binder, "0101", owner + "01" + scoped_hir_hex(i, 4))
+        signature = signature + binder
+        map = map + binder + scoped_hir_hex(i, 4)
+        i = i + 1
+    }
+    let mut modes = scoped_hir_hex(count, 4)
+    signature = signature + modes
+    let mut result = ""
+    let mut mode = ""
+    let mut layout = 0
+    let mut cleanup = 0
+    let mut bit = 1
+    i = 0
+    while i < count {
+        let ty = gf_item(types, i)
+        let split = find(ty, "@")
+        let mut bits = bit
+        if i == selected { bits = bits + 256 }
+        let mut ref = ""
+        if split >= 0 {
+            layout = layout + bits
+            let ordinal = decimal_value(text_slice(ty, split + 1, len(ty)))
+            ref = "02" + generic_record_parameter_id(owner, ordinal)
+        } else {
+            ref = "01" + generic_record_primitive_id(ty)
+        }
+        if split >= 0 || ty == "Text" { cleanup = cleanup + bits }
+        let access = gf_item(hir_field(header, 0, 9), i)
+        let mut code = "01"
+        if access == "read" { code = "02" }
+        if access == "take" { code = "03" }
+        modes = modes + code
+        signature = signature + ref
+        if i == selected { result = ref mode = code }
+        i = i + 1
+        bit = bit * 2
+    }
+    signature = signature + result + modes + "00000000" + availability
+    rows = rows + kif_record(view, owner, "0104", signature)
+    let core = "0101" + scoped_hir_hex(selected, 4) + mode + result
+    let inputs = kif_field("", core) + map +
+        scoped_hir_hex(layout, 4) + "0000" + scoped_hir_hex(cleanup, 4)
+    let digest = scoped_hir_hash_frame("kofun.digest.generic-body/v3", owner, signature, inputs, "")
+    let id = scoped_hir_hash_frame("kofun.id.generic-body/v3", owner, digest, "", "")
+    return rows + kif_record(view, id, "0109", owner + inputs + digest)
+}
+
+fn kif_function_document(source: Text, path: Text) -> Text {
+    if !scoped_hir_logical_path(path) || len(source) > 65536 {
+        return "error[EKI02]: unsupported provider input"
+    }
+    let tokens = lex(source)
+    if starts_with(tokens, "error[") { return tokens }
+    let refused = "error[EKI02]: unsupported function template"
+    let names = gf_identifiers(source)
+    if starts_with(names, "error[") { return refused }
+    let mut at = skip_lexical_trivia(source, 0)
+    let mut table = "\n"
+    let mut rows = ""
+    let mut functions = 0
+    let mut binders = 0
+    let mut parameters = 0
+    while at < len(source) {
+        let mut view = "private"
+        let prefix = token_text(source, at)
+        if prefix == "pub" || prefix == "internal" || prefix == "private" {
+            if prefix == "pub" { view = "public" }
+            if prefix == "internal" { view = "internal" }
+            at = gf_next(source, at)
+        }
+        if functions >= 128 || token_text(source, at) != "fn" { return refused }
+        let header = gf_header(source, at, table, binders, parameters)
+        if starts_with(header, "error[") { return refused }
+        let arity = generic_record_comma_count(hir_field(header, 0, 3))
+        if arity == 0 || arity > 2 { return refused }
+        let start = gf_next(source, decimal_value(hir_field(header, 0, 7)))
+        if token_text(source, start) != "return" { return refused }
+        let value = gf_next(source, start)
+        let close = decimal_value(hir_field(header, 0, 2))
+        let mut next = gf_next(source, value)
+        if token_text(source, next) == ";" { next = gf_next(source, next) }
+        if next != close - 1 { return refused }
+        let params = hir_field(header, 0, 4)
+        let selected = generic_record_binder_ordinal(params, token_text(source, value))
+        if selected < 0 { return refused }
+        table = table + header + "\n"
+        let checked = gf_body(source, table, header, 0, 0)
+        if starts_with(checked, "error[") { return refused }
+        rows = rows + kif_function_rows(header, path, view, selected)
+        if len(rows) > 1048576 { return refused }
+        functions = functions + 1
+        binders = binders + arity
+        parameters = parameters + generic_record_comma_count(params)
+        at = skip_lexical_trivia(source, close)
+    }
+    if functions == 0 { return refused }
+    return kif_nominal_envelope(path, rows)
+}
+
 fn generic_adt_limits_json() -> Text {
     return "{\"binders_per_declaration\":2,\"constructed_depth\":8," +
     "\"constructors_per_declaration\":64,\"declarations\":64," +
