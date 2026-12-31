@@ -175,7 +175,7 @@ cc	invoke	1	required-today	required	tests/conformance/command-operands/run.sh
 cc	invoke	2	required-today	required	tests/conformance/concurrency/ownership/check.mjs
 cc	invoke	1	required-today	required	tests/conformance/concurrency/runtime/run.sh
 cc	invoke	7	required-today	required	tests/conformance/const-generics/run.sh
-cc	invoke	1	required-today	required	tests/conformance/core-bool-results/run.sh
+cc	invoke	2	required-today	required	tests/conformance/core-bool-results/run.sh
 cc	invoke	2	required-today	required	tests/conformance/core-text-io/run.sh
 cc	invoke	2	required-today	required	tests/conformance/decimal-fixed/arithmetic/run.sh
 cc	invoke	4	required-today	required	tests/conformance/decimal-fixed/carrier/run.sh
@@ -369,7 +369,7 @@ node	invoke	2	required-today	required	tests/conformance/command-operands/run.sh
 node	invoke	1	required-today	required	tests/conformance/concurrency/ownership/run.sh
 node	invoke	1	required-today	required	tests/conformance/concurrency/runtime/native.sh
 node	invoke	3	required-today	required	tests/conformance/concurrency/runtime/run.sh
-node	invoke	1	required-today	required	tests/conformance/core-bool-results/run.sh
+node	invoke	2	required-today	required	tests/conformance/core-bool-results/run.sh
 node	invoke	2	required-today	required	tests/conformance/core-text-io/run.sh
 node	invoke	2	required-today	required	tests/conformance/decimal-fixed/arithmetic/run.sh
 node	invoke	2	required-today	required	tests/conformance/decimal-fixed/carrier/run.sh
@@ -578,6 +578,8 @@ node	source	1	required-today	required	tests/conformance/concurrency/runtime/c11.
 node	source	1	required-today	required	tests/conformance/concurrency/runtime/check-model.mjs
 node	source	1	required-today	required	tests/conformance/concurrency/runtime/native/run.mjs
 node	source	1	required-today	required	tests/conformance/concurrency/runtime/programs.mjs
+node	source	1	required-today	required	tests/conformance/core-bool-results/int-results/cases.mjs
+node	source	1	required-today	required	tests/conformance/core-bool-results/int-results/check.mjs
 node	source	1	required-today	required	tests/conformance/core-text-io/pair.mjs
 node	source	1	required-today	required	tests/conformance/decimal-fixed/carrier/pair.mjs
 node	source	1	required-today	required	tests/conformance/decimal-fixed/identity/pair.mjs

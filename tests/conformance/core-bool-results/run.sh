@@ -14,6 +14,14 @@ trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 CC=${CC:-cc}
 kofun_stage2_build "$ROOT" "$WORK/stage2"
 
+# #1946. Compare the expression diagnostics, including the primary span
+# from the same authority adapter used for Int argument diagnostics.
+# Use the embedded O0 observer as the CLI seed too.
+"$CC" -std=c11 -O0 -Wall -Wextra -Werror -pedantic \
+    "$ROOT/tests/conformance/call-arguments/observer_test.c" -o "$WORK/observer"
+node "$ROOT/tests/conformance/core-bool-results/int-results/check.mjs" \
+    "$WORK/int-results" "$WORK/observer" "$WORK/observer" "$WORK/stage2"
+
 # The compiler's own lowering path has to fit the same scope budget as any
 # other source. Extract just these two functions to catch drift quickly.
 sed -n '/^fn lower_body(/,/^}/p; /^fn lower_bool_match(/,/^}/p' \
