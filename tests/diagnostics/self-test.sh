@@ -108,3 +108,55 @@ expect_rejection forbidden-artifact "forbidden partial artifact observed" \
     "$REGISTRY" "$WORK/artifact.tsv"
 
 printf '%s\n' "9 diagnostic registry negative self-tests passed"
+
+SOURCE="$ROOT/tests/diagnostics/explanations.tsv"
+
+expect_explanation_rejection() {
+    name=$1
+    expected=$2
+    source=$3
+    page=$4
+    set +e
+    KOFUN_DIAGNOSTIC_EXPLANATIONS="$source" \
+    KOFUN_DIAGNOSTIC_PAGE="$page" \
+        sh "$ROOT/tests/diagnostics/explain.sh" \
+        >"$WORK/$name.stdout" 2>"$WORK/$name.stderr"
+    status=$?
+    set -e
+    test "$status" -ne 0 || {
+        printf '%s\n' "diagnostic self-test: $name was accepted" >&2
+        exit 1
+    }
+    grep -F "$expected" "$WORK/$name.stderr" >/dev/null || {
+        printf '%s\n' \
+            "diagnostic self-test: $name did not report '$expected'" >&2
+        exit 1
+    }
+    printf '%s\n' "PASS [diagnostic-negative] $name"
+}
+
+PAGE="$ROOT/docs/DIAGNOSTICS.md"
+
+awk -F '\t' '$1 != "E2S22"' "$SOURCE" >"$WORK/unexplained.tsv"
+expect_explanation_rejection unexplained-code "no entry for E2S22" \
+    "$WORK/unexplained.tsv" "$PAGE"
+
+{
+    cat "$SOURCE"
+    printf 'E9999\tcause\tfix\n'
+} >"$WORK/unregistered.tsv"
+expect_explanation_rejection unregistered-code "unregistered code: E9999" \
+    "$WORK/unregistered.tsv" "$PAGE"
+
+awk -F '\t' 'BEGIN { OFS = FS } $1 == "E2S22" { $2 = "" } { print }' \
+    "$SOURCE" >"$WORK/blank.tsv"
+expect_explanation_rejection empty-cause "empty field" \
+    "$WORK/blank.tsv" "$PAGE"
+
+{
+    cat "$PAGE"
+    printf 'edited by hand\n'
+} >"$WORK/stale.md"
+expect_explanation_rejection stale-page "stale page" "$SOURCE" "$WORK/stale.md"
+
+printf '%s\n' "4 diagnostic explanation negative self-tests passed"

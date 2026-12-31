@@ -46,6 +46,21 @@ The dispatcher appends an adapter report only after that adapter succeeds.
 Family runners remain responsible for exact public messages, status, channel,
 span, and artifact checks appropriate to their execution model.
 
+## Cause and fix texts
+
+`explanations.tsv` holds one cause and one fix per code, apart from the
+registry so that the registry's columns stay as their readers expect. Every
+code in a `stage2-*` family must have an entry; other registered codes may.
+`docs/DIAGNOSTICS.md` is generated from it:
+
+```sh
+sh tests/diagnostics/explain.sh          # check entries and the page
+sh tests/diagnostics/explain.sh write    # regenerate the page
+```
+
+Write the cause from every site that emits the code, not from its fixture
+alone: most codes are raised for more than one reason.
+
 ## Internal-path evidence
 
 Every active stable identity has executable adapter evidence. Ordinary

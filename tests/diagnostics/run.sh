@@ -38,6 +38,7 @@ export KOFUN_ADT_EXHAUSTIVENESS_WORK KOFUN_MODULE_SYMBOLS_WORK
 export KOFUN_IMPORTS_SELECTIVE_WORK KOFUN_RE_EXPORTS_WORK
 
 sh "$ROOT/tests/diagnostics/check.sh" --registry-only
+sh "$ROOT/tests/diagnostics/explain.sh"
 : >"$WORK/observed.tsv"
 
 while IFS='	' read -r adapter command bless report; do
