@@ -42632,10 +42632,10 @@ fn generic_adt_fields_for(
 
 # The shape of an ADT's constructor list: "" or an `error[...]`. Every
 # constructor is an identifier with no payload or exactly one `name: Type`
-# payload, no two share a name, and there are at least two. Types are
-# materialized afterwards, so a shape refusal wins over a type refusal in the
-# same declaration.
-fn generic_adt_shape(source: Text, decl: Int) -> Text {
+# payload. Names are unique. Only concrete patterns admit a single
+# constructor. Validate the shape before materializing payload types so
+# that shape errors take precedence within a declaration.
+fn generic_adt_shape(source: Text, decl: Int, allow_single: Bool) -> Text {
     let equals = type_equals_token(source, decl)
     let mut pipe = skip_trivia(source, token_end(source, equals))
     let mut seen = ""
@@ -42696,7 +42696,7 @@ fn generic_adt_shape(source: Text, decl: Int) -> Text {
             pipe = after
         }
     }
-    if count < 2 {
+    if count == 0 || (count == 1 && !allow_single) {
         return generic_record_refusal(
             "E2S216",
             "`" + type_name(source, decl) + "` must declare at least two constructors",
@@ -42782,7 +42782,7 @@ fn generic_adt_members_json(
     if kind == "record" {
         return generic_adt_fields_for(source, table, decl, args_json, args_hex, "")
     }
-    let shape = generic_adt_shape(source, decl)
+    let shape = generic_adt_shape(source, decl, false)
     if len(shape) > 0 {
         return shape
     }
@@ -43225,7 +43225,7 @@ fn kif_nominal_rows(source: Text, table: Text, functions: Text) -> Text {
         let adt = generic_adt_field(row, 1) == "adt"
         let mut members = ""
         if adt {
-            let problem = generic_adt_shape(source, decl)
+            let problem = generic_adt_shape(source, decl, false)
             if len(problem) > 0 { return problem }
             members = generic_adt_constructors_for(source, table, decl, "", "", view)
         } else {
@@ -43858,7 +43858,9 @@ fn adt_pattern_types(source: Text, declarations: Text, coverage: Bool) -> Text {
         rows = rows + "type|" + name + "|" + id + "|" + kind + "\nid|" + id + "|" + name + "\n"
         if generic_adt_field(row, 1) == "adt" {
             let start = decimal_value(generic_adt_field(row, 2))
-            let checked = generic_adt_shape(source, start)
+            # #1995. Concrete patterns use the same constructors as Core
+            # bindings. Generic declarations and KIF still require two.
+            let checked = generic_adt_shape(source, start, kind != "generic")
             if coverage && checked != "" {
                 i = i + 1
                 continue
@@ -43905,8 +43907,9 @@ fn adt_pattern_role_key(name: Text, type_id: Text, path: Text, mode: Text) -> Te
 # Preserve legacy flat owner and arity diagnostics. A failure inside
 # a payload is authoritative and cannot become an ordinary binding.
 fn adt_pattern_node_error(types: Text, depth: Int, reason: Text, at: Int) -> Text {
-    if depth == 1 && contains(types, "\ncoverage|1\n") { return "defer-flat" }
-    return adt_pattern_error(reason, at)
+    let problem = adt_pattern_error(reason, at)
+    if depth == 1 && contains(types, "\ncoverage|1\n") { return "defer-flat\n" + problem }
+    return problem
 }
 
 # Pattern numbers are postorder in the syntax tree. Walk its child lists
@@ -44208,6 +44211,35 @@ fn adt_pattern_trim(source: Text, start: Int, limit: Int) -> Int {
     return end
 }
 
+# #1995. A root error normally belongs to Core, but if any arm has
+# a nested constructor application Core would reject that syntax first
+# (E2S24). Inspect only the patterns of this match, on the error path.
+fn adt_pattern_nested_application(source: Text, open: Int, close: Int) -> Bool {
+    let mut arm = adt_pattern_next(source, open)
+    while arm < close {
+        let arrow = pattern_arm_arrow(source, arm, close)
+        if arrow < 0 { break }
+        let mut depth = 0
+        let mut at = arm
+        while at < arrow && token_text(source, at) != "if" {
+            let next = adt_pattern_next(source, at)
+            if token_text(source, at) == "(" { depth = depth + 1 }
+            else if token_text(source, at) == ")" { depth = depth - 1 }
+            else if depth > 0 && token_kind(source, at) == "identifier" &&
+                token_text(source, next) == "(" { return true }
+            at = next
+        }
+        let body = adt_pattern_next(source, arrow)
+        let mut stop = -1
+        if token_text(source, body) == "{" { stop = balanced_end(source, body, "{", "}") }
+        else { stop = pattern_recovery_end(source, body) }
+        if stop <= body { break }
+        arm = skip_lexical_trivia(source, stop)
+        if token_text(source, arm) == "," { arm = adt_pattern_next(source, arm) }
+    }
+    return false
+}
+
 fn adt_pattern_match(
     source: Text, types: Text, match_id: Text, at: Int, open: Int, end: Int, subject: Text,
     mode: Text, subject_at: Int, cell_limit: Int
@@ -44266,7 +44298,10 @@ fn adt_pattern_match(
         }
         if stop <= body || stop >= end { return adt_pattern_error("malformed match arm", cursor) }
         let facts = adt_pattern_nodes(source, types, tree, id, root, "-", name, "-", mode, 1, at)
-        if facts == "defer-flat" { return "defer-flat\n" + rows }
+        if starts_with(facts, "defer-flat\n") {
+            if adt_pattern_nested_application(source, open, end - 1) { return capture_tail(facts) }
+            return "defer-flat\n" + rows
+        }
         if starts_with(facts, "error[") { return facts }
         let roles = adt_pattern_roles(facts, id, cursor, at)
         if starts_with(roles, "error[") { return roles }

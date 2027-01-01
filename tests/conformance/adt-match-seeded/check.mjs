@@ -130,7 +130,7 @@ if (!requested) {
     // Generator drift must not leave a gate that passes on nothing.
     for (const [kind, n] of summary) assert.ok(n >= 25, `only ${n} ${kind} cases`);
     const accepted = cases.filter(c => c.expected.length).map(features);
-    for (const key of ["guard", "alternative", "nested", "binding", "valued"])
+    for (const key of ["guard", "alternative", "nested", "nestedSingle", "binding", "valued"])
         assert.ok(accepted.filter(f => f[key]).length >= 5, "too few accepted cases with " + key);
     // The compiler agreed with the oracle on every seed above, so a broken
     // rule that changes a verdict here is a rule these seeds can catch.

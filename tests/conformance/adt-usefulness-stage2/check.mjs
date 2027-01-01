@@ -70,7 +70,7 @@ function check(sample, { projection = false, repeat = false } = {}) {
         assert.equal(other.split("\n").slice(2).join("\n"), document.split("\n").slice(2).join("\n"));
     }
     if (code === undefined) fs.writeFileSync(input, withCalls(source, sample.checks));
-    const status = code ? 1 : 0;
+    const status = sample.status ?? (code ? 1 : 0);
     const diagnostic = code ? expected(sample) : files[0] + "\n";
     let baseline;
     for (const engine of [...seeds, "hosted"]) {
@@ -94,7 +94,7 @@ function check(sample, { projection = false, repeat = false } = {}) {
             }
             const after = snapshot(files);
             if (sample.parseProducts) {
-                // An earlier Core signature error still owns this file.
+                // Core signature errors and unsupported flat syntax retain the parse products.
                 assert.deepEqual(after[0], before[0], name);
                 assert.match(after[1].toString(), /^kofun-stage2-ir\/v1\n/);
                 assert.match(after[2].toString(), /^kofun-token-tape\/v1\n/);

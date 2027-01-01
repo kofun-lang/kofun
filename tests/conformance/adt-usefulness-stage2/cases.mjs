@@ -23,6 +23,16 @@ function repeated(name, source, pattern) {
     return { name, source, code: "E2S26", part: "alternative", start, end: start + pattern.length };
 }
 
+// #1995. A singleton at the payload position must keep its constructor.
+const single = `type Inner = | One(item: Int)
+type Outer = | Wrap(item: Inner) | Empty
+fn get(v: Outer) -> Int {
+    match v { Wrap(One(x)) => { return x }, Empty => { return 1 }, }
+}
+fn main() {}
+`;
+const only = single.replace("One(item: Int)", "Only").replace("One(x)", "Only").replace("return x", "return 6");
+
 export function examples() {
     const type = "Outer[Inner]";
     const witness = "Some(One(_))";
@@ -41,6 +51,17 @@ fn read(v: Opt[Opt[Int]]) -> Int {
 fn main() {}
 `;
     return [
+        { name: "single-payload", source: single,
+            checks: [["get(Empty)", 1], ["get(Wrap(One(7)))", 7], ["get(Wrap(One(0)))", 0]] },
+        { name: "single-unit", source: only, checks: [["get(Wrap(Only))", 6], ["get(Empty)", 1]] },
+        { name: "single-both", source: single.replace(" | Empty", "").replace(" Empty => { return 1 },", ""),
+            checks: [["get(Wrap(One(42)))", 42]] },
+        { name: "single-guard", source: single.replace(")) =>", ")) if x > 0 =>")
+            .replace("Empty =>", "Wrap(_) => { return 8 }, Empty =>"),
+            checks: [["get(Wrap(One(3)))", 3], ["get(Wrap(One(0)))", 8], ["get(Empty)", 1]] },
+        missing("single-literal", single.replace("One(x)", "One(0)").replace("return x", "return 2"),
+            "Outer", "Wrap(One(_))"),
+        repeated("single-redundant", only.replace("Wrap(Only)", "Wrap(Only) | Wrap(_)"), "Wrap(_)"),
         { name: "complete", source: sourceOf(zero + one),
             checks: [["inspect(None)", 0], ["inspect(Some(Zero))", 1], ["inspect(Some(One(5)))", 2]] },
         missing("missing", sourceOf(zero), type, witness),
@@ -112,6 +133,15 @@ export function mixed() {
     return 3
 }
 ` + main;
+    const constant = single.replace("return x", "return 2");
+    const flatArity = constant.replace("Wrap(One(x))", "Wrap(a, b)");
+    const otherMatch = constant.replace("Wrap(One(x))", "Wrap(_)")
+        .replace("return 2", "match v { Wrap(One(x)) => { return x }, _ => { return 0 }, }")
+        .replace("Empty =>", "Emtpy =>");
+    function badSingle(name, source, head, reason = "unknown pattern constructor") {
+        const start = source.indexOf(head, source.indexOf("match v"));
+        return { name: "single-" + name, source, code: "E2S233", reason, start };
+    }
     const both = types + previous + inspect + main;
     const duplicate = "duplicate enum constructor pattern `A` is unreachable";
     const start = both.indexOf("A => { return 1 }");
@@ -123,6 +153,22 @@ export function mixed() {
             "E[F]", "Some(B)"),
         missing("with-bool", types + bool + inspect + main, "E[F]", "Some(B)", "match v"),
         missing("with-many-flat-arms", types + many + inspect + main, "E[F]", "Some(B)", "match v"),
+        badSingle("typo", single.replace("One(x)", "Ome(x)"), "Ome"),
+        badSingle("unit-typo", only.replace("Wrap(Only)", "Wrap(Onli)"), "Onli"),
+        badSingle("head", single.replace("Wrap(One(x))", "Warp(One(x))"), "Warp"),
+        badSingle("after-nested", single.replace("Empty =>", "Emtpy =>"), "Emtpy"),
+        badSingle("outer-owner", single.replace("Empty =>", "One(y) =>"), "One(y)", "constructor belongs to another ADT"),
+        badSingle("outer-arity", single.replace("Empty =>", "Empty(y) =>"), "Empty(y)", "wrong constructor payload arity"),
+        badSingle("before-nested", single.replace(" Empty => { return 1 },", "")
+            .replace("match v {", "match v { Emtpy => { return 1 },"), "Emtpy"),
+        badSingle("owner", constant.replace("One(x)", "Empty"), "Empty", "constructor belongs to another ADT"),
+        badSingle("arity", constant.replace("One(x)", "One"), "One", "wrong constructor payload arity"),
+        badSingle("unit-arity", only.replace("Wrap(Only)", "Wrap(Only(0))"), "Only", "wrong constructor payload arity"),
+        { name: "flat-arity", source: flatArity, code: "E2S24", status: 3, parseProducts: true,
+            start: flatArity.indexOf("Wrap(a, b)"),
+            reason: "general pattern syntax is parsed but not executable in Stage 2 Core" },
+        { name: "other-match", source: otherMatch, code: "E2S32", start: otherMatch.indexOf("Emtpy"),
+            reason: "constructor `Emtpy` does not belong to enum `Outer`" },
         { name: "unknown", source: unknown, code: "E2S233", reason: "unknown pattern constructor",
             start: unknown.indexOf("Wrong") },
         { name: "roles", source: incompatible, code: "E2S234",
