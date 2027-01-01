@@ -4,6 +4,7 @@
 #include "kif_generics_internal.h"
 
 enum {
+    APPLICATION = 0x102, DECLARATION = 0x103,
     FUNCTION = 0x104, BODY = 0x109, PLAIN = 1, READ = 2, TAKE = 3,
     FUNCTIONS = 128, BINDERS = 256, PARAMETERS = 512,
     REF = 33, CORE = 5 + REF
@@ -144,7 +145,9 @@ static Status resolve_function(Index *index, const KofunKifFunctionQuery *q, Fun
             if (++functions > FUNCTIONS) return KOFUN_NOMINAL_LIMIT;
         } else if (r->kind == BINDER) {
             if (++binders > BINDERS) return KOFUN_NOMINAL_LIMIT;
-        } else return KOFUN_NOMINAL_SCHEMA;
+        } else if (r->kind != DECLARATION && r->kind != APPLICATION) {
+            return KOFUN_NOMINAL_SCHEMA;
+        }
     }
     for (size_t i = 0; i < index->count; ++i) {
         Record *r = &index->records[i];
@@ -158,6 +161,10 @@ static Status resolve_function(Index *index, const KofunKifFunctionQuery *q, Fun
         status = validate_body(&f);
         if (status) return status;
         if (!memcmp(id, r->id, 32)) *target = f;
+    }
+    for (size_t i = 0; i < index->count; ++i) {
+        Record *r = &index->records[i];
+        if (r->kind == BINDER && !r->required_view) r->required_view = r->view;
     }
     for (size_t i = 0; i < index->count; ++i) {
         Record *r = &index->records[i];

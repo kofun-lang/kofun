@@ -5,6 +5,7 @@
 
 enum {
     APPLICATION = 0x102, DECLARATION = 0x103, NOMINAL = 3, CONSTRUCTED = 4,
+    FUNCTION = 0x104, BODY = 0x109,
     DECLARATIONS = 64, CONSTRUCTORS = 64, LINKS = 262144
 };
 
@@ -56,8 +57,25 @@ static Status index_record(Module *m, Record *r) {
         uint8_t expected[32];
         hash("kofun.id.constructed-type/v3", r->body, expected);
         if (memcmp(expected, r->id, 32)) return KOFUN_NOMINAL_REFERENCE;
-    } else if (r->kind != BINDER) return KOFUN_NOMINAL_SCHEMA;
-    if (r->kind != APPLICATION && !charge_row(&m->index, r)) return KOFUN_NOMINAL_LIMIT;
+    } else if (r->kind == FUNCTION) {
+        /* A function body is visibility + arity + binders + parameter count.
+         * A nominal declaration body used as a function record places a shape
+         * tag (record 0x01 / adt 0x02) where the parameter count's high byte
+         * (0x00, count at most eight) should be, so reject it as a schema
+         * violation. */
+        if (r->body.length < 3) return KOFUN_NOMINAL_SCHEMA;
+        unsigned arity = be16(r->body.bytes + 1);
+        if (arity == 0 || arity > 2u) return KOFUN_NOMINAL_SCHEMA;
+        size_t after = 3u + 32u * arity;
+        if (r->body.length < after + 2u) return KOFUN_NOMINAL_SCHEMA;
+        if (r->body.bytes[after] != 0x00) return KOFUN_NOMINAL_SCHEMA;
+        unsigned param_count = r->body.bytes[after + 1];
+        if (param_count == 0 || param_count > 8u) return KOFUN_NOMINAL_SCHEMA;
+    } else if (r->kind != BODY && r->kind != BINDER) {
+        return KOFUN_NOMINAL_SCHEMA;
+    }
+    if (r->kind != APPLICATION && r->kind != FUNCTION && r->kind != BODY &&
+        !charge_row(&m->index, r)) return KOFUN_NOMINAL_LIMIT;
     return KOFUN_NOMINAL_OK;
 }
 
@@ -270,7 +288,12 @@ static Status validate_graph(Module *m) {
     if (!unique(m->constructors, m->constructor_count)) return KOFUN_NOMINAL_NONCANONICAL;
     for (size_t i = 0; i < m->index.count; ++i) {
         Record *r = &m->index.records[i];
-        if (r->kind != DECLARATION && r->view != r->required_view)
+        if (r->kind == BINDER && !r->required_view) r->required_view = r->view;
+    }
+    for (size_t i = 0; i < m->index.count; ++i) {
+        Record *r = &m->index.records[i];
+        if (r->kind != DECLARATION && r->kind != FUNCTION && r->kind != BODY &&
+            r->view != r->required_view)
             return KOFUN_NOMINAL_NONCANONICAL;
     }
     /* At most 64 declarations. Close all by-value paths, including

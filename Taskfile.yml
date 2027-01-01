@@ -581,6 +581,11 @@ tasks:
     cmds:
       - task: kif-generics-nominal-reader
 
+  kif-generics-combined:
+    desc: "Check nominal and direct-return functions in one combined KIF v3 provider"
+    cmds:
+      - "sh tests/conformance/modules/kif-generics-combined/run.sh"
+
   stage2-kif-producer:
     desc: "Verify committed Stage 2 declarations publish KIF"
     cmds:

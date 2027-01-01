@@ -230,6 +230,7 @@ int main(int argc, char **argv) {
         ++offset;
     }
     bool generics = argc - offset == 5 && strcmp(argv[offset], "--generics-v3") == 0;
+
     if (generics) ++offset;
     if (argc - offset != 4) {
         fputs(
@@ -254,13 +255,8 @@ int main(int argc, char **argv) {
             return 2;
         }
         size_t length = 0;
-        uint8_t *envelope = kofun_stage2_nominal_envelope(
+        uint8_t *envelope = kofun_stage2_combined_envelope(
             source, source_length, argv[offset + 1], &length);
-        bool nominal = envelope != NULL;
-        if (!nominal) {
-            envelope = kofun_stage2_function_envelope(
-                source, source_length, argv[offset + 1], &length);
-        }
         free(source);
         if (!envelope) {
             fputs("EKI02: expected a checked generic nominal or function provider\n", stderr);
@@ -276,7 +272,7 @@ int main(int argc, char **argv) {
             fputs("EKI01: cannot commit KIF v3\n", stderr);
             return 3;
         }
-        (void)printf("ok: %s (%s KIF v3)\n", argv[offset], nominal ? "nominal" : "function");
+        (void)printf("ok: %s (combined KIF v3)\n", argv[offset]);
         return 0;
     }
     memset(&input, 0, sizeof(input));

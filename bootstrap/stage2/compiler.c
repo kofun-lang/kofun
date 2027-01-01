@@ -292,6 +292,13 @@ static void buffer_append(Buffer *buffer, const char *text) {
     buffer->length += length;
 }
 
+static void buffer_append_mem(Buffer *buffer, const char *text, size_t length) {
+    buffer_reserve(buffer, length);
+    memcpy(buffer->data + buffer->length, text, length);
+    buffer->length += length;
+    buffer->data[buffer->length] = '\0';
+}
+
 static void buffer_format(Buffer *buffer, const char *format, ...) {
     va_list arguments;
     va_start(arguments, format);
@@ -53474,15 +53481,16 @@ static const char *kn_envelope(CheckedPlaceArena *a, const char *path, const cha
     return kn_field(a, "4b49460000030000", payload);
 }
 
-static const char *kn_document(NominalInterface *k, const char *source, const char *path) {
-    if (!scoped_hir_logical_path(path) || strlen(source) > 65536)
-        return "error[EKI02]: unsupported provider input";
+/* Nominal rows only. `ga_table_for` refuses a source that mixes type and
+ * function declarations, so callers feed it a nominal-only projection. The
+ * caller decides whether an empty table is an error and appends the envelope. */
+static const char *kn_rows(NominalInterface *k, const char *source, const char *path) {
     CheckedPlaceArena *a = &k->arena;
     const char *tokens = cp_keep(a, lex_source(source));
     if (cp_error_p(tokens)) return tokens;
     const char *table = cp_keep(a, ga_table_for(source, path, true));
     if (cp_error_p(table)) return table;
-    if (!*table) return "error[EKI02]: no nominal declarations";
+    if (!*table) return NULL;
     int64_t count = ga_count(table);
     for (int64_t i = 0; i < count; ++i) {
         CheckedPlaceText *mark = a->texts;
@@ -53494,8 +53502,79 @@ static const char *kn_document(NominalInterface *k, const char *source, const ch
         if (k->rows.length > 1048576) return "error[EKI02]: nominal facts limit";
     }
     const char *cycle = cp_keep(a, ga_cycle(source, table));
-    if (*cycle) return cycle;
-    return kn_envelope(a, path, k->rows.data);
+    return *cycle ? cycle : NULL;
+}
+
+static const char *kn_document(NominalInterface *k, const char *source, const char *path) {
+    if (!scoped_hir_logical_path(path) || strlen(source) > 65536)
+        return "error[EKI02]: unsupported provider input";
+    const char *error = kn_rows(k, source, path);
+    if (error) return error;
+    if (!k->rows.length) return "error[EKI02]: no nominal declarations";
+    return kn_envelope(&k->arena, path, k->rows.data);
+}
+
+/* End (exclusive) of a direct-return function declaration starting at `fn`,
+ * including optional generic parameters `[...]`. `function_end` does not skip
+ * the generic brackets, so it refuses every generic function. */
+static int64_t function_end_full(const char *source, int64_t start) {
+    int64_t length = source_length(source);
+    if (!token_equal(source, start, "fn")) return -1;
+    int64_t at = skip_trivia(source, token_end(source, start));
+    if (at >= length || strcmp(token_kind(source, at), "identifier") != 0) return -1;
+    int64_t after_name = skip_trivia(source, token_end(source, at));
+    if (after_name < length && token_equal(source, after_name, "[")) {
+        int64_t close = balanced_end(source, after_name, "[", "]");
+        if (close < 0) return -1;
+        after_name = skip_trivia(source, close);
+    }
+    if (after_name >= length || !token_equal(source, after_name, "(")) return -1;
+    int64_t params_end = balanced_end(source, after_name, "(", ")");
+    if (params_end < 0) return -1;
+    int64_t cursor = skip_trivia(source, token_end(source, params_end));
+    if (cursor < length && token_equal(source, cursor, "->")) {
+        cursor = skip_trivia(source, token_end(source, cursor));
+        while (cursor < length && !token_equal(source, cursor, "{"))
+            cursor = skip_trivia(source, token_end(source, cursor));
+    }
+    if (cursor >= length || !token_equal(source, cursor, "{")) return -1;
+    return balanced_end(source, cursor, "{", "}");
+}
+
+/* Split one provider source into its nominal declarations and its
+ * direct-return function declarations, in source order. Comments and any
+ * other top-level text never become records, so dropping them cannot change
+ * the published bytes. Returns false on a source that cannot be walked. */
+static bool split_declarations(
+    const char *source, Buffer *nominal, Buffer *functions
+) {
+    int64_t length = source_length(source);
+    int64_t cursor = skip_trivia(source, 0);
+    while (cursor < length) {
+        int64_t type_start = type_declaration_start(source, cursor);
+        if (type_start >= 0) {
+            int64_t end = type_declaration_end(source, type_start);
+            if (end <= cursor) return false;
+            buffer_append_mem(nominal, source + cursor, (size_t)(end - cursor));
+            buffer_append_mem(nominal, "\n", 1);
+            cursor = skip_trivia(source, end);
+            continue;
+        }
+        int64_t fn_start = function_declaration_start(source, cursor);
+        if (fn_start >= 0) {
+            int64_t end = function_end_full(source, fn_start);
+            if (end <= fn_start) return false;
+            buffer_append_mem(functions, source + cursor, (size_t)(end - cursor));
+            buffer_append_mem(functions, "\n", 1);
+            cursor = skip_trivia(source, end);
+            continue;
+        }
+        /* Anything that is neither a nominal declaration nor a direct-return
+         * function is outside the combined provider profile; refuse it so the
+         * combined producer matches the single-profile producers. */
+        return false;
+    }
+    return true;
 }
 
 static char *kif_nominal_document(const char *source, const char *path) {
@@ -53570,6 +53649,10 @@ static bool kf_rows(NominalInterface *k, GfProgram *p, const char *path) {
         else gf_take(p, "private");
         if (!gf_header(p)) return false;
         const GfDecl *d = &p->decl[p->owner];
+        /* Constructors and functions share the module value namespace, so a
+         * function may not spell an ADT constructor, in either view. */
+        if (k->constructors.data != NULL &&
+            ga_has_bar(k->constructors.data, p->t[d->name].word)) return false;
         if (!d->arity || d->arity > 2 || !d->count) return false;
         int length = d->last - d->body;
         if ((length != 2 && !(length == 3 && !strcmp(p->t[d->body + 2].word, ";"))) ||
@@ -53602,6 +53685,56 @@ static char *kif_function_document(const char *source, const char *path) {
     gf_destroy(p);
     char *result = owned_text(checked ? kn_envelope(&k.arena, path, k.rows.data)
                                      : "error[EKI02]: unsupported function template");
+    free(k.rows.data);
+    capture_release(&k.arena, NULL);
+    return result;
+}
+
+/* #1965. One checked document for both nominal and direct-return function
+ * declarations. Both record kinds share one rows buffer and one envelope, so
+ * nominal-only and function-only sources keep their current bytes exactly. */
+static char *kif_combined_document(const char *source, const char *path) {
+    if (!scoped_hir_logical_path(path) || strlen(source) > 65536)
+        return owned_text("error[EKI02]: unsupported provider input");
+    char *tokens = lex_source(source);
+    if (cp_error_p(tokens)) return tokens;
+    free(tokens);
+    NominalInterface k = {0};
+    buffer_init(&k.rows);
+    buffer_init(&k.instances);
+    buffer_init(&k.constructors);
+    Buffer nominal, functions;
+    buffer_init(&nominal);
+    buffer_init(&functions);
+    const char *error = NULL;
+    if (!split_declarations(source, &nominal, &functions)) {
+        error = "error[EKI02]: unsupported provider input";
+    } else if (nominal.length != 0u) {
+        error = kn_rows(&k, nominal.data, path);
+    }
+    if (!error && functions.length != 0u) {
+        GfProgram *p = allocate(sizeof(*p));
+        memset(p, 0, sizeof(*p));
+        p->source = functions.data;
+        bool checked = kf_rows(&k, p, path);
+        free(p->error);
+        gf_destroy(p);
+        if (!checked) error = "error[EKI02]: unsupported function template";
+    }
+    if (!error && nominal.length == 0u && functions.length == 0u) {
+        error = "error[EKI02]: no declarations";
+    }
+    if (!error && k.rows.length > 1048576) {
+        error = "error[EKI02]: document facts limit";
+    }
+    char *result = NULL;
+    if (!error) {
+        result = owned_text(kn_envelope(&k.arena, path, k.rows.data));
+    } else {
+        result = owned_text(error);
+    }
+    free(nominal.data);
+    free(functions.data);
     free(k.rows.data);
     capture_release(&k.arena, NULL);
     return result;

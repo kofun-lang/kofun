@@ -43265,6 +43265,135 @@ fn kif_function_document(source: Text, path: Text) -> Text {
     return kif_nominal_envelope(path, rows)
 }
 
+# #1965. The function half of a combined provider: direct-return function
+# records only, without the envelope. Reused by kif_combined_document so the
+# nominal and function rows share one envelope.
+fn kif_function_rows_only(source: Text, path: Text) -> Text {
+    let refused = "error[EKI02]: unsupported function template"
+    let names = gf_identifiers(source)
+    if starts_with(names, "error[") { return refused }
+    let mut at = skip_lexical_trivia(source, 0)
+    let mut table = "\n"
+    let mut rows = ""
+    let mut functions = 0
+    let mut binders = 0
+    let mut parameters = 0
+    while at < len(source) {
+        let mut view = "private"
+        let prefix = token_text(source, at)
+        if prefix == "pub" || prefix == "internal" || prefix == "private" {
+            if prefix == "pub" { view = "public" }
+            if prefix == "internal" { view = "internal" }
+            at = gf_next(source, at)
+        }
+        if functions >= 128 || token_text(source, at) != "fn" { return refused }
+        let header = gf_header(source, at, table, binders, parameters)
+        if starts_with(header, "error[") { return refused }
+        let arity = generic_record_comma_count(hir_field(header, 0, 3))
+        if arity == 0 || arity > 2 { return refused }
+        let start = gf_next(source, decimal_value(hir_field(header, 0, 7)))
+        if token_text(source, start) != "return" { return refused }
+        let value = gf_next(source, start)
+        let close = decimal_value(hir_field(header, 0, 2))
+        let mut next = gf_next(source, value)
+        if token_text(source, next) == ";" { next = gf_next(source, next) }
+        if next != close - 1 { return refused }
+        let params = hir_field(header, 0, 4)
+        let selected = generic_record_binder_ordinal(params, token_text(source, value))
+        if selected < 0 { return refused }
+        table = table + header + "\n"
+        let checked = gf_body(source, table, header, 0, 0)
+        if starts_with(checked, "error[") { return refused }
+        rows = rows + kif_function_rows(header, path, view, selected)
+        if len(rows) > 1048576 { return refused }
+        functions = functions + 1
+        binders = binders + arity
+        parameters = parameters + generic_record_comma_count(params)
+        at = skip_lexical_trivia(source, close)
+    }
+    if functions == 0 { return refused }
+    return rows
+}
+
+# End (exclusive) of a direct-return function declaration starting at `fn`,
+# including optional generic parameters `[...]`. `function_end` does not skip
+# the generic brackets, so it refuses every generic function.
+fn kif_function_end_full(source: Text, start: Int) -> Int {
+    if token_text(source, start) != "fn" { return -1 }
+    let at = skip_trivia(source, token_end(source, start))
+    if at >= len(source) || token_kind(source, at) != "identifier" { return -1 }
+    let mut after_name = skip_trivia(source, token_end(source, at))
+    if after_name < len(source) && token_text(source, after_name) == "[" {
+        let close = balanced_end(source, after_name, "[", "]")
+        if close < 0 { return -1 }
+        after_name = skip_trivia(source, close)
+    }
+    if after_name >= len(source) || token_text(source, after_name) != "(" { return -1 }
+    let params_end = balanced_end(source, after_name, "(", ")")
+    if params_end < 0 { return -1 }
+    let mut cursor = skip_trivia(source, token_end(source, params_end))
+    if cursor < len(source) && token_text(source, cursor) == "->" {
+        cursor = skip_trivia(source, token_end(source, cursor))
+        while cursor < len(source) && token_text(source, cursor) != "{" {
+            cursor = skip_trivia(source, token_end(source, cursor))
+        }
+    }
+    if cursor >= len(source) || token_text(source, cursor) != "{" { return -1 }
+    return balanced_end(source, cursor, "{", "}")
+}
+
+# #1965. One checked document for both nominal and direct-return function
+# declarations. Both record kinds share one rows buffer and one envelope, so
+# nominal-only and function-only sources keep their current bytes exactly.
+fn kif_combined_document(source: Text, path: Text) -> Text {
+    if !scoped_hir_logical_path(path) || len(source) > 65536 {
+        return "error[EKI02]: unsupported provider input"
+    }
+    let tokens = lex(source)
+    if starts_with(tokens, "error[") { return tokens }
+    let mut at = skip_lexical_trivia(source, 0)
+    let mut nominal = ""
+    let mut functions = ""
+    while at < len(source) {
+        let type_start = type_declaration_start(source, at)
+        if type_start >= 0 {
+            let end = type_declaration_end(source, type_start)
+            if end <= at { return "error[EKI02]: unsupported provider input" }
+            nominal = nominal + text_slice(source, at, end) + "\n"
+            at = skip_lexical_trivia(source, end)
+            continue
+        }
+        let fn_start = function_declaration_start(source, at)
+        if fn_start >= 0 {
+            let end = kif_function_end_full(source, fn_start)
+            if end <= at { return "error[EKI02]: unsupported provider input" }
+            functions = functions + text_slice(source, at, end) + "\n"
+            at = skip_lexical_trivia(source, end)
+            continue
+        }
+        let end = top_level_end(source, at)
+        if end < 0 || end <= at { return "error[EKI02]: unsupported provider input" }
+        at = skip_lexical_trivia(source, end)
+    }
+    let mut rows = ""
+    if len(nominal) > 0 {
+        let table = generic_adt_table_for(nominal, path, true)
+        if starts_with(table, "error[") { return table }
+        let nr = kif_nominal_rows(nominal, table)
+        if starts_with(nr, "error[") { return nr }
+        let cycle = generic_adt_cycle(nominal, table)
+        if len(cycle) > 0 { return cycle }
+        rows = rows + nr
+    }
+    if len(functions) > 0 {
+        let fr = kif_function_rows_only(functions, path)
+        if starts_with(fr, "error[") { return fr }
+        rows = rows + fr
+    }
+    if len(rows) == 0 { return "error[EKI02]: no declarations" }
+    return kif_nominal_envelope(path, rows)
+}
+
 fn generic_adt_limits_json() -> Text {
     return "{\"binders_per_declaration\":2,\"constructed_depth\":8," +
     "\"constructors_per_declaration\":64,\"declarations\":64," +

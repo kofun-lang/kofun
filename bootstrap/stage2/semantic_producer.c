@@ -64,6 +64,27 @@ uint8_t *kofun_stage2_function_envelope(
     return generic_envelope(source, source_length, logical_path, length, true);
 }
 
+uint8_t *kofun_stage2_combined_envelope(
+    const uint8_t *source, size_t source_length,
+    const char *logical_path, size_t *length
+) {
+    if (!source || !logical_path || !length || source_length > 65536u ||
+        memchr(source, 0, source_length)) return NULL;
+    char *input = allocate(source_length + 1);
+    memcpy(input, source, source_length);
+    input[source_length] = '\0';
+    char *hex = kif_combined_document(input, logical_path);
+    if (cp_error_p(hex)) {
+        free(hex);
+        return NULL;
+    }
+    *length = strlen(hex) / 2;
+    uint8_t *envelope = (uint8_t *)hex;
+    for (size_t at = 0; at < *length; ++at)
+        envelope[at] = (uint8_t)scoped_hir_hex_byte(hex, (int64_t)(2 * at));
+    return envelope;
+}
+
 enum {
     PRODUCER_MAX_NODES = 512,
     PRODUCER_MAX_IDENTITIES = 512,

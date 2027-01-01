@@ -61,7 +61,6 @@ const invalid = [
     "pub fn f[A,B,C](x:A,y:B,z:C) -> C { return z }", "pub fn f[T](x:T) -> T { return x",
     direct + "internal fn hidden[T](x:T) -> T { return 0 }",
     "private fn hidden[T](x:T) -> T {return unknown}\n" + direct,
-    direct + "pub type Box[T] = { value: T }", "pub type Box[T] = { value: T }\n" + direct,
     direct + "fn main() -> Int { return 0 }", direct + "!", "module test\n" + direct,
     source([{ ...identity, name: "n".repeat(128) }]), source(many(1, 9)),
     source(many(129, 2)), source([...many(64, 8), identity]),
