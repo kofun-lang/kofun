@@ -29,7 +29,10 @@ regex	portable	implemented	task stdlib	bounded engine; no backtracking-unbounded
 logging	portable	implemented	task stdlib	structured fields, levels, sinks
 unit-testing	portable	implemented	task kotest	kotest: executable assertions, spies/stubs, and runner with watch/filter; canonical testing.kofun ADT surface still gated by `task stdlib`; subprocess tests are not covered
 clock-core	portable	implemented	task stdlib	deterministic Clock core, separate from calendar and time-zone data
-random-core	portable	implemented	task stdlib	deterministic core; the Linux entropy adapter is the only nondeterministic point
+random-core	portable	implemented	task stdlib	deterministic core with host randomness confined to adapters
+wasi-command-clock	adapter	implemented	task wasi-command-clock-random-exit	wasm32-wasi-command1 monotonic nanoseconds with explicit authority and precision, no realtime clock or sandbox guarantee
+wasi-command-random	adapter	implemented	task wasi-command-clock-random-exit	wasm32-wasi-command1 explicit host fill of 0..131072 bytes, no entropy quality guarantee
+wasi-command-exit	adapter	implemented	task wasi-command-clock-random-exit	wasm32-wasi-command1 statuses 0..255, granted proc_exit for nonzero returns and explicit exit
 syscall-file-round-trip	adapter	implemented	task stdlib	Linux x86-64 open/write/lseek/read/close round-trip with errno evidence; no directory listing, process spawn, or environment authority
 process-spawn	adapter	planned	#1232	authorized exact-argv spawn and wait; process_exit and declared syscall signatures are not spawn evidence
 directory-listing	adapter	planned	#1235	authorized deterministic Linux x86-64 listing; file open and stat are not directory-enumeration evidence

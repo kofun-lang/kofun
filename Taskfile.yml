@@ -1117,6 +1117,11 @@ tasks:
     cmds:
       - "node tests/wasm/wasi-command-stdio/check.mjs"
 
+  wasi-command-clock-random-exit:
+    desc: "Verify WASI monotonic time, bounded random bytes and exit status on a scripted host"
+    cmds:
+      - "node tests/wasm/wasi-command-clock-random-exit/check.mjs"
+
   wasi-command-profile:
     desc: "Verify the reserved WASI command capability profile and reference host"
     cmds:
@@ -1991,6 +1996,7 @@ tasks:
             wasi-command-backend-shell \
             wasi-command-memory \
             wasi-command-stdio \
+            wasi-command-clock-random-exit \
             adt-match-v2-contract \
             adt-match-c11 \
             adt-match-results \

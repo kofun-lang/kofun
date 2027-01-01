@@ -89,11 +89,14 @@ typedef struct {
     int argument_count;
 } Node;
 
-/* Stream handles stay in the checker. Byte objects have bounded,
- * non-overlapping extents in the command's own memory. */
+/* The low three bits identify standard descriptors. The other three
+ * are independent grants in the second mask from validate-manifest.mjs.
+ * Handles are compiler values and never enter guest arithmetic. */
+enum { COMMAND_CLOCK = 3, COMMAND_RANDOM, COMMAND_EXIT };
 typedef enum {
     VALUE_INT, VALUE_HANDLE, VALUE_BYTES, VALUE_READ_RESULT,
-    VALUE_WRITE_RESULT, VALUE_IO_ERROR, VALUE_CONSUMED
+    VALUE_WRITE_RESULT, VALUE_IO_ERROR, VALUE_CONSUMED,
+    VALUE_CLOCK_RESULT, VALUE_CLOCK_ERROR, VALUE_RANDOM_RESULT, VALUE_RANDOM_ERROR
 } ValueKind;
 
 typedef struct {
@@ -136,7 +139,11 @@ typedef enum {
     STATEMENT_TRANSFER,
     STATEMENT_RESULT,
     STATEMENT_BYTE_LENGTH,
-    STATEMENT_ERRNO
+    STATEMENT_ERRNO,
+    STATEMENT_CLOCK,
+    STATEMENT_RANDOM,
+    STATEMENT_CLOCK_KIND,
+    STATEMENT_EXIT
 } StatementKind;
 
 typedef struct {
@@ -147,6 +154,9 @@ typedef struct {
     int body;
     int next;
     int alternative;
+    int clock_payload;
+    uint32_t clock_id;
+    int64_t precision;
     StreamValue stream;
     bool terminates;
 } Statement;
@@ -1177,11 +1187,11 @@ static int add_statement(Parser *parser, Statement statement) {
     return index;
 }
 
-static bool stream_qualifier(const Parser *parser);
-static int parse_stream_binding(Parser *parser, const char *name, size_t length);
-static int parse_stream_release(Parser *parser);
-static int parse_stream_match(Parser *parser);
-static bool stream_results_consumed(Parser *parser, size_t scope);
+static bool command_qualifier(const Parser *parser);
+static int parse_command_binding(Parser *parser, const char *name, size_t length);
+static int parse_command_action(Parser *parser);
+static int parse_command_match(Parser *parser);
+static bool command_results_consumed(Parser *parser, size_t scope);
 
 static int parse_binding_statement(Parser *parser) {
     if (parser->token.kind != TOKEN_IDENTIFIER) {
@@ -1205,8 +1215,8 @@ static int parse_binding_statement(Parser *parser) {
     if (!expect(parser, TOKEN_EQUAL, "expected `=` in wasm32 Core binding")) {
         return -1;
     }
-    if (!annotated && stream_qualifier(parser))
-        return parse_stream_binding(parser, name, length);
+    if (!annotated && command_qualifier(parser))
+        return parse_command_binding(parser, name, length);
     int expression = parse_expression(parser);
     if (expression < 0) return -1;
     int slot = commit_binding(parser, name, length);
@@ -1243,6 +1253,33 @@ static int parse_print_statement(Parser *parser) {
     });
 }
 
+static bool command_use(Parser *p, int authority, size_t line, const char *missing) {
+    if (p->streams.unreachable) return true;
+    unsigned bit = 1u << authority;
+    if (!(p->streams.grants & bit)) {
+        parse_error_at(p, missing, line);
+        return false;
+    }
+    p->streams.used |= bit;
+    return true;
+}
+
+/* An ordinary zero return can use _start's native return. A computed
+ * status is range-checked in i64 before it crosses the i32 host ABI. */
+static bool command_status(Parser *p, int expression, size_t line, bool explicit_exit) {
+    const Node *node = &p->nodes[expression];
+    if (node->kind == NODE_LITERAL) {
+        if (node->value < 0 || node->value > 255) {
+            parse_error_at(p, "WASI command exit status must be in 0..255", line);
+            return false;
+        }
+        if (!explicit_exit && node->value == 0) return true;
+    }
+    return command_use(p, COMMAND_EXIT, line, explicit_exit
+        ? "Exit.exit requires the exit manifest grant"
+        : "a potentially nonzero command return requires the exit manifest grant");
+}
+
 static int parse_return_statement(Parser *parser) {
     const Function *function = &parser->functions[parser->current];
     if (parser->token.kind == TOKEN_RIGHT_BRACE) {
@@ -1272,15 +1309,8 @@ static int parse_return_statement(Parser *parser) {
     size_t line = parser->token.line;
     int expression = parse_expression(parser);
     if (expression < 0) return -1;
-    /* Until #1300 provides status transport, every return from main,
-     * including early returns, must be a literal zero. Helpers return Int
-     * normally. A dynamic result cannot be dropped by the command wrapper. */
     if (parser->wasi_command && parser->current == parser->main_index &&
-        (parser->nodes[expression].kind != NODE_LITERAL ||
-         parser->nodes[expression].value != 0)) {
-        parse_error_at(parser, "wasm32-wasi-command1 requires a literal zero exit status", line);
-        return -1;
-    }
+        !command_status(parser, expression, line, false)) return -1;
     return add_statement(parser, (Statement){
         .kind = STATEMENT_RETURN,
         .expression = expression,
@@ -1369,10 +1399,10 @@ static int parse_if_statement(Parser *parser) {
 static int parse_statement(Parser *parser) {
     if (consume_word(parser, "let")) return parse_binding_statement(parser);
     if (consume_word(parser, "print")) return parse_print_statement(parser);
-    if (parser->wasi_command && consume_word(parser, "match")) return parse_stream_match(parser);
-    if (stream_qualifier(parser)) return parse_stream_release(parser);
+    if (parser->wasi_command && consume_word(parser, "match")) return parse_command_match(parser);
+    if (command_qualifier(parser)) return parse_command_action(parser);
     if (consume_word(parser, "return")) {
-        if (parser->wasi_command && !stream_results_consumed(parser, 0)) return -1;
+        if (parser->wasi_command && !command_results_consumed(parser, 0)) return -1;
         return parse_return_statement(parser);
     }
     if (consume_word(parser, "if")) return parse_if_statement(parser);
@@ -1402,7 +1432,7 @@ static bool parse_block(Parser *parser, int *first) {
            parser->token.kind != TOKEN_EOF) {
         if (parser->wasi_command && last >= 0 &&
             parser->statements[last].terminates) {
-            parse_error(parser, "statement follows return in a WASI command block");
+            parse_error(parser, "statement follows return or exit in a WASI command block");
             break;
         }
         int statement = parse_statement(parser);
@@ -1418,7 +1448,7 @@ static bool parse_block(Parser *parser, int *first) {
     }
     /* A binding leaves scope with its block; the released slots are reused by
      * the next sibling block, and `local_slots` keeps the deepest frame. */
-    if (parser->wasi_command && !parser->error) stream_results_consumed(parser, scope);
+    if (parser->wasi_command && !parser->error) command_results_consumed(parser, scope);
     parser->binding_count = scope;
     parser->streams.unreachable = unreachable;
     --parser->block_nesting;
@@ -1777,8 +1807,29 @@ enum {
 };
 
 /* User functions follow the target's imports in declaration order. */
-static uint32_t stream_import_count(const Parser *p) {
-    return ((p->streams.used & 1u) != 0) + ((p->streams.used & 6u) != 0);
+/* Keep the Preview 1 order in one place. Each field except proc_exit
+ * has a private adapter at the same ordinal after the user functions. */
+typedef enum { HOST_READ, HOST_WRITE, HOST_CLOCK, HOST_RANDOM, HOST_EXIT, HOST_COUNT } HostField;
+static const struct { const char *name; unsigned mask; } command_hosts[HOST_COUNT] = {
+    [HOST_READ]   = { "fd_read", 1u },
+    [HOST_WRITE]  = { "fd_write", 6u },
+    [HOST_CLOCK]  = { "clock_time_get", 1u << COMMAND_CLOCK },
+    [HOST_RANDOM] = { "random_get", 1u << COMMAND_RANDOM },
+    [HOST_EXIT]   = { "proc_exit", 1u << COMMAND_EXIT }
+};
+
+static bool command_uses(const Parser *p, HostField field) {
+    return (p->streams.used & command_hosts[field].mask) != 0;
+}
+
+static uint32_t command_index(const Parser *p, HostField field) {
+    uint32_t index = 0;
+    for (HostField i = HOST_READ; i < field; ++i) index += command_uses(p, i);
+    return index;
+}
+
+static uint32_t command_adapter(const Parser *p, HostField field) {
+    return command_index(p, HOST_COUNT) + (uint32_t)p->function_count + 1 + command_index(p, field);
 }
 
 enum {
@@ -1925,7 +1976,7 @@ static void emit_expression(const Emitter *emitter, int index, Buffer *body) {
         }
         instruction_index(
             body, OP_CALL,
-            (parser->wasi_command ? stream_import_count(parser) : FUNCTION_INDEX_BASE) +
+            (parser->wasi_command ? command_index(parser, HOST_COUNT) : FUNCTION_INDEX_BASE) +
                 (uint32_t)node->callee
         );
         instruction_index(body, OP_LOCAL_SET, target);
@@ -2088,7 +2139,7 @@ static void emit_expression(const Emitter *emitter, int index, Buffer *body) {
     fatal("internal unsupported wasm32 expression");
 }
 
-static void emit_stream_statement(const Emitter *emitter, const Statement *step, Buffer *body);
+static void emit_command_statement(const Emitter *emitter, const Statement *step, Buffer *body);
 
 static void emit_statements(const Emitter *emitter, int first, Buffer *body) {
     const Parser *parser = emitter->parser;
@@ -2096,7 +2147,7 @@ static void emit_statements(const Emitter *emitter, int first, Buffer *body) {
          index = parser->statements[index].next) {
         const Statement *statement = &parser->statements[index];
         if (statement->kind >= STATEMENT_STREAM_LOCAL) {
-            emit_stream_statement(emitter, statement, body);
+            emit_command_statement(emitter, statement, body);
             continue;
         }
         if (statement->kind == STATEMENT_IF) {
@@ -2500,7 +2551,9 @@ static Buffer emit_profile_module(void) {
 
 #define KOFUN_WASM_WASI_COMMAND_MEMORY_EMITTER
 #include "wasi_command_memory.h"
+static void emit_command_exit(Buffer *b, const Parser *p, uint32_t status);
 #include "wasi_command_stdio.h"
+#include "wasi_command_effects.h"
 
 static Buffer emit_wasi_command_module(
     const Parser *parser,
@@ -2509,7 +2562,7 @@ static Buffer emit_wasi_command_module(
 ) {
     const Function *entry = &parser->functions[parser->main_index];
     const uint32_t count = (uint32_t)parser->function_count + 1;
-    const uint32_t imports = stream_import_count(parser);
+    const uint32_t imports = command_index(parser, HOST_COUNT);
     Buffer module = {0};
     static const uint8_t header[] = {
         0x00, 0x61, 0x73, 0x6d,
@@ -2517,12 +2570,14 @@ static Buffer emit_wasi_command_module(
     };
     bytes(&module, header, sizeof(header));
 
-    /* One signature per private function, then the () -> () entrypoint.
-     * No imports separate the declaration indices from their call sites. */
+    /* Imports precede user functions, _start, then the checked adapters. */
+    const uint32_t adapters = command_index(parser, HOST_EXIT);
+    const uint32_t streams = command_index(parser, HOST_CLOCK);
     Buffer types = {0};
     Buffer functions = {0};
-    uleb(&types, count + (imports ? 2 : 0));
-    uleb(&functions, count + imports);
+    Buffer hosts = {0};
+    uleb(&types, count + imports + streams);
+    uleb(&functions, count + adapters);
     for (size_t i = 0; i < parser->function_count; ++i) {
         const Function *function = &parser->functions[i];
         byte(&types, 0x60);
@@ -2539,19 +2594,12 @@ static Buffer emit_wasi_command_module(
     uleb(&types, 0);
     uleb(&functions, parser->function_count);
     if (imports) {
-        wcm_type(&types, 4, 1);
-        wcm_type(&types, 3, 1);
-        for (uint32_t i = 0; i < imports; ++i) uleb(&functions, count + 1);
+        uleb(&hosts, imports);
+        command_signatures(parser, &types, &functions, &hosts, count);
     }
     section(&module, 1, &types);
-    if (imports) {
-        Buffer hosts = {0};
-        uleb(&hosts, imports);
-        if (parser->streams.used & 1u) stream_import(&hosts, "fd_read", count);
-        if (parser->streams.used & 6u) stream_import(&hosts, "fd_write", count);
-        section(&module, 2, &hosts);
-        free(hosts.data);
-    }
+    if (imports) section(&module, 2, &hosts);
+    free(hosts.data);
     section(&module, 3, &functions);
 
     /* One page to start, and the manifest's page ceiling as the maximum
@@ -2598,31 +2646,29 @@ static Buffer emit_wasi_command_module(
     section(&module, 7, &exports);
 
     Buffer code = {0};
-    uleb(&code, count + imports);
+    uleb(&code, count + adapters);
     emit_user_bodies(&code, parser);
     Buffer start = {0};
-    uleb(&start, 0); /* no locals, including no saved copy of the root */
+    bool transport = entry->returns_int && command_uses(parser, HOST_EXIT);
+    wcm_locals(&start, 0, transport ? 1 : 0); /* save only the returned Int */
     if (entry->takes_root) {
         byte(&start, OP_I32_CONST);
         sleb(&start, 1);
     }
     instruction_index(&start, OP_CALL, imports + (uint32_t)parser->main_index);
     if (entry->returns_int) {
-        /* A normal return from _start means zero. Fail closed even if the
-         * static check of the supported return subset ever drifts. */
+        if (transport) wcm_tee(&start, 0);
         byte(&start, OP_I64_EQZ);
         byte(&start, OP_I32_EQZ);
         begin_if(&start);
-        byte(&start, OP_UNREACHABLE);
+        if (transport) emit_command_exit(&start, parser, 0);
+        else byte(&start, OP_UNREACHABLE);
         byte(&start, OP_END);
     }
     byte(&start, OP_END);
     uleb(&code, start.length);
     bytes(&code, start.data, start.length);
-    if (parser->streams.used & 1u)
-        wcm_append_body(&code, stream_body(parser, true, 0));
-    if (parser->streams.used & 6u)
-        wcm_append_body(&code, stream_body(parser, false, imports - 1));
+    command_adapters(parser, &code);
     section(&module, 10, &code);
     if (parser->streams.segments) {
         Buffer data = {0};
@@ -2731,11 +2777,11 @@ int main(int argc, char **argv) {
     }
     if ((!flagged && argc != 3) ||
         (profile && argc != 4) ||
-        (wasi_command && (argc < 4 || argc > 7))) {
+        (wasi_command && (argc < 4 || argc > 8))) {
         fprintf(
             stderr,
             "usage: kofun-wasm-core [--hostabi1] INPUT.kofun OUTPUT.wasm\n"
-            "       kofun-wasm-core --wasi-command1 INPUT.kofun OUTPUT.wasm [MANIFEST_SHA256 [MEMORY_PAGES [STDIO_MASK]]]\n"
+            "       kofun-wasm-core --wasi-command1 INPUT.kofun OUTPUT.wasm [MANIFEST_SHA256 [MEMORY_PAGES [STDIO_MASK [EFFECT_MASK]]]]\n"
             "       kofun-wasm-core --wasi-command1-memory-probe OUTPUT.wasm MEMORY_PAGES\n"
         );
         return 2;
@@ -2749,7 +2795,7 @@ int main(int argc, char **argv) {
     }
 
     unsigned grants = 0;
-    if (wasi_command && argc == 7) {
+    if (wasi_command && argc >= 7) {
         if (argv[6][0] < '0' || argv[6][0] > '7' || argv[6][1] != '\0' ||
             strlen(wasi_manifest_digest) != 64 ||
             strspn(wasi_manifest_digest, "0123456789abcdef") != 64) {
@@ -2757,6 +2803,13 @@ int main(int argc, char **argv) {
             return 2;
         }
         grants = (unsigned)(argv[6][0] - '0');
+        if (argc == 8) {
+            if (argv[7][0] < '0' || argv[7][0] > '7' || argv[7][1] != '\0') {
+                fprintf(stderr, "kofun wasm32: invalid WASI command effect mask\n");
+                return 2;
+            }
+            grants |= (unsigned)(argv[7][0] - '0') << COMMAND_CLOCK;
+        }
     }
 
     const char *input = argv[flagged ? 2 : 1];

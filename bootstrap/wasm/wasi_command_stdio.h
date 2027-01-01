@@ -1,9 +1,10 @@
-/* #1299. Command-only checked operations. The root slot never crosses a
- * host call. A handle is a compiler-owned choice of stream, not an Int.
+/* #1299 and #1300 share the command-only handle, Bytes and Result checker.
+ * The root slot never crosses a host call.
  * There are no loops or recursive calls to main in this source profile.
  * Each byte object therefore needs at most one slice per invocation. */
 enum {
     STREAM_LIMIT = 65536,
+    RANDOM_LIMIT = 131072,
     STREAM_CHUNK = 1024,
     STREAM_IOVECS = WCM_ARENA_BASE + WCM_HEADER_BYTES,
     STREAM_COUNT = STREAM_IOVECS + 2 * WCM_IOVEC_STRIDE,
@@ -11,28 +12,32 @@ enum {
     STREAM_WRITE_ZERO = 65536
 };
 
-static int stream_descriptor(const Parser *p) {
+static int command_authority(const Parser *p) {
     if (token_is(p, "Stdin")) return 0;
     if (token_is(p, "Stdout")) return 1;
     if (token_is(p, "Stderr")) return 2;
+    if (token_is(p, "MonotonicClock")) return COMMAND_CLOCK;
+    if (token_is(p, "Random")) return COMMAND_RANDOM;
+    if (token_is(p, "Exit")) return COMMAND_EXIT;
     return -1;
 }
 
-static bool stream_qualifier(const Parser *p) {
+static bool command_qualifier(const Parser *p) {
     if (!p->wasi_command ||
-        (stream_descriptor(p) < 0 && !token_is(p, "Bytes") && !token_is(p, "IoError")))
+        (command_authority(p) < 0 && !token_is(p, "Bytes") && !token_is(p, "IoError") &&
+         !token_is(p, "ClockError") && !token_is(p, "RandomError")))
         return false;
     size_t dot = skip_trivia(p, p->cursor, NULL);
     return dot < p->length && p->source[dot] == '.';
 }
 
-static bool stream_operation(Parser *p) {
+static bool command_operation(Parser *p) {
     if (find_binding(p, p->token.start, p->token.length) >= 0) {
-        parse_error(p, "a shadowed name cannot select a command stream operation");
+        parse_error(p, "a shadowed name cannot select a command operation");
         return false;
     }
     next_token(p);
-    return expect(p, TOKEN_DOT, "expected a command stream operation");
+    return expect(p, TOKEN_DOT, "expected a command operation");
 }
 
 static int stream_local(Parser *p, ValueKind kind, const char *message) {
@@ -45,11 +50,13 @@ static int stream_local(Parser *p, ValueKind kind, const char *message) {
     return slot;
 }
 
-static int stream_handle(Parser *p, int fd) {
-    int slot = stream_local(p, VALUE_HANDLE, "expected a live standard stream handle");
+static int command_handle(Parser *p, int fd) {
+    int slot = stream_local(p, VALUE_HANDLE, fd < COMMAND_CLOCK
+        ? "expected a live standard stream handle" : "expected a live command authority");
     if (slot < 0) return -1;
     if (p->bindings[slot].stream.descriptor != (uint32_t)fd) {
-        parse_error(p, "wrong standard stream handle for this operation");
+        parse_error(p, fd < COMMAND_CLOCK ? "wrong standard stream handle for this operation"
+                                           : "wrong command authority for this operation");
         return -1;
     }
     return slot;
@@ -59,10 +66,6 @@ static int stream_handle(Parser *p, int fd) {
  * before narrowing. The reserved prefix holds two iovecs and the out count. */
 static bool stream_storage(Parser *p, StreamValue *value, size_t size) {
     CommandStreams *io = &p->streams;
-    if (size > STREAM_LIMIT) {
-        parse_error(p, "command byte length exceeds 65536");
-        return false;
-    }
     if (io->unreachable) return true;
     uint32_t base = io->end ? io->end : STREAM_STORAGE;
     uint64_t end = base + wcm_bytes_size(size);
@@ -100,6 +103,11 @@ static bool stream_literal(Parser *p, StreamValue *value) {
         }
         byte(&decoded, c);
     }
+    if (decoded.length > STREAM_LIMIT) {
+        parse_error(p, "command byte length exceeds 65536");
+        free(decoded.data);
+        return false;
+    }
     value->kind = VALUE_BYTES;
     if (!stream_storage(p, value, decoded.length)) {
         free(decoded.data);
@@ -125,16 +133,16 @@ static bool stream_literal(Parser *p, StreamValue *value) {
     return true;
 }
 
-static bool stream_derive(Parser *p, int fd, StreamValue *value) {
+static bool command_derive(Parser *p, int fd, StreamValue *value) {
     if (!p->functions[p->current].takes_root || p->block_nesting != 1) {
-        parse_error(p, "standard streams require the outer scope of root-aware main");
+        parse_error(p, "command authorities require the outer scope of root-aware main");
         return false;
     }
     if (!expect(p, TOKEN_LEFT_PAREN, "expected authorize(edit root)") ||
         !expect_word(p, "edit", "expected authorize(edit root)") ||
         !expect_word(p, "root", "expected authorize(edit root)")) return false;
     if (p->streams.derived & (1u << fd)) {
-        parse_error(p, "a standard stream can only be derived once");
+        parse_error(p, "a command authority can only be derived once");
         return false;
     }
     p->streams.derived |= 1u << fd;
@@ -147,17 +155,14 @@ static bool stream_transfer(Parser *p, int fd, size_t line, StreamValue *value) 
     if (!expect_word(p, fd ? "write" : "read", "unsupported standard stream operation") ||
         !expect(p, TOKEN_LEFT_PAREN, "expected stream arguments") ||
         !expect_word(p, "edit", "stream operation requires edit on its handle") ||
-        stream_handle(p, fd) < 0 ||
+        command_handle(p, fd) < 0 ||
         !expect(p, TOKEN_COMMA, "expected a byte bound or Bytes")) return false;
-    if (!p->streams.unreachable && !(p->streams.grants & (1u << fd))) {
-        static const char *const missing[] = {
-            "Stdin.read requires the stdin manifest grant",
-            "Stdout.write requires the stdout manifest grant",
-            "Stderr.write requires the stderr manifest grant"
-        };
-        parse_error_at(p, missing[fd], line);
-        return false;
-    }
+    static const char *const missing[] = {
+        "Stdin.read requires the stdin manifest grant",
+        "Stdout.write requires the stdout manifest grant",
+        "Stderr.write requires the stderr manifest grant"
+    };
+    if (!command_use(p, fd, line, missing[fd])) return false;
     if (fd == 0) {
         if (p->token.kind != TOKEN_INTEGER || p->token.magnitude > STREAM_LIMIT) {
             parse_error(p, "Stdin.read requires a literal byte bound in 0..65536");
@@ -173,20 +178,73 @@ static bool stream_transfer(Parser *p, int fd, size_t line, StreamValue *value) 
         value->kind = VALUE_WRITE_RESULT;
     }
     value->descriptor = (uint32_t)fd;
-    if (!p->streams.unreachable) p->streams.used |= 1u << fd;
     return true;
 }
 
-static int parse_stream_binding(Parser *p, const char *name, size_t length) {
-    int fd = stream_descriptor(p);
+/* A clock reading has its own aligned u64 out slot. Pending Results may
+ * be matched in any order, including after another call on the same handle. */
+static bool parse_clock_random(Parser *p, int authority, size_t line,
+                               Statement *step, StreamValue *value) {
+    bool clock = authority == COMMAND_CLOCK;
+    if (!expect_word(p, clock ? "now" : "fill", "unsupported command operation") ||
+        !expect(p, TOKEN_LEFT_PAREN, "expected command arguments") ||
+        !expect_word(p, "edit", "command operation requires edit on its authority") ||
+        command_handle(p, authority) < 0 ||
+        !command_use(p, authority, line, clock
+            ? "MonotonicClock.now requires the monotonic-clock manifest grant"
+            : "Random.fill requires the random manifest grant")) return false;
+    if (clock) {
+        step->clock_id = 1;
+        if (consume(p, TOKEN_COMMA)) {
+            if (p->token.kind != TOKEN_INTEGER || p->token.magnitude > UINT32_MAX) {
+                parse_error(p, "expected a u32 clock ID literal");
+                return false;
+            }
+            step->clock_id = (uint32_t)p->token.magnitude;
+            next_token(p);
+            if (!expect(p, TOKEN_COMMA, "expected a clock precision")) return false;
+            if (p->token.kind != TOKEN_INTEGER || p->token.magnitude > INT64_MAX) {
+                parse_error(p, "expected a nonnegative Int precision literal in nanoseconds");
+                return false;
+            }
+            step->precision = (int64_t)p->token.magnitude;
+            next_token(p);
+        }
+        if (!stream_storage(p, value, 0)) return false;
+        step->kind = STATEMENT_CLOCK;
+        value->kind = VALUE_CLOCK_RESULT;
+    } else {
+        if (!expect(p, TOKEN_COMMA, "expected a byte count")) return false;
+        if (p->token.kind != TOKEN_INTEGER || p->token.magnitude > RANDOM_LIMIT) {
+            parse_error(p, "Random.fill requires a literal byte count in 0..131072");
+            return false;
+        }
+        if (!stream_storage(p, value, (size_t)p->token.magnitude)) return false;
+        next_token(p);
+        step->kind = STATEMENT_RANDOM;
+        value->kind = VALUE_RANDOM_RESULT;
+    }
+    step->stream = *value;
+    return true;
+}
+
+static int parse_command_binding(Parser *p, const char *name, size_t length) {
+    int fd = command_authority(p);
     bool is_bytes = token_is(p, "Bytes");
+    ValueKind error = token_is(p, "ClockError") ? VALUE_CLOCK_ERROR :
+                      token_is(p, "RandomError") ? VALUE_RANDOM_ERROR : VALUE_IO_ERROR;
     size_t line = p->token.line;
-    if (!stream_operation(p)) return -1;
+    if (!command_operation(p)) return -1;
     Statement step = {.kind = STATEMENT_STREAM_LOCAL, .next = -1};
     StreamValue value = {0};
     if (fd >= 0) {
         if (consume_word(p, "authorize")) {
-            if (!stream_derive(p, fd, &value)) return -1;
+            if (!command_derive(p, fd, &value)) return -1;
+        } else if (fd == COMMAND_EXIT) {
+            parse_error(p, "Exit.exit terminates the command and cannot be bound");
+            return -1;
+        } else if (fd == COMMAND_CLOCK || fd == COMMAND_RANDOM) {
+            if (!parse_clock_random(p, fd, line, &step, &value)) return -1;
         } else {
             if (!stream_transfer(p, fd, line, &value)) return -1;
             step.kind = STATEMENT_TRANSFER;
@@ -196,12 +254,16 @@ static int parse_stream_binding(Parser *p, const char *name, size_t length) {
         if (!expect(p, TOKEN_LEFT_PAREN, "expected Bytes.from_utf8 literal") ||
             !stream_literal(p, &value)) return -1;
     } else {
-        if (!expect_word(p, is_bytes ? "length" : "errno", "unsupported command value operation") ||
+        bool kind = error == VALUE_CLOCK_ERROR && token_is(p, "kind");
+        const char *method = is_bytes ? "length" : kind ? "kind" : "errno";
+        if (!expect_word(p, method, "unsupported command value operation") ||
             !expect(p, TOKEN_LEFT_PAREN, "expected command value argument")) return -1;
-        int slot = stream_local(p, is_bytes ? VALUE_BYTES : VALUE_IO_ERROR,
-                                is_bytes ? "expected Bytes" : "expected IoError");
+        const char *message = is_bytes ? "expected Bytes" :
+                              error == VALUE_CLOCK_ERROR ? "expected ClockError" :
+                              error == VALUE_RANDOM_ERROR ? "expected RandomError" : "expected IoError";
+        int slot = stream_local(p, is_bytes ? VALUE_BYTES : error, message);
         if (slot < 0) return -1;
-        step.kind = is_bytes ? STATEMENT_BYTE_LENGTH : STATEMENT_ERRNO;
+        step.kind = is_bytes ? STATEMENT_BYTE_LENGTH : kind ? STATEMENT_CLOCK_KIND : STATEMENT_ERRNO;
         step.stream = p->bindings[slot].stream;
     }
     if (!expect(p, TOKEN_RIGHT_PAREN, "expected end of command operation")) return -1;
@@ -211,59 +273,77 @@ static int parse_stream_binding(Parser *p, const char *name, size_t length) {
     return add_statement(p, step);
 }
 
-static int parse_stream_release(Parser *p) {
-    int fd = stream_descriptor(p);
+static int parse_command_action(Parser *p) {
+    int fd = command_authority(p);
+    size_t line = p->token.line;
+    if (!command_operation(p)) return -1;
+    if (fd == COMMAND_EXIT && consume_word(p, "exit")) {
+        if (!command_results_consumed(p, 0) ||
+            !expect(p, TOKEN_LEFT_PAREN, "expected Exit.exit(take authority, status)") ||
+            !expect_word(p, "take", "Exit.exit consumes the exit authority") ||
+            command_handle(p, fd) < 0 ||
+            !expect(p, TOKEN_COMMA, "expected an exit status")) return -1;
+        int status = parse_expression(p);
+        if (status < 0 || !expect(p, TOKEN_RIGHT_PAREN, "expected end of Exit.exit") ||
+            !command_status(p, status, line, true)) return -1;
+        /* Only this path consumes the handle. It has no successor. */
+        return add_statement(p, (Statement){
+            .kind = STATEMENT_EXIT, .expression = p->streams.unreachable ? -1 : status,
+            .terminates = true, .next = -1
+        });
+    }
     if (fd < 0 || p->block_nesting != 1) {
-        parse_error(p, "release requires an outer-scope standard stream handle");
+        parse_error(p, "release requires an outer-scope command authority");
         return -1;
     }
-    if (!stream_operation(p) ||
-        !expect_word(p, "release", "bind the Result of the stream operation") ||
+    if (!expect_word(p, "release", "bind the Result of the command operation") ||
         !expect(p, TOKEN_LEFT_PAREN, "expected release(take handle)") ||
         !expect_word(p, "take", "expected release(take handle)")) return -1;
-    int slot = stream_handle(p, fd);
+    int slot = command_handle(p, fd);
     if (slot < 0 || !expect(p, TOKEN_RIGHT_PAREN, "expected end of release")) return -1;
     p->bindings[slot].stream.kind = VALUE_CONSUMED;
     return add_statement(p, (Statement){.kind = STATEMENT_STREAM_LOCAL, .next = -1});
 }
 
-static bool stream_result(ValueKind kind) {
-    return kind == VALUE_READ_RESULT || kind == VALUE_WRITE_RESULT;
+static bool command_result(ValueKind kind) {
+    return kind == VALUE_READ_RESULT || kind == VALUE_WRITE_RESULT ||
+           kind == VALUE_CLOCK_RESULT || kind == VALUE_RANDOM_RESULT;
 }
 
-static bool stream_results_consumed(Parser *p, size_t scope) {
+static bool command_results_consumed(Parser *p, size_t scope) {
     for (size_t i = scope; i < p->binding_count; ++i) {
-        if (stream_result(p->bindings[i].stream.kind)) {
-            parse_error(p, "stream Result requires an exhaustive match take before leaving scope");
+        if (command_result(p->bindings[i].stream.kind)) {
+            parse_error(p, "command Result requires an exhaustive match take before leaving scope");
             return false;
         }
     }
     return true;
 }
 
-static int parse_stream_match(Parser *p) {
-    if (!expect_word(p, "take", "expected match take on a stream Result")) return -1;
+static int parse_command_match(Parser *p) {
+    if (!expect_word(p, "take", "expected match take on a command Result")) return -1;
     int slot = find_binding(p, p->token.start, p->token.length);
-    if (slot < 0 || !stream_result(p->bindings[slot].stream.kind) ||
+    if (slot < 0 || !command_result(p->bindings[slot].stream.kind) ||
         p->bindings[slot].depth != p->block_nesting) {
-        parse_error(p, "expected an unconsumed stream Result in this block");
+        parse_error(p, "expected an unconsumed command Result in this block");
         return -1;
     }
     StreamValue result = p->bindings[slot].stream;
     p->bindings[slot].stream.kind = VALUE_CONSUMED;
     next_token(p);
-    if (!expect(p, TOKEN_LEFT_BRACE, "expected stream Result arms")) return -1;
-    Statement step = {.kind = STATEMENT_RESULT, .binding = slot, .next = -1};
+    if (!expect(p, TOKEN_LEFT_BRACE, "expected command Result arms")) return -1;
+    Statement step = {.kind = STATEMENT_RESULT, .binding = slot, .next = -1,
+                      .clock_payload = -1, .stream = result};
     bool ok_seen = false, err_seen = false;
     for (int i = 0; i < 2; ++i) {
         bool ok = token_is(p, "Ok");
         if (ok ? ok_seen : (err_seen || !token_is(p, "Err"))) {
-            parse_error(p, "stream Result requires one Ok and one Err arm");
+            parse_error(p, "command Result requires one Ok and one Err arm");
             return -1;
         }
         if (ok) ok_seen = true; else err_seen = true;
         next_token(p);
-        if (!expect(p, TOKEN_LEFT_PAREN, "expected a stream Result payload")) return -1;
+        if (!expect(p, TOKEN_LEFT_PAREN, "expected a command Result payload")) return -1;
         size_t scope = p->binding_count;
         if (!token_is(p, "_")) {
             if (ok && result.kind == VALUE_WRITE_RESULT) {
@@ -278,19 +358,26 @@ static int parse_stream_match(Parser *p) {
                 return -1;
             int bound = commit_binding(p, p->token.start, p->token.length);
             StreamValue payload = result;
-            payload.kind = ok ? VALUE_BYTES : VALUE_IO_ERROR;
+            if (result.kind == VALUE_CLOCK_RESULT) {
+                payload.kind = ok ? VALUE_INT : VALUE_CLOCK_ERROR;
+                if (ok && !p->streams.unreachable) step.clock_payload = bound;
+            } else if (result.kind == VALUE_RANDOM_RESULT) {
+                payload.kind = ok ? VALUE_BYTES : VALUE_RANDOM_ERROR;
+            } else {
+                payload.kind = ok ? VALUE_BYTES : VALUE_IO_ERROR;
+            }
             payload.result_slot = (uint32_t)slot;
             p->bindings[bound].stream = payload;
         }
         next_token(p);
-        if (!expect(p, TOKEN_RIGHT_PAREN, "expected end of stream Result pattern") ||
-            !expect(p, TOKEN_FAT_ARROW, "expected => after stream Result pattern") ||
+        if (!expect(p, TOKEN_RIGHT_PAREN, "expected end of command Result pattern") ||
+            !expect(p, TOKEN_FAT_ARROW, "expected => after command Result pattern") ||
             !parse_block(p, ok ? &step.body : &step.alternative)) return -1;
         p->binding_count = scope;
-        if (i == 0 && !expect(p, TOKEN_COMMA, "expected comma between stream Result arms")) return -1;
+        if (i == 0 && !expect(p, TOKEN_COMMA, "expected comma between command Result arms")) return -1;
     }
     consume(p, TOKEN_COMMA);
-    if (!expect(p, TOKEN_RIGHT_BRACE, "expected end of stream Result match")) return -1;
+    if (!expect(p, TOKEN_RIGHT_BRACE, "expected end of command Result match")) return -1;
     step.terminates = block_ends_with_return(p, step.body) &&
                       block_ends_with_return(p, step.alternative);
     return add_statement(p, step);
@@ -307,6 +394,45 @@ static void stream_min(Buffer *b, uint32_t local, uint32_t limit) {
     wcm_i32(b, limit);
     wcm_set(b, local);
     wcm_end(b);
+}
+
+/* Validate the entire aligned extent in i64 before forming a pointer.
+ * A clock out slot is one fixed u64. Bytes add their runtime capacity. */
+static void command_extent(Buffer *b, const Parser *p, uint32_t ref,
+                           int capacity, uint32_t limit) {
+    wcm_get(b, ref);
+    wcm_i32(b, STREAM_STORAGE);
+    byte(b, WCM_OP_I32_LT_U);
+    wcm_trap_if(b);
+    wcm_get(b, ref);
+    wcm_i32(b, WCM_OBJECT_ALIGN - 1);
+    byte(b, OP_I32_AND);
+    wcm_trap_if(b);
+    if (capacity >= 0) {
+        wcm_get(b, (uint32_t)capacity);
+        wcm_i32(b, limit);
+        byte(b, OP_I32_GT_U);
+        wcm_trap_if(b);
+    }
+    wcm_get(b, ref);
+    wcm_extend_u(b);
+    wcm_i64(b, WCM_HEADER_BYTES);
+    byte(b, OP_I64_ADD);
+    if (capacity >= 0) {
+        wcm_get(b, (uint32_t)capacity);
+        wcm_extend_u(b);
+        byte(b, OP_I64_ADD);
+    }
+    wcm_i64(b, p->streams.end);
+    byte(b, WCM_OP_I64_GT_U);
+    wcm_trap_if(b);
+}
+
+static void command_errno(Buffer *b, uint32_t result) {
+    wcm_tee(b, result);
+    wcm_i32(b, UINT16_MAX);
+    byte(b, OP_I32_GT_U);
+    wcm_trap_if(b);
 }
 
 static Buffer stream_body(const Parser *p, bool reading, uint32_t import) {
@@ -333,30 +459,8 @@ static Buffer stream_body(const Parser *p, bool reading, uint32_t import) {
         wcm_trap_if(b);
     }
 
-    /* Validate the entire extent in i64 before forming a pointer. The
-     * aligned scratch block precedes all objects and is disjoint from them. */
-    wcm_get(b, REF);
-    wcm_i32(b, STREAM_STORAGE);
-    byte(b, WCM_OP_I32_LT_U);
-    wcm_trap_if(b);
-    wcm_get(b, REF);
-    wcm_i32(b, WCM_OBJECT_ALIGN - 1);
-    byte(b, OP_I32_AND);
-    wcm_trap_if(b);
-    wcm_get(b, CAPACITY);
-    wcm_i32(b, STREAM_LIMIT);
-    byte(b, OP_I32_GT_U);
-    wcm_trap_if(b);
-    wcm_get(b, REF);
-    wcm_extend_u(b);
-    wcm_i64(b, WCM_HEADER_BYTES);
-    byte(b, OP_I64_ADD);
-    wcm_get(b, CAPACITY);
-    wcm_extend_u(b);
-    byte(b, OP_I64_ADD);
-    wcm_i64(b, p->streams.end);
-    byte(b, WCM_OP_I64_GT_U);
-    wcm_trap_if(b);
+    command_extent(b, p, REF, CAPACITY,
+                   !reading && command_uses(p, HOST_RANDOM) ? RANDOM_LIMIT : STREAM_LIMIT);
     if (reading) {
         wcm_get(b, REF);
         wcm_i64(b, 0);
@@ -430,10 +534,7 @@ static Buffer stream_body(const Parser *p, bool reading, uint32_t import) {
     wcm_get(b, COUNT);
     wcm_i32(b, STREAM_COUNT);
     instruction_index(b, OP_CALL, import);
-    wcm_tee(b, STATUS);
-    wcm_i32(b, UINT16_MAX);
-    byte(b, OP_I32_GT_U);
-    wcm_trap_if(b);
+    command_errno(b, STATUS);
     wcm_get(b, STATUS);
     wcm_if(b);
     wcm_return_local(b, STATUS);
@@ -473,34 +574,61 @@ static Buffer stream_body(const Parser *p, bool reading, uint32_t import) {
     return body;
 }
 
-static void stream_import(Buffer *imports, const char *field, uint32_t type) {
+static void command_import(Buffer *imports, const char *field, uint32_t type) {
     wasm_string(imports, "wasi_snapshot_preview1");
     wasm_string(imports, field);
     byte(imports, 0);
     uleb(imports, type);
 }
 
-static void emit_stream_statement(const Emitter *emitter, const Statement *step, Buffer *body) {
+static void emit_command_statement(const Emitter *emitter, const Statement *step, Buffer *body) {
     const Parser *p = emitter->parser;
     const StreamValue *value = &step->stream;
     switch (step->kind) {
     case STATEMENT_STREAM_LOCAL:
         return; /* checked handle, release or constant data */
     case STATEMENT_TRANSFER: {
-        uint32_t base = stream_import_count(p) + (uint32_t)p->function_count + 1;
-        bool second = value->descriptor != 0 && (p->streams.used & 1u);
+        HostField field = value->descriptor == 0 ? HOST_READ : HOST_WRITE;
         wcm_i32(body, value->descriptor);
         wcm_i32(body, value->address);
         wcm_i32(body, value->capacity);
-        instruction_index(body, OP_CALL, base + second);
+        instruction_index(body, OP_CALL, command_adapter(p, field));
         wcm_extend_u(body);
         wcm_set(body, (uint32_t)step->binding);
         return;
     }
+    case STATEMENT_CLOCK:
+        wcm_i32(body, (int32_t)step->clock_id);
+        wcm_i64(body, step->precision);
+        wcm_i32(body, value->address);
+        instruction_index(body, OP_CALL, command_adapter(p, HOST_CLOCK));
+        wcm_extend_u(body);
+        wcm_set(body, (uint32_t)step->binding);
+        return;
+    case STATEMENT_RANDOM:
+        wcm_i32(body, value->address);
+        wcm_i32(body, value->capacity);
+        instruction_index(body, OP_CALL, command_adapter(p, HOST_RANDOM));
+        wcm_extend_u(body);
+        wcm_set(body, (uint32_t)step->binding);
+        return;
+    case STATEMENT_EXIT:
+        if (step->expression < 0) {
+            byte(body, OP_UNREACHABLE);
+        } else {
+            emit_expression(emitter, step->expression, body);
+            emit_command_exit(body, p, node_local(emitter, step->expression));
+        }
+        return;
     case STATEMENT_RESULT:
         wcm_get(body, (uint32_t)step->binding);
         byte(body, OP_I64_EQZ);
         wcm_if(body);
+        if (step->clock_payload >= 0) {
+            wcm_i32(body, value->address);
+            wcm_memory(body, WCM_OP_I64_LOAD, 3, 0);
+            wcm_set(body, (uint32_t)step->clock_payload);
+        }
         emit_statements(emitter, step->body, body);
         byte(body, OP_ELSE);
         emit_statements(emitter, step->alternative, body);
@@ -512,14 +640,24 @@ static void emit_stream_statement(const Emitter *emitter, const Statement *step,
         wcm_memory(body, WCM_OP_I64_LOAD, 3, 0);
         wcm_set(body, (uint32_t)step->binding);
         return;
+    case STATEMENT_CLOCK_KIND:
+        /* Host errno fits in the low 16 bits. The two semantic errors
+         * have distinct upper tags and no host detail. */
+        wcm_get(body, value->result_slot);
+        wcm_i64(body, 16);
+        byte(body, WCM_OP_I64_SHR_U);
+        wcm_i64(body, 1);
+        byte(body, OP_I64_ADD);
+        wcm_set(body, (uint32_t)step->binding);
+        return;
     case STATEMENT_ERRNO:
-        /* Only Err exposes this projection. Zero here means WriteZero. */
+        /* Only Err exposes this projection. Zero means a non-host error. */
         wcm_get(body, value->result_slot);
         wcm_i64(body, UINT16_MAX);
         byte(body, OP_I64_AND);
         wcm_set(body, (uint32_t)step->binding);
         return;
     default:
-        fatal("unknown command stream statement");
+        fatal("unknown command statement");
     }
 }
