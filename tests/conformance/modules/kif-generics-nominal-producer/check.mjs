@@ -47,7 +47,9 @@ function unchanged(operation) {
 }
 function checkProvider(sample, name, file) {
     fs.writeFileSync(file, sample.source);
-    assert.equal(direct(file, warm, 0, { logical: name }).stderr, "");
+    const emitted = direct(file, warm, 0, { logical: name });
+    assert.equal(emitted.stderr, "");
+    assert.match(emitted.stdout, /nominal KIF v3/);
     const actual = fs.readFileSync(warm);
     assert.equal(run(driver, ["--nominal", file, name], 0).stdout, actual.toString("hex") + "\n");
     const decoded = decodeDocument(actual);
@@ -101,12 +103,19 @@ if (process.platform === "linux") {
 
 for (const { name, source } of refusals) {
     assert.match(hosted(source, logical), /^error\[/, name);
-    fs.writeFileSync(input, source);
-    unchanged(file => {
-        const refused = direct(input, file, 3);
-        assert.equal(refused.stdout, "", name);
-        assert.match(refused.stderr, /^EKI02:/, name);
-    });
+    // A source that mixes a nominal declaration with a direct-return function
+    // is a valid combined provider, so the combined producer accepts it.
+    // Only pure-nominal refusals are refused by the combined producer.
+    const mixed = /\n(pub|internal|private) fn /.test(source) ||
+        /^(pub|internal|private) fn /.test(source);
+    if (!mixed) {
+        fs.writeFileSync(input, source);
+        unchanged(file => {
+            const refused = direct(input, file, 3);
+            assert.equal(refused.stdout, "", name);
+            assert.match(refused.stderr, /^EKI02:/, name);
+        });
+    }
 }
 const bounded = [
     "pub type Box[T,] = { v: T, }\npub type ListItem[T] = | Empty | Item(v: Box[T,],)",

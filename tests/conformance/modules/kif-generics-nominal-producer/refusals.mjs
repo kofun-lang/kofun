@@ -77,6 +77,11 @@ export function refusalCases() {
     // A valid Box alone would yield a plausible but incomplete interface.
     reject("named-module", "module demo.provider", box);
     reject("module-constant", box, "let LIMIT = 42");
+    // Nongeneric functions are not nominal declarations: the single-profile
+    // nominal entry point rejects them. They are positive combined cases
+    // (tested in kif-generics-combined), not combined refusals.
+    reject("public-function", box, "pub fn visible(x: Int) -> Int { return x }");
+    reject("internal-function", "internal fn local(x: Int) -> Int { return x }", box);
     reject("plain-record", box, "pub type Point = { x: Int }");
     reject("plain-adt", box, "internal type Flag = | Off | On");
     reject("const-record", box, "pub type Sized[const N: Int] = { size: Int }");

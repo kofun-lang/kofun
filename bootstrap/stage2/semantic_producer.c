@@ -73,7 +73,14 @@ uint8_t *kofun_stage2_combined_envelope(
     char *input = allocate(source_length + 1);
     memcpy(input, source, source_length);
     input[source_length] = '\0';
+    /* Mirror generic_envelope: reset the lexer memos and release the copied
+     * input on both the success and failure paths. */
+    source_length_text = NULL;
+    token_end_memo_source = NULL;
     char *hex = kif_combined_document(input, logical_path);
+    source_length_text = NULL;
+    token_end_memo_source = NULL;
+    free(input);
     if (cp_error_p(hex)) {
         free(hex);
         return NULL;

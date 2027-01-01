@@ -11,7 +11,8 @@ HERE="$ROOT/tests/conformance/modules/kif-generics-combined"
 WORK=${KOFUN_STAGE2_KIF_WORK:-"$ROOT/build/kif-generics-combined"}
 CC=${CC:-cc}
 PRODUCER="$WORK/kofun-stage2-kif"
-READER="$WORK/reader"
+READER_O0="$WORK/reader-O0"
+READER_O2="$WORK/reader-O2"
 LOGICAL_PATH=provider.kofun
 . "$ROOT/bootstrap/stage2/semantic-objects.sh"
 
@@ -41,7 +42,19 @@ KOFUN_STAGE2_COMMON_LINK_ID=kif-generics-combined/producer \
     "$KOFUN_STAGE2_COMMON_SHA256_INPUT" \
     -o "$PRODUCER"
 
-KOFUN_STAGE2_COMMON_LINK_ID=kif-generics-combined/reader \
+# Build both optimisation levels of the combined reader; both must agree.
+KOFUN_STAGE2_COMMON_LINK_ID=kif-generics-combined/reader-O0 \
+"$CC" -std=c11 -O0 -Wall -Wextra -Werror -pedantic \
+    -I"$ROOT/bootstrap/stage2" \
+    "$HERE/driver.c" \
+    "$ROOT/bootstrap/stage2/kif_nominal.c" \
+    "$ROOT/bootstrap/stage2/kif_function.c" \
+    "$KOFUN_STAGE2_COMMON_KIF_V1_INPUT" \
+    "$KOFUN_STAGE2_COMMON_UNICODE_INPUT" \
+    "$KOFUN_STAGE2_COMMON_SHA256_INPUT" \
+    -o "$READER_O0"
+
+KOFUN_STAGE2_COMMON_LINK_ID=kif-generics-combined/reader-O2 \
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
     -I"$ROOT/bootstrap/stage2" \
     "$HERE/driver.c" \
@@ -50,6 +63,10 @@ KOFUN_STAGE2_COMMON_LINK_ID=kif-generics-combined/reader \
     "$KOFUN_STAGE2_COMMON_KIF_V1_INPUT" \
     "$KOFUN_STAGE2_COMMON_UNICODE_INPUT" \
     "$KOFUN_STAGE2_COMMON_SHA256_INPUT" \
-    -o "$READER"
+    -o "$READER_O2"
 
-node "$HERE/check.mjs" "$WORK" "$PRODUCER" "$READER"
+node "$HERE/check.mjs" "$WORK" "$PRODUCER" "$READER_O0"
+node "$HERE/check.mjs" "$WORK" "$PRODUCER" "$READER_O2"
+
+printf '%s\n' \
+    'PASS: mixed nominal and function provider publishes one combined KIF v3 document (O0/O2)'

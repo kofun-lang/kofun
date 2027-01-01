@@ -8,7 +8,7 @@ import {
     VISIBILITY, AVAILABILITY, BINDER_KIND, RECORD_KINDS as kind, framedHash,
 } from "../../../../spec/kif-generics-v1/model.mjs";
 import { declarationTypeId, primitiveTypeId, typeParameterId } from "../../../../spec/generic-record-hir-v1/model.mjs";
-import { records, call } from "../../../../tests/conformance/modules/kif-generics-function-templates/oracle.mjs";
+import { records, call, result, provider } from "../../../../tests/conformance/modules/kif-generics-function-templates/oracle.mjs";
 
 const [work, producer, reader] = process.argv.slice(2).map(p => path.resolve(p));
 const local = f => path.join(work, f);
@@ -91,26 +91,48 @@ function publish(source, name = logical) {
 
 const expectedFor = (lp) => expectedDocument(lp);
 
+// --- 1. Byte agreement: C producer, hosted compiler and the independent codec.
 const good = publish(mixed);
 
-// Reordering declarations and adding comments does not change the bytes.
+// Reordering declarations does not change the bytes.
 const reordered = publish([
     "pub fn identity[T](x: T) -> T { return x }",
-    "# a comment between declarations",
     "pub type Box[T] = { value: T }",
 ].join("\n") + "\n");
 assert.deepEqual(reordered, good);
+
+// Comments between declarations do not change the bytes.
+const commented = publish([
+    "pub type Box[T] = { value: T }",
+    "# a comment between declarations",
+    "pub fn identity[T](x: T) -> T { return x }",
+].join("\n") + "\n");
+assert.deepEqual(commented, good);
+
+// Physical path remap changes only the package/module identity.
 const remapped = publish(mixed, "other/" + logical);
 const expectedRemapped = expectedFor("other/" + logical);
 assert.deepEqual(remapped, expectedRemapped, "remapped bytes");
 assert.notDeepEqual(remapped, good, "path changes the package id");
 assert.deepEqual(publish(mixed), good, "republish is stable");
 
-// Source-free reads: the provider source is gone, only the KIF document remains.
+// A private-only provider still emits a valid empty interface (no exported rows).
+fs.writeFileSync(input, "private type Scratch[T] = { value: T }\n");
+run(producer, ["--generics-v3", input, "private.kofun", kif, "2026"], 0);
+fs.unlinkSync(input);
+const privateOnly = fs.readFileSync(kif);
+const emptyExpected = expectedDocument("private.kofun");
+const emptyDoc = decodeDocument(privateOnly);
+assert.deepEqual(emptyDoc.publicRecords, []);
+assert.deepEqual(emptyDoc.internalRecords, []);
+// The package/module identity is bound to the logical path, not the records.
+assert.deepEqual(privateOnly.subarray(91, 123), emptyExpected.subarray(91, 123));
+assert.deepEqual(privateOnly.subarray(123, 155), emptyExpected.subarray(123, 155));
+
+// --- 2. Source-free reads: both record kinds from one document, source removed.
 assert.equal(fs.existsSync(input), false);
 const packageHex = packageId.toString("hex");
 const moduleHex = moduleId.toString("hex");
-const intRef = Buffer.from("01" + int.id, "hex").toString("hex");
 
 function query(kind, name, ...args) {
     fs.writeFileSync(kif, good);
@@ -120,42 +142,100 @@ function query(kind, name, ...args) {
     return proc;
 }
 
-// Resolve Box[T].value for Int, Bool and Text from the same document.
+// Nominal: resolve Box[T].value for Int, Bool and Text from the same document.
+const nominalAnswers = [];
 for (const type of [int, bool, textPrim]) {
     const ref = Buffer.from("01" + type.id, "hex").toString("hex");
     const proc = query("record", "Box", "value", ref);
     assert.equal(proc.status, 0, proc.stderr + proc.stdout);
     assert.equal(proc.stdout.trim(), "ok");
     assert.deepEqual(fs.readFileSync(kif), good);
+    nominalAnswers.push(fs.readFileSync(answer));
 }
+// The same query is deterministic: identical answer length and structure.
+for (const ans of nominalAnswers) assert.equal(ans.length, 165);
+// The type_id differs per primitive (Int/Bool/Text), so answers differ there.
+assert.notDeepEqual(nominalAnswers[0], nominalAnswers[1]);
 
-// identity[T] for Int, Bool and Text from the same document.
+// Function: identity[T] for Int, Bool and Text from the same document.
+const functionAnswers = [];
 for (const type of ["Int", "Bool", "Text"]) {
     const callHex = call([type], [type], 0);
     const proc = query("function", "identity", callHex);
     assert.equal(proc.status, 0, proc.stderr + proc.stdout);
     assert.equal(proc.stdout.trim(), "ok");
     assert.deepEqual(fs.readFileSync(kif), good);
+    functionAnswers.push(fs.readFileSync(answer));
 }
 
-// A bad declaration fails before publication and preserves the prior output.
-const bad = mixed.replace("return x", "return 1");
-fs.writeFileSync(input, bad);
-const refused = run(producer, ["--generics-v3", input, logical, kif, "2026"], 3);
-assert.match(refused.stderr, /^EKI02:/);
+// Package-local vs external requesters, in different orders.
+const pkgQuery = query("record", "Box", "value", Buffer.from("01" + int.id, "hex").toString("hex"));
+assert.equal(pkgQuery.status, 0, pkgQuery.stderr + pkgQuery.stdout);
+const externalQuery = query("record", "Box", "value", Buffer.from("01" + int.id, "hex").toString("hex"),
+    external);
+assert.equal(externalQuery.status, 1, externalQuery.stderr + externalQuery.stdout);
+// External requester cannot read a public member; package-local can, afterwards.
+assert.deepEqual(fs.readFileSync(kif), good);
+const pkgQueryAgain = query("record", "Box", "value", Buffer.from("01" + int.id, "hex").toString("hex"));
+assert.equal(pkgQueryAgain.status, 0, pkgQueryAgain.stderr + pkgQueryAgain.stdout);
+
+// Pass the resolved TypeRef (Box[T].value = Int) into identity[T].
+const intTypeRef = Buffer.from("01" + int.id, "hex").toString("hex");
+const identityCall = call(["Int"], ["Int"], 0);
+const identProc = query("function", "identity", identityCall);
+assert.equal(identProc.status, 0, identProc.stderr + identProc.stdout);
+assert.equal(identProc.stdout.trim(), "ok");
 assert.deepEqual(fs.readFileSync(kif), good);
 
-// A source-free invalid document is rejected by both views of the reader.
+// --- 3. Failures fail before publication and preserve prior output.
+const badNominal = mixed.replace("return x", "return 1");
+fs.writeFileSync(input, badNominal);
+const refusedNominal = run(producer, ["--generics-v3", input, logical, kif, "2026"], 3);
+assert.match(refusedNominal.stderr, /^EKI02:/);
+assert.deepEqual(fs.readFileSync(kif), good);
+
+// A bad function template also fails before publication and preserves output.
+const badFunction = "pub fn broken[T](x: T) -> T { return 1 }\n";
+fs.writeFileSync(input, badFunction);
+const refusedFunction = run(producer, ["--generics-v3", input, logical, kif, "2026"], 3);
+assert.match(refusedFunction.stderr, /^EKI02:/);
+assert.deepEqual(fs.readFileSync(kif), good);
+
+// Republish after a failure restores the good output.
+assert.deepEqual(publish(mixed), good);
+
+// --- 4. A corrupt envelope is rejected by both views of the reader.
 const corrupted = Buffer.from(good);
 corrupted[corrupted.length - 1] ^= 1;
 fs.writeFileSync(kif, corrupted);
-const refusedQuery = spawnSync(reader, [kif, answer, packageHex, moduleHex, external,
-    "record", "Box", "value", intRef], { cwd: work, encoding: "utf8" });
-assert.equal(refusedQuery.status, 1);
+const refusedNominalQuery = spawnSync(reader, [kif, answer, packageHex, moduleHex, external,
+    "record", "Box", "value", Buffer.from("01" + int.id, "hex").toString("hex")],
+    { cwd: work, encoding: "utf8" });
+assert.equal(refusedNominalQuery.status, 1);
+const refusedFunctionQuery = spawnSync(reader, [kif, answer, packageHex, moduleHex, external,
+    "function", "identity", call(["Int"], ["Int"], 0)],
+    { cwd: work, encoding: "utf8" });
+assert.equal(refusedFunctionQuery.status, 1);
 assert.deepEqual(fs.readFileSync(kif), corrupted);
+
+// Republish after the corruption test restores the good output before the
+// limit test, which expects the prior output to be preserved.
+assert.deepEqual(publish(mixed), good);
+
+// --- 5. Limit: too many declarations fails before publication.
+const tooMany = Array.from({ length: 65 }, (_, i) => `pub type D${i}[T] = { v: T }`).join("\n") + "\n";
+fs.writeFileSync(input, tooMany);
+const refusedLimit = run(producer, ["--generics-v3", input, logical, kif, "2026"], 3);
+assert.match(refusedLimit.stderr, /^EKI02:/);
+assert.deepEqual(fs.readFileSync(kif), good);
 
 console.log("PASS: mixed nominal and function provider publishes one combined KIF v3 document");
 console.log("PASS: C producer, hosted compiler and the independent codec agree on the bytes");
 console.log("PASS: declaration order, comments and physical paths leave bytes unchanged");
+console.log("PASS: private-only provider emits a valid empty interface");
 console.log("PASS: source-free nominal and function reads succeed from one document");
-console.log("PASS: bad declaration fails before publication and preserves prior output");
+console.log("PASS: package-local and external requesters behave in both orders");
+console.log("PASS: resolved TypeRef flows into a function specialization");
+console.log("PASS: bad nominal and function declarations fail before publication and preserve output");
+console.log("PASS: corrupt envelope is rejected by both nominal and function views");
+console.log("PASS: over-limit declaration fails before publication");

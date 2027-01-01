@@ -58,20 +58,26 @@ static Status index_record(Module *m, Record *r) {
         hash("kofun.id.constructed-type/v3", r->body, expected);
         if (memcmp(expected, r->id, 32)) return KOFUN_NOMINAL_REFERENCE;
     } else if (r->kind == FUNCTION) {
-        /* A function body is visibility + arity + binders + parameter count.
-         * A nominal declaration body used as a function record places a shape
-         * tag (record 0x01 / adt 0x02) where the parameter count's high byte
-         * (0x00, count at most eight) should be, so reject it as a schema
-         * violation. */
-        if (r->body.length < 3) return KOFUN_NOMINAL_SCHEMA;
+        /* A function record is visibility + arity + binders. Claim its binders
+         * (derived from this declaration) so the graph check can reject
+         * unclaimed binders. A nominal declaration body misused as a function
+         * record is rejected because its binder bodies reference the wrong
+         * owner or its ordinals do not match. */
+        if (r->body.length < 3u) return KOFUN_NOMINAL_MALFORMED;
+        if (r->body.bytes[0] != r->view) return KOFUN_NOMINAL_VISIBILITY;
         unsigned arity = be16(r->body.bytes + 1);
-        if (arity == 0 || arity > 2u) return KOFUN_NOMINAL_SCHEMA;
-        size_t after = 3u + 32u * arity;
-        if (r->body.length < after + 2u) return KOFUN_NOMINAL_SCHEMA;
-        if (r->body.bytes[after] != 0x00) return KOFUN_NOMINAL_SCHEMA;
-        unsigned param_count = r->body.bytes[after + 1];
-        if (param_count == 0 || param_count > 8u) return KOFUN_NOMINAL_SCHEMA;
-    } else if (r->kind != BODY && r->kind != BINDER) {
+        if (!arity || arity > KOFUN_NOMINAL_ARITY) return KOFUN_NOMINAL_LIMIT;
+        if (r->body.length < 3u + 32u * arity) return KOFUN_NOMINAL_MALFORMED;
+        Status status = bind_scope(&m->index, r, r->body.bytes + 3u, arity);
+        if (status) return status;
+    } else if (r->kind == BODY) {
+        /* A body template must reference its declaring function and agree on
+         * visibility. */
+        if (r->body.length < 32u) return KOFUN_NOMINAL_MALFORMED;
+        Record *owner = lookup(&m->index, r->body.bytes);
+        if (!owner || owner->kind != FUNCTION) return KOFUN_NOMINAL_REFERENCE;
+        if (owner->view != r->view) return KOFUN_NOMINAL_VISIBILITY;
+    } else if (r->kind != BINDER) {
         return KOFUN_NOMINAL_SCHEMA;
     }
     if (r->kind != APPLICATION && r->kind != FUNCTION && r->kind != BODY &&
@@ -286,14 +292,17 @@ static Status validate_graph(Module *m) {
         if (status) return status;
     }
     if (!unique(m->constructors, m->constructor_count)) return KOFUN_NOMINAL_NONCANONICAL;
+    /* Every binder must be owned by a declaration or function already checked
+     * above; an unclaimed binder references a declaration absent from this
+     * document, which is a non-canonical document. */
     for (size_t i = 0; i < m->index.count; ++i) {
         Record *r = &m->index.records[i];
-        if (r->kind == BINDER && !r->required_view) r->required_view = r->view;
+        if (r->kind == BINDER && !r->required_view) return KOFUN_NOMINAL_NONCANONICAL;
     }
     for (size_t i = 0; i < m->index.count; ++i) {
         Record *r = &m->index.records[i];
         if (r->kind != DECLARATION && r->kind != FUNCTION && r->kind != BODY &&
-            r->view != r->required_view)
+            r->kind != BINDER && r->view != r->required_view)
             return KOFUN_NOMINAL_NONCANONICAL;
     }
     /* At most 64 declarations. Close all by-value paths, including

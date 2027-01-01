@@ -30,7 +30,7 @@ function publish(declarations, s = source(declarations), name = logical, src = i
     fs.writeFileSync(src, s);
     const ok = run(producer, ["--generics-v3", src, name, warm, "2026"], 0);
     assert.equal(ok.stderr, "");
-    assert.match(ok.stdout, /KIF v3/);
+    assert.match(ok.stdout, /function KIF v3/);
     const actual = fs.readFileSync(warm);
     assert.deepEqual(actual, expected, name + " " + s.slice(0, 96));
     assert.deepEqual(encodeDocument(decodeDocument(actual)), actual);

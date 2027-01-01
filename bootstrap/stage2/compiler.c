@@ -53492,7 +53492,9 @@ static const char *kn_rows(NominalInterface *k, const char *source, const char *
     if (cp_error_p(tokens)) return tokens;
     const char *table = cp_keep(a, ga_table_for(source, path, true));
     if (cp_error_p(table)) return table;
-    if (!*table) return NULL;
+    /* No declarations at all is an error; declarations that are all private
+     * yield a valid empty interface (no exported rows). */
+    if (!*table) return "error[EKI02]: no nominal declarations";
     int64_t count = ga_count(table);
     for (int64_t i = 0; i < count; ++i) {
         CheckedPlaceText *mark = a->texts;
@@ -53512,7 +53514,6 @@ static const char *kn_document(NominalInterface *k, const char *source, const ch
         return "error[EKI02]: unsupported provider input";
     const char *error = kn_rows(k, source, path);
     if (error) return error;
-    if (!k->rows.length) return "error[EKI02]: no nominal declarations";
     return kn_envelope(&k->arena, path, k->rows.data);
 }
 
@@ -53738,6 +53739,8 @@ static char *kif_combined_document(const char *source, const char *path) {
     free(nominal.data);
     free(functions.data);
     free(k.rows.data);
+    free(k.instances.data);
+    free(k.constructors.data);
     capture_release(&k.arena, NULL);
     return result;
 }
