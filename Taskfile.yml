@@ -594,10 +594,15 @@ tasks:
     cmds:
       - task: kif-generics-function-templates
 
+  kif-generics-stage2:
+    desc: "Check qualified record projections from KIF v3 after provider source deletion"
+    cmds:
+      - task: kif-generics-combined
+
   stage2-kif-producer:
     desc: "Verify committed Stage 2 declarations publish KIF"
     cmds:
-      - task: kif-generics-combined
+      - task: kif-generics-stage2
 
   visibility-filtering:
     desc: "Verify compiler-produced public and package-internal KIF views"

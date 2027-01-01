@@ -5,11 +5,11 @@
 
 enum { NOMINAL = 3, CONSTRUCTED = 4, LINKS = 262144 };
 
-static Status index_record(Module *m, Record *r) {
+static Status index_record(KifGenericModule *m, Record *r) {
     if (r->kind == DECLARATION) {
         if (m->declaration_count >= DECLARATIONS) return KOFUN_NOMINAL_LIMIT;
         r->declaration = m->declaration_count++;
-        Declaration *d = &m->declarations[r->declaration];
+        KifGenericDeclaration *d = &m->declarations[r->declaration];
         d->record = r;
         Slice body = r->body;
         const uint8_t *head = take(&body, 3);
@@ -46,13 +46,13 @@ static Status index_record(Module *m, Record *r) {
  * Expand the single outer constructed ID into the same nominal encoding
  * used by the HIR. A nested reference is already in that encoding. */
 typedef struct {
-    Module *module;
-    Declaration *owner;
+    KifGenericModule *module;
+    KifGenericDeclaration *owner;
     const KofunKifNominalQuery *query;
     unsigned view;
 } Scope;
 
-static bool append(Module *m, const uint8_t *data, size_t n) {
+static bool append(KifGenericModule *m, const uint8_t *data, size_t n) {
     KofunKifNominalAnswer *out = &m->result;
     if (n > sizeof(out->type_bytes) - out->type_length) return false;
     memcpy(out->type_bytes + out->type_length, data, n);
@@ -60,7 +60,7 @@ static bool append(Module *m, const uint8_t *data, size_t n) {
     return true;
 }
 
-static Status remember(Declaration *d, Slice bytes, uint8_t id[32]) {
+static Status remember(KifGenericDeclaration *d, Slice bytes, uint8_t id[32]) {
     hash("kofun.id.constructed-type/v3", bytes, id);
     for (size_t i = 0; i < d->instance_count; ++i)
         if (!memcmp(d->instances[i], id, 32)) return KOFUN_NOMINAL_OK;
@@ -83,12 +83,12 @@ static Status argument(Scope scope, Slice ref, unsigned depth) {
 
 static Status application(Scope scope, Slice *body, unsigned depth, bool *open) {
     if (depth >= KOFUN_NOMINAL_DEPTH) return KOFUN_NOMINAL_LIMIT;
-    Module *m = scope.module;
+    KifGenericModule *m = scope.module;
     const uint8_t *head = take(body, 34);
     if (!head) return KOFUN_NOMINAL_MALFORMED;
     Record *target = lookup(&m->index, head);
     if (!target || target->kind != DECLARATION) return KOFUN_NOMINAL_REFERENCE;
-    Declaration *d = &m->declarations[target->declaration];
+    KifGenericDeclaration *d = &m->declarations[target->declaration];
     if (target->view < scope.view) return KOFUN_NOMINAL_VISIBILITY;
     if (be16(head + 32) != d->arity) return KOFUN_NOMINAL_REFERENCE;
     if (!scope.query)
@@ -113,7 +113,7 @@ static Status application(Scope scope, Slice *body, unsigned depth, bool *open) 
 }
 
 static Status type_ref(Scope scope, Slice *input, unsigned depth, bool *open) {
-    Module *m = scope.module;
+    KifGenericModule *m = scope.module;
     if (++m->links > LINKS) return KOFUN_NOMINAL_LIMIT;
     const uint8_t *tag = take(input, 1);
     if (!tag) return KOFUN_NOMINAL_MALFORMED;
@@ -138,7 +138,7 @@ static Status type_ref(Scope scope, Slice *input, unsigned depth, bool *open) {
 }
 
 static Status member_type(Scope scope, Slice type) {
-    Module *m = scope.module;
+    KifGenericModule *m = scope.module;
     bool open = false;
     m->result.type_length = 0;
     if (!type.length) return KOFUN_NOMINAL_OK;
@@ -162,7 +162,7 @@ static Status member_type(Scope scope, Slice type) {
     return open && scope.query ? KOFUN_NOMINAL_ARGUMENT : KOFUN_NOMINAL_OK;
 }
 
-static Status next_member(const Declaration *d, Slice *members, Slice *name, Slice *type) {
+static Status next_member(const KifGenericDeclaration *d, Slice *members, Slice *name, Slice *type) {
     const uint8_t *length = take(members, 2);
     if (!length) return KOFUN_NOMINAL_MALFORMED;
     name->length = be16(length);
@@ -199,7 +199,7 @@ static bool unique(Slice *names, size_t count) {
     return true;
 }
 
-static Status validate_declaration(Module *m, Declaration *d) {
+static Status validate_declaration(KifGenericModule *m, KifGenericDeclaration *d) {
     unsigned view = d->record->view;
     Status bound = bind_scope(&m->index, d->record, d->binders, d->arity);
     if (bound) return bound;
@@ -224,7 +224,7 @@ static Status validate_declaration(Module *m, Declaration *d) {
 /* A declaration stores its SymbolId, without the source spelling.
  * The reserved type names are finite, so both kinds can be ruled out
  * even for declarations unrelated to the requested member. */
-static Status validate_names(Module *m, const uint8_t module[32]) {
+static Status validate_names(KifGenericModule *m, const uint8_t module[32]) {
     static const char *const reserved[] = {
         "Int", "Bool", "Float", "Unit", "Text", "List", "Bytes", "Fixed", "DecimalError",
         "_", "RootAuthority", "EnvironmentAuthority", "EnvironmentKey"
@@ -242,7 +242,7 @@ static Status validate_names(Module *m, const uint8_t module[32]) {
     return KOFUN_NOMINAL_OK;
 }
 
-static Status validate_graph(Module *m, const uint8_t module[32]) {
+static Status validate_graph(KifGenericModule *m, const uint8_t module[32]) {
     for (size_t i = 0; i < m->declaration_count; ++i) {
         Status status = validate_declaration(m, &m->declarations[i]);
         if (status) return status;
@@ -278,7 +278,7 @@ static Status validate_graph(Module *m, const uint8_t module[32]) {
     return KOFUN_NOMINAL_OK;
 }
 
-Status kofun_kif_validate_module(Module *m, Slice views[2], const uint8_t module[32]) {
+Status kofun_kif_validate_module(KifGenericModule *m, Slice views[2], const uint8_t module[32]) {
     Status status = index_views(&m->index, views);
     for (size_t i = 0; i < m->index.count && !status; ++i)
         status = index_record(m, &m->index.records[i]);
@@ -288,7 +288,7 @@ Status kofun_kif_validate_module(Module *m, Slice views[2], const uint8_t module
     return status;
 }
 
-static Status resolve(Module *m, const KofunKifNominalQuery *query) {
+static Status resolve(KifGenericModule *m, const KofunKifNominalQuery *query) {
     Slice name = {(const uint8_t *)query->declaration, strlen(query->declaration)};
     Slice member = {(const uint8_t *)query->member, strlen(query->member)};
     if (!identifier(name) || !identifier(member) ||
@@ -302,7 +302,7 @@ static Status resolve(Module *m, const KofunKifNominalQuery *query) {
     unsigned view = memcmp(query->requesting_package, query->provider_package, 32)
         ? KOFUN_KIF_VISIBILITY_PUBLIC : KOFUN_KIF_VISIBILITY_INTERNAL;
     if (r->view < view) return KOFUN_NOMINAL_VISIBILITY;
-    Declaration *d = &m->declarations[r->declaration];
+    KifGenericDeclaration *d = &m->declarations[r->declaration];
     if (d->shape != query->shape) return KOFUN_NOMINAL_REFERENCE;
     uint8_t other[32];
     kofun_kif_type_symbol_id(query->provider_module, query->shape != KOFUN_NOMINAL_ADT,
@@ -319,6 +319,7 @@ static Status resolve(Module *m, const KofunKifNominalQuery *query) {
     KofunKifNominalAnswer *out = &m->result;
     memset(out, 0, sizeof(*out));
     out->visibility = (KofunKifVisibility)r->view;
+    out->package_internal = view == KOFUN_KIF_VISIBILITY_INTERNAL;
     out->arity = d->arity;
     memcpy(out->declaration_id, id, 32);
     memcpy(out->binder_ids, d->binders, 32 * d->arity);
@@ -368,14 +369,18 @@ KofunKifNominalStatus kofun_kif_nominal_lookup(
         zero_id(query->provider_package) || zero_id(query->provider_module) ||
         zero_id(query->requesting_package)) return KOFUN_NOMINAL_ARGUMENT;
     Slice views[2];
+    uint8_t digests[2][32];
     Status status = envelope((Slice){bytes, length}, query->provider_package,
-                             query->provider_module, views);
+                             query->provider_module, views, digests);
     if (status) return status;
-    Module *m = calloc(1, sizeof(*m));
+    KifGenericModule *m = calloc(1, sizeof(*m));
     if (!m) return KOFUN_NOMINAL_MEMORY;
     status = kofun_kif_validate_module(m, views, query->provider_module);
     if (!status) status = resolve(m, query);
-    if (!status) *answer = m->result;
+    if (!status) {
+        memcpy(m->result.semantic_digest, digests[m->result.package_internal ? 1 : 0], 32);
+        *answer = m->result;
+    }
     free(m->index.records);
     free(m);
     return status;
