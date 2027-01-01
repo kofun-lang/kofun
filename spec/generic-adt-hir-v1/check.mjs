@@ -835,7 +835,7 @@ function ordinary(name, input, diagnostic = null) {
     const before = failures;
     const mixed = fs.readFileSync(`${FIX}positive.kofun`, "utf8");
     const forward = "type Wrapper[T] = { inner: Opt[T] }\ntype Opt[T] = | None | Some(value: T)\n";
-    const box = fs.readFileSync(`${ROOT}tests/conformance/adt/generic_unsupported.kofun`, "utf8");
+    const box = fs.readFileSync(`${ROOT}tests/conformance/adt/fixtures/generic_unsupported.kofun`, "utf8");
     const noFunctions = "error[E2S04]: compilation unit has no functions\n";
     ordinary("mixed", mixed, "error[E2S15]: C11 Core requires exactly one `fn main()`\n");
     ordinary("forward", forward, noFunctions);

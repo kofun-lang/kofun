@@ -2,7 +2,7 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
-CASES="$ROOT/tests/conformance/adt"
+CASES="$ROOT/tests/conformance/adt/fixtures"
 CC=${CC:-cc}
 WORK=${KOFUN_ADT_FRONTEND_WORK:-"$ROOT/build/adt-frontend"}
 . "$ROOT/bootstrap/stage2/build.sh"
@@ -190,7 +190,7 @@ test "$(grep -c 'KofunEnumValue k_b[0-9]* = kofun_fn_decide();' \
 # C. A malformed inner operation keeps its own code and byte, and the arity and
 # foreign-constructor refusals still come first. Both halves of the pair must
 # agree on every fixture, and the positive builds under strict C11.
-PAYLOADS="$CASES/stage2-payload"
+PAYLOADS="$ROOT/tests/conformance/adt/stage2-payload"
 for source in "$PAYLOADS"/*.kofun; do
     stem=$(basename "${source%.kofun}")
     golden="$PAYLOADS/$stem.stderr"

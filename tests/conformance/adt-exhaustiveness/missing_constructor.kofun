@@ -1,0 +1,16 @@
+# contract: kofun.backend-differential/v1
+# expect-reject: a match that does not cover every constructor
+
+type Reply =
+    | Pending
+    | Ready(value: Int)
+
+fn pick(reply: Reply) -> Int {
+    return match reply {
+        Pending => { 1 },
+    }
+}
+
+fn main() -> Int {
+    return pick(Pending)
+}

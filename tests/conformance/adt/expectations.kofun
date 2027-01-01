@@ -1,0 +1,20 @@
+# Executable manifest for kofun.backend-differential/v1.
+
+fn corpus_name() -> Text {
+    return "adt"
+}
+
+fn expected_cases() -> Int {
+    return 2
+}
+
+fn case_names() -> List[Text] {
+    return [
+        "statement_match.kofun",
+        "unknown_constructor.kofun"
+    ]
+}
+
+fn observations_sha256() -> Text {
+    return "f512e4a12924c4e3022d52d04bc9f0c186ec3d913272c54a19eca2db95de1fb5"
+}

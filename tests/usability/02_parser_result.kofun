@@ -13,7 +13,7 @@
 #
 #   * `Result[T, E]` is a generic ADT. `type Result[T, E] = | Ok(T) | Err(E)`
 #     is refused with "generic ADTs are unsupported in this frontend slice"
-#     (E2S45, tests/conformance/adt/generic_unsupported.kofun). So this file
+#     (E2S45, tests/conformance/adt/fixtures/generic_unsupported.kofun). So this file
 #     declares a monomorphic, purpose-built `ParseResult` instead. Every
 #     fallible type in a real program would need its own copy.
 #
