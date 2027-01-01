@@ -292,12 +292,14 @@ static void buffer_append(Buffer *buffer, const char *text) {
     buffer->length += length;
 }
 
+#ifdef KOFUN_STAGE2_NOMINAL_API
 static void buffer_append_mem(Buffer *buffer, const char *text, size_t length) {
     buffer_reserve(buffer, length);
     memcpy(buffer->data + buffer->length, text, length);
     buffer->length += length;
     buffer->data[buffer->length] = '\0';
 }
+#endif
 
 static void buffer_format(Buffer *buffer, const char *format, ...) {
     va_list arguments;
