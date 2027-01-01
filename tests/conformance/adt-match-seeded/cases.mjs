@@ -141,9 +141,7 @@ function render(decls, list, valued) {
         text += ",\n";
         return span;
     });
-    // #1994: a flat statement match needs a return after it even when every
-    // arm returns.
-    text += valued ? "    }\n}\n" : "    }\n    return -1\n}\n";
+    text += "    }\n}\n";
     return { text, spans };
 }
 

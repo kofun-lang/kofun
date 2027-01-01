@@ -26921,7 +26921,8 @@ static char *lower_body(
     bool append_default,
     int64_t function_open,
     const char *inherited_cleanup,
-    const char *inherited_comma
+    const char *inherited_comma,
+    bool *returned_out
 );
 
 typedef struct {
@@ -26937,8 +26938,8 @@ typedef struct {
     Buffer fixed_release;
 } LowerBodyWorkspace;
 
-/* A terminal chain owes a Bool result on every arm, including a final else. */
-static bool final_bool_if(const char *source, int64_t start) {
+/* An if-chain in tail position must have a final else. Check exits separately. */
+static bool final_if_chain(const char *source, int64_t start) {
     int64_t link = start;
     while (token_equal(source, link, "if")) {
         int64_t close = if_then_branch_end(source, link);
@@ -27010,7 +27011,8 @@ static char *lower_body_with_workspace(
     int64_t function_open,
     const char *inherited_cleanup,
     const char *inherited_comma,
-    LowerBodyWorkspace *workspace
+    LowerBodyWorkspace *workspace,
+    bool *returned_out
 );
 
 static char *lower_enum_match_error(
@@ -27027,6 +27029,36 @@ static char *lower_enum_match_error(
     return lower_error(code, message, cursor);
 }
 
+/* #1994. Only close the containing block at its end, as in mc_execute.
+ * An explicit return or other statement after the match is still legal. */
+static bool flat_match_tail(const char *source, int64_t arm_end) {
+    int64_t at = skip_trivia(source, arm_end);
+    if (token_equal(source, at, ",")) at = fixed_match_next(source, at);
+    return token_equal(source, at, "}") && token_equal(source, fixed_match_next(source, at), "}");
+}
+
+static char *core_missing_return(
+    const char *source, int64_t function_open, int64_t at, bool arm
+) {
+    char *type = function_return_type_containing(source, function_open);
+    const char *expected = enum_constructor_count(source, type) >= 0 ? "its enum" :
+        optional_int_result_containing(source, function_open) ? "Int?" : *type ? type : "Int";
+    Buffer message;
+    buffer_init(&message);
+    if (arm) {
+        char *pattern = token_copy(source, at);
+        buffer_format(&message, "match arm `%s`", pattern);
+        free(pattern);
+    } else {
+        buffer_append(&message, "Core function");
+    }
+    buffer_format(&message, " may complete without returning %s", expected);
+    char *error = lower_error("E2S19", message.data, at);
+    free(message.data);
+    free(type);
+    return error;
+}
+
 static char *lower_enum_match(
     const char *source,
     const char *hir,
@@ -27035,7 +27067,10 @@ static char *lower_enum_match(
     bool is_main,
     int64_t function_open,
     const char *bytes_cleanup,
-    const char *bytes_comma
+    const char *bytes_comma,
+    const char *failure_result,
+    bool require_return,
+    bool *returned_out
 ) {
     int64_t length = source_length(source);
     int64_t value_start = skip_trivia(
@@ -27066,6 +27101,8 @@ static char *lower_enum_match(
         token_end(source, arms_open)
     );
     bool seen_catchall = false;
+    int64_t missing_arm = -1;
+    bool terminal = false;
     bool dense_eligible = true;
     while (arm_cursor < length && !token_equal(source, arm_cursor, "}")) {
         int64_t pattern_start = arm_cursor;
@@ -27340,6 +27377,7 @@ static char *lower_enum_match(
                 arm_open
             );
         }
+        bool arm_returned = false;
         char *arm_body = lower_body(
             source,
             hir,
@@ -27348,7 +27386,8 @@ static char *lower_enum_match(
             false,
             function_open,
             bytes_cleanup,
-            bytes_comma
+            bytes_comma,
+            &arm_returned
         );
         if (strncmp(arm_body, "error[", 6) == 0) {
             free(pattern);
@@ -27357,14 +27396,20 @@ static char *lower_enum_match(
             free(dense_dispatch.data);
             return arm_body;
         }
+        if (missing_arm < 0 && !arm_returned) missing_arm = pattern_start;
+        terminal = missing_arm < 0 && !guarded && flat_match_tail(source, arm_close);
+        if (!terminal && !dispatch.length) {
+            buffer_append(&dispatch, "        bool kofun_match_selected = false;\n");
+        }
         if (!catchall && !guarded && payload_name_start < 0) {
             buffer_format(
                 &dense_dispatch,
-                "            case INT64_C(%" PRId64 "): {\n"
+                "            case INT64_C(%" PRId64 "):%s {\n"
                 "%s"
                 "                break;\n"
                 "            }\n",
                 tag,
+                terminal ? " default:" : "",
                 arm_body
             );
         }
@@ -27448,20 +27493,15 @@ static char *lower_enum_match(
             free(catchall_id);
         }
         if (guarded) {
-            char *match_result_type = function_return_type_containing(source, function_open);
-            char *zero = !is_main && enum_constructor_count(source, match_result_type) >= 0
-                ? call_slot_zero(source, match_result_type) : NULL;
-            free(match_result_type);
             char *guard = emit_condition_into(
                 source,
                 hir,
                 guard_start,
                 guard_end,
                 "kofun_match_guard",
-                is_main ? "1" : (zero ? zero : "0"),
+                failure_result,
                 "            "
             );
-            free(zero);
             /* A rejected guard is refused, not spliced into the dispatch
              * (#1658). */
             if (strncmp(guard, "error[", 6) == 0) {
@@ -27491,17 +27531,21 @@ static char *lower_enum_match(
             );
             free(guard);
         } else {
-            buffer_format(
-                &dispatch,
-                "        if (!kofun_match_selected && %s) {\n"
-                "%s"
-                "%s"
-                "            kofun_match_selected = true;\n"
-                "        }\n",
-                pattern_condition.data,
-                payload_declaration.data,
-                arm_body
-            );
+            if (terminal) {
+                buffer_format(&dispatch, "        {\n%s%s        }\n", payload_declaration.data, arm_body);
+            } else {
+                buffer_format(
+                    &dispatch,
+                    "        if (!kofun_match_selected && %s) {\n"
+                    "%s"
+                    "%s"
+                    "            kofun_match_selected = true;\n"
+                    "        }\n",
+                    pattern_condition.data,
+                    payload_declaration.data,
+                    arm_body
+                );
+            }
             if (catchall) {
                 seen_catchall = true;
             } else {
@@ -27574,6 +27618,14 @@ static char *lower_enum_match(
         return error;
     }
 
+    if (require_return && missing_arm >= 0 &&
+        token_equal(source, fixed_match_next(source, arm_cursor), "}")) {
+        free(covered.data);
+        free(dispatch.data);
+        free(dense_dispatch.data);
+        return core_missing_return(source, function_open, missing_arm, true);
+    }
+    *returned_out = terminal;
     char *binding_id = hir_use_binding_id(hir, value_start);
     char *match_c_type = enum_c_type_name(source, enum_type);
     Buffer emitted;
@@ -27598,7 +27650,6 @@ static char *lower_enum_match(
             "    {\n"
             "        %s kofun_match_value = k_b%s;\n"
             "        (void)kofun_match_value;\n"
-            "        bool kofun_match_selected = false;\n"
             "%s"
             "    }\n",
             match_c_type,
@@ -29210,7 +29261,8 @@ static char *lower_body(
     bool append_default,
     int64_t function_open,
     const char *inherited_cleanup,
-    const char *inherited_comma
+    const char *inherited_comma,
+    bool *returned_out
 ) {
     LowerBodyWorkspace workspace;
     buffer_init(&workspace.failure_record);
@@ -29228,7 +29280,8 @@ static char *lower_body(
         function_open,
         inherited_cleanup,
         inherited_comma,
-        &workspace
+        &workspace,
+        returned_out
     );
     free(workspace.failure_record.data);
     free(workspace.release_cleanup.data);
@@ -29248,7 +29301,8 @@ static char *lower_body_with_workspace(
     int64_t function_open,
     const char *inherited_cleanup,
     const char *inherited_comma,
-    LowerBodyWorkspace *workspace
+    LowerBodyWorkspace *workspace,
+    bool *returned_out
 );
 
 /* #1755. The one wording of E411, shared by the pre-lowering alias walk and
@@ -30546,7 +30600,8 @@ static char *lower_fixed_result_match(
         false,
         function_open,
         consuming ? ok_cleanup.data : workspace->release_cleanup.data,
-        consuming ? ok_comma.data : workspace->release_comma.data
+        consuming ? ok_comma.data : workspace->release_comma.data,
+        NULL
     );
     free(ok_comma.data);
     free(ok_cleanup.data);
@@ -30566,7 +30621,8 @@ static char *lower_fixed_result_match(
         false,
         function_open,
         workspace->release_cleanup.data,
-        workspace->release_comma.data
+        workspace->release_comma.data,
+        NULL
     );
     if (strncmp(err_body, "error[", 6) == 0) {
         free(ok_name);
@@ -30803,7 +30859,8 @@ static char *lower_body_with_workspace(
     int64_t function_open,
     const char *inherited_cleanup,
     const char *inherited_comma,
-    LowerBodyWorkspace *workspace
+    LowerBodyWorkspace *workspace,
+    bool *returned_out
 ) {
     int64_t length = source_length(source);
     Buffer emitted;
@@ -32360,7 +32417,9 @@ static char *lower_body_with_workspace(
              * braces are closed together afterwards. chain_depth counts them.
              */
             /* A final Bool conditional owes a typed result on both paths. */
-            bool bool_branches = returns_bool && append_default && final_bool_if(source, cursor);
+            bool bool_branches = returns_bool && append_default && final_if_chain(source, cursor);
+            /* An arm ending in a full chain returns only if every branch does. */
+            bool chain_returns = returned_out && final_if_chain(source, cursor);
             int64_t chain_depth = 0;
             int64_t chain_open = cursor;
             bool chaining = true;
@@ -32417,7 +32476,8 @@ static char *lower_body_with_workspace(
                     bool_branches,
                     function_open,
                     bytes_cleanup,
-                    bytes_comma
+                    bytes_comma,
+                    chain_returns ? &chain_returns : NULL
                 );
                 if (strncmp(branch_body, "error[", 6) == 0) {
                     free(emitted.data);
@@ -32505,7 +32565,8 @@ static char *lower_body_with_workspace(
                             bool_branches,
                             function_open,
                             bytes_cleanup,
-                            bytes_comma
+                            bytes_comma,
+                            chain_returns ? &chain_returns : NULL
                         );
                         if (strncmp(else_body, "error[", 6) == 0) {
                             free(emitted.data);
@@ -32543,7 +32604,7 @@ static char *lower_body_with_workspace(
                 }
             }
             buffer_append(&emitted, "\n    }\n");
-            if (bool_branches) returned = true;
+            if (bool_branches || chain_returns) returned = true;
         } else if (token_equal(source, cursor, "while")) {
             /*
              * #1128. Structurally `if` without the else, but the condition
@@ -32594,7 +32655,8 @@ static char *lower_body_with_workspace(
                 false,
                 function_open,
                 bytes_cleanup,
-                bytes_comma
+                bytes_comma,
+                NULL
             );
             if (strncmp(loop_body, "error[", 6) == 0) {
                 free(emitted.data);
@@ -32682,6 +32744,7 @@ static char *lower_body_with_workspace(
             char *plain_binding = hir_use_binding_id(hir, value_start);
             char *plain_type = hir_binding_field(hir, plain_binding, 5);
             bool plain_fixed_result = strncmp(plain_type, "Result[Fixed[", 13) == 0;
+            bool plain_bool = strcmp(plain_type, "Bool") == 0;
             free(plain_type);
             free(plain_binding);
             if (token_equal(source, value_start, "take") || plain_fixed_result) {
@@ -32705,6 +32768,7 @@ static char *lower_body_with_workspace(
                 continue;
             }
             if (
+                !plain_bool &&
                 strcmp(token_kind(source, value_start), "identifier") == 0 &&
                 direct_end < length &&
                 token_equal(source, direct_end, "{")
@@ -32749,7 +32813,10 @@ static char *lower_body_with_workspace(
                     is_main,
                     function_open,
                     bytes_cleanup,
-                    bytes_comma
+                    bytes_comma,
+                    failure_result,
+                    append_default && !is_main,
+                    &returned
                 );
                 free(enum_type);
                 free(enum_binding);
@@ -32803,6 +32870,8 @@ static char *lower_body_with_workspace(
             bool covered_true = false;
             bool covered_false = false;
             bool seen_catchall = false;
+            int64_t missing_arm = -1;
+            bool terminal = false;
             while (
                 arm_cursor < length &&
                 !token_equal(source, arm_cursor, "}")
@@ -32953,6 +33022,7 @@ static char *lower_body_with_workspace(
                         arm_open
                     );
                 }
+                bool arm_returned = false;
                 char *arm_body = lower_body(
                     source,
                     hir,
@@ -32961,12 +33031,18 @@ static char *lower_body_with_workspace(
                     false,
                     function_open,
                     bytes_cleanup,
-                    bytes_comma
+                    bytes_comma,
+                    &arm_returned
                 );
                 if (strncmp(arm_body, "error[", 6) == 0) {
                     free(dispatch.data);
                     free(emitted.data);
                     return arm_body;
+                }
+                if (missing_arm < 0 && !arm_returned) missing_arm = pattern_start;
+                terminal = missing_arm < 0 && !guarded && flat_match_tail(source, arm_close);
+                if (!terminal && !dispatch.length) {
+                    buffer_append(&dispatch, "        bool kofun_match_selected = false;\n");
                 }
 
                 const char *pattern_condition = "true";
@@ -33007,15 +33083,19 @@ static char *lower_body_with_workspace(
                     );
                     free(guard);
                 } else {
-                    buffer_format(
-                        &dispatch,
-                        "        if (!kofun_match_selected && %s) {\n"
-                        "%s"
-                        "            kofun_match_selected = true;\n"
-                        "        }\n",
-                        pattern_condition,
-                        arm_body
-                    );
+                    if (terminal) {
+                        buffer_format(&dispatch, "        {\n%s        }\n", arm_body);
+                    } else {
+                        buffer_format(
+                            &dispatch,
+                            "        if (!kofun_match_selected && %s) {\n"
+                            "%s"
+                            "            kofun_match_selected = true;\n"
+                            "        }\n",
+                            pattern_condition,
+                            arm_body
+                        );
+                    }
                     if (pattern_true) {
                         covered_true = true;
                     } else if (pattern_false) {
@@ -33102,12 +33182,18 @@ static char *lower_body_with_workspace(
                 free(emitted.data);
                 return match_value;
             }
+            if (append_default && !is_main && missing_arm >= 0 &&
+                token_equal(source, fixed_match_next(source, arm_cursor), "}")) {
+                free(match_value);
+                free(dispatch.data);
+                free(emitted.data);
+                return core_missing_return(source, function_open, missing_arm, true);
+            }
             buffer_format(
                 &emitted,
                 "    {\n"
                 "%s"
                 "        (void)kofun_match_value;\n"
-                "        bool kofun_match_selected = false;\n"
                 "%s"
                 "    }\n",
                 match_value,
@@ -33123,6 +33209,7 @@ static char *lower_body_with_workspace(
                 value_start,
                 value_end
             );
+            returned = terminal;
             cursor = skip_trivia(source, token_end(source, arm_cursor));
             }
         } else if (token_equal(source, cursor, "return")) {
@@ -34283,20 +34370,7 @@ static char *lower_body_with_workspace(
     }
     if (!returned && append_default && !is_main) {
         free(emitted.data);
-        if (returns_bool) {
-            return lower_error(
-                "E2S19", "Core function may complete without returning Bool", open
-            );
-        }
-        return lower_error(
-            "E2S19",
-            returns_enum ?
-                "Core function may complete without returning its enum" :
-                (returns_list_int ?
-                    "Core function may complete without returning List[Int]" :
-                    "Core function may complete without returning Int"),
-            open
-        );
+        return core_missing_return(source, function_open, open, false);
     }
     if (!returned && append_default) {
         buffer_format(&emitted, "%s    return 0;\n", bytes_cleanup);
@@ -34310,6 +34384,7 @@ static char *lower_body_with_workspace(
     if (!returned && !append_default) {
         buffer_append(&emitted, workspace->fixed_release.data);
     }
+    if (returned_out) *returned_out = returned;
 #undef failure_with_release
 #undef bytes_comma
 #undef bytes_cleanup
@@ -34577,7 +34652,8 @@ static char *emit_lifted_argument_lambdas(
                     true,
                     body_token,
                     "",
-                    ""
+                    "",
+                    NULL
                 )
                 : emit_lambda_result(
                     source,
@@ -39605,7 +39681,8 @@ static char *lower_c_body(
             true,
             open,
             parameter_cleanup,
-            parameter_comma
+            parameter_comma,
+            NULL
         );
         free(ordinary);
         if (strncmp(body, "error[", 6) != 0) {
@@ -57443,7 +57520,7 @@ static char *mc_dispatch(McBody *ctx, const char *site, const char *dest, Buffer
         } else {
             int64_t open = !strcmp(kind, "return") ? ao_previous(source, ctx->outer, start) : start;
             if (open < 0 || !token_equal(source, open, "{")) return mc_fault(start);
-            char *body = lower_body(source, hir, open, ctx->is_main, false, ctx->outer, ctx->cleanup, ctx->comma);
+            char *body = lower_body(source, hir, open, ctx->is_main, false, ctx->outer, ctx->cleanup, ctx->comma, NULL);
             if (cp_error_p(body)) return body;
             buffer_append(out, body);
             free(body);

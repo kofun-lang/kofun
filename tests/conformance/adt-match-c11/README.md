@@ -21,6 +21,49 @@ fn main() -> Int {
 }
 ```
 
+## Returning from a statement match
+
+When every arm returns, an exhaustive statement match can end a function.
+These ungrouped patterns need no extra `return` after the match.
+
+```kofun
+type Tag = | A | B
+
+fn item(v: Tag) -> Int {
+    match v {
+        A => { return 3 },
+        B => { return 7 },
+    }
+}
+
+fn main() -> Int {
+    print(item(A))
+    print(item(B))
+    return 0
+}
+```
+
+Save this as `item.kofun` and run `bin/kofun run item.kofun`. It prints
+`3` and `7` on separate lines. Use the enum binding directly, as
+in `match v`. For a Bool condition, use a comparison like `match n > 0`
+or name its result first. This Core profile accepts a local Bool here,
+while a Bool parameter is outside its supported function signatures.
+Add this function and print `sign(0)` from `main`. It returns `7`.
+
+```kofun
+fn sign(n: Int) -> Int {
+    let positive: Bool = n > 0
+    match positive {
+        true => { return 3 },
+        false => { return 7 },
+    }
+}
+```
+
+A guarded arm can be skipped, so cover its pattern with an unguarded arm
+as well (E2S25). If a flat match ends the function, E2S19 names the
+first arm that can finish without returning and gives the byte offset of
+its pattern. Return there or add a return after the match.
 ## From checked arms to C
 
 The compiler combines the [resolved patterns](../adt-pattern-hir/README.md),

@@ -19646,6 +19646,40 @@ fn enum_match_end(source: Text, start: Int) -> Int {
     return balanced_end(source, arms_open, "{", "}")
 }
 
+# #1994. Keep an arm's checked exit separate from the C it emits.
+# The caller only closes a block at its end, just as for mc_statement.
+fn flat_match_code(terminal: Bool, code: Text) -> Text {
+    if terminal { return "return\n" + code }
+    return "continue\n" + code
+}
+
+fn flat_match_tail(source: Text, arm_end: Int) -> Bool {
+    let mut at = skip_trivia(source, arm_end)
+    if token_text(source, at) == "," { at = fixed_match_next(source, at) }
+    return token_text(source, at) == "}" && token_text(source, fixed_match_next(source, at)) == "}"
+}
+
+fn core_missing_return(
+    source: Text,
+    function_open: Int,
+    at: Int,
+    arm: Bool
+) -> Text {
+    let mut expected = function_return_type_containing(source, function_open)
+    if enum_constructor_count(source, expected) >= 0 {
+        expected = "its enum"
+    } else if optional_int_result_containing(source, function_open) {
+        expected = "Int?"
+    } else if expected == "" {
+        expected = "Int"
+    }
+    let mut subject = "Core function"
+    if arm { subject = "match arm `" + token_text(source, at) + "`" }
+    return lower_error(
+        "E2S19", subject + " may complete without returning " + expected, at
+    )
+}
+
 fn lower_enum_match(
     source: Text,
     hir: Text,
@@ -19654,7 +19688,9 @@ fn lower_enum_match(
     is_main: Bool,
     function_open: Int,
     bytes_cleanup: Text,
-    bytes_comma: Text
+    bytes_comma: Text,
+    failure_result: Text,
+    require_return: Bool
 ) -> Text {
     let value_start = skip_trivia(source, token_end(source, match_start))
     let value_name = token_text(source, value_start)
@@ -19667,17 +19703,10 @@ fn lower_enum_match(
     let mut covered = "|"
     let mut seen_catchall = false
     let mut dispatch = ""
+    let mut missing_arm = -1
+    let mut terminal = false
     let mut dense_dispatch = ""
     let mut dense_eligible = true
-    let mut failure_result = "0"
-    if is_main {
-        failure_result = "1"
-    } else if enum_constructor_count(
-        source,
-        function_return_type_containing(source, function_open)
-    ) >= 0 {
-        failure_result = call_slot_zero(source, function_return_type_containing(source, function_open))
-    }
     while arm_cursor < len(source) && token_text(source, arm_cursor) != "}" {
         let pattern_start = arm_cursor
         let pattern_info = pattern_summary(source, pattern_start)
@@ -19818,7 +19847,7 @@ fn lower_enum_match(
             return "error[E2S24]: missing `}` after enum match arm at byte " +
             to_text(arm_open)
         }
-        let arm_body = lower_body(
+        let arm = lower_body(
             source,
             hir,
             arm_open,
@@ -19826,14 +19855,23 @@ fn lower_enum_match(
             false,
             function_open,
             bytes_cleanup,
-            bytes_comma
+            bytes_comma,
+            true
         )
-        if starts_with(arm_body, "error[") {
-            return arm_body
+        if starts_with(arm, "error[") { return arm }
+        let arm_body = capture_tail(arm)
+        if missing_arm < 0 && !starts_with(arm, "return\n") {
+            missing_arm = pattern_start
+        }
+        terminal = missing_arm < 0 && !guarded && flat_match_tail(source, arm_close)
+        if !terminal && dispatch == "" {
+            dispatch = "        bool kofun_match_selected = false;\n"
         }
         if !catchall && !guarded && payload_name_start < 0 {
+            let mut fallback = ""
+            if terminal { fallback = " default:" }
             dense_dispatch = dense_dispatch +
-            "            case INT64_C(" + to_text(tag) + "): {\n" +
+            "            case INT64_C(" + to_text(tag) + "):" + fallback + " {\n" +
             arm_body +
             "                break;\n" +
             "            }\n"
@@ -19899,13 +19937,17 @@ fn lower_enum_match(
             "            }\n" +
             "        }\n"
         } else {
-            dispatch = dispatch +
-            "        if (!kofun_match_selected && " +
-            pattern_condition + ") {\n" +
-            payload_declaration +
-            arm_body +
-            "            kofun_match_selected = true;\n" +
-            "        }\n"
+            if terminal {
+                dispatch = dispatch + "        {\n" + payload_declaration + arm_body + "        }\n"
+            } else {
+                dispatch = dispatch +
+                "        if (!kofun_match_selected && " +
+                pattern_condition + ") {\n" +
+                payload_declaration +
+                arm_body +
+                "            kofun_match_selected = true;\n" +
+                "        }\n"
+            }
             if catchall {
                 seen_catchall = true
             } else {
@@ -19932,25 +19974,28 @@ fn lower_enum_match(
         enum_missing_constructors(source, enum_type, covered) +
         " at byte " + to_text(match_start)
     }
+    if require_return && missing_arm >= 0 &&
+       token_text(source, fixed_match_next(source, arm_cursor)) == "}" {
+        return core_missing_return(source, function_open, missing_arm, true)
+    }
     let scrutinee_id = hir_use_binding_id(hir, value_start)
     let match_c_type = enum_c_type_name(source, enum_type)
     if dense_eligible && !seen_catchall {
-        return "    {\n" +
+        return flat_match_code(terminal, "    {\n" +
         "        " + match_c_type + " kofun_match_value = k_b" + scrutinee_id +
         ";\n" +
         "        (void)kofun_match_value;\n" +
         "        switch (kofun_match_value.tag) {\n" +
         dense_dispatch +
         "        }\n" +
-        "    }\n"
+        "    }\n")
     }
-    return "    {\n" +
+    return flat_match_code(terminal, "    {\n" +
     "        " + match_c_type + " kofun_match_value = k_b" + scrutinee_id +
     ";\n" +
     "        (void)kofun_match_value;\n" +
-    "        bool kofun_match_selected = false;\n" +
     dispatch +
-    "    }\n"
+    "    }\n")
 }
 
 # A literal needs the field's by-value carrier. A pipeline or direct call
@@ -21088,7 +21133,8 @@ fn lower_fixed_result_match(
         false,
         function_open,
         ok_cleanup,
-        ok_comma
+        ok_comma,
+        false
     )
     if starts_with(ok_body, "error[") {
         return "E@@" + ok_body
@@ -21101,7 +21147,8 @@ fn lower_fixed_result_match(
         false,
         function_open,
         cleanup,
-        comma
+        comma,
+        false
     )
     if starts_with(err_body, "error[") {
         return "E@@" + err_body
@@ -21254,9 +21301,9 @@ fn emit_scalar_print(
     return ordered + emit_print_value(value_type, value, failure_result)
 }
 
-# A terminal chain must have a final else. Pass the result obligation down
-# every arm so each exit is checked as a Bool, including early returns.
-fn final_bool_if(source: Text, start: Int) -> Bool {
+# A final chain must have an else and close the enclosing block.
+# Its shape alone does not prove that the branches return.
+fn final_if_chain(source: Text, start: Int) -> Bool {
     let mut link = start
     while token_text(source, link) == "if" {
         let close = if_then_branch_end(source, link)
@@ -21325,7 +21372,8 @@ fn lower_bool_match(
     function_open: Int,
     bytes_cleanup: Text,
     bytes_comma: Text,
-    failure_result: Text
+    failure_result: Text,
+    require_return: Bool
 ) -> Text {
     let value_start = skip_trivia(source, token_end(source, match_start))
     let value_end = condition_end(source, value_start)
@@ -21347,6 +21395,8 @@ fn lower_bool_match(
     let mut covered_false = false
     let mut seen_catchall = false
     let mut dispatch = ""
+    let mut missing_arm = -1
+    let mut terminal = false
     while arm_cursor < len(source) &&
           token_text(source, arm_cursor) != "}" {
         let pattern_start = arm_cursor
@@ -21419,7 +21469,7 @@ fn lower_bool_match(
             return "error[E2S24]: missing `}` after match arm at byte " +
             to_text(arm_open)
         }
-        let arm_body = lower_body(
+        let arm = lower_body(
             source,
             hir,
             arm_open,
@@ -21427,10 +21477,17 @@ fn lower_bool_match(
             false,
             function_open,
             bytes_cleanup,
-            bytes_comma
+            bytes_comma,
+            true
         )
-        if starts_with(arm_body, "error[") {
-            return arm_body
+        if starts_with(arm, "error[") { return arm }
+        let arm_body = capture_tail(arm)
+        if missing_arm < 0 && !starts_with(arm, "return\n") {
+            missing_arm = pattern_start
+        }
+        terminal = missing_arm < 0 && !guarded && flat_match_tail(source, arm_close)
+        if !terminal && dispatch == "" {
+            dispatch = "        bool kofun_match_selected = false;\n"
         }
 
         let mut pattern_condition = "true"
@@ -21462,12 +21519,16 @@ fn lower_bool_match(
             "            }\n" +
             "        }\n"
         } else {
-            dispatch = dispatch +
-            "        if (!kofun_match_selected && " +
-            pattern_condition + ") {\n" +
-            arm_body +
-            "            kofun_match_selected = true;\n" +
-            "        }\n"
+            if terminal {
+                dispatch = dispatch + "        {\n" + arm_body + "        }\n"
+            } else {
+                dispatch = dispatch +
+                "        if (!kofun_match_selected && " +
+                pattern_condition + ") {\n" +
+                arm_body +
+                "            kofun_match_selected = true;\n" +
+                "        }\n"
+            }
             if pattern_true {
                 covered_true = true
             } else if pattern_false {
@@ -21520,11 +21581,14 @@ fn lower_bool_match(
     if starts_with(scrutinee, "error[") {
         return scrutinee
     }
-    return "    {\n" + scrutinee +
+    if require_return && missing_arm >= 0 &&
+       token_text(source, fixed_match_next(source, arm_cursor)) == "}" {
+        return core_missing_return(source, function_open, missing_arm, true)
+    }
+    return flat_match_code(terminal, "    {\n" + scrutinee +
     "        (void)kofun_match_value;\n" +
-    "        bool kofun_match_selected = false;\n" +
     dispatch +
-    "    }\n"
+    "    }\n")
 }
 
 fn lower_body(
@@ -21535,7 +21599,8 @@ fn lower_body(
     append_default: Bool,
     function_open: Int,
     inherited_cleanup: Text,
-    inherited_comma: Text
+    inherited_comma: Text,
+    report_exit: Bool
 ) -> Text {
     let mut emitted = ""
     if open == function_open {
@@ -22475,7 +22540,10 @@ fn lower_body(
             # `else {` that stays open until the chain ends, and the opened
             # braces are closed together afterwards. `chain_depth` counts them.
             # A final Bool conditional owes a typed result on both paths.
-            let bool_branches = returns_bool && append_default && final_bool_if(source, cursor)
+            let bool_branches = returns_bool && append_default && final_if_chain(source, cursor)
+            # A statement arm can also end in an if-chain. Each branch
+            # must actually return, including intermediate else-if links.
+            let mut chain_returns = report_exit && final_if_chain(source, cursor)
             let mut chain_depth = 0
             let mut chain_open = cursor
             let mut chaining = true
@@ -22501,7 +22569,7 @@ fn lower_body(
                     return "error[E2S18]: missing `}` after if branch at byte " +
                     to_text(branch_open)
                 }
-                let branch_body = lower_body(
+                let mut branch_body = lower_body(
                     source,
                     hir,
                     branch_open,
@@ -22509,10 +22577,15 @@ fn lower_body(
                     bool_branches,
                     function_open,
                     bytes_cleanup,
-                    bytes_comma
+                    bytes_comma,
+                    chain_returns
                 )
                 if starts_with(branch_body, "error[") {
                     return branch_body
+                }
+                if chain_returns {
+                    chain_returns = starts_with(branch_body, "return\n")
+                    branch_body = capture_tail(branch_body)
                 }
                 let condition = emit_condition_for(
                     source,
@@ -22565,7 +22638,7 @@ fn lower_body(
                             return "error[E2S18]: missing `}` after else branch at byte " +
                             to_text(else_open)
                         }
-                        let else_body = lower_body(
+                        let mut else_body = lower_body(
                             source,
                             hir,
                             else_open,
@@ -22573,10 +22646,15 @@ fn lower_body(
                             bool_branches,
                             function_open,
                             bytes_cleanup,
-                            bytes_comma
+                            bytes_comma,
+                            chain_returns
                         )
                         if starts_with(else_body, "error[") {
                             return else_body
+                        }
+                        if chain_returns {
+                            chain_returns = starts_with(else_body, "return\n")
+                            else_body = capture_tail(else_body)
                         }
                         emitted = emitted +
                         " else {\n" + else_body + "        }"
@@ -22590,7 +22668,7 @@ fn lower_body(
                 chain_closed = chain_closed + 1
             }
             emitted = emitted + "\n    }\n"
-            if bool_branches { returned = true }
+            if bool_branches || chain_returns { returned = true }
         } else if statement == "while" {
             # #1128. Structurally `if` without the else, but the condition
             # belongs *inside* the emitted loop: `emit_condition_into` returns
@@ -22624,7 +22702,8 @@ fn lower_body(
                 false,
                 function_open,
                 bytes_cleanup,
-                bytes_comma
+                bytes_comma,
+                false
             )
             if starts_with(loop_body, "error[") {
                 return loop_body
@@ -22713,12 +22792,12 @@ fn lower_body(
                 cursor = skip_trivia(source, next_cursor)
                 continue
             }
-            if token_kind(source, value_start) == "identifier" &&
+            if plain_type != "Bool" &&
+               token_kind(source, value_start) == "identifier" &&
                direct_end < len(source) &&
                token_text(source, direct_end) == "{" {
                 let value_name = token_text(source, value_start)
-                let enum_binding = hir_use_binding_id(hir, value_start)
-                let enum_type = hir_binding_field(hir, enum_binding, 5)
+                let enum_type = plain_type
                 if len(enum_type) == 0 || enum_type == "Int" ||
                    enum_constructor_count(source, enum_type) < 0 {
                     return "error[E2S32]: enum match scrutinee `" +
@@ -22734,21 +22813,26 @@ fn lower_body(
                     is_main,
                     function_open,
                     bytes_cleanup,
-                    bytes_comma
+                    bytes_comma,
+                    failure_result,
+                    append_default && !is_main
                 )
                 if starts_with(match_body, "error[") {
                     return match_body
                 }
-                emitted = emitted + match_body
+                returned = starts_with(match_body, "return\n")
+                emitted = emitted + capture_tail(match_body)
                 let match_end = enum_match_end(source, match_start)
                 cursor = skip_trivia(source, match_end)
             } else {
                 let match_body = lower_bool_match(
                     source, hir, match_start, is_main, function_open,
-                    bytes_cleanup, bytes_comma, failure_result
+                    bytes_cleanup, bytes_comma, failure_result,
+                    append_default && !is_main
                 )
                 if starts_with(match_body, "error[") { return match_body }
-                emitted = emitted + match_body
+                returned = starts_with(match_body, "return\n")
+                emitted = emitted + capture_tail(match_body)
                 let arms_open = skip_trivia(source, condition_end(source, value_start))
                 cursor = skip_trivia(source, balanced_end(source, arms_open, "{", "}"))
             }
@@ -23401,19 +23485,7 @@ fn lower_body(
     }
     if !returned && append_default {
         if !is_main {
-            if returns_bool {
-                return "error[E2S19]: Core function may complete without returning Bool at byte " +
-                to_text(open)
-            }
-            if returns_enum {
-                return "error[E2S19]: Core function may complete without returning its enum at byte " +
-                to_text(open)
-            }
-            if returns_list_int {
-                return "error[E2S19]: Core function may complete without returning List[Int] at byte " +
-                to_text(open)
-            }
-            return "error[E2S19]: Core function may complete without returning Int at byte " + to_text(open)
+            return core_missing_return(source, function_open, open, false)
         }
         emitted = emitted + bytes_cleanup + "    return 0;\n"
     }
@@ -23426,6 +23498,7 @@ fn lower_body(
     if !returned && !append_default {
         emitted = emitted + fixed_release
     }
+    if report_exit { return flat_match_code(returned, emitted) }
     return emitted
 }
 
@@ -23622,7 +23695,8 @@ fn emit_lifted_argument_lambdas(
                         true,
                         body_token,
                         "",
-                        ""
+                        "",
+                        false
                     )
                     if starts_with(block, "error[") { return block }
                     emitted = emitted +
@@ -27369,7 +27443,8 @@ fn lower_c_pass(source: Text, hir: Text, root_input: Int, root_binding: Text) ->
             true,
             open,
             cleanup,
-            comma
+            comma,
+            false
         )
         if !starts_with(body, "error[") {
             body = unused_parameter_discards(source, hir, cursor) + body
@@ -46690,7 +46765,7 @@ fn mc_dispatch(source: Text, hir: Text, site: Text, dest: Text, main: Bool, oute
             let mut open = start
             if kind == "return" { open = ao_previous(source, outer, start) }
             if token_text(source, open) != "{" { return mc_fault(start) }
-            body = lower_body(source, hir, open, main, false, outer, cleanup, comma)
+            body = lower_body(source, hir, open, main, false, outer, cleanup, comma, false)
         }
         if starts_with(body, "error[") { return body }
         if tag == "-" { dense = false }
