@@ -868,7 +868,7 @@
   ],
   "evidence_digests": {
     ".github/workflows/native-hosts.yml": "212c15d303c8adb242c6dd67e81b6936a67206c7cec27c817ddf7367d1d39bad",
-    "Taskfile.yml": "e852c26c20c174755d13fd6882ca2c622e28c885c4746a0d9af0302b4886e3d1",
+    "Taskfile.yml": "88e27a5984729a45d41b6932f00f161280d1ff3ce79d6bb5822ef39521a84b92",
     "bootstrap/native/README.md": "04175d6a48bd642cb918ac9ef2608a1bed907e8c97ba798c91c6af2430b80ac6",
     "bootstrap/native/check-macho64-signed.sh": "6fc51ddfec599ea85b8b06a5c16d68b6fdc994621cdb8ca4267e20be38141393",
     "bootstrap/native/check-macho64.sh": "d6bd52e3f6756aa607a2dc44a0117defeaaa55e64fa3f4221986da6406251e15",
@@ -881,7 +881,7 @@
     "bootstrap/selfhost/driver/corpus_reject.stdout": "b11ae682acae186b10022c3469af65b54cd03c2e88a4756eba1cbe5b0e9356f9",
     "bootstrap/stage1/README.md": "449e52413da5d35eafee5b56a7c243ee0363774b8d4110d2a3a998a49f95d52f",
     "bootstrap/stage1/SHA256SUMS": "0dc3d2677f03dfe3bd6f9da9f923315dd5f30dcaeca4768f3c63ec1f66744b94",
-    "bootstrap/stage2/README.md": "5aa1bafadf032f4d5a5a5db4cb89d63902191c03bb0f9ccc77fdf464867a1833",
+    "bootstrap/stage2/README.md": "0cf0575d1429e3031036f2d4e2fad55138564315dfb88df7c4acf7e96414099c",
     "bootstrap/stage2/fixtures/borrowed_move_text.kofun": "34502461891e7c8f42c9017e9fbfc857e54b10ca4fe59551be9ab9ab22d2c1b6",
     "bootstrap/wasm/fixtures/unsupported_text.kofun": "e0a45136410ddb85e9f5b3e5c39e7903d96da39aa53aaf3078d2555b4f383864",
     "bootstrap/wasm/object_arena_check.sh": "40af44fc0928dfb5ab18dc9f06a295e7c9ec653422fe07999fbd9a66914fde3d",

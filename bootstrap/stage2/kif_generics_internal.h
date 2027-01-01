@@ -53,6 +53,8 @@ typedef struct {
 
 typedef struct {
     Index index;
+    KofunKifVisibility view;
+    uint8_t module_id[32], digest[32];
     Function functions[FUNCTIONS];
     size_t function_count;
     KifGenericDeclaration declarations[DECLARATIONS];
@@ -100,8 +102,15 @@ static void hash(const char *domain, Slice data, uint8_t id[32]) {
     kofun_kif_framed_hash(domain, data.bytes, (uint32_t)data.length, id);
 }
 
+/* Report only which expected binding failed, never identity bytes from
+ * an unverified envelope. The standalone readers retain one status. */
+typedef struct {
+    bool package, module;
+} KifProviderMismatch;
+
 static Status envelope(Slice file, const uint8_t package[32],
-                       const uint8_t module[32], Slice views[2], uint8_t digests[2][32]) {
+                       const uint8_t module[32], Slice views[2], uint8_t digests[2][32],
+                       KifProviderMismatch *mismatch) {
     const uint8_t *header = take(&file, 12);
     if (!header || memcmp(header, "KIF\0", 4)) return KOFUN_NOMINAL_MALFORMED;
     if (be16(header + 4) != 3 || be16(header + 6) != 0) return KOFUN_NOMINAL_SCHEMA;
@@ -125,14 +134,48 @@ static Status envelope(Slice file, const uint8_t package[32],
     if (file.length) return KOFUN_NOMINAL_NONCANONICAL;
     if (!text_is(fields[0], "kofun.kif/generics-v3") || !text_is(fields[1], "kofun-2026") ||
         !text_is(fields[2], "semantic-compatibility-3")) return KOFUN_NOMINAL_SCHEMA;
-    if (fields[3].length != 32 || fields[4].length != 32 ||
-        memcmp(fields[3].bytes, package, 32) ||
-        memcmp(fields[4].bytes, module, 32)) return KOFUN_NOMINAL_PROVIDER;
+    KifProviderMismatch wrong = {
+        fields[3].length != 32 || memcmp(fields[3].bytes, package, 32),
+        fields[4].length != 32 || memcmp(fields[4].bytes, module, 32)
+    };
+    if (wrong.package || wrong.module) {
+        if (mismatch) *mismatch = wrong;
+        return KOFUN_NOMINAL_PROVIDER;
+    }
     for (size_t i = 0; i < 2; ++i) {
         if (fields[7 + i].length != 32 || memcmp(fields[7 + i].bytes, digests[i], 32))
             return KOFUN_NOMINAL_DIGEST;
         views[i] = fields[5 + i];
     }
+    return KOFUN_NOMINAL_OK;
+}
+
+/* One resolution request may need several members and one function. All
+ * of them must see the same checked module and the same caller view. */
+static inline void kif_generic_close(KifGenericModule *m) {
+    free(m->index.records);
+    free(m);
+}
+
+static inline Status kif_generic_open(Slice file, const uint8_t package[32],
+        const uint8_t module[32], const uint8_t caller[32], KifGenericModule **out,
+        KifProviderMismatch *mismatch) {
+    Slice views[2];
+    uint8_t digests[2][32];
+    Status status = envelope(file, package, module, views, digests, mismatch);
+    if (status) return status;
+    KifGenericModule *m = calloc(1, sizeof(*m));
+    if (!m) return KOFUN_NOMINAL_MEMORY;
+    status = kofun_kif_validate_module(m, views, module);
+    if (status) {
+        kif_generic_close(m);
+        return status;
+    }
+    memcpy(m->module_id, module, 32);
+    bool local = memcmp(package, caller, 32) == 0;
+    m->view = local ? KOFUN_KIF_VISIBILITY_INTERNAL : KOFUN_KIF_VISIBILITY_PUBLIC;
+    memcpy(m->digest, digests[local ? 1 : 0], 32);
+    *out = m;
     return KOFUN_NOMINAL_OK;
 }
 

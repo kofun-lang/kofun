@@ -70,6 +70,10 @@ and interface even when both parameter types and modes agree.
 
 ## Source-free query
 
+To check a qualified call written in a consumer, use the
+[consumer resolver](../kif-generics-stage2/README.md). It derives the
+actual types from the parameter or its fields before specialization.
+
 `bootstrap/stage2/kif_function.h` exposes `kofun_kif_function_lookup`.
 The caller supplies the trusted provider package and module IDs, caller
 package ID, declaration spelling and a batch of calls to one declaration.

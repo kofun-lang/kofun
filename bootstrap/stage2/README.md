@@ -649,8 +649,9 @@ malicious hidden/absent identity rejection.
 
 The opt-in `--emit-kif-v3` path publishes checked generic nominal declarations
 and direct-return function templates. `kif_v1_tool resolve` accepts a trusted
-`--provider PACKAGE_ID MODULE_ID` binding to check a direct qualified record
-field after the provider source has been removed. The
+`--provider PACKAGE_ID MODULE_ID` binding to check a record field or a
+qualified generic call after the provider source has been removed. A call
+can pass a primitive parameter or fields of a record parameter. The
 [consumer profile](../../tests/conformance/modules/kif-generics-stage2/README.md)
 defines the inputs and answer. `task kif-generics-stage2` checks the production
 resolver against independent KIF and HIR models.

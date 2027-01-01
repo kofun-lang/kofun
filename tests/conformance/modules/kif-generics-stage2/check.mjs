@@ -1,6 +1,7 @@
 // #1275. Produce a real v3 interface, delete its source and pass only one
 // trusted dependency binding to the production qualified-import resolver.
 import assert from "node:assert/strict";
+import { checkCalls } from "./calls.mjs";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -143,16 +144,16 @@ publish(types + direct, mixed);
 const bytes = fs.readFileSync(kif);
 const previous = check(mixed, "Pair", ["Unit", "Text"], "right", 1, "Text", true);
 let refusals = 0;
-function reject(source, diagnostic, options = {}) {
+function reject(source, diagnostic, options = {}, saved = previous) {
     for (const prior of [false, true]) {
         fs.rmSync(out, { force: true });
-        if (prior) fs.writeFileSync(out, previous);
+        if (prior) fs.writeFileSync(out, saved);
         const message = invoke(source, { ...options, code: 1 });
         const [code, detail] = diagnostic.split(":");
         const prefix = "error[" + code + "]: ";
         assert(message.startsWith(prefix), [prefix, message, source.slice(0, 130)].join("\n"));
         if (detail) assert.equal(message, prefix + detail + "\n");
-        if (prior) assert.deepEqual(fs.readFileSync(out), previous);
+        if (prior) assert.deepEqual(fs.readFileSync(out), saved);
         else assert(!fs.existsSync(out));
         ++refusals;
     }
@@ -161,17 +162,18 @@ const base = project();
 for (const args of [["--help"], ["resolve", "--help"],
     ["resolve", kif, external, "demo.api", consumer, out, "--provider", packageId]]) {
     const usage = run(tool, args, 2);
-    assert.match(usage, /KIF v3 record fields require --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR/);
+    assert.match(usage, /KIF v3 record fields and generic calls require --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR/);
     assert.deepEqual(fs.readFileSync(out), previous);
 }
 const lookup = reason => "KIF-record-lookup:" + reason;
 reject(base, "KIF-unsupported-schema:unsupported KIF schema; rebuild from source\n" +
-    "For KIF v3 record fields, retry with --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR.", { ids: [] });
+    "For KIF v3 record fields or generic calls, retry with --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR.", { ids: [] });
 reject(base, lookup("schema"), { artifact: legacy });
-for (const ids of [
-    ["--provider", external, moduleId], ["--provider", packageId, external],
-    ["--provider", moduleId, packageId],
-]) reject(base, lookup("provider"), { ids });
+for (const [pkg, mod, detail] of [
+    [external, moduleId, "package ID"], [packageId, external, "module ID"],
+    [moduleId, packageId, "package and module IDs"],
+]) reject(base, lookup(`provider (check ${detail} against the resolved dependency)`),
+    { ids: ["--provider", pkg, mod] });
 for (const id of ["0".repeat(64), packageId.toUpperCase(), "ff", "g".repeat(64)]) {
     reject(base, "KIF-record-identity", { ids: ["--provider", id, moduleId] });
     reject(base, "KIF-record-identity", { ids: ["--provider", packageId, id] });
@@ -192,7 +194,7 @@ reject(project("Wrapper[Int]", "inner", "Int"), mismatch("Wrapper.inner", "a con
 reject(project("Box[Bool]"), mismatch("Box.value", "Bool", "Int"));
 reject(project("Pair[Int,Text]", "right", "Int"), mismatch("Pair.right", "Text", "Int"));
 reject(project("Pair[Int,Text]", "flag", "Text"), mismatch("Pair.flag", "Bool", "Text"));
-reject(base, "KIF-record-import", { dependency: "unrelated.api" });
+reject(base, "KIF-v3-import", { dependency: "unrelated.api" });
 for (const source of [
     base.replace("module demo.consumer\n", ""), base.replace("demo.consumer", "demo.api"),
     base.replace("import demo.api", ""), base.replace("import", "pub import"),
@@ -201,26 +203,27 @@ for (const source of [
     base.replace("demo.api", "demo.\napi"), base.replace("api.Box", "Box"),
     base.replace("api.Box", "wrong.Box"), base.replaceAll("item", "api"),
     base.replace("fn project", "fn api"), base.replace("import", "# import"),
-]) reject(source, "KIF-record-import");
+]) reject(source, "KIF-v3-import");
 reject(base.replace("return item", "return other"),
-    "KIF-record-consumer:expected a direct field return from parameter item");
+    "KIF-v3-consumer:expected a field of item or a qualified call via api");
 reject(base + "fn second() -> Int { return 0 }\n",
-    "KIF-record-consumer:unexpected input after the projection function");
-reject(project("Box[Float]"), "KIF-record-consumer:expected one or two arguments from Int, Bool, Text or Unit");
+    "KIF-v3-consumer:unexpected input after the consumer function");
+reject(base.replace("return item.value", "return api.identity(item.value)"),
+    "KIF-call-consumer:expected a qualified function with explicit type arguments");
+reject(project("Box[Float]"), "KIF-v3-consumer:expected one or two arguments from Int, Bool, Text or Unit");
 reject(base.replace("-> Int", "-> api.Box[Int]"),
-    "KIF-record-consumer:expected a return type of Int, Bool, Text or Unit");
+    "KIF-v3-consumer:expected a return type of Int, Bool, Text or Unit");
 for (const source of [
     base.replace("read item", "take item"), base.replace("read item", "item"),
     base.replace(".value", ".value.extra"),
     base.replace(".value", ".value + 1"), base.replace("return item.value", "return 1 # item.value\n"),
-    base.replace("return item.value", "return api.identity(item.value)"),
     base.replace("fn project", "pub fn project"), base.replace("fn project", "fn project[T]"),
     base + "import demo.api\n", base + "}",
     project("Box"), project("Box[]"), project("Box[T]"), project("Box[api.Box[Int]]"),
     project("Box[Int,Bool,Text]"), project("Box[Int,]"), base.replace("item.value", "item."),
     base.replace("project", "e\u0301"), base + "# hidden\0bytes",
     Buffer.concat([Buffer.from(base + "# "), Buffer.of(0xff)]),
-]) reject(source, "KIF-record-consumer");
+]) reject(source, "KIF-v3-consumer");
 reject(base.replace("project", "z".repeat(257)), "E2S55");
 const maxSource = base + "#".repeat((1 << 20) - Buffer.byteLength(base));
 assert.equal(invoke(maxSource), "");
@@ -230,7 +233,7 @@ reject("+".repeat(262145), "E2S55");
 const longest = ["a".repeat(256), "b".repeat(255), "c".repeat(255), "d".repeat(255)].join(".");
 assert.equal(invoke(base.replace("demo.consumer", longest)), "");
 assert.deepEqual(fs.readFileSync(out), publicAnswer);
-reject(base.replace("demo.consumer", longest + "e"), "KIF-record-import");
+reject(base.replace("demo.consumer", longest + "e"), "KIF-v3-import");
 assert.deepEqual(fs.readFileSync(kif), bytes);
 console.log("PASS: exact refusal for missing trust, wrong view, imports, syntax, arity, result and source bounds");
 
@@ -263,7 +266,7 @@ mutated("digest", d => {
 });
 const replay = decodeDocument(bytes);
 replay.packageId = external;
-invalid(wire(replay), "provider");
+invalid(wire(replay), "provider (check package ID against the resolved dependency)");
 fs.writeFileSync(kif, bytes);
 assert.deepEqual(boxAnswer(mixed, false), publicAnswer);
 console.log("PASS: truncation, replay, schema, record budget, fresh digests over invalid unqueried facts");
@@ -294,3 +297,7 @@ for (const prior of [false, true]) {
 }
 assert.deepEqual(boxAnswer(mixed, false), publicAnswer);
 console.log("PASS: " + refusals + " cold and prior-output refusals, input aliases and failed publication");
+
+const beforeCalls = refusals;
+checkCalls({ logical, nominal, types, publish, invoke, reject, moved, kif, out, legacy, consumer });
+console.log("PASS: " + (refusals - beforeCalls) + " cold and prior-output call refusals");
