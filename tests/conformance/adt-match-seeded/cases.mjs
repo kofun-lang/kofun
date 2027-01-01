@@ -16,8 +16,7 @@ function random(seed) {
 // Three acyclic enums plus Int payloads. The scrutinee is always T0.
 function types(r) {
     return [0, 1, 2].map(t => {
-        // #1995: a one-constructor enum is refused in a nested pattern.
-        const count = 2 + r.int(3);
+        const count = 1 + r.int(4);
         const choices = [null, null, "Int"];
         for (let u = t + 1; u < 3; ++u) choices.push("T" + u, "T" + u);
         const ctors = Array.from({ length: count }, (_, c) =>
@@ -179,10 +178,14 @@ export function sample(seed) {
     return result;
 }
 
-export function features({ list, valued }) {
+export function features({ decls, list, valued }) {
     const nested = p => p.p && (p.p.p || p.p.c);
+    // #1995. Count a reference below the root, not an unused declaration.
+    const singles = new Set(decls.filter(d => d.ctors.length === 1).map(d => d.ctors[0].name));
+    const nestedSingle = p => p.p && (singles.has(p.p.c) || nestedSingle(p.p));
     return {
         guard: list.some(a => a.guard), alternative: list.some(a => a.alts.length > 1),
-        nested: list.some(a => a.alts.some(nested)), binding: list.some(a => a.bind), valued,
+        nested: list.some(a => a.alts.some(nested)), nestedSingle: list.some(a => a.alts.some(nestedSingle)),
+        binding: list.some(a => a.bind), valued,
     };
 }

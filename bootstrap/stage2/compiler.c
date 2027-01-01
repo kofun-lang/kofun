@@ -52942,10 +52942,10 @@ static char *ga_fields_for(const char *source, const char *table, int64_t decl,
 
 /* The shape of an ADT's constructor list: "" or an `error[...]`. Every
  * constructor is an identifier with no payload or exactly one `name: Type`
- * payload, no two share a name, and there are at least two. Types are
- * materialized afterwards, so a shape refusal wins over a type refusal in the
- * same declaration. */
-static char *ga_shape(const char *source, int64_t decl) {
+ * payload. Names are unique. Only concrete patterns admit a single
+ * constructor. Validate the shape before materializing payload types so
+ * that shape errors take precedence within a declaration. */
+static char *ga_shape(const char *source, int64_t decl, bool allow_single) {
     int64_t length = source_length(source);
     int64_t equals = type_equals_token(source, decl);
     int64_t pipe = skip_trivia(source, token_end(source, equals));
@@ -53027,7 +53027,7 @@ static char *ga_shape(const char *source, int64_t decl) {
         free(name);
     }
     free(seen.data);
-    if (count < 2) {
+    if (count == 0 || (count == 1 && !allow_single)) {
         char *decl_name = type_name(source, decl);
         Buffer message;
         buffer_init(&message);
@@ -53111,7 +53111,7 @@ static const char *ga_member_key(const char *kind) {
 static char *ga_members_json(const char *source, const char *table, int64_t decl,
                              const char *kind, const char *args_json, const char *args_hex) {
     if (strcmp(kind, "record") == 0) return ga_fields_for(source, table, decl, args_json, args_hex, "");
-    char *shape = ga_shape(source, decl);
+    char *shape = ga_shape(source, decl, false);
     if (shape[0] != '\0') return shape;
     free(shape);
     return ga_constructors_for(source, table, decl, args_json, args_hex, "");
@@ -53575,7 +53575,7 @@ static const char *kn_declaration(NominalInterface *k, const char *source,
     bool adt = !strcmp(cp_keep(a, ga_field(row, 1)), "adt");
     bool exported = !strcmp(view, "public");
     if (adt) {
-        const char *error = cp_keep(a, ga_shape(source, decl));
+        const char *error = cp_keep(a, ga_shape(source, decl, false));
         if (*error) return error;
     }
     const char *members = cp_keep(a, adt
@@ -54120,7 +54120,9 @@ static char *ap_constructors(ApUnit *unit) {
         bool generic = type_parameter_open(source, decl) >= 0;
         free(kind);
         if (!adt) { free(row); continue; }
-        char *shape = ga_shape(source, decl);
+        /* #1995. Concrete patterns use the same constructors as Core
+         * bindings. Generic declarations and KIF still require two. */
+        char *shape = ga_shape(source, decl, !generic);
         if (*shape && unit->coverage) { free(shape); free(row); continue; }
         if (*shape) { free(row); return shape; }
         free(shape);
@@ -54976,6 +54978,31 @@ static char *ap_local_type(const ApFunction *fn, const char *binding, int64_t de
     return hir_binding_field(hir, binding, 5);
 }
 
+/* #1995. A root error normally belongs to Core, but if any arm has
+ * a nested constructor application Core would reject that syntax first
+ * (E2S24). Inspect only the patterns of this match, on the error path. */
+static bool ap_nested_application(const char *source, int64_t open, int64_t close) {
+    int64_t arm = ap_next(source, open);
+    while (arm < close) {
+        int64_t arrow = pattern_arm_arrow(source, arm, close);
+        if (arrow < 0) break;
+        int depth = 0;
+        for (int64_t at = arm; at < arrow && !token_equal(source, at, "if"); at = ap_next(source, at)) {
+            if (token_equal(source, at, "(")) ++depth;
+            else if (token_equal(source, at, ")")) --depth;
+            else if (depth > 0 && !strcmp(token_kind(source, at), "identifier") &&
+                     token_equal(source, ap_next(source, at), "(")) return true;
+        }
+        int64_t body = ap_next(source, arrow);
+        int64_t stop = token_equal(source, body, "{") ?
+            balanced_end(source, body, "{", "}") : pattern_recovery_end(source, body);
+        if (stop <= body) break;
+        arm = skip_lexical_trivia(source, stop);
+        if (token_equal(source, arm, ",")) arm = ap_next(source, arm);
+    }
+    return false;
+}
+
 static char *ap_match(ApFunction *fn, int64_t start, int64_t index) {
     const ApUnit *unit = fn->unit;
     const char *source = unit->source;
@@ -55042,6 +55069,7 @@ static char *ap_match(ApFunction *fn, int64_t start, int64_t index) {
     if (!error && arms == 0) error = ap_invalid("empty match", start);
     /* Retain the roles even when ordinary flat coverage owns this
      * match. A nested scrutinee may refer to a payload of the outer one. */
+    if (match.defer_flat && ap_nested_application(source, open, end - 1)) match.defer_flat = false;
     if (match.defer_flat) { free(error); error = NULL; }
     if (unit->coverage && match.general && !match.defer_flat) fn->unit->general = true;
     if (match.defer_flat || (unit->coverage && !error && arms > 64)) {

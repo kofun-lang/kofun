@@ -6,6 +6,37 @@ also checks the [typed projection](../adt-pattern-hir/README.md) for each
 semantic family. A projection describes the input to the check. A
 redundant arm, for instance, still has a constructor identity and span.
 
+## A nested enum with one constructor
+
+In ordinary Stage 2 compilation, a concrete enum can have a single
+constructor. A pattern can name it with a payload, as in `Wrap(One(x))`,
+or without one, as in `Wrap(Only)` for `type Inner = | Only`.
+
+```kofun
+type Inner = | One(item: Int)
+type Outer = | Wrap(item: Inner) | Empty
+
+fn get(v: Outer) -> Int {
+    match v {
+        Wrap(One(x)) => { return x },
+        Empty => { return 1 },
+    }
+}
+
+fn main() {
+    print(get(Wrap(One(7))))
+    print(get(Empty))
+}
+```
+
+Save this as `nested.kofun`. Run `bin/kofun run nested.kofun` to print
+`7` and `1`. Replacing `One(x)` with `Ome(x)` in the pattern gives E2S233
+at byte 125, the start of `Ome` on line 6, column 14 in this file.
+Replacing the whole first arm with `Wrap(One(0)) => { return 0 },` leaves
+other integers uncovered (E2S25). Restore the binding to cover them.
+
+Generic enum declarations and KIF still require two or more constructors.
+
 ## What the checker sees
 
 Each column has a concrete TypeId. Its cases use the declaration owner's
@@ -35,9 +66,11 @@ the grammar of this production profile.
   `Wrap(Left)` alone it reports `Empty`. Adding an unguarded `Empty`
   changes the witness to `Wrap(Right)`. Diagnostic names over 64 bytes
   are displayed as `...` and never truncated mid-scalar.
-* `E2S233` rejects an unknown constructor inside an ADT payload. `E2S234`
-  rejects alternatives that disagree about their binding role. The
-  existing flat diagnostics keep their wording and locations. In a mixed
+* `E2S233` rejects an unknown constructor inside an ADT payload. If you
+  write `Emtpy` in the example above, the same diagnostic points to `Emtpy`
+  even when that arm comes before `Wrap(One(x))`. `E2S234` rejects
+  alternatives that disagree about their binding role. Existing flat
+  diagnostics keep their wording and locations. In a mixed
   file the compiler checks earlier flat matches before reporting a later
   general match. The Bool and enum validators check those patterns and
   guards without requiring a value from a statement arm. If an earlier
@@ -60,7 +93,8 @@ constructor by another declaration.
 
 The [match profile](../../../spec/adt-match-v2/PROFILE.md) bounds a
 general match at 64 constructors per enum, 64 arms, eight alternatives
-per arm, 512 nodes and depth 16. The source gate reuses the projection
+per arm, 512 nodes and depth 16. The final binding counts as a node, so
+`Wrap(One(x))` has depth three. The source gate reuses the projection
 fixtures on each side of those limits, including two matches in a file.
 The 65,536-cell limit counts the columns on each alternative, including
 shared prefixes. Unary input cannot reach it before another bound.

@@ -171,6 +171,26 @@ const optInt = constructedTypeId(opt, [{ tag: "primitive", id: int }]);
 assert.equal(simple.find(r => r[0] === "match")[2], optInt);
 assert.deepEqual(simple.find(r => r[0] === "binding").slice(2, 6), ["x", int, opt + ".c1:0", "read"]);
 
+// #1995. Both owner tags are zero. Each step still belongs to its own declaration.
+const singleSource = `type Inner = | One(item: Int)
+type Outer = | Wrap(item: Inner)
+fn get(v: Outer) -> Int {
+    match v { Wrap(One(x)) => { return x }, }
+}
+fn main() {}
+`;
+const single = records(compare({ name: "single-nested", source: singleSource }));
+const wrap = declarationTypeId("unit.kofun", "Outer", "adt") + ".c0";
+const one = declarationTypeId("unit.kofun", "Inner", "adt") + ".c0";
+assert.deepEqual(single.filter(r => r[0] === "node" && r[3] === "constructor").map(r => r[5]), [wrap, one]);
+assert.deepEqual(single.find(r => r[0] === "binding").slice(2, 6), ["x", int, wrap + ":0," + one + ":0", "read"]);
+compare({ name: "single-malformed", source: singleSource.replace("item: Int", "item:"),
+    diagnostic: "error[E2S216]: payload field needs a type at byte 23\n" });
+compare({ name: "single-generic",
+    source: singleSource.replace("Inner = | One(item: Int)", "Inner[T] = | One(item: T)")
+        .replace("item: Inner", "item: Inner[Int]"),
+    diagnostic: "error[E2S216]: `Inner` must declare at least two constructors at byte 0\n" });
+
 // Remapping the pattern document changes its file record. Its nominal
 // identities still belong to the anonymous unit.
 function genericDocument(name) {

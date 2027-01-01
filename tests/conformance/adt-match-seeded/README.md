@@ -20,7 +20,8 @@ replace existing C. Every twelfth seed is also compiled by the maintained
 Kofun source, which has to publish the same bytes.
 
 Statement matches end at the last arm. No extra `return` follows them.
-The generator still avoids one-constructor enums in nested patterns (#1995).
+Every enum has one to four constructors. The default run requires accepted
+patterns that name a one-constructor enum inside another pattern (#1995).
 
 Not generated: generic enums, `take`, Text or record payloads, and the profile
 limits, which [`adt-usefulness-stage2`](../adt-usefulness-stage2/README.md)
