@@ -288,24 +288,23 @@ Status kofun_kif_validate_module(KifGenericModule *m, Slice views[2], const uint
     return status;
 }
 
-static Status resolve(KifGenericModule *m, const KofunKifNominalQuery *query) {
+static Status resolve_member(KifGenericModule *m, const KofunKifNominalQuery *query) {
     Slice name = {(const uint8_t *)query->declaration, strlen(query->declaration)};
     Slice member = {(const uint8_t *)query->member, strlen(query->member)};
     if (!identifier(name) || !identifier(member) ||
         (query->shape != KOFUN_NOMINAL_RECORD && query->shape != KOFUN_NOMINAL_ADT))
         return KOFUN_NOMINAL_ARGUMENT;
     uint8_t id[32];
-    kofun_kif_type_symbol_id(query->provider_module, query->shape == KOFUN_NOMINAL_ADT,
+    kofun_kif_type_symbol_id(m->module_id, query->shape == KOFUN_NOMINAL_ADT,
                              query->declaration, (uint16_t)name.length, id);
     Record *r = lookup(&m->index, id);
     if (!r || r->kind != DECLARATION) return KOFUN_NOMINAL_NOT_FOUND;
-    unsigned view = memcmp(query->requesting_package, query->provider_package, 32)
-        ? KOFUN_KIF_VISIBILITY_PUBLIC : KOFUN_KIF_VISIBILITY_INTERNAL;
+    unsigned view = m->view;
     if (r->view < view) return KOFUN_NOMINAL_VISIBILITY;
     KifGenericDeclaration *d = &m->declarations[r->declaration];
     if (d->shape != query->shape) return KOFUN_NOMINAL_REFERENCE;
     uint8_t other[32];
-    kofun_kif_type_symbol_id(query->provider_module, query->shape != KOFUN_NOMINAL_ADT,
+    kofun_kif_type_symbol_id(m->module_id, query->shape != KOFUN_NOMINAL_ADT,
                              query->declaration, (uint16_t)name.length, other);
     if (lookup(&m->index, other)) return KOFUN_NOMINAL_NONCANONICAL;
     if (query->arity != d->arity) return KOFUN_NOMINAL_ARGUMENT;
@@ -320,6 +319,7 @@ static Status resolve(KifGenericModule *m, const KofunKifNominalQuery *query) {
     memset(out, 0, sizeof(*out));
     out->visibility = (KofunKifVisibility)r->view;
     out->package_internal = view == KOFUN_KIF_VISIBILITY_INTERNAL;
+    memcpy(out->semantic_digest, m->digest, 32);
     out->arity = d->arity;
     memcpy(out->declaration_id, id, 32);
     memcpy(out->binder_ids, d->binders, 32 * d->arity);
@@ -368,20 +368,12 @@ KofunKifNominalStatus kofun_kif_nominal_lookup(
     if (!bytes || !query || !answer || !query->declaration || !query->member ||
         zero_id(query->provider_package) || zero_id(query->provider_module) ||
         zero_id(query->requesting_package)) return KOFUN_NOMINAL_ARGUMENT;
-    Slice views[2];
-    uint8_t digests[2][32];
-    Status status = envelope((Slice){bytes, length}, query->provider_package,
-                             query->provider_module, views, digests);
+    KifGenericModule *m;
+    Status status = kif_generic_open((Slice){bytes, length}, query->provider_package,
+        query->provider_module, query->requesting_package, &m, NULL);
     if (status) return status;
-    KifGenericModule *m = calloc(1, sizeof(*m));
-    if (!m) return KOFUN_NOMINAL_MEMORY;
-    status = kofun_kif_validate_module(m, views, query->provider_module);
-    if (!status) status = resolve(m, query);
-    if (!status) {
-        memcpy(m->result.semantic_digest, digests[m->result.package_internal ? 1 : 0], 32);
-        *answer = m->result;
-    }
-    free(m->index.records);
-    free(m);
+    status = resolve_member(m, query);
+    if (!status) *answer = m->result;
+    kif_generic_close(m);
     return status;
 }

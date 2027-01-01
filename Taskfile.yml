@@ -595,7 +595,7 @@ tasks:
       - task: kif-generics-function-templates
 
   kif-generics-stage2:
-    desc: "Check qualified record projections from KIF v3 after provider source deletion"
+    desc: "Check KIF v3 record fields and generic calls after provider source deletion"
     cmds:
       - task: kif-generics-combined
 

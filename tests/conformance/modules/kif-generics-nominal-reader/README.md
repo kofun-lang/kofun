@@ -60,7 +60,8 @@ specified wrong answer. The gate also checks an in-memory success, failure
 and repeat success, source remapping, declaration order, cold and existing
 outputs, old schemas and the upper bounds.
 
-The [record consumer](../kif-generics-stage2/README.md) uses this API and
-the verified semantic digest for the requesting package's view. General
-import and consumer syntax remain under #1275. Without an explicit provider
-binding, the v1/v2 resolver still requests a rebuild on a v3 interface.
+The [consumer resolver](../kif-generics-stage2/README.md) shares this
+reader's member lookup and verified digest for the requesting package's
+view. It can return a field or pass fields to a generic function in the
+same checked module. Without an explicit provider binding, the v1/v2
+resolver still requests a rebuild on a v3 interface.

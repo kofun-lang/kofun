@@ -1117,7 +1117,7 @@ static int resolve_mode(
             /* Use the version only for a retry hint. Never infer a binding. */
             if (result.status == KOFUN_KIF_UNSUPPORTED_SCHEMA && length >= 8 &&
                 be16(bytes + 4) == 3 && be16(bytes + 6) == 0) {
-                puts("For KIF v3 record fields, retry with --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR.");
+                puts("For KIF v3 record fields or generic calls, retry with --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR.");
             }
             free(bytes);
             return 1;
@@ -1134,12 +1134,12 @@ static int resolve_mode(
     if (!read_source(&program, module)) goto done;
     if (provider_package && !kofun_unicode_validate_source(
             (const uint8_t *)module->source, module->source_length, NULL)) {
-        set_error(&program, "KIF-record-consumer", "invalid Unicode source");
+        set_error(&program, "KIF-v3-consumer", "invalid Unicode source");
         goto done;
     }
     if (!tokenize(&program, module)) goto done;
     if (provider_package) {
-        if (resolve_record_projection(&program, module, bytes, length, consumer_package,
+        if (resolve_generic_consumer(&program, module, bytes, length, consumer_package,
                 dependency_path, provider_package, provider_module, output_path)) status = 0;
         goto done;
     }
@@ -1483,7 +1483,7 @@ done:
 
 static const char resolve_usage[] =
     "resolve KIF CONSUMER_PACKAGE_ID DEPENDENCY_PATH CONSUMER OUTPUT_HIR\n"
-    "       KIF v3 record fields require --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR.\n";
+    "       KIF v3 record fields and generic calls require --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR.\n";
 
 int main(int argc, char **argv) {
     /* Keep the included collector's standalone projection compiled and audited. */
