@@ -72,6 +72,38 @@ that every row names one.
 Every one of #1098's 13 frozen imports is reachable from some row, and the
 gate fails if one stops being.
 
+### Bounded source forms for clock, random and exit
+
+In the command backend, derive each owned authority at most once in the
+outer block of root-aware main. The source forms are
+`MonotonicClock.authorize(edit root)`, `Random.authorize(edit root)` and
+`Exit.authorize(edit root)`. They grant no imports by themselves.
+`T.release(take handle)` ends the corresponding local lifetime early.
+The compiler rejects aliases, wrong handles, reuse and escape.
+
+- `MonotonicClock.now(edit clock, id, precision)` takes a literal u32 ID
+  and a nonnegative Int precision in ns. Omitting both selects ID 1 and
+  precision 0. Only ID 1 reaches the host. Preserve nanoseconds exactly.
+  A u64 above the Int maximum is a typed overflow. In the error arm,
+  `ClockError.kind(e)` distinguishes Host (1), WrongClockIdentity (2) and
+  Overflow (3). `ClockError.errno(e)` is zero for the latter two.
+- `Random.fill(edit rng, n)` takes a literal 0 through 131,072. It borrows
+  a command-owned byte range for one provider call, even for length zero.
+  Only success publishes the Bytes. On provider error, clear any partial
+  data and expose `RandomError.errno(e)`.
+- Consume each Result with one exhaustive `match take` in its block.
+  Each payload lives only in its own arm. Error details fit a Preview 1
+  errno. Invalid host return codes trap.
+- `Exit.exit(take quit, status)` consumes the authority and calls
+  `proc_exit` immediately, including for zero. For the return mapping in
+  §1 the backend requires the same grant for a reachable nonzero literal
+  or computed status. Only a nonzero return calls `proc_exit` after main.
+  Reject out-of-range literals. Trap on out-of-range computed Ints before
+  narrowing or if `proc_exit` returns.
+
+The [command example](../../bootstrap/wasm/README.md#clock-random-bytes-and-exit)
+and `task wasi-command-clock-random-exit` exercise this subset.
+
 ## 3. Absent versus empty environment: no distinction is offered
 
 Preview 1 cannot represent it. `environ_sizes_get` yields a count, so an absent

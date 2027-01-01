@@ -129,10 +129,12 @@ The operation-free subset executes checked `Int` expressions, helpers
 and early returns. An `Int` helper parameter can have an ownership mode
 and an external label, in that order. A labelled call requires a function
 declaration in scope. Checked arithmetic failures trap. A normal return
-from `_start` reports status zero. Until status transport is implemented
-(#1300), each return from an `Int` main must be a literal zero. The
-existing no-result `fn main()` form also runs. A nonzero or computed
-status is refused before publishing the module.
+from `_start` reports status zero. A no-result `fn main()` or a literal
+`return 0` needs no exit grant. A reachable nonzero or computed return
+requires `exit`. After main returns, the wrapper calls `proc_exit` only for
+nonzero status. Both returns and explicit exits accept 0 through 255.
+An invalid literal is refused at build time. An out-of-range computed
+value traps before conversion to a host status.
 
 ```sh
 task wasi-command-backend-shell
@@ -198,11 +200,66 @@ vectors. The next request starts at the actual count returned. An invalid
 count or errno outside the Preview 1 range traps.
 
 Each byte object has a distinct aligned extent within the page ceiling.
-The compiler reserves the sum of the literal lengths and read bounds,
-including headers, alignment and vector scratch space. A command that
+The compiler reserves the literal lengths, read bounds, random fills and
+clock slots, including headers, alignment and vector scratch space. A command that
 does not fit fails before publication. The adapter keeps no live host
 resource between calls. The host borrows memory during a call, copies
 observations, and discards the invocation on a trap or cancellation.
+
+## Clock, random bytes and exit
+
+Each operation needs the corresponding grant in the command manifest.
+Derive each authority at most once in the outer block of root-aware main.
+Release it at scope exit or with `Random.release(take rng)` and its peers.
+The checked Result rules for standard streams also apply here.
+
+| Operation | Grant and import | Checked behavior |
+| --- | --- | --- |
+| `MonotonicClock.now(edit clock)` | `monotonic-clock`, `clock_time_get` | Read monotonic nanoseconds as `Result[Int, ClockError]`. The default ID is 1 and precision is 0 ns. |
+| `MonotonicClock.now(edit clock, id, precision)` | Same | The ID is a u32 literal. Only 1 reaches the provider. Precision is a nonnegative Int literal in ns, passed unchanged. |
+| `Random.fill(edit rng, n)` | `random`, `random_get` | Request a literal 0 through 131,072 bytes in one call, including an empty request. The result is `Result[Bytes, RandomError]`. |
+| `Exit.exit(take quit, status)` | `exit`, `proc_exit` | Consume the handle and terminate immediately, even for status zero. A returning provider traps. |
+
+For a clock read, first derive `let clock = MonotonicClock.authorize(edit root)`.
+In the error arm, `ClockError.kind(e)` gives 1 for provider failure, 2 for an
+unsupported ID and 3 for a timestamp above 9,223,372,036,854,775,807 ns.
+`ClockError.errno(e)` gives the host errno for kind 1 and zero otherwise.
+`RandomError.errno(e)` gives the provider errno. A failed fill clears the
+object and publishes no Bytes. The host supplies the time and byte source.
+The grants provide neither a clock sandbox nor a guarantee of entropy quality.
+
+This command writes 16 raw bytes. It exits with 1 if the fill fails and 2
+if the write fails. Save it as `sample.kofun`.
+
+```kofun
+fn main(take root: RootAuthority) -> Int {
+    let rng = Random.authorize(edit root)
+    let output = Stdout.authorize(edit root)
+    let quit = Exit.authorize(edit root)
+    let batch = Random.fill(edit rng, 16)
+    match take batch {
+        Ok(data) => {
+            let sent = Stdout.write(edit output, data)
+            match take sent {
+                Ok(_) => { return 0 },
+                Err(_) => { return 2 },
+            }
+        },
+        Err(_) => { Exit.exit(take quit, 1) },
+    }
+}
+```
+
+```sh
+node --input-type=module > sample.json <<'JS'
+import { canonical, makeManifest } from "./spec/wasi-command-profile-v1/model.mjs";
+const grants = makeManifest(["random", "stdout", "exit"]);
+process.stdout.write(canonical({ ...grants, memoryPages: 1 }));
+JS
+bin/kofun build sample.kofun --target wasm32-wasi-command1 \
+    --wasi-manifest sample.json -o sample.wasm
+task wasi-command-clock-random-exit
+```
 
 ## WASI command memory
 
@@ -349,8 +406,8 @@ independently rather than implied here.
 its command-capability boundary executable as a reference model, and
 `spec/wasi-command-projection-v1/PROFILE.md` decides which checked source
 operation reaches which import. The command backend supports the bounded
-standard streams above. It does not implement arguments, environment access,
-preopens, clocks, randomness or explicit process exit.
+standard streams, monotonic clock, random fills and command exit described
+above. Arguments, environment access and preopens remain outside this subset.
 
 When linear-memory objects do arrive, their byte layout is already decided:
 `spec/aggregate-layout-v1.md` defines the `wasm32` target with 4-byte

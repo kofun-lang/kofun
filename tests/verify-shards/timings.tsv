@@ -205,6 +205,7 @@ visibility-filtering	4530339683
 visibility-spec	70738278
 visibility-syntax	391356079
 wasi-command-backend-shell	1046095413
+wasi-command-clock-random-exit	11557053120
 wasi-command-memory	8309112909
 wasi-command-profile	379357427
 wasi-command-projection-contract	455923347
