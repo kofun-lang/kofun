@@ -19,9 +19,8 @@ or an unreachable pattern must be refused at the same place, and must not
 replace existing C. Every twelfth seed is also compiled by the maintained
 Kofun source, which has to publish the same bytes.
 
-Two shapes are avoided until they are fixed: a flat statement match without a
-following `return` (#1994), and a one-constructor enum in a nested pattern
-(#1995).
+Statement matches end at the last arm. No extra `return` follows them.
+The generator still avoids one-constructor enums in nested patterns (#1995).
 
 Not generated: generic enums, `take`, Text or record payloads, and the profile
 limits, which [`adt-usefulness-stage2`](../adt-usefulness-stage2/README.md)
