@@ -49,23 +49,23 @@ typedef struct {
     uint64_t dependencies;
     size_t instance_count;
     uint8_t instances[INSTANCES][32];
-} Declaration;
+} KifGenericDeclaration;
 
 typedef struct {
     Index index;
     Function functions[FUNCTIONS];
     size_t function_count;
-    Declaration declarations[DECLARATIONS];
+    KifGenericDeclaration declarations[DECLARATIONS];
     size_t declaration_count;
     Slice constructors[DECLARATIONS * CONSTRUCTORS];
     size_t constructor_count, links;
     KofunKifNominalAnswer result;
-} Module;
+} KifGenericModule;
 
 /* The two public lookups share one index and one validation pass. A checked
  * function borrows the same record slices as a checked nominal declaration. */
-Status kofun_kif_validate_module(Module *m, Slice views[2], const uint8_t module[32]);
-Status kofun_kif_validate_functions(Module *m, const uint8_t module[32]);
+Status kofun_kif_validate_module(KifGenericModule *m, Slice views[2], const uint8_t module[32]);
+Status kofun_kif_validate_functions(KifGenericModule *m, const uint8_t module[32]);
 
 static const uint8_t *take(Slice *s, size_t n) {
     if (n > s->length) return NULL;
@@ -101,14 +101,13 @@ static void hash(const char *domain, Slice data, uint8_t id[32]) {
 }
 
 static Status envelope(Slice file, const uint8_t package[32],
-                       const uint8_t module[32], Slice views[2]) {
+                       const uint8_t module[32], Slice views[2], uint8_t digests[2][32]) {
     const uint8_t *header = take(&file, 12);
     if (!header || memcmp(header, "KIF\0", 4)) return KOFUN_NOMINAL_MALFORMED;
     if (be16(header + 4) != 3 || be16(header + 6) != 0) return KOFUN_NOMINAL_SCHEMA;
     if (file.length > KOFUN_KIF_MAX_ENVELOPE) return KOFUN_NOMINAL_LIMIT;
     if (be32(header + 8) != file.length) return KOFUN_NOMINAL_MALFORMED;
     Slice fields[9], payload = file;
-    uint8_t digests[2][32];
     for (size_t i = 0; i < 9; ++i) {
         const uint8_t *field = take(&file, 6);
         if (!field) return KOFUN_NOMINAL_MALFORMED;
@@ -162,12 +161,15 @@ static inline bool charge_row(Index *m, const Record *r) {
     return true;
 }
 
+static const char *const kif_primitive_names[] = {"Int", "Bool", "Text", "Unit"};
+
+static void kif_primitive_id(size_t index, uint8_t id[32]) {
+    const char *name = kif_primitive_names[index];
+    hash("kofun.id.primitive/v1", (Slice){(const uint8_t *)name, strlen(name)}, id);
+}
+
 static inline Status index_views(Index *m, Slice views[2]) {
-    static const char *const primitives[] = {"Int", "Bool", "Text", "Unit"};
-    for (size_t i = 0; i < 4; ++i) {
-        Slice name = {(const uint8_t *)primitives[i], strlen(primitives[i])};
-        hash("kofun.id.primitive/v1", name, m->primitives[i]);
-    }
+    for (size_t i = 0; i < 4; ++i) kif_primitive_id(i, m->primitives[i]);
     size_t count[2];
     for (unsigned i = 0; i < 2; ++i) {
         const uint8_t *p = take(&views[i], 4);

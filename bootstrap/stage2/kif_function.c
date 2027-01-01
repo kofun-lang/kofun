@@ -112,7 +112,7 @@ static Status validate_body(Function *f) {
     return KOFUN_NOMINAL_OK;
 }
 
-Status kofun_kif_validate_functions(Module *m, const uint8_t module[32]) {
+Status kofun_kif_validate_functions(KifGenericModule *m, const uint8_t module[32]) {
     Index *index = &m->index;
     for (size_t i = 0; i < sizeof(keywords) / sizeof(*keywords); ++i) {
         uint8_t id[32];
@@ -154,7 +154,7 @@ Status kofun_kif_validate_functions(Module *m, const uint8_t module[32]) {
     return KOFUN_NOMINAL_OK;
 }
 
-static Status resolve_function(const Module *m, const KofunKifFunctionQuery *q, Function *target) {
+static Status resolve_function(const KifGenericModule *m, const KofunKifFunctionQuery *q, Function *target) {
     Slice name = {(const uint8_t *)q->declaration, strlen(q->declaration)};
     if (name.length > 127 || !identifier(name)) return KOFUN_NOMINAL_ARGUMENT;
     uint8_t id[32];
@@ -237,9 +237,10 @@ KofunKifNominalStatus kofun_kif_function_lookup(
         zero_id(q->requesting_package)) return KOFUN_NOMINAL_ARGUMENT;
     if (q->call_count > KOFUN_FUNCTION_CALLS) return KOFUN_NOMINAL_LIMIT;
     Slice views[2];
-    Status status = envelope((Slice){bytes, length}, q->provider_package, q->provider_module, views);
+    uint8_t digests[2][32];
+    Status status = envelope((Slice){bytes, length}, q->provider_package, q->provider_module, views, digests);
     if (status) return status;
-    Module *m = calloc(1, sizeof(*m));
+    KifGenericModule *m = calloc(1, sizeof(*m));
     if (!m) return KOFUN_NOMINAL_MEMORY;
     Function f = {0};
     status = kofun_kif_validate_module(m, views, q->provider_module);

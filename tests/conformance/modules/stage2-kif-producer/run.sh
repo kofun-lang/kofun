@@ -290,3 +290,8 @@ node "$ROOT/tests/conformance/modules/kif-generics-function-templates/check.mjs"
 COMBINED=$(mktemp -d "$WORK/combined.XXXXXX")
 node "$ROOT/tests/conformance/modules/kif-generics-combined/check.mjs" \
     "$COMBINED" "$PRODUCER" "$WORK/validator" "$READER"
+
+# Use the same production emitter and resolver after deleting the provider.
+PROJECTION=$(mktemp -d "$WORK/projection.XXXXXX")
+node "$ROOT/tests/conformance/modules/kif-generics-stage2/check.mjs" \
+    "$PROJECTION" "$PRODUCER" "$KIF_TOOL" "$WORK/interface.kif"

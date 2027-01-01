@@ -60,6 +60,7 @@ specified wrong answer. The gate also checks an in-memory success, failure
 and repeat success, source remapping, declaration order, cold and existing
 outputs, old schemas and the upper bounds.
 
-This API implements the nominal subset for a resolved provider. General
-import and consumer syntax remain under #1275. The existing v1/v2 resolver
-continues to require a rebuild when offered a v3 interface.
+The [record consumer](../kif-generics-stage2/README.md) uses this API and
+the verified semantic digest for the requesting package's view. General
+import and consumer syntax remain under #1275. Without an explicit provider
+binding, the v1/v2 resolver still requests a rebuild on a v3 interface.

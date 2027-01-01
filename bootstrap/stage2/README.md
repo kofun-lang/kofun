@@ -629,15 +629,15 @@ publication; internal parameter names remain excluded from interface identity.
 `stage2_kif_producer.c` is the normal Stage 2 source-to-KIF bridge. It asks the
 same committed compiler run used by `semantic_producer.c` for structured
 function, ADT, constructor, identity, visibility, and type facts; it never
-reconstructs authority from rendered event text or an adapter inventory. KIF
+reconstructs authority from rendered event text or an adapter inventory.
 KIF v2 keeps the existing type-reference encoding and adds resolved flat
 nominal ADT SymbolIds to function parameters/results and zero/one-field
 constructor payloads. Public signatures may reference only public ADTs;
 package-internal signatures may reference public or internal ADTs. A private,
 absent, or non-ADT identity fails closed before the writer, and the reader
 rechecks the same relationship before exposing decoded facts. Private facts
-are omitted. Records, generics, effects, and ownership signature components
-fail explicitly until their canonical KIF producers exist. Cancellation,
+are omitted. KIF v2 rejects generic declarations, records, effects and
+ownership signature components outside its profile. Cancellation,
 leakage, unsupported publication, or any compiler failure reaches the atomic
 writer neither on a cold destination nor over a prior interface.
 `kofun check INPUT.kofun --emit-kif OUTPUT.kif` exposes this authoritative
@@ -646,6 +646,14 @@ path. `task stage2-kif-producer` retains the producer transaction baseline;
 `task module-interface-artifact` cover exact nominal identities, digest-view
 changes, non-disclosing source diagnostics, source-free view selection, and
 malicious hidden/absent identity rejection.
+
+The opt-in `--emit-kif-v3` path publishes checked generic nominal declarations
+and direct-return function templates. `kif_v1_tool resolve` accepts a trusted
+`--provider PACKAGE_ID MODULE_ID` binding to check a direct qualified record
+field after the provider source has been removed. The
+[consumer profile](../../tests/conformance/modules/kif-generics-stage2/README.md)
+defines the inputs and answer. `task kif-generics-stage2` checks the production
+resolver against independent KIF and HIR models.
 
 `tests/conformance/incremental/run.sh` pins the semantic and target-action
 invalidation decisions on a four-module `core <- service <- app` package plus
