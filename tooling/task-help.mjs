@@ -43,6 +43,7 @@ export const GROUPS = Object.freeze([
             'adt-pattern-hir',
             'adt-pattern-ownership',
             'adt-usefulness-stage2',
+            'adt-match-seeded',
             'native-toolchain-contract', 'forbidden-requirements-census', 'machine-dependent-bounds',
             'wasm-object-arena',
             'wasm-list-v1', 'c-abi', 'bindgen-c', 'bindgen-c-import-boundary'

@@ -1094,6 +1094,11 @@ tasks:
     cmds:
       - "sh tests/conformance/adt-pattern-ownership/check.sh"
 
+  adt-match-seeded:
+    desc: "Compare seeded nested, or and guarded matches with an enumerating oracle"
+    cmds:
+      - "sh tests/conformance/adt-match-seeded/check.sh"
+
   adt-usefulness-stage2:
     desc: "Check typed ADT match coverage, redundancy, diagnostic spans and analysis limits"
     cmds:
@@ -2023,6 +2028,7 @@ tasks:
             adt-pattern-hir \
             adt-pattern-ownership \
             adt-usefulness-stage2 \
+            adt-match-seeded \
             wasi-host-matrix-policy \
             wasi-command-projection-contract \
             atomic-write-authority-contract \
