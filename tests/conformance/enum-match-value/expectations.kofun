@@ -1,0 +1,20 @@
+# Executable manifest for kofun.backend-differential/v1.
+
+fn corpus_name() -> Text {
+    return "enum-match-value"
+}
+
+fn expected_cases() -> Int {
+    return 2
+}
+
+fn case_names() -> List[Text] {
+    return [
+        "join_mismatch.kofun",
+        "positions.kofun"
+    ]
+}
+
+fn observations_sha256() -> Text {
+    return "76a26a32a21351eeec0832c0a094e58e4290aa3f42ce66a45f42e8b5a5d91ba5"
+}

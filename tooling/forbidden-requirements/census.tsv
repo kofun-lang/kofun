@@ -859,6 +859,7 @@ shell-build-driver	source	1	required-today	required	tests/cli_stage2_outcomes.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt-exhaustiveness/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt-match-c11/check.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt-match-results/check.sh
+shell-build-driver	source	1	required-today	required	tests/conformance/adt-matrix/check.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt-pattern-hir/check.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt-pattern-ownership/check.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt-usefulness-stage2/check.sh

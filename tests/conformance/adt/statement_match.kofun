@@ -1,0 +1,22 @@
+# contract: kofun.backend-differential/v1
+# expect-stdout: 0
+# expect-stdout: 7
+
+type Reply =
+    | Pending
+    | Ready(value: Int)
+
+fn classify(reply: Reply) -> Int {
+    let mut result = 0
+    match reply {
+        Pending => { result = 0 },
+        Ready(value) => { result = value },
+    }
+    return result
+}
+
+fn main() -> Int {
+    print(classify(Pending))
+    print(classify(Ready(7)))
+    return 0
+}
