@@ -351,6 +351,7 @@ node	invoke	6	required-today	required	spec/wasm-host-profile-v1/check.sh
 node	invoke	2	required-today	optional	stdlib/date_time/tests/verify.sh
 node	invoke	4	required-today	required	stdlib/decimal/tests/verify.sh
 node	invoke	8	required-today	required	tests/artifact-qualification/check.sh
+node	invoke	1	required-today	required	tests/authority_audit_metadata.sh
 node	invoke	1	required-today	required	tests/backlog/check-stamps.sh
 node	invoke	1	required-today	required	tests/backlog/check.sh
 node	invoke	3	required-today	required	tests/backlog/self-test.sh
@@ -532,6 +533,7 @@ node	source	1	required-today	required	stdlib/decimal/tests/validate_law_evidence
 node	source	1	required-today	required	tests/artifact-qualification/make-invalid.mjs
 node	source	1	required-today	required	tests/artifact-qualification/measure.mjs
 node	source	1	required-today	required	tests/artifact-qualification/validate.mjs
+node	source	1	required-today	required	tests/authority_audit_cases.mjs
 node	source	1	required-today	required	tests/backlog/check-stamps.mjs
 node	source	1	required-today	required	tests/backlog/check.mjs
 node	source	1	required-today	required	tests/backlog/claim-refresh-self-test.mjs

@@ -67,23 +67,23 @@ parse_manifest() {
         # Splits a one-line string array into items[1..n] and returns n.
         function array_of(line, items, body, count) {
             body = line
-            sub(/^[^=]*=[[:space:]]*/, "", body)
-            sub(/[[:space:]]*$/, "", body)
+            sub(/^[^=]*=[ \t]*/, "", body)
+            sub(/[ \t]*$/, "", body)
             if (body !~ /^\[.*\]$/)
                 fail("expected a one-line array of strings")
             body = substr(body, 2, length(body) - 2)
-            sub(/^[[:space:]]+/, "", body)
-            sub(/[[:space:]]+$/, "", body)
+            sub(/^[ \t]+/, "", body)
+            sub(/[ \t]+$/, "", body)
             count = 0
             while (body != "") {
                 if (!match(body, /^"[^"\\]*"/))
                     fail("expected a one-line array of strings")
                 items[++count] = substr(body, 2, RLENGTH - 2)
                 body = substr(body, RLENGTH + 1)
-                sub(/^[[:space:]]+/, "", body)
+                sub(/^[ \t]+/, "", body)
                 if (body == "")
                     break
-                if (!sub(/^,[[:space:]]*/, "", body) || body == "")
+                if (!sub(/^,[ \t]*/, "", body) || body == "")
                     fail("expected a one-line array of strings")
             }
             return count
@@ -135,6 +135,8 @@ parse_manifest() {
             finish()
             section = next_section
         }
+        # CR belongs to the line ending; only space and tab pad an array.
+        { sub(/\r$/, "") }
         /^[[:space:]]*($|#)/ { next }
         /^[[:space:]]*format[[:space:]]*=[[:space:]]*1[[:space:]]*$/ {
             if (format++)
@@ -152,13 +154,13 @@ parse_manifest() {
             kind = ""
             next
         }
-        /^[[:space:]]*\[capabilities\][[:space:]]*$/ {
+        /^[ \t]*\[capabilities\][ \t]*$/ {
             open("capabilities")
             if (capabilities++)
                 fail("duplicate [capabilities]")
             next
         }
-        /^[[:space:]]*\[\[capability-attenuation\]\][[:space:]]*$/ {
+        /^[ \t]*\[\[capability-attenuation\]\][ \t]*$/ {
             open("attenuation")
             target = ""
             resource = ""
@@ -166,7 +168,7 @@ parse_manifest() {
             has_keys = 0
             next
         }
-        /^[[:space:]]*\[trusted\][[:space:]]*$/ {
+        /^[ \t]*\[trusted\][ \t]*$/ {
             open("trusted")
             if (trusted++)
                 fail("duplicate [trusted]")
@@ -184,7 +186,7 @@ parse_manifest() {
             kind = value_of($0)
             next
         }
-        section == "capabilities" && /^[[:space:]]*environment-read[[:space:]]*=/ {
+        section == "capabilities" && /^[ \t]*environment-read[ \t]*=/ {
             if (declared++)
                 fail("duplicate environment-read")
             requested = key_list($0, granted)
@@ -204,14 +206,14 @@ parse_manifest() {
             resource = value_of($0)
             next
         }
-        section == "attenuation" && /^[[:space:]]*keys[[:space:]]*=/ {
+        section == "attenuation" && /^[ \t]*keys[ \t]*=/ {
             if (has_keys++)
                 fail("duplicate keys")
             split("", subset)
             narrowed = key_list($0, subset)
             next
         }
-        section == "trusted" && /^[[:space:]]*capability-bypasses[[:space:]]*=/ {
+        section == "trusted" && /^[ \t]*capability-bypasses[ \t]*=/ {
             if (listed++)
                 fail("duplicate capability-bypasses")
             bypasses = array_of($0, bypass)

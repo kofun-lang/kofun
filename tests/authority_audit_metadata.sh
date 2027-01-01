@@ -59,6 +59,11 @@ expect_view() {
 { printf 'format = 1\n'; declaration; dependencies; } >"$MANIFEST"
 expect_view 'RFC example' "$WORK/expected"
 
+# A CRLF manifest reads the same.
+{ printf 'format = 1\n'; declaration; dependencies; } |
+    awk '{ printf "%s\r\n", $0 }' >"$MANIFEST"
+expect_view 'CRLF manifest' "$WORK/expected"
+
 # Section and entry order do not reach the generated view.
 {
     printf 'format = 1\n'
@@ -121,6 +126,10 @@ refuse 'empty key' 'InvalidEnvironmentKey' '[capabilities]' "$(keys '""')"
 refuse 'leading digit' 'InvalidEnvironmentKey' '[capabilities]' "$(keys '"1A"')"
 refuse '256-byte key' 'InvalidEnvironmentKey' '[capabilities]' "$(keys "\"$long\"")"
 refuse '257 keys' 'EnvironmentAuthorityKeyLimitExceeded' '[capabilities]' "$(keys "$many")"
+refuse 'vertical tab' 'one-line array' '[capabilities]' \
+    "$(printf 'environment-read = ["A",\013"B"]')"
+refuse 'form feed' 'one-line array' '[capabilities]' \
+    "$(printf 'environment-read = ["A",\014"B"]')"
 refuse 'not an array' 'one-line array' '[capabilities]' 'environment-read = "A"'
 refuse 'trailing comma' 'one-line array' '[capabilities]' "$(keys '"A",')"
 refuse 'missing comma' 'one-line array' '[capabilities]' "$(keys '"A" "B"')"
@@ -156,40 +165,38 @@ mv kofun.packages.lock "$WORK/lock-without"
 cmp "$WORK/lock-without" kofun.packages.lock ||
     assert_fail 'the declaration changed the lockfile'
 
-# Deletion control: each program ends the same way with and without metadata.
-# `takes` receives authority, `ambient` and `forged` try to obtain it from
-# nothing, and `root` is a capability-taking program that does build.
-printf '%s\n' \
-    'fn read(read of a: EnvironmentAuthority, read key k: EnvironmentKey) -> Int {' \
-    '    let v = Environment.get(a, k)' '    return 3' '}' \
-    'fn main() -> Int { return 0 }' >takes.kofun
-printf '%s\n' 'fn main() -> Int {' '    let v = Environment.get("API_HOST")' \
-    '    return 0' '}' >ambient.kofun
-printf '%s\n' 'fn forge() -> Int {' '    let a = EnvironmentAuthority()' '    return 0' '}' \
-    'fn main() -> Int { return forge() }' >forged.kofun
+# Deletion control: the same dependencies and lock, with and without the
+# declaration. The compiler's own authority corpus ends as it expects both ways,
+# and a capability-taking program that builds gives the same bytes.
+node "$ROOT/tests/authority_audit_cases.mjs" "$WORK/cases"
 printf '%s\n' 'fn main(take root: RootAuthority) -> Int {' '    return 0' '}' >root.kofun
+tab=$(printf '\t')
 
 outcomes() {
-    for program in takes ambient forged; do
+    count=0
+    while IFS=$tab read -r file code name; do
         status=0
-        "$KOFUN" build "$program.kofun" -o "$program.bin" >"$program.log" 2>&1 || status=$?
-        test ! -e "$program.bin" || assert_fail "$program produced an executable"
-        printf '%s %s\n' "$program" "$status"
-        cat "$program.log"
-    done
+        "$KOFUN" check "$file" >case.log 2>&1 || status=$?
+        assert_grep "$1 $name" -F "error[$code]" case.log
+        printf '%s %s\n' "$name" "$status"
+        cat case.log
+        count=$((count + 1))
+    done <"$WORK/cases/list.tsv"
+    assert_num "$1 corpus size" "$count" -ge 80
+    rm -f root.wasm
     "$KOFUN" build root.kofun --target wasm32-wasi-command1 -o root.wasm >root.log 2>&1 ||
-        assert_fail "root program: $(cat root.log)"
-    printf 'root '
-    "$KOFUN" digest root.wasm | awk '{ print $1 }'
+        assert_fail "$1 root program: $(cat root.log)"
+    assert_file_nonempty "$1 root module" root.wasm
+    mv root.wasm "$WORK/root-$1.wasm"
 }
 
-rm -f "$MANIFEST" kofun.packages.lock
-outcomes >"$WORK/without"
+{ printf 'format = 1\n'; dependencies; } >"$MANIFEST"
+"$KOFUN" package lock >/dev/null
+outcomes without >"$WORK/without"
 { printf 'format = 1\n'; declaration; dependencies; } >"$MANIFEST"
-outcomes >"$WORK/with"
-assert_eq 'deletion control' "$(cat "$WORK/with")" "$(cat "$WORK/without")"
-for line in 'takes 3' 'ambient 1' 'forged 1'; do
-    assert_grep "deletion control $line" "$line" "$WORK/without"
-done
+outcomes with >"$WORK/with"
+cmp "$WORK/without" "$WORK/with" || assert_fail 'the declaration changed a compiler outcome'
+cmp "$WORK/root-without.wasm" "$WORK/root-with.wasm" ||
+    assert_fail 'the declaration changed the built module'
 
 printf '%s\n' 'authority audit metadata: validated, rendered, and audit only'
