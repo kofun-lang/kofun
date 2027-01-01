@@ -2045,6 +2045,9 @@ tasks:
     desc: "Bind every task verify runs to exactly one shard"
     cmds:
       - "sh tests/verify-shards/check.sh --prove"
+      # The pair-coverage basis is the same verify list, and otherwise only a
+      # multi-hour measurement and the manual preflight read it.
+      - "sh tests/pair-coverage/measure.sh --check-drivers"
 
   verify-shard:
     desc: "Run one shard of task verify (KOFUN_VERIFY_SHARD=i)"
