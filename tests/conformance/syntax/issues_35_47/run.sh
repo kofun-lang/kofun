@@ -3,7 +3,7 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
 CASES="$ROOT/tests/conformance/syntax/issues_35_47"
-ADT_CASES="$ROOT/tests/conformance/adt"
+ADT_CASES="$ROOT/tests/conformance/adt/fixtures"
 SPEC="$ROOT/spec/syntax/FOUNDATIONS_AND_CONTROL.md"
 MATCH_SPEC="$ROOT/spec/bool-match-exhaustiveness.md"
 ENUM_MATCH_SPEC="$ROOT/spec/enum-match-exhaustiveness.md"

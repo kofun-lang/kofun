@@ -14,9 +14,11 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 CORPORA='adt adt-exhaustiveness enum-match-value'
-MANIFEST=${KOFUN_ADT_MATRIX_MANIFEST:-"$ROOT/tests/conformance/capabilities.tsv"}
+# The same override as run.sh, so the corpora and this check read one table.
+MANIFEST=${KOFUN_CONFORMANCE_CAPABILITIES:-"$ROOT/tests/conformance/capabilities.tsv"}
 ASSERT_CONTEXT='adt matrix'
 . "$ROOT/tests/assertions/assert.sh"
+sh "$ROOT/tests/conformance/check-capabilities.sh" "$MANIFEST" >/dev/null
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/kofun-adt-matrix.XXXXXX")
 trap 'rm -rf "$WORK"' 0 1 2 15
@@ -48,15 +50,34 @@ printf '%s\n' 'fn one(x: Int) -> Int {' '    return x' '}' '' 'fn main() {' \
     cat "$WORK/control.kofun"
 } >"$WORK/declared.kofun"
 
-# The stable text each backend gives for the declaration. Stage 1 reports byte 0
-# for this refusal, so for it only the control separates the construct.
+# The stable text each backend gives for SOURCE, whose first `type` line is the
+# declaration being refused. Stage 1 reports byte 0 for this refusal, so for it
+# only the control separates the construct.
 refusal() {
     case $1 in
         c11-stage1) printf 'error[EA103] at line 1, column 1 (byte 0): invalid Stage 1 Core type or scope' ;;
-        native-x86_64 | native-aarch64) printf 'unsupported function Core at byte 0: expected top-level native Core function' ;;
-        wasm32-node) printf 'line 1: wasm32 Core supports only top-level `fn` declarations' ;;
+        native-x86_64 | native-aarch64)
+            printf 'unsupported function Core at byte %s: expected top-level native Core function' \
+                "$(LC_ALL=C awk '/^type /{ print at + 0; exit } { at += length($0) + 1 }' "$2")" ;;
+        wasm32-node)
+            printf 'line %s: wasm32 Core supports only top-level `fn` declarations' \
+                "$(awk '/^type /{ print NR; exit }' "$2")" ;;
         *) assert_fail "no pinned refusal for backend $1" ;;
     esac
+}
+
+# refuses BACKEND SOURCE DIR LABEL: a refusal for this reason, leaving nothing.
+# 99 is the adapter failing to start, which is not a statement about the source.
+refuses() {
+    status=0
+    compile "$1" "$2" "$3" || status=$?
+    assert_ne "$1 accepted $4" "$status" 0
+    assert_ne "$1 could not run for $4" "$status" 99
+    assert_grep "$1 refusal of $4" -F "$(refusal "$1" "$2")" "$3/out"
+    for artifact in "$3"/program*; do
+        test ! -e "$artifact" ||
+            assert_fail "$1 refused $4 but left $(basename "$artifact")"
+    done
 }
 
 rows=0
@@ -70,21 +91,15 @@ for corpus in $CORPORA; do
         if test ! -d "$WORK/$backend"; then
             compile "$backend" "$WORK/control.kofun" "$WORK/$backend/control" ||
                 assert_fail "$backend control did not compile: $(cat "$WORK/$backend/control/out")"
-            status=0
-            compile "$backend" "$WORK/declared.kofun" "$WORK/$backend/declared" || status=$?
-            assert_ne "$backend accepted a type declaration" "$status" 0
-            assert_grep "$backend refusal" -F "$(refusal "$backend")" "$WORK/$backend/declared/out"
+            refuses "$backend" "$WORK/declared.kofun" "$WORK/$backend/declared" 'a type declaration'
         fi
         # Every runnable case of the corpus is refused too, with no artifact.
         for source in "$ROOT/tests/conformance/$corpus"/*.kofun; do
             case $source in */expectations.kofun) continue ;; esac
             grep -q '^# expect-stdout: ' "$source" || continue
-            work="$WORK/$backend/$corpus-$(basename "${source%.kofun}")"
-            status=0
-            compile "$backend" "$source" "$work" || status=$?
-            assert_ne "$backend compiled $corpus/$(basename "$source")" "$status" 0
-            test ! -e "$work/program" ||
-                assert_fail "$backend refused $corpus/$(basename "$source") but left an artifact"
+            refuses "$backend" "$source" \
+                "$WORK/$backend/$corpus-$(basename "${source%.kofun}")" \
+                "$corpus/$(basename "$source")"
         done
     done
 done
