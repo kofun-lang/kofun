@@ -4,7 +4,8 @@ When only a compiled KIF v3 interface is available, check the consumer's
 return type before passing an answer to the next build step. The resolver
 can substitute a record's fields and check them against a qualified generic
 function in the same interface. It also accepts a primitive parameter
-passed to a generic function in a function-only interface.
+passed to a generic function in a function-only interface. Both forms
+accept a local module alias without changing the target identities.
 
 ## Build the resolver
 
@@ -37,13 +38,16 @@ KOFUN
   rm provider.kofun
   cat >consumer.kofun <<'KOFUN'
 module demo.consumer
-import demo.api
-fn project(read item: api.Pair[Int, Text]) -> Text {
-    return api.second[Text, Int](item.left, item.right)
+import demo.api as lib
+fn project(read item: lib.Pair[Int, Text]) -> Text {
+    return lib.second[Text, Int](item.left, item.right)
 }
 KOFUN
 )
 ```
+
+The sample uses `lib` for both the record and the call. Keep
+`dependency=demo.api` in the command even if you rename `lib`.
 
 These IDs are for the sample only. The [identity model](../kif-generics-function-templates/oracle.mjs)
 derives the provider IDs from the anonymous logical source `provider.kofun`.
@@ -63,9 +67,11 @@ module=f73955c423136a1f7c252fccee51cf8fb184b6d9bbf49bee2c980ffd10b4a552
 With your own inputs, set `kif`, `consumer` and `answer` to file paths
 and `dependency` to the imported path. Set `caller` to the consumer's PackageId.
 **KIF v3 requires `--provider`** with the expected `package` and `module`
-IDs from the resolved dependency. All three IDs are nonzero, 64-digit
-lowercase hex strings. Neither a filename nor the interface's own identity
-claims establish the expected binding.
+IDs from the resolved dependency. If your build only gives you the KIF,
+ask whoever configured that dependency for the expected PackageId and
+ModuleId for the imported path. The filename and the IDs inside the KIF
+cannot establish this binding. All three IDs are nonzero, 64-digit
+lowercase hex strings.
 
 Use the answer **only after exit 0**. This command prints the final
 TypeRef as 66 hex digits for both fields and calls. Pass the complete
@@ -83,6 +89,9 @@ file for identity, digest and call checks.
   fi
 )
 ```
+
+For the sample, the printed TypeRef for `Text` is
+`0148b8247e13d5b248e40bd12656537cb0e378352dcd18d81ce4ae7584677e491b`.
 
 To inspect a call, run `grep -E '^(argument|return)\|' "$answer" >&2`
 inside the success branch, just before `sed`. This keeps the TypeRef alone
@@ -109,14 +118,40 @@ and fetch the expected artifact again before retrying.
 For `visibility`, check whether the consumer's package can access the
 requested declaration.
 
+## Rename a qualified import
+
+With `import demo.api` the qualifier is `api`. With `import demo.api as lib`
+the only qualifier is `lib`. Pass the full target path `demo.api` as
+`DEPENDENCY_PATH` in both cases. The caller and expected provider IDs stay
+the same. To verify the result with the sample above, keep the return
+annotation set to `Text` and follow these steps.
+
+1. Run the check with `as lib`. After exit 0, save the result with
+   `cp "$answer" "$work/aliased.hir"`.
+2. Edit `$consumer` to say `import demo.api`. Change `lib.Pair` to
+   `api.Pair` and `lib.second` to `api.second`. Run the same check again.
+3. After exit 0, run `cmp "$work/aliased.hir" "$answer"`. It exits 0
+   without printing anything when the answers match. A failed check
+   leaves the previous answer in place, so skip comparison on failure.
+
+Keep `as` and the alias on the import line. Use a single identifier
+accepted by [qualified imports](../import-aliases/README.md). Avoid
+`_`, `as`, reserved words and the names of the consumer function and
+parameter. Use NFC spelling, for example `Å` (U+00C5) for an A with a
+ring. A local alias can be identical to the final path component.
+The resolver records the target and its semantic digest in the answer.
+The file-local alias binding and source spans belong to module HIR.
+
 ## Consumer profile
 
 Write a module line, one direct import and one private function with
 a single named `read` parameter. Keep the import qualifier unshadowed.
 The body contains a single return. The resolver consumes the whole
 source and applies the module tokenizer's limits of 1 MiB per source
-and 256 bytes per canonical identifier. A KIF generic function name is
-limited to 127 bytes.
+and 256 bytes per canonical identifier. Each module or import path
+can contain up to 1,024 UTF-8 bytes, including dots. The alias is
+separate from this path limit. A KIF generic function name is limited
+to 127 bytes.
 
 - Return a field directly, for example `return item.right`. The parameter
   names an imported generic record with one or two ordered arguments
@@ -134,7 +169,7 @@ limited to 127 bytes.
 The resolver checks both views, including unused declarations and bodies,
 before selecting the [record](../kif-generics-nominal-reader/README.md)
 or [direct-return function](../kif-generics-function-templates/README.md).
-Inference, labels, additional bindings, aliases, re-exports, ADT cases,
+Inference, labels, extra imports, per-name aliases, re-exports, ADT cases,
 nested calls or consumer types, trait selection and execution remain
 outside this profile. Run `task kif-generics-stage2` for the conformance suite.
 

@@ -45,9 +45,10 @@ static bool projection_name(ProjectionParser *parser, char *name) {
     return true;
 }
 
-/* Require one complete dotted path on this line. No scanning ahead to a
- * matching import in a different declaration or an unsupported body. */
-static bool projection_path(ProjectionParser *parser, const char *keyword, char *path) {
+/* A module header ends at the line break. Only an import can have a
+ * same-line alias after the full dependency path. */
+static bool projection_path(Program *program, ProjectionParser *parser, const char *keyword,
+                            char *path, bool allow_alias) {
     const Module *m = parser->module;
     size_t used = 0;
     if (!projection_accept(parser, keyword)) return false;
@@ -56,12 +57,17 @@ static bool projection_path(ProjectionParser *parser, const char *keyword, char 
         if (parser->pos >= m->token_count || m->tokens[parser->pos].line_break_before ||
             !projection_name(parser, part)) return false;
         size_t length = strlen(part);
-        if (used + (used != 0) + length > HOST_PATH_LIMIT) return false;
+        if (used + (used != 0) + length > HOST_PATH_LIMIT) {
+            set_error(program, "KIF-v3-import", "%s path exceeds %u bytes including dots",
+                keyword, HOST_PATH_LIMIT);
+            return false;
+        }
         if (used) path[used++] = '.';
         memcpy(path + used, part, length);
         used += length;
         if (parser->pos >= m->token_count) return false;
-        if (m->tokens[parser->pos].line_break_before) break;
+        const Token *next = &m->tokens[parser->pos];
+        if (next->line_break_before || (allow_alias && token_equals(m, next, "as"))) break;
         if (!projection_accept(parser, ".")) return false;
     }
     path[used] = '\0';
@@ -179,17 +185,33 @@ static bool parse_projection(Program *program, const Module *module,
                              const char *dependency_path, GenericConsumer *consumer) {
     ProjectionParser p = {module, 0};
     char path[HOST_PATH_LIMIT + 1u], dependency[HOST_PATH_LIMIT + 1u];
-    if (!projection_path(&p, "module", path)) {
+    if (!projection_path(program, &p, "module", path, false)) {
         set_error(program, "KIF-v3-import", "expected a module declaration on its own line");
         return false;
     }
-    if (!projection_path(&p, "import", dependency) || projection_accept(&p, "import") ||
-        strcmp(dependency, dependency_path) || !strcmp(path, dependency)) {
+    if (!projection_path(program, &p, "import", dependency, true) || !strcmp(path, dependency)) {
         set_error(program, "KIF-v3-import", "expected one direct import of the supplied dependency");
         return false;
     }
+    if (strcmp(dependency, dependency_path)) {
+        set_error(program, "KIF-v3-import", "expected DEPENDENCY_PATH to match the imported path %s", dependency);
+        return false;
+    }
+    const Token *alias;
+    if (!parse_module_alias(program, module, &p.pos, "KIF-v3-import", &alias)) return false;
+    if (projection_accept(&p, "import") || projection_accept(&p, "as")) {
+        set_error(program, "KIF-v3-import", "expected one import with its optional alias on the same line");
+        return false;
+    }
+    /* Bind exactly one qualifier. Only the original path and trusted IDs
+     * identify the provider, regardless of how it is spelled in this file. */
     const char *last = strrchr(dependency, '.');
     const char *qualifier = last ? last + 1 : dependency;
+    char local[IDENTIFIER_LIMIT + 1u];
+    if (alias) {
+        if (!copy_identifier(program, module, alias, local)) return false;
+        qualifier = local;
+    }
     char function[IDENTIFIER_LIMIT + 1u], parameter[IDENTIFIER_LIMIT + 1u];
     if (!projection_accept(&p, "fn") || !projection_name(&p, function) ||
         !projection_accept(&p, "(") || !projection_accept(&p, "read") ||
@@ -198,7 +220,7 @@ static bool parse_projection(Program *program, const Module *module,
         return false;
     }
     if (!strcmp(function, qualifier) || !strcmp(parameter, qualifier)) {
-        set_error(program, "KIF-v3-import", "expected the unshadowed direct import qualifier");
+        set_error(program, "KIF-v3-import", "import qualifier %s conflicts with the function or parameter name", qualifier);
         return false;
     }
     if (!parse_parameter(program, &p, consumer, qualifier) ||
@@ -210,9 +232,11 @@ static bool parse_projection(Program *program, const Module *module,
     if (!projection_accept(&p, "{") || !projection_accept(&p, "return")) return false;
     if (projection_accept(&p, qualifier)) {
         if (!parse_call(program, &p, consumer, parameter)) return false;
-    } else if (!consumer->query.declaration || !projection_accept(&p, parameter) ||
-               !projection_accept(&p, ".") || !projection_name(&p, consumer->fields[0]) ||
-               !projection_accept(&p, "}")) {
+    } else if (!consumer->query.declaration) {
+        set_error(program, "KIF-v3-consumer", "expected a qualified call via %s", qualifier);
+        return false;
+    } else if (!projection_accept(&p, parameter) || !projection_accept(&p, ".") ||
+               !projection_name(&p, consumer->fields[0]) || !projection_accept(&p, "}")) {
         set_error(program, "KIF-v3-consumer", "expected a field of %s or a qualified call via %s",
             parameter, qualifier);
         return false;

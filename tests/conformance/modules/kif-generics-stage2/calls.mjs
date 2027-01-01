@@ -70,7 +70,7 @@ function expected(doc, logical, fn, types, record, slots, samePackage) {
     return Buffer.from(rows.join("\n") + "\n");
 }
 
-export function checkCalls({ logical, nominal, types, publish, invoke, reject, moved, kif, out, legacy, consumer }) {
+export function checkCalls({ logical, nominal, types, publish, invoke, reject, checkQualified, moved, kif, out, legacy, consumer }) {
     function combined(declarations) {
         const f = provider(logical, declarations).document;
         const merge = view => sortRecords([...nominal[view], ...f[view]]);
@@ -83,11 +83,9 @@ export function checkCalls({ logical, nominal, types, publish, invoke, reject, m
         const values = record ? slots.map(i => "item." + record.fields[i][0]) : fn.parameters.map(() => "item");
         const result = record ? record.fields[slots[fn.slot]][1] : parameter;
         const program = application(receiver, fn.name, args, values, result);
-        assert.equal(invoke(program, { caller: samePackage ? doc.packageId : external }), "");
-        const answer = fs.readFileSync(out);
-        assert.deepEqual(answer, expected(doc, logical, fn, args, record, slots, samePackage));
         ++positives;
-        return answer;
+        return checkQualified(program, samePackage ? doc.packageId : external,
+            expected(doc, logical, fn, args, record, slots, samePackage));
     }
     const plain = provider(logical, functions).document;
     const doc = combined(functions);
@@ -209,7 +207,7 @@ export function checkCalls({ logical, nominal, types, publish, invoke, reject, m
     bad(unary.replace("-> Int", "-> Text"), "KIF-call-type:function 'identity' returns Int but the declared return type is Text");
     bad(input, "KIF-v3-import", { dependency: "another.api" });
     for (const program of [
-        input.replace("module demo.consumer\n", ""), input.replace("import demo.api", "import demo.api as api"),
+        input.replace("module demo.consumer\n", ""), input.replace("import demo.api", "import demo.api as lib"),
         input.replace("import", "import other.tools\nimport"), input.replace("import", "pub import"),
         input.replaceAll("item", "api"), unary.replace("fn useValue", "fn api"),
     ]) bad(program, "KIF-v3-import");

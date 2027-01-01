@@ -4,6 +4,7 @@
 
 #define KOFUN_MODULE_SYMBOLS_NO_MAIN
 #include "module_symbols.c"
+#include "module_alias.h"
 #include "confusable_visible_set.c"
 /* Keep the existing standalone tool link line. The generic resolver uses
  * the same complete graph validation as the two source-free readers. */
@@ -1132,9 +1133,15 @@ static int resolve_mode(
     }
     memcpy(module->host_path, consumer_path, strlen(consumer_path) + 1u);
     if (!read_source(&program, module)) goto done;
+    KofunUnicodeError unicode_error;
     if (provider_package && !kofun_unicode_validate_source(
-            (const uint8_t *)module->source, module->source_length, NULL)) {
-        set_error(&program, "KIF-v3-consumer", "invalid Unicode source");
+            (const uint8_t *)module->source, module->source_length, &unicode_error)) {
+        if (unicode_error.status == KOFUN_UNICODE_NON_NFC_IDENTIFIER) {
+            set_error(&program, "KIF-v3-consumer", "identifier at byte %zu must use NFC spelling",
+                unicode_error.byte_offset);
+        } else {
+            set_error(&program, "KIF-v3-consumer", "invalid Unicode source");
+        }
         goto done;
     }
     if (!tokenize(&program, module)) goto done;
@@ -1483,7 +1490,8 @@ done:
 
 static const char resolve_usage[] =
     "resolve KIF CONSUMER_PACKAGE_ID DEPENDENCY_PATH CONSUMER OUTPUT_HIR\n"
-    "       KIF v3 record fields and generic calls require --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR.\n";
+    "       KIF v3 record fields and generic calls require --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR.\n"
+    "       For a v3 import like `import demo.api as lib`, use demo.api for DEPENDENCY_PATH.\n";
 
 int main(int argc, char **argv) {
     /* Keep the included collector's standalone projection compiled and audited. */
