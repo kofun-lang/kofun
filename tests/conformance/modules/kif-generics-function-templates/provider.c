@@ -19,13 +19,14 @@ int main(int argc, char **argv) {
             puts(message);
         }
         status = 0;
-    } else if (argc == 4 && (!strcmp(argv[1], "--function") || !strcmp(argv[1], "--nominal") || !strcmp(argv[1], "--combined"))) {
+    } else if (argc == 4 && (!strcmp(argv[1], "--function") ||
+                            !strcmp(argv[1], "--nominal") || !strcmp(argv[1], "--combined"))) {
         status = 3;
         if (length <= 65536 && !memchr(source, 0, length)) {
             char *hex;
             if (!strcmp(argv[1], "--function")) hex = kif_function_document(source, argv[3]);
             else if (!strcmp(argv[1], "--nominal")) hex = kif_nominal_document(source, argv[3]);
-            else hex = kif_combined_document(source, argv[3]);
+            else hex = kif_combined_document(source, argv[3], NULL);
             if (!cp_error_p(hex)) {
                 puts(hex);
                 status = 0;

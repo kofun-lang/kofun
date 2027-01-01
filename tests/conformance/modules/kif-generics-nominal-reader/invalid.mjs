@@ -80,10 +80,10 @@ export function invalid(p, reject) {
         const rows = fn => wire(simple, { rows: (r, section) => { if (section === view) fn(r); } });
         reject("order-" + view, "noncanonical", rows(r => r.reverse()));
         reject("duplicate-" + view, "noncanonical", rows(r => r.push(r.at(-1))));
-        reject("unsupported-" + view, "limit", rows(r => {
-            r[0].writeUInt16BE(0x104);   // function kind
-            r[0].writeUInt16BE(0, 39);   // arity = 0 (invalid)
-        }));
+        reject("unsupported-" + view, "schema", rows(r => r[0].writeUInt16BE(0x105)));
+        // Functions are now supported, but changing only the kind cannot
+        // supply the checked body required by a function declaration.
+        reject("retagged function-" + view, "reference", rows(r => r[0].writeUInt16BE(0x104)));
         reject("bad record length-" + view, "malformed", rows(r => r[0].writeUInt32BE(0xffffffff, 2)));
     }
     const unpublished = doc => find(doc, hidden).shape.fields[0];

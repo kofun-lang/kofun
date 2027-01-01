@@ -582,14 +582,14 @@ tasks:
       - task: kif-generics-nominal-reader
 
   kif-generics-combined:
-    desc: "Check nominal and direct-return functions in one combined KIF v3 provider"
+    desc: "Check nominal and direct-return functions in one KIF v3 provider"
     cmds:
-      - "sh tests/conformance/modules/kif-generics-combined/run.sh"
+      - task: kif-generics-function-templates
 
   stage2-kif-producer:
     desc: "Verify committed Stage 2 declarations publish KIF"
     cmds:
-      - task: kif-generics-function-templates
+      - task: kif-generics-combined
 
   visibility-filtering:
     desc: "Verify compiler-produced public and package-internal KIF views"
@@ -1903,7 +1903,6 @@ tasks:
             kif-v1 \
             kif-generics-codec \
             stage2-kif-producer \
-            kif-generics-combined \
             visibility-filtering \
             visibility-api-leaks \
             module-interface-artifact \

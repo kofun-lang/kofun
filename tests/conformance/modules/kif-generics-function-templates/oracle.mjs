@@ -60,7 +60,7 @@ export function seal(decl, template) {
     template.id = hash(DOMAINS.bodyTemplate, raw(decl.id), raw(template.bodyDigest));
 }
 
-export function records(path, { name, view, arity, parameters, modes, slot }) {
+function records(path, { name, view, arity, parameters, modes, slot }) {
     assert(Number.isInteger(arity) && arity >= 1 && arity <= 2);
     assert(parameters.length >= 1 && parameters.length <= 8);
     assert(Number.isInteger(slot) && slot >= 0 && slot < parameters.length);

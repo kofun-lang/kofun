@@ -397,7 +397,7 @@ node	invoke	3	required-today	required	tests/conformance/http-client-request/run.
 node	invoke	3	required-today	required	tests/conformance/http-client-response/run.sh
 node	invoke	4	required-today	required	tests/conformance/int-bits/run.sh
 node	invoke	3	required-today	required	tests/conformance/modules/kif-generics-nominal-reader/check.sh
-node	invoke	3	required-today	required	tests/conformance/modules/stage2-kif-producer/run.sh
+node	invoke	4	required-today	required	tests/conformance/modules/stage2-kif-producer/run.sh
 node	invoke	1	required-today	required	tests/conformance/move-call-crossings/run.sh
 node	invoke	3	required-today	required	tests/conformance/optional-construction/run.sh
 node	invoke	2	required-today	required	tests/conformance/record-bytes-fields/run.sh
@@ -631,6 +631,7 @@ node	source	1	required-today	required	tests/conformance/http-client-request/chec
 node	source	1	required-today	required	tests/conformance/http-client-response/check.mjs
 node	source	1	required-today	required	tests/conformance/int-bits/check-pair.mjs
 node	source	1	required-today	required	tests/conformance/int-bits/wrapped-diagnostics.mjs
+node	source	1	required-today	required	tests/conformance/modules/kif-generics-combined/check.mjs
 node	source	1	required-today	required	tests/conformance/modules/kif-generics-function-templates/check.mjs
 node	source	1	required-today	required	tests/conformance/modules/kif-generics-function-templates/controls.mjs
 node	source	1	required-today	required	tests/conformance/modules/kif-generics-function-templates/examples.mjs

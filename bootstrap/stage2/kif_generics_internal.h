@@ -11,7 +11,8 @@
 #include <string.h>
 
 enum {
-    BINDER = 0x101, PRIMITIVE = 1, PARAMETER = 2,
+    BINDER = 0x101, APPLICATION = 0x102, DECLARATION = 0x103, FUNCTION = 0x104, BODY = 0x109,
+    PRIMITIVE = 1, PARAMETER = 2, DECLARATIONS = 64, CONSTRUCTORS = 64, FUNCTIONS = 128,
     INSTANCES = 8, ROW_BYTES = 1048576, RECORDS = 65536
 };
 
@@ -33,6 +34,38 @@ typedef struct {
     size_t count, public_count, row_bytes;
     uint8_t primitives[4][32];
 } Index;
+
+typedef struct {
+    Record *decl, *template_record;
+    const uint8_t *binders, *parameters, *result, *modes, *digest;
+    unsigned arity, count, slot, layout, cleanup;
+} Function;
+
+typedef struct {
+    Record *record;
+    unsigned arity, shape, count;
+    const uint8_t *binders;
+    Slice members;
+    uint64_t dependencies;
+    size_t instance_count;
+    uint8_t instances[INSTANCES][32];
+} Declaration;
+
+typedef struct {
+    Index index;
+    Function functions[FUNCTIONS];
+    size_t function_count;
+    Declaration declarations[DECLARATIONS];
+    size_t declaration_count;
+    Slice constructors[DECLARATIONS * CONSTRUCTORS];
+    size_t constructor_count, links;
+    KofunKifNominalAnswer result;
+} Module;
+
+/* The two public lookups share one index and one validation pass. A checked
+ * function borrows the same record slices as a checked nominal declaration. */
+Status kofun_kif_validate_module(Module *m, Slice views[2], const uint8_t module[32]);
+Status kofun_kif_validate_functions(Module *m, const uint8_t module[32]);
 
 static const uint8_t *take(Slice *s, size_t n) {
     if (n > s->length) return NULL;
@@ -122,14 +155,14 @@ static Record *lookup(Index *m, const uint8_t *id) {
 /* Charge the producer's private row size, including each use of a shared
  * application before deduplication. Each row has 73 bytes of key/framing
  * plus the hex encoding of its record header, ID and body. */
-static bool charge_row(Index *m, const Record *r) {
+static inline bool charge_row(Index *m, const Record *r) {
     size_t cost = 73 + 2 * (6 + 32 + r->body.length);
     if (cost > ROW_BYTES - m->row_bytes) return false;
     m->row_bytes += cost;
     return true;
 }
 
-static Status index_views(Index *m, Slice views[2]) {
+static inline Status index_views(Index *m, Slice views[2]) {
     static const char *const primitives[] = {"Int", "Bool", "Text", "Unit"};
     for (size_t i = 0; i < 4; ++i) {
         Slice name = {(const uint8_t *)primitives[i], strlen(primitives[i])};

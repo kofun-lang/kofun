@@ -4,7 +4,6 @@
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdint.h>
 #include <string.h>
 #include "file_publish.h"
 
@@ -219,47 +218,6 @@ static uint8_t *read_source(const char *path, size_t *length) {
     return bytes;
 }
 
-/* Scan the committed envelope's public and internal record vectors for a
- * record of the given kind (0x0103 generic type declaration, 0x0104 generic
- * function declaration). Used to label the CLI output by content. */
-static bool envelope_has_record_kind(const uint8_t *envelope, size_t length,
-                                     uint16_t kind) {
-    if (length < 12u) return false;
-    size_t at = 12u;
-    while (at + 6u <= length) {
-        uint16_t tag = (uint16_t)((envelope[at] << 8) | envelope[at + 1]);
-        uint32_t len = ((uint32_t)envelope[at + 2] << 24) |
-                       ((uint32_t)envelope[at + 3] << 16) |
-                       ((uint32_t)envelope[at + 4] << 8) |
-                       (uint32_t)envelope[at + 5];
-        size_t start = at + 6u;
-        if (start + (size_t)len > length) return false;
-        if (tag == 0x8006u || tag == 0x8007u) {
-            if (len < 4u) { at = start + (size_t)len; continue; }
-            size_t vec = start;
-            uint32_t count = ((uint32_t)envelope[vec] << 24) |
-                             ((uint32_t)envelope[vec + 1] << 16) |
-                             ((uint32_t)envelope[vec + 2] << 8) |
-                             (uint32_t)envelope[vec + 3];
-            vec += 4u;
-            for (uint32_t i = 0u; i < count; ++i) {
-                if (vec + 6u > start + (size_t)len) break;
-                uint16_t rkind = (uint16_t)((envelope[vec] << 8) | envelope[vec + 1]);
-                uint32_t rlen = ((uint32_t)envelope[vec + 2] << 24) |
-                                ((uint32_t)envelope[vec + 3] << 16) |
-                                ((uint32_t)envelope[vec + 4] << 8) |
-                                (uint32_t)envelope[vec + 5];
-                vec += 6u;
-                if (rkind == kind) return true;
-                if (vec + (size_t)rlen > start + (size_t)len) break;
-                vec += (size_t)rlen;
-            }
-        }
-        at = start + (size_t)len;
-    }
-    return false;
-}
-
 int main(int argc, char **argv) {
     KofunStage2SemanticInput input;
     KofunStage2KifResult result;
@@ -272,7 +230,6 @@ int main(int argc, char **argv) {
         ++offset;
     }
     bool generics = argc - offset == 5 && strcmp(argv[offset], "--generics-v3") == 0;
-
     if (generics) ++offset;
     if (argc - offset != 4) {
         fputs(
@@ -297,8 +254,9 @@ int main(int argc, char **argv) {
             return 2;
         }
         size_t length = 0;
+        const char *profile = NULL;
         uint8_t *envelope = kofun_stage2_combined_envelope(
-            source, source_length, argv[offset + 1], &length);
+            source, source_length, argv[offset + 1], &length, &profile);
         free(source);
         if (!envelope) {
             fputs("EKI02: expected a checked generic nominal or function provider\n", stderr);
@@ -309,23 +267,12 @@ int main(int argc, char **argv) {
             return 1;
         }
         KofunKifStatus status = kofun_kif_commit_envelope(destination, envelope, length);
-        const char *label;
-        if (envelope_has_record_kind(envelope, length, 0x0103u) &&
-            envelope_has_record_kind(envelope, length, 0x0104u)) {
-            label = "combined KIF v3";
-        } else if (envelope_has_record_kind(envelope, length, 0x0103u)) {
-            label = "nominal KIF v3";
-        } else if (envelope_has_record_kind(envelope, length, 0x0104u)) {
-            label = "function KIF v3";
-        } else {
-            label = "KIF v3";
-        }
         free(envelope);
         if (status != KOFUN_KIF_OK) {
             fputs("EKI01: cannot commit KIF v3\n", stderr);
             return 3;
         }
-        (void)printf("ok: %s (%s)\n", argv[offset], label);
+        (void)printf("ok: %s (%s KIF v3)\n", argv[offset], profile);
         return 0;
     }
     memset(&input, 0, sizeof(input));
