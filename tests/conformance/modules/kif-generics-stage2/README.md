@@ -1,18 +1,53 @@
 # Checking a generic record member without provider source
 
-Run `task kif-generics-stage2`. This first part of #1275 connects the
-qualified-import resolver to the [nominal reader](../kif-generics-nominal-reader/README.md).
-The provider can also contain [checked direct returns](../kif-generics-combined/README.md).
-The resolver validates the entire interface before answering a field query.
+When the provider source is unavailable, check a consumer's return type
+against the compiled KIF v3 interface. The resolver substitutes the record's
+type arguments and writes the checked field type and its identities for the
+next build step.
 
-## Example
+## Use an existing interface
+
+For `import demo.api`, put the consumer and `api.kif` beside the tool
+built [below](#reproduce-from-source). Set `caller` to the consumer's PackageId.
+**KIF v3 requires `--provider`** with the expected `package` and `module`
+IDs from the resolved dependency. All three IDs are nonzero, 64-digit
+lowercase hex strings. The physical path and the KIF's own identity claims
+cannot establish which provider the consumer requested.
+
+Use the answer **only after exit 0**. This example prints the substituted
+`type` as a hex TypeRef. Pass the whole file for identity and digest checks.
+
+```sh
+consumer=consumer.kofun
+answer=answer.hir
+if message=$(./tool resolve api.kif "$caller" demo.api "$consumer" "$answer" \
+    --provider "$package" "$module" 2>&1); then
+  sed -n 's/^record-field|.*|type=\([0-9a-f]*\)|type-id=.*/\1/p' "$answer"
+else
+  status=$?
+  printf '%s -> %s (exit %s) %s\n' "$consumer" "$answer" "$status" "$message" >&2
+  exit "$status"
+fi
+```
+
+On exit 1 the tool reports a rejection on stdout. On exit 2 it prints
+usage on stderr. Capture both with the input and output names, since
+source diagnostics use the logical name `kif-consumer.kofun`. A previous
+answer can still exist after failure. Choose a distinct output per
+concurrent invocation. Use a writable directory and leave 23 bytes
+in the filename limit for the temporary file suffix.
+
+Without `--provider`, `resolve` reads v1/v2 and reports a rebuild request
+on v3. If you already have a v3 file, supply the expected IDs. The explicit
+form requires v3.
+
+## Reproduce from source
 
 Run from the repository root. The caller binds `demo.api` to the
 PackageId and ModuleId of the anonymous single file with logical source
 `provider.kofun`. These example IDs come from the independent
 [identity model](../kif-generics-nominal-producer/oracle.mjs) for that
-logical name. Supply the expected IDs from the resolved dependency.
-Copying identity claims from the input KIF would allow provider substitution.
+logical name. The example stops on failure before printing the answer.
 
 ```sh
 set -eu
@@ -43,10 +78,10 @@ KOFUN
 )
 ```
 
-The physical location of the KIF and the last component of the import
-cannot determine these IDs. All three IDs must be nonzero and use 64
-lowercase hexadecimal digits. Omitting `--provider` keeps the existing
-v1/v2 resolver and its rebuild refusal on v3. Supplying it requires v3.
+Run `task kif-generics-stage2` to exercise this first part of #1275.
+The [nominal reader](../kif-generics-nominal-reader/README.md) validates
+both views, including any [function templates](../kif-generics-combined/README.md),
+before answering a field query.
 
 ## Consumer
 
@@ -86,7 +121,9 @@ record-field|declaration=<symbol-id>|visibility=<visibility>|binders=<ids>|argum
   in the answer. A changed internal view preserves the public answer
   when its public facts are unchanged.
 
-A rejection exits 1. Import and consumer syntax errors, reader refusal
-reasons and a result-type mismatch are distinct. Rejections before
-replacement preserve any previous answer. The same publication helper
-commits v1/v2 and v3 answers through a sibling temporary file.
+A type mismatch names the field, actual type and return annotation.
+For a constructed field only the type identity is available. Check both
+the record and field names on `not-found`, and the number of type arguments
+on `argument`. Rejections before replacement preserve any previous answer.
+The same publication helper commits v1/v2 and v3 answers through a sibling
+temporary file.

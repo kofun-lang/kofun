@@ -25,6 +25,10 @@ const run = (command, args, code) => {
     const child = spawnSync(command, args, { cwd: work, encoding: "utf8", timeout: 30000 });
     if (child.error) throw child.error;
     assert.equal(child.status, code, [command, ...args, child.stdout, child.stderr].join(" ").slice(-720));
+    if (code === 2) {
+        assert.equal(child.stdout, "");
+        return child.stderr;
+    }
     assert.equal(child.stderr, "");
     return child.stdout;
 };
@@ -154,8 +158,15 @@ function reject(source, diagnostic, options = {}) {
     }
 }
 const base = project();
+for (const args of [["--help"], ["resolve", "--help"],
+    ["resolve", kif, external, "demo.api", consumer, out, "--provider", packageId]]) {
+    const usage = run(tool, args, 2);
+    assert.match(usage, /KIF v3 record fields require --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR/);
+    assert.deepEqual(fs.readFileSync(out), previous);
+}
 const lookup = reason => "KIF-record-lookup:" + reason;
-reject(base, "KIF-unsupported-schema", { ids: [] });
+reject(base, "KIF-unsupported-schema:unsupported KIF schema; rebuild from source\n" +
+    "For KIF v3 record fields, retry with --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR.", { ids: [] });
 reject(base, lookup("schema"), { artifact: legacy });
 for (const ids of [
     ["--provider", external, moduleId], ["--provider", packageId, external],
@@ -168,16 +179,19 @@ for (const id of ["0".repeat(64), packageId.toUpperCase(), "ff", "g".repeat(64)]
 reject(base, "KIF-record-identity", { caller: "0".repeat(64) });
 reject(base, "KIF-resolve", { caller: "Aa" });
 reject(project("Hidden[Int]", "保存"), lookup("visibility"));
-reject(project("Private[Int]"), lookup("not-found"), { caller: packageId });
-reject(project("Missing[Int]"), lookup("not-found"));
-reject(project("Pick[Int]", "Full"), lookup("not-found"));
-reject(project("Box[Int]", "missing"), lookup("not-found"));
-reject(project("Pair[Int]", "left"), lookup("argument"));
-reject(project("Box[Int,Bool]"), lookup("argument"));
-reject(project("Wrapper[Int]", "inner", "Int"), "KIF-record-type");
-reject(project("Box[Bool]"), "KIF-record-type");
-reject(project("Pair[Int,Text]", "right", "Int"), "KIF-record-type");
-reject(project("Pair[Int,Text]", "flag", "Text"), "KIF-record-type");
+const missing = name => lookup(`not-found (requested ${name} with 1 type argument)`);
+reject(project("Private[Int]"), missing("Private.value"), { caller: packageId });
+reject(project("Missing[Int]"), missing("Missing.value"));
+reject(project("Pick[Int]", "Full"), missing("Pick.Full"));
+reject(project("Box[Int]", "missing"), missing("Box.missing"));
+reject(project("Pair[Int]", "left"), lookup("argument (requested Pair.left with 1 type argument)"));
+reject(project("Box[Int,Bool]"), lookup("argument (requested Box.value with 2 type arguments)"));
+const mismatch = (field, actual, result) =>
+    `KIF-record-type:field ${field} is ${actual} but the declared return type is ${result}`;
+reject(project("Wrapper[Int]", "inner", "Int"), mismatch("Wrapper.inner", "a constructed type", "Int"));
+reject(project("Box[Bool]"), mismatch("Box.value", "Bool", "Int"));
+reject(project("Pair[Int,Text]", "right", "Int"), mismatch("Pair.right", "Text", "Int"));
+reject(project("Pair[Int,Text]", "flag", "Text"), mismatch("Pair.flag", "Bool", "Text"));
 reject(base, "KIF-record-import", { dependency: "unrelated.api" });
 for (const source of [
     base.replace("module demo.consumer\n", ""), base.replace("demo.consumer", "demo.api"),
@@ -188,16 +202,22 @@ for (const source of [
     base.replace("api.Box", "wrong.Box"), base.replaceAll("item", "api"),
     base.replace("fn project", "fn api"), base.replace("import", "# import"),
 ]) reject(source, "KIF-record-import");
+reject(base.replace("return item", "return other"),
+    "KIF-record-consumer:expected a direct field return from parameter item");
+reject(base + "fn second() -> Int { return 0 }\n",
+    "KIF-record-consumer:unexpected input after the projection function");
+reject(project("Box[Float]"), "KIF-record-consumer:expected one or two arguments from Int, Bool, Text or Unit");
+reject(base.replace("-> Int", "-> api.Box[Int]"),
+    "KIF-record-consumer:expected a return type of Int, Bool, Text or Unit");
 for (const source of [
     base.replace("read item", "take item"), base.replace("read item", "item"),
-    base.replace("return item", "return other"), base.replace(".value", ".value.extra"),
+    base.replace(".value", ".value.extra"),
     base.replace(".value", ".value + 1"), base.replace("return item.value", "return 1 # item.value\n"),
     base.replace("return item.value", "return api.identity(item.value)"),
     base.replace("fn project", "pub fn project"), base.replace("fn project", "fn project[T]"),
-    base + "fn second() -> Int { return 0 }\n", base + "import demo.api\n", base + "}",
+    base + "import demo.api\n", base + "}",
     project("Box"), project("Box[]"), project("Box[T]"), project("Box[api.Box[Int]]"),
-    project("Box[Int,Bool,Text]"), project("Box[Int,]"), project("Box[Float]"),
-    base.replace("-> Int", "-> api.Box[Int]"), base.replace("item.value", "item."),
+    project("Box[Int,Bool,Text]"), project("Box[Int,]"), base.replace("item.value", "item."),
     base.replace("project", "e\u0301"), base + "# hidden\0bytes",
     Buffer.concat([Buffer.from(base + "# "), Buffer.of(0xff)]),
 ]) reject(source, "KIF-record-consumer");
@@ -256,7 +276,9 @@ fs.symlinkSync(consumer, soft);
 const blocked = file("directory");
 fs.mkdirSync(blocked);
 for (const target of [kif, consumer, hard, soft, blocked]) {
-    assert.match(invoke(base, { target, code: 1 }), /^error\[E2S68\]:/);
+    const message = invoke(base, { target, code: 1 });
+    assert.match(message, /^error\[E2S68\]:/);
+    if (target === blocked) assert.match(message, /regular file/);
     assert.deepEqual(fs.readFileSync(kif), bytes);
     assert(fs.statSync(kif).ino === fs.statSync(hard).ino);
     assert(fs.lstatSync(soft).isSymbolicLink());
@@ -266,7 +288,7 @@ for (const target of [kif, consumer, hard, soft, blocked]) {
 const long = file("a".repeat(252));
 for (const prior of [false, true]) {
     if (prior) fs.writeFileSync(long, packageAnswer);
-    assert.match(invoke(base, { target: long, code: 1 }), /^error\[E2S68\]:/);
+    assert.match(invoke(base, { target: long, code: 1 }), /^error\[E2S68\]: .*temporary file name length/);
     if (prior) assert.deepEqual(fs.readFileSync(long), packageAnswer);
     else assert(!fs.existsSync(long));
 }

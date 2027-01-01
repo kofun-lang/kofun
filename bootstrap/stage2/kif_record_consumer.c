@@ -69,6 +69,18 @@ static bool projection_primitive(ProjectionParser *parser, uint8_t type[33]) {
     return false;
 }
 
+/* Both references have already been checked. Constructed fields carry
+ * only the identity of the type in the provider. */
+static const char *projection_type_name(const uint8_t *type) {
+    if (type[0] != PRIMITIVE) return "a constructed type";
+    for (size_t i = 0; i < sizeof(kif_primitive_names) / sizeof(kif_primitive_names[0]); ++i) {
+        uint8_t id[32];
+        kif_primitive_id(i, id);
+        if (!memcmp(type + 1, id, 32)) return kif_primitive_names[i];
+    }
+    return "an unknown primitive";
+}
+
 static bool parse_projection(Program *program, const Module *module,
                              const char *dependency_path, RecordProjection *projection) {
     ProjectionParser p = {module, 0};
@@ -97,17 +109,31 @@ static bool parse_projection(Program *program, const Module *module,
     query->member = projection->member;
     if (!projection_name(&p, projection->declaration) || !projection_accept(&p, "[")) return false;
     do {
-        if (query->arity >= KOFUN_NOMINAL_ARITY) return false;
+        if (query->arity >= KOFUN_NOMINAL_ARITY ||
+            !projection_primitive(&p, projection->arguments[query->arity])) {
+            set_error(program, "KIF-record-consumer", "expected one or two arguments from Int, Bool, Text or Unit");
+            return false;
+        }
         uint8_t *type = projection->arguments[query->arity];
-        if (!projection_primitive(&p, type)) return false;
         query->arguments[query->arity++] = (KofunKifNominalRef){type, 33};
     } while (projection_accept(&p, ","));
-    return projection_accept(&p, "]") && projection_accept(&p, ")") &&
-        projection_accept(&p, "->") && projection_primitive(&p, projection->expected) &&
-        projection_accept(&p, "{") && projection_accept(&p, "return") &&
-        projection_accept(&p, parameter) && projection_accept(&p, ".") &&
-        projection_name(&p, projection->member) && projection_accept(&p, "}") &&
-        p.pos == module->token_count;
+    if (!projection_accept(&p, "]") || !projection_accept(&p, ")") ||
+        !projection_accept(&p, "->")) return false;
+    if (!projection_primitive(&p, projection->expected)) {
+        set_error(program, "KIF-record-consumer", "expected a return type of Int, Bool, Text or Unit");
+        return false;
+    }
+    if (!projection_accept(&p, "{") || !projection_accept(&p, "return") ||
+        !projection_accept(&p, parameter) || !projection_accept(&p, ".") ||
+        !projection_name(&p, projection->member) || !projection_accept(&p, "}")) {
+        set_error(program, "KIF-record-consumer", "expected a direct field return from parameter %s", parameter);
+        return false;
+    }
+    if (p.pos != module->token_count) {
+        set_error(program, "KIF-record-consumer", "unexpected input after the projection function");
+        return false;
+    }
+    return true;
 }
 
 static void projection_hex(FILE *output, const uint8_t *bytes, size_t length) {
@@ -172,17 +198,29 @@ static bool resolve_record_projection(
             "ok", "schema", "malformed", "digest", "provider", "noncanonical", "limit",
             "reference", "cycle", "visibility", "not-found", "argument", "memory"
         };
-        set_error(program, "KIF-record-lookup", "%s", codes[status]);
+        if (status == KOFUN_NOMINAL_NOT_FOUND || status == KOFUN_NOMINAL_ARGUMENT) {
+            set_error(program, "KIF-record-lookup", "%s (requested %s.%s with %zu type argument%s)",
+                codes[status], query->declaration, query->member, query->arity, query->arity == 1 ? "" : "s");
+        } else {
+            set_error(program, "KIF-record-lookup", "%s", codes[status]);
+        }
         return false;
     }
     if (answer->type_length != sizeof(projection.expected) ||
         memcmp(answer->type_bytes, projection.expected, sizeof(projection.expected))) {
-        set_error(program, "KIF-record-type", "field type does not match the declared return type");
+        set_error(program, "KIF-record-type",
+            "field %s.%s is %s but the declared return type is %s",
+            query->declaration, query->member, projection_type_name(answer->type_bytes),
+            projection_type_name(projection.expected));
         return false;
     }
-    if (kofun_file_destination(output_path) != 0 ||
-        !publish_resolution(output_path, emit_record_projection, &projection)) {
-        set_error(program, "E2S68", "cannot commit KIF record projection");
+    if (kofun_file_destination(output_path) != 0) {
+        set_error(program, "E2S68", "expected a new output path or a regular file");
+        return false;
+    }
+    if (!publish_resolution(output_path, emit_record_projection, &projection)) {
+        set_error(program, "E2S68",
+            "cannot commit KIF record projection, check the output directory and temporary file name length");
         return false;
     }
     return true;

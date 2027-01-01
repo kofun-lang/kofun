@@ -1112,12 +1112,18 @@ static int resolve_mode(
     }
     if (!provider_package) {
         result = kofun_kif_read(bytes, length, kofun_kif_default_limits());
-        free(bytes);
-        bytes = NULL;
         if (result.status != KOFUN_KIF_OK) {
             printf("error[KIF-%s]: %s\n", kofun_kif_status_name(result.status), result.message);
+            /* Use the version only for a retry hint. Never infer a binding. */
+            if (result.status == KOFUN_KIF_UNSUPPORTED_SCHEMA && length >= 8 &&
+                be16(bytes + 4) == 3 && be16(bytes + 6) == 0) {
+                puts("For KIF v3 record fields, retry with --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR.");
+            }
+            free(bytes);
             return 1;
         }
+        free(bytes);
+        bytes = NULL;
     }
     memcpy(module->logical_path, "kif-consumer.kofun", sizeof("kif-consumer.kofun"));
     if (strlen(consumer_path) > HOST_PATH_LIMIT) {
@@ -1475,6 +1481,10 @@ done:
     return status;
 }
 
+static const char resolve_usage[] =
+    "resolve KIF CONSUMER_PACKAGE_ID DEPENDENCY_PATH CONSUMER OUTPUT_HIR\n"
+    "       KIF v3 record fields require --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR.\n";
+
 int main(int argc, char **argv) {
     /* Keep the included collector's standalone projection compiled and audited. */
     (void)emit_output;
@@ -1497,9 +1507,7 @@ int main(int argc, char **argv) {
             return resolve_mode(argv[2], argv[3], argv[4], argv[5], argv[6], argv[8], argv[9]);
         }
         if (argc != 7) {
-            fprintf(stderr,
-                "usage: %s resolve KIF CONSUMER_PACKAGE_ID DEPENDENCY_PATH CONSUMER OUTPUT_HIR [--provider PACKAGE_ID MODULE_ID]\n",
-                argv[0]);
+            fprintf(stderr, "usage: %s %s", argv[0], resolve_usage);
             return 2;
         }
         return resolve_mode(argv[2], argv[3], argv[4], argv[5], argv[6], NULL, NULL);
@@ -1517,8 +1525,8 @@ int main(int argc, char **argv) {
     fprintf(stderr,
         "usage: %s write INVENTORY MODULE_ID EDITION OUTPUT [DUMP]\n"
         "       %s read INPUT [DUMP]\n"
-        "       %s resolve KIF CONSUMER_PACKAGE_ID DEPENDENCY_PATH CONSUMER OUTPUT_HIR [--provider PACKAGE_ID MODULE_ID]\n"
+        "       %s %s"
         "       %s resolve-visible KIF CONSUMER_PACKAGE_ID CONSUMER_MODULE_ID DEPENDENCY_PATH CONSUMER OUTPUT_HIR\n",
-        argv[0], argv[0], argv[0], argv[0]);
+        argv[0], argv[0], argv[0], resolve_usage, argv[0]);
     return 2;
 }
