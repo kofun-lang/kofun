@@ -868,7 +868,7 @@
   ],
   "evidence_digests": {
     ".github/workflows/native-hosts.yml": "212c15d303c8adb242c6dd67e81b6936a67206c7cec27c817ddf7367d1d39bad",
-    "Taskfile.yml": "88cd291552888d0c05539d32f1deca687b6be68369e2bf2828d31c6a7b32b62c",
+    "Taskfile.yml": "645f6404cf5b4d9ecc125f253597af2b849b632ed587e74307e39af7b0b4fbb0",
     "bootstrap/native/README.md": "04175d6a48bd642cb918ac9ef2608a1bed907e8c97ba798c91c6af2430b80ac6",
     "bootstrap/native/check-macho64-signed.sh": "6fc51ddfec599ea85b8b06a5c16d68b6fdc994621cdb8ca4267e20be38141393",
     "bootstrap/native/check-macho64.sh": "d6bd52e3f6756aa607a2dc44a0117defeaaa55e64fa3f4221986da6406251e15",
@@ -885,7 +885,7 @@
     "bootstrap/stage2/fixtures/borrowed_move_text.kofun": "34502461891e7c8f42c9017e9fbfc857e54b10ca4fe59551be9ab9ab22d2c1b6",
     "bootstrap/wasm/fixtures/unsupported_text.kofun": "e0a45136410ddb85e9f5b3e5c39e7903d96da39aa53aaf3078d2555b4f383864",
     "bootstrap/wasm/object_arena_check.sh": "40af44fc0928dfb5ab18dc9f06a295e7c9ec653422fe07999fbd9a66914fde3d",
-    "docs/BUILD_SYSTEM.md": "d4a372fc97c53874cc2438f3de132289beb033ce2bf1e67518b702de796b05a8",
+    "docs/BUILD_SYSTEM.md": "e468ad4fed790dc0c49e22e59a10d238e8d76348e264c80de6d3520921903eef",
     "docs/COMPILER_ARCHITECTURE.md": "02233b7d2bb80633c7c9f1e680d8770685c3875486d334f381d56f536e96277f",
     "docs/DECIMAL.md": "3b8f18057bcba37af71d818ad97280d3e9e5b0641d676c6c5f4ae049793b3204",
     "docs/DOCUMENTATION_INDEX.md": "f0e22ded32b0dfebd4e628e0c57036574c197b12889d07771539f6e29640b4d9",

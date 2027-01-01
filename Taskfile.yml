@@ -971,6 +971,11 @@ tasks:
     cmds:
       - "sh tests/package_manager.sh"
 
+  authority-audit-metadata:
+    desc: "Check the audit-only authority declaration and that it changes no compiler outcome"
+    cmds:
+      - "sh tests/authority_audit_metadata.sh"
+
   package-roots:
     desc: "Verify package-root specification examples"
     cmds:
@@ -1972,6 +1977,7 @@ tasks:
             stdlib-partial-target-support-decision \
             build-system \
             packages \
+            authority-audit-metadata \
             package-roots \
             source-file-mapping \
             namespaces \
