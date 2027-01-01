@@ -16,9 +16,20 @@ for level in 0 2; do
 done
 node "$cases/check.mjs" "$work"
 
-# No user code may run while the carrier is unavailable. Exercise refusal
-# with absent and existing destinations through the public command.
 printf '%s\n' 'fn main(take root: RootAuthority) -> Int { print(999) return 0 }' >"$work/root.kofun"
+printf '999\n' >"$work/result"
+"$root/bin/kofun" check "$work/root.kofun"
+"$root/bin/kofun" build "$work/root.kofun" -o "$work/live" --emit-c "$work/live.c"
+"$work/live" >"$work/output"
+cmp "$work/result" "$work/output" || fail "built entrypoint did not run once"
+"$root/bin/kofun" run "$work/root.kofun" >"$work/output"
+cmp "$work/result" "$work/output" || fail "run did not enter main once"
+
+# No user code may run while the carrier is unavailable. Keep the old
+# publication checks on an isolated build of the carrier-absent mutation.
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -O0 -I"$root/bootstrap/stage2" \
+    "$work/absent.c" -o "$work/absent"
+export KOFUN_STAGE2_COMPILER="$work/absent" KOFUN_STAGE2_BUILD_DIR="$work/without-carrier"
 printf '%s\n' 'error[E2S10]: unsupported Core parameter type RootAuthority at byte 19' >"$work/expected"
 refuse() {
     rc=0
@@ -35,4 +46,4 @@ refuse build "$work/root.kofun" -o "$work/root" --emit-c "$work/root.c"
 refuse run "$work/root.kofun"
 printf '%s\n' "saved executable" | cmp - "$work/root" || fail "executable overwritten"
 printf '%s\n' "saved C" | cmp - "$work/root.c" || fail "C overwritten"
-printf '%s\n' 'PASS: root-aware check, build and run retain E2S10 and preserve existing destinations'
+printf '%s\n' 'PASS: C11 check, build and run accept the exact root input and preserve E2S10 and destinations without a carrier'

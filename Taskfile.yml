@@ -1627,9 +1627,14 @@ tasks:
       - "sh tests/conformance/environment-authority-operations/run.sh"
 
   authority-entrypoint:
-    desc: "Check the exact root-aware main, its affine input and the pre-ABI refusal"
+    desc: "Check the exact root-aware main, its affine input and missing-carrier refusal"
     cmds:
       - "sh tests/conformance/authority-entrypoint/run.sh"
+
+  root-authority-runtime:
+    desc: "Execute root-aware C11 programs and verify issuance, transfer and cleanup"
+    cmds:
+      - "node tests/conformance/root-authority-runtime/check.mjs"
 
   authority-affine-state:
     desc: "Verify authority transfers, branch and loop states, borrow escapes and exit obligations"
@@ -1877,6 +1882,7 @@ tasks:
             environment-authority-compiler \
             environment-authority-operations \
             authority-entrypoint \
+            root-authority-runtime \
             authority-affine-state \
             aggregate-bridge \
             generics \

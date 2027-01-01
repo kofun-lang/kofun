@@ -1,5 +1,5 @@
 // #1921. Observe the existing affine walk and its checked input through
-// both production adapters. The entrypoint has no runtime carrier yet.
+// both production adapters. #1536 admits only the checked C11 entrypoint.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -27,20 +27,20 @@ function sample(name, source, code, exit = "", primary, related) {
 }
 
 sample("plain", plain, "");
-sample("opt-in", root, "E2S10", "live");
-sample("utf8", "# 測定\nfn  main ( take # a\n root  :  RootAuthority ) -> Int { return 0 }\n", "E2S10", "live");
-sample("comments", "# fn main(take root: RootAuthority)\nfn # main\nmain(take # root: RootAuthority\n root: RootAuthority) -> Int { return 0 }\n", "E2S10", "live");
-sample("reordered", "fn before(x: Int) -> Int { return x }\n" + root, "E2S10", "live");
+sample("opt-in", root, "", "live");
+sample("utf8", "# 測定\nfn  main ( take # a\n root  :  RootAuthority ) -> Int { return 0 }\n", "", "live");
+sample("comments", "# fn main(take root: RootAuthority)\nfn # main\nmain(take # root: RootAuthority\n root: RootAuthority) -> Int { return 0 }\n", "", "live");
+sample("reordered", "fn before(x: Int) -> Int { return x }\n" + root, "", "live");
 sample("helper-before", helper + root, "E2S10", "live");
 sample("helper-after", root + helper, "E2S10", "live");
-sample("local-shadow", inside("let root = 7 return root"), "E2S10", "live");
+sample("local-shadow", inside("let root = 7 return root"), "", "live");
 sample("moved", sink + move, "E2S10", "moved");
 sample("reverse", move + sink, "E2S10", "moved");
 sample("branch", sink + inside("if true { return eat(take root) } return 0"), "E2S10", "both");
 
-sample("tabs", root.replace(" return 0 ", "\n\treturn 0\n"), "E2S10", "live");
-sample("trailing-comma", arg("take root: RootAuthority,"), "E2S10", "live");
-sample("fallthrough", inside(""), "E2S10", "live");
+sample("tabs", root.replace(" return 0 ", "\n\treturn 0\n"), "", "live");
+sample("trailing-comma", arg("take root: RootAuthority,"), "", "live");
+sample("fallthrough", inside(""), "", "live");
 sample("statement", inside("take root return 0"), "E2S10", "moved");
 sample("move-comment", sink + inside("return eat(take # 語\n root)"), "E2S10", "moved");
 sample("move-second", sink.replace("(take", "(n: Int, take") +
@@ -130,7 +130,8 @@ sample("borrow", arg("read root: RootAuthority").replace("-> Int { return 0", "-
 // Interpose on the private definitions in memory. The hosted compiler calls
 // them lexically, so changing the exported JS methods would miss the calls.
 let printed, traces, transfers;
-let compiler = fs.readFileSync(new URL("../../../bootstrap/stage2/compiler.kofun", import.meta.url), "utf8");
+const original = fs.readFileSync(new URL("../../../bootstrap/stage2/compiler.kofun", import.meta.url), "utf8");
+let compiler = original;
 function observe(name, extra, args, tag) {
     const signature = `fn ${name}(source: Text, hir: Text${extra}) -> Text`;
     assert.equal(compiler.split(signature).length, 2, name);
@@ -226,13 +227,18 @@ for (const item of cases) {
                     assert.equal(artifacts[0], null, output);
                     assert.ok(run.stdout.startsWith("error[" + code + "]: "), run.stdout);
                     if (code === "E2S10") {
-                        const type = codeBytes(source).match(/:\s*(RootAuthority|EnvironmentAuthority|EnvironmentKey)/)[1];
-                        const pos = codeBytes(source).indexOf(type);
+                        // The first unavailable carrier can now be in a helper after main.
+                        const start = name === "helper-after" || name === "reverse" ? source.indexOf("\n") + 1 : 0;
+                        const type = codeBytes(source).slice(start).match(/:\s*(RootAuthority|EnvironmentAuthority|EnvironmentKey)/)[1];
+                        const pos = codeBytes(source).indexOf(type, start);
                         assert.equal(run.stdout, `error[E2S10]: unsupported Core parameter type ${type} at byte ${pos}\n`, output);
                     }
                 } else {
                     assert.equal(run.stdout, adapter === "cli" ? output + ".c\n" : "", output);
-                    if (adapter === "cli") assert.ok(artifacts[0]?.includes("main("), output);
+                    if (adapter === "cli") {
+                        assert.ok(artifacts[0]?.includes("main("), output);
+                        assert.equal(artifacts[0].includes("kofun_root_entry("), Boolean(item.exit), output);
+                    }
                 }
                 assert.equal(report[2], "code|" + (code || "-"), output);
                 if (primary) assert.equal(report[3], "primary|" + primary.join("|"), output);
@@ -265,3 +271,25 @@ for (const item of cases) {
     }
 }
 console.log("PASS: " + cases.length + " entrypoint cases agree on identity, transfers, exits and refusals across both adapters, O0 and O2");
+
+// Remove just the carrier. Keep the exact entrypoint and all of its checks.
+function withoutCarrier(source, signature, empty) {
+    const at = source.indexOf(signature);
+    assert.ok(at >= 0);
+    const end = source.indexOf("\n}", at);
+    assert.ok(end > at);
+    return source.slice(0, at + signature.length) + "\n    " + empty + source.slice(end);
+}
+const missing = loadCompiler({
+    source: withoutCarrier(original, "fn root_authority_prelude() -> Text {", 'return ""'),
+    validate: () => "",
+    print(line) { printed += line + "\n"; },
+});
+const absent = path.join(directory, "absent");
+const input = path.join(directory, "opt-in.kofun");
+printed = "";
+assert.equal(Number(missing.compile_file(...[input, ...outputs(absent)].map(bytes))), 3);
+assert.equal(printed, "error[E2S10]: unsupported Core parameter type RootAuthority at byte 19\n");
+assert.equal(artifact(absent + ".c"), null);
+const seed = fs.readFileSync(new URL("../../../bootstrap/stage2/compiler.c", import.meta.url), "utf8");
+fs.writeFileSync(path.join(work, "absent.c"), withoutCarrier(seed, "static const char *root_authority_prelude(void) {", 'return "";'));
