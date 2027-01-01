@@ -313,7 +313,7 @@ cargo	invoke	2	required-today	required	tests/build_system.sh
 zig	-	0	-	-	-
 node	invoke	4	required-today	required	.github/workflows/pages.yml
 node	invoke	1	required-today	required	.github/workflows/windows-stage2.yml
-node	invoke	31	required-today	required	Taskfile.yml
+node	invoke	32	required-today	required	Taskfile.yml
 node	invoke	6	required-today	required	bin/kofun
 node	invoke	1	required-today	required	bootstrap/native/check-macho64-signed.sh
 node	invoke	1	required-today	required	bootstrap/native/check-macho64.sh
@@ -710,6 +710,7 @@ node	source	1	required-today	required	tests/wasm-list-v1/run.mjs
 node	source	1	required-today	required	tests/wasm-text-v1/run.mjs
 node	source	1	required-today	required	tests/wasm/wasi-command-clock-random-exit/check.mjs
 node	source	1	required-today	required	tests/wasm/wasi-command-memory/memory_check.mjs
+node	source	1	required-today	required	tests/wasm/wasi-command-preopen-read/check.mjs
 node	source	1	required-today	required	tests/wasm/wasi-command-stdio/check.mjs
 node	source	1	required-today	required	tests/wasm/wasi-command/inspect.mjs
 node	source	1	required-today	required	tests/wasm/wasi-command/program.mjs
@@ -742,6 +743,7 @@ node	source	1	required-today	required	tooling/typed-sidecar/emit-stage2-v2.mjs
 node	source	1	required-today	required	tooling/typed-sidecar/emit-stage2.mjs
 node	source	1	required-today	required	tooling/typed-sidecar/from-stage2.mjs
 node	source	1	required-today	required	tooling/typed-sidecar/ownership-view.mjs
+node	source	1	required-today	required	tooling/wasi-command/preopen-host.mjs
 node	source	1	required-today	required	tooling/wasi-command/validate-manifest.mjs
 python	invoke	6	required-today	off-path	scripts/graphify.sh
 python	invoke	1	required-today	required	tests/conformance/int-bits-lowering/check.sh

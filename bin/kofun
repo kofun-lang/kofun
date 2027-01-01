@@ -17,6 +17,7 @@ WASM_LIST_PROFILE_H="$ROOT/bootstrap/wasm/list_profile.h"
 WASM_WASI_MEMORY_H="$ROOT/bootstrap/wasm/wasi_command_memory.h"
 WASM_WASI_STDIO_H="$ROOT/bootstrap/wasm/wasi_command_stdio.h"
 WASM_WASI_EFFECTS_H="$ROOT/bootstrap/wasm/wasi_command_effects.h"
+WASM_WASI_PREOPEN_H="$ROOT/bootstrap/wasm/wasi_command_preopen.h"
 WASM_COMPILER="$WASM_BUILD_DIR/kofun-wasm-core"
 STAGE2_BUILD_DIR=${KOFUN_STAGE2_BUILD_DIR:-"$ROOT/build/stage2"}
 STAGE2_SEED_C="$ROOT/bootstrap/stage2/compiler.c"
@@ -178,7 +179,8 @@ ensure_wasm_compiler() (
        [ "$WASM_LIST_PROFILE_H" -nt "$WASM_COMPILER" ] ||
        [ "$WASM_WASI_MEMORY_H" -nt "$WASM_COMPILER" ] ||
        [ "$WASM_WASI_STDIO_H" -nt "$WASM_COMPILER" ] ||
-       [ "$WASM_WASI_EFFECTS_H" -nt "$WASM_COMPILER" ]
+       [ "$WASM_WASI_EFFECTS_H" -nt "$WASM_COMPILER" ] ||
+       [ "$WASM_WASI_PREOPEN_H" -nt "$WASM_COMPILER" ]
     then
         staging=$(mktemp -d "$WASM_BUILD_DIR/.publish.XXXXXX") || exit 1
         trap 'rm -rf "$staging"' 0 1 2 15
@@ -1140,7 +1142,7 @@ build_wasm_file() (
         # cannot otherwise tell from a matching one. $5 is the manifest's page
         # ceiling (#1297), which becomes the module's memory maximum.
         if test -n "${4:-}"; then
-            "$WASM_COMPILER" --wasi-command1 "$1" "$temporary" "$4" "$5" "$6" "$7"
+            "$WASM_COMPILER" --wasi-command1 "$1" "$temporary" "$4" "$5" "$6" "$7" "$8"
         else
             "$WASM_COMPILER" --wasi-command1 "$1" "$temporary"
         fi
@@ -1605,6 +1607,7 @@ $2"
                     manifest_pages=
                     manifest_streams=
                     manifest_effects=
+                    manifest_preopen=
                     if test -n "$wasi_manifest"; then
                         command -v node >/dev/null 2>&1 || {
                             printf '%s\n' \
@@ -1626,15 +1629,17 @@ $2"
                             awk '$1 == "stdio" { print $2 }')
                         manifest_effects=$(printf '%s\n' "$manifest_report" |
                             awk '$1 == "effects" { print $2 }')
+                        manifest_preopen=$(printf '%s\n' "$manifest_report" |
+                            awk '$1 == "preopenRead" { print $2 }')
                         manifest_digest=$(printf '%s\n' "$manifest_report" |
                             awk '$1 == "sha256" { print $2 }')
                         test -n "$manifest_digest" && test -n "$manifest_streams" &&
-                            test -n "$manifest_effects" || {
+                            test -n "$manifest_effects" && test -n "$manifest_preopen" || {
                             printf '%s\n' "kofun: incomplete WASI manifest report" >&2
                             exit 1
                         }
                     fi
-                    build_wasm_file "$input" "$output" wasi-command1 "$manifest_digest" "$manifest_pages" "$manifest_streams" "$manifest_effects"
+                    build_wasm_file "$input" "$output" wasi-command1 "$manifest_digest" "$manifest_pages" "$manifest_streams" "$manifest_effects" "$manifest_preopen"
                     ;;
                 x86_64-linux|aarch64-linux)
                     build_native_file "$input" "$output" "$target" "$debug"

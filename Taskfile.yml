@@ -1130,6 +1130,11 @@ tasks:
     cmds:
       - "node tests/wasm/wasi-command-clock-random-exit/check.mjs"
 
+  wasi-command-preopen-read:
+    desc: "Verify bounded WASI reads from explicit preopens, path checks, rights and file cleanup"
+    cmds:
+      - "node tests/wasm/wasi-command-preopen-read/check.mjs"
+
   wasi-command-profile:
     desc: "Verify the reserved WASI command capability profile and reference host"
     cmds:
@@ -2006,6 +2011,7 @@ tasks:
             wasi-command-memory \
             wasi-command-stdio \
             wasi-command-clock-random-exit \
+            wasi-command-preopen-read \
             adt-match-v2-contract \
             adt-match-c11 \
             adt-match-results \
