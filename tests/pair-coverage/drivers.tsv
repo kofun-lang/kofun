@@ -217,6 +217,7 @@ wasi-command-backend-shell
 wasi-command-memory
 wasi-command-profile
 wasi-command-projection-contract
+wasi-command-stdio
 wasi-host-matrix-policy
 wasm
 wasm-host-abi

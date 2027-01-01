@@ -313,7 +313,7 @@ cargo	invoke	2	required-today	required	tests/build_system.sh
 zig	-	0	-	-	-
 node	invoke	4	required-today	required	.github/workflows/pages.yml
 node	invoke	1	required-today	required	.github/workflows/windows-stage2.yml
-node	invoke	29	required-today	required	Taskfile.yml
+node	invoke	30	required-today	required	Taskfile.yml
 node	invoke	6	required-today	required	bin/kofun
 node	invoke	1	required-today	required	bootstrap/native/check-macho64-signed.sh
 node	invoke	1	required-today	required	bootstrap/native/check-macho64.sh
@@ -709,6 +709,7 @@ node	source	1	required-today	unknown	tests/verify-shards/partition.mjs
 node	source	1	required-today	required	tests/wasm-list-v1/run.mjs
 node	source	1	required-today	required	tests/wasm-text-v1/run.mjs
 node	source	1	required-today	required	tests/wasm/wasi-command-memory/memory_check.mjs
+node	source	1	required-today	required	tests/wasm/wasi-command-stdio/check.mjs
 node	source	1	required-today	required	tests/wasm/wasi-command/inspect.mjs
 node	source	1	required-today	required	tests/wasm/wasi-command/run.mjs
 node	source	1	required-today	required	tests/wasm/wasi-command/validate.mjs

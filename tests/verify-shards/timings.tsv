@@ -208,6 +208,7 @@ wasi-command-backend-shell	1046095413
 wasi-command-memory	8309112909
 wasi-command-profile	379357427
 wasi-command-projection-contract	455923347
+wasi-command-stdio	6746425923
 wasi-host-matrix-policy	261209990
 wasm	31479114771
 wasm-host-abi	2540974383

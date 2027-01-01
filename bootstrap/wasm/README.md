@@ -138,16 +138,81 @@ status is refused before publishing the module.
 task wasi-command-backend-shell
 ```
 
+## Bounded standard streams
+
+A root-aware command can read stdin and write stdout or stderr. For example,
+this program copies at most 8,192 bytes. Each operation returns a checked
+result. This example stops on either error. Normal exit is still zero.
+
+```kofun
+fn main(take root: RootAuthority) -> Int {
+    let input = Stdin.authorize(edit root)
+    let output = Stdout.authorize(edit root)
+    let r = Stdin.read(edit input, 8192)
+    match take r {
+        Ok(data) => {
+            let sent = Stdout.write(edit output, data)
+            match take sent { Ok(_) => {}, Err(e) => { return 0 }, }
+        },
+        Err(e) => { return 0 },
+    }
+    return 0
+}
+```
+
+Save the program as `echo.kofun`. From the repository root, write the
+[canonical manifest](../../spec/wasi-command-projection-v1/PROFILE.md)
+with only the required grants and build it.
+
+```sh
+node --input-type=module > streams.json <<'JS'
+import { canonical, makeManifest } from "./spec/wasi-command-profile-v1/model.mjs";
+const grants = makeManifest(["stdin", "stdout"]);
+process.stdout.write(canonical({ ...grants, memoryPages: 1 }));
+JS
+bin/kofun build echo.kofun --target wasm32-wasi-command1 \
+    --wasi-manifest streams.json -o echo.wasm
+task wasi-command-stdio
+```
+
+| Operation | Checked behavior |
+| --- | --- |
+| `Stdin.authorize(edit root)`, `Stdout.authorize(edit root)`, `Stderr.authorize(edit root)` | Derive each handle at most once, in the outer block of root-aware main. |
+| `Stdin.read(edit input, n)` | Read up to a literal bound of 0 through 65,536 bytes or EOF. The result is `Result[Bytes, IoError]`. |
+| `Stdout.write(edit output, data)`, `Stderr.write(edit error, data)` | Borrow Bytes and write to completion. The result is `Result[Unit, IoError]`. |
+| `Bytes.from_utf8("ok\n")`, `Bytes.length(data)` | Encode a validated UTF-8 literal, or get a byte count. Input stays raw, including zero bytes and invalid UTF-8. |
+| `IoError.errno(e)` | Observes the bounded host errno on failure. Zero identifies WriteZero, a write that made no progress with bytes pending. |
+| `Stdout.release(take output)` and peers | End the local handle's lifetime. Using it again is a compile error. Scope exit drops live handles. |
+
+Bind operations with `let`. Consume a result once with `match take` in the
+same block. Both arms are required. A read error exposes no partial Bytes.
+A failed write can leave a prefix at the destination. Bytes, handles and
+results are local to this command subset. They cannot enter Int expressions
+or cross ordinary helper signatures.
+
+The compiler checks grants at each operation. Descriptors 0, 1 and 2 are
+borrowed from the host and never closed or rebound. Reads require
+`fd_read`. Both outputs use `fd_write` with separate grants. The command
+uses no preopen or `fd_close`. Each call transfers at most two 1,024-byte
+vectors. The next request starts at the actual count returned. An invalid
+count or errno outside the Preview 1 range traps.
+
+Each byte object has a distinct aligned extent within the page ceiling.
+The compiler reserves the sum of the literal lengths and read bounds,
+including headers, alignment and vector scratch space. A command that
+does not fit fails before publication. The adapter keeps no live host
+resource between calls. The host borrows memory during a call, copies
+observations, and discards the invocation on a trap or cancellation.
+
 ## WASI command memory
 
-`wasm32-wasi-command1` (#1296) emits the minimal Preview 1 command shape: one
-exported memory, `kofun_wasi_command_version`, `_start`, and no imports,
-because a program that reaches no checked operation must emit none. With a
+A command exports one memory, `kofun_wasi_command_version` and `_start`.
+A program without stream operations imports nothing. With a
 `--wasi-manifest`, the manifest's `memoryPages` becomes the module's memory
 maximum (#1297); without one the module keeps its single fixed page.
 
-`wasi_command_memory.h` is the adapter-private storage the operation slices
-(#1298–#1301) will hand to `wasi_snapshot_preview1`: byte sequences
+`wasi_command_memory.h` defines the storage layout used for Preview 1
+calls. The representations are byte sequences
 `{ u64 length; u8[] }`, pointer vectors `{ u64 count; u32[] }`, iovec vectors
 `{ u64 count; { u32 buf; u32 len }[] }` — all under the AggregateLayout v1
 header above, 8-aligned — plus a checked UTF-8 conversion and the
@@ -283,10 +348,9 @@ independently rather than implied here.
 `spec/wasi-command-profile-v1.md` reserves `wasm32-wasi-command1` and makes
 its command-capability boundary executable as a reference model, and
 `spec/wasi-command-projection-v1/PROFILE.md` decides which checked source
-operation reaches which import. This backend runs the operation-free command
-entrypoint and provides the command-memory carriers described above. It imports no
-`wasi_snapshot_preview1` function, refuses every host operation at its span,
-and claims no WASI capability.
+operation reaches which import. The command backend supports the bounded
+standard streams above. It does not implement arguments, environment access,
+preopens, clocks, randomness or explicit process exit.
 
 When linear-memory objects do arrive, their byte layout is already decided:
 `spec/aggregate-layout-v1.md` defines the `wasm32` target with 4-byte
