@@ -818,10 +818,10 @@ refuses_on source_order_carriers wasm32 \
     'kofun wasm32: line 6: wasm32 Core accepts only Int parameters' \
     'the Text/List[Int] carriers'
 refuses_on source_order_wide x86_64-linux \
-    'kofun native: unsupported function Core at byte 0: expected top-level native Core function' \
+    'kofun native: unsupported function Core at byte 0: native Core does not support `type` declarations (records, enums and ADTs)' \
     'the enum and record carriers'
 refuses_on source_order_wide wasm32 \
-    'kofun wasm32: line 1: wasm32 Core supports only top-level `fn` declarations' \
+    'kofun wasm32: line 1: wasm32 Core does not support `type` declarations (records, enums and ADTs)' \
     'the enum and record carriers'
 
 printf '%s\n' \

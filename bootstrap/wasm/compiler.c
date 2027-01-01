@@ -1473,6 +1473,10 @@ static bool parse_block(Parser *parser, int *first) {
  * again with `declare` true so each parameter becomes a local in source order
  * and a repeated name is caught. */
 static bool parse_signature(Parser *parser, Function *function, bool declare) {
+    if (parser->token.kind == TOKEN_IDENTIFIER && token_is(parser, "type")) {
+        parse_error(parser, "wasm32 Core does not support `type` declarations (records, enums and ADTs)");
+        return false;
+    }
     if (!expect_word(parser, "fn",
                      "wasm32 Core supports only top-level `fn` declarations")) {
         return false;
