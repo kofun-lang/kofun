@@ -1722,6 +1722,11 @@ static void function_skip_trivia(FunctionParser *parser) {
     }
 }
 
+/* Named so that a program whose only function is `main` reports it too: that
+ * program would otherwise fall through to the single-`main` parser. */
+static const char type_declaration_refusal[] =
+    "native Core does not support `type` declarations (records, enums and ADTs)";
+
 static void function_error(
     FunctionParser *parser,
     const char *format,
@@ -2119,6 +2124,11 @@ static bool function_headers(
             break;
         }
         size_t declaration_at = parser.cursor;
+        if (function_consume_word(&parser, "type")) {
+            parser.cursor = declaration_at;
+            function_error(&parser, "%s", type_declaration_refusal);
+            break;
+        }
         if (!function_consume_word(&parser, "fn")) {
             function_error(
                 &parser,
@@ -10403,7 +10413,9 @@ int main(int argc, char **argv) {
         function_error_text,
         &function_error_at
     );
-    if (!function_headers_ok && strstr(source, "->") != NULL) {
+    if (!function_headers_ok &&
+        (strstr(source, "->") != NULL ||
+         strcmp(function_error_text, type_declaration_refusal) == 0)) {
         fprintf(
             stderr,
             "kofun native: unsupported function Core at byte %zu: %s\n",

@@ -8,8 +8,8 @@
 #   unsupported  the backend really refuses. A scalar control compiles, and the
 #                same program plus one `type` declaration does not.
 #
-# The non-C backends refuse at the declaration and do not yet name ADT or match.
-# Naming them is a later slice of #1288.
+# The native and wasm32 backends name `type` declarations in the refusal. The
+# Stage 1 diagnostic does not yet; that is a later slice of #1288.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
@@ -49,6 +49,9 @@ printf '%s\n' 'fn one(x: Int) -> Int {' '    return x' '}' '' 'fn main() {' \
     printf '%s\n' 'type Reply =' '    | Pending' '    | Ready(value: Int)' ''
     cat "$WORK/control.kofun"
 } >"$WORK/declared.kofun"
+{
+    printf '%s\n' 'type Reply =' '    | Pending' '' 'fn main() {' '    print(1)' '}'
+} >"$WORK/single.kofun"
 
 # The stable text each backend gives for SOURCE, whose first `type` line is the
 # declaration being refused. Stage 1 reports byte 0 for this refusal, so for it
@@ -57,10 +60,10 @@ refusal() {
     case $1 in
         c11-stage1) printf 'error[EA103] at line 1, column 1 (byte 0): invalid Stage 1 Core type or scope' ;;
         native-x86_64 | native-aarch64)
-            printf 'unsupported function Core at byte %s: expected top-level native Core function' \
+            printf 'unsupported function Core at byte %s: native Core does not support `type` declarations (records, enums and ADTs)' \
                 "$(LC_ALL=C awk '/^type /{ print at + 0; exit } { at += length($0) + 1 }' "$2")" ;;
         wasm32-node)
-            printf 'line %s: wasm32 Core supports only top-level `fn` declarations' \
+            printf 'line %s: wasm32 Core does not support `type` declarations (records, enums and ADTs)' \
                 "$(awk '/^type /{ print NR; exit }' "$2")" ;;
         *) assert_fail "no pinned refusal for backend $1" ;;
     esac
@@ -92,6 +95,11 @@ for corpus in $CORPORA; do
             compile "$backend" "$WORK/control.kofun" "$WORK/$backend/control" ||
                 assert_fail "$backend control did not compile: $(cat "$WORK/$backend/control/out")"
             refuses "$backend" "$WORK/declared.kofun" "$WORK/$backend/declared" 'a type declaration'
+            # With `main` as the only function the native backends take another
+            # path, which has to name the declaration too. Stage 1 does not.
+            if test "$backend" != c11-stage1; then
+                refuses "$backend" "$WORK/single.kofun" "$WORK/$backend/single" 'a lone main'
+            fi
         fi
         # Every runnable case of the corpus is refused too, with no artifact.
         for source in "$ROOT/tests/conformance/$corpus"/*.kofun; do
