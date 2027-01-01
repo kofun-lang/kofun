@@ -27,6 +27,7 @@ atomic-publish-if-absent-decision
 atomic-write-authority-contract
 audited-claim
 authority-affine-state
+authority-audit-metadata
 authority-entrypoint
 authority-structural-kind
 authority-type-carrier

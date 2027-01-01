@@ -136,6 +136,13 @@ artifact. `kofun.packages.lock` pins its SHA-256, and the resolver verifies the
 bytes before exposing the content-addressed cache entry to the existing C ABI
 link path. `--package` cannot select host C or C ABI implicitly.
 
+The same manifest may carry the authority declaration of RFC-0002:
+`[capabilities]` (`environment-read`), `[[capability-attenuation]]`
+(`dependency`, `kind`, `keys`) and `[trusted]` (`capability-bypasses`).
+`kofun package audit` validates it and prints the generated view. It is an
+audit declaration, not a grant: it does not change what is locked or fetched,
+and it neither allows nor refuses any program.
+
 This is not yet a source-package builder or a transitive dependency solver.
 That limitation matches the compiler's current external-code surface: exact
 native library files passed to `--link-library`. The manifest, lock format,

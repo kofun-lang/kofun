@@ -105,7 +105,7 @@ export const GROUPS = Object.freeze([
             'preflight',
             'task-help', 'gate-reachability', 'optional-tool-skips', 'discovery', 'discovery-sanitizer-reuse',
             'cli-framework', 'native-cli-action-binding-decision', 'tui-framework', 'build-system',
-            'verify-object-reuse', 'compile-census', 'packages', 'typed-sidecar-spec', 'typed-sidecar-codec',
+            'verify-object-reuse', 'compile-census', 'packages', 'authority-audit-metadata', 'typed-sidecar-spec', 'typed-sidecar-codec',
             'typed-sidecar-captures', 'typed-sidecar-projector', 'upgrade-patch', 'documentation-index', 'ownership-view',
             'workspace-upgrade-transaction-decision',
             'artifact-qualification', 'lsp', 'roadmap',
