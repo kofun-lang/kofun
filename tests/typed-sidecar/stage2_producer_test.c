@@ -1337,6 +1337,32 @@ static void check_function_sequence(void) {
     free(first);
 }
 
+/* Equal-size projections exercise the lexer's address-keyed memos. */
+static void check_combined_sequence(void) {
+    static const char a[] = "pub type Box[T]={v:T}\npub fn id[T](ab:T)->T{return ab}";
+    static const char b[] = "pub fn id[T](x:T)->T{return x}\npub type Box[T]={v:T}  ";
+    static const char bad[] = "pub fn id[T](x:T)->T{return z}\npub type Box[T]={v:T}  ";
+    CHECK(sizeof(a) == sizeof(b) && sizeof(a) == sizeof(bad));
+    size_t n = 0, m = 0, rejected = 37;
+    const char *label = NULL;
+    CHECK(!kofun_stage2_nominal_envelope(
+        (const uint8_t *)a, sizeof(a) - 1, "provider.kofun", &rejected));
+    CHECK(!kofun_stage2_function_envelope(
+        (const uint8_t *)b, sizeof(b) - 1, "provider.kofun", &rejected));
+    uint8_t *first = kofun_stage2_combined_envelope(
+        (const uint8_t *)a, sizeof(a) - 1, "provider.kofun", &n, &label);
+    CHECK(first && n && label && !strcmp(label, "combined"));
+    label = NULL;
+    CHECK(!kofun_stage2_combined_envelope(
+        (const uint8_t *)bad, sizeof(bad) - 1, "provider.kofun", &rejected, &label));
+    CHECK(rejected == 37 && !label);
+    uint8_t *renamed = kofun_stage2_combined_envelope(
+        (const uint8_t *)b, sizeof(b) - 1, "provider.kofun", &m, NULL);
+    CHECK(renamed && n == m && !memcmp(first, renamed, n));
+    free(renamed);
+    free(first);
+}
+
 int main(int argc, char **argv) {
     static const char *valid_paths[] = {
         "src/main.kofun",
@@ -1364,6 +1390,7 @@ int main(int argc, char **argv) {
     CHECK(argc == 10);
     check_nominal_sequence();
     check_function_sequence();
+    check_combined_sequence();
     valid_source = read_file(argv[1], &valid_length);
     invalid_source = read_file(argv[2], &invalid_length);
 

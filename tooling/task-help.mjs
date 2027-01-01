@@ -92,6 +92,7 @@ export const GROUPS = Object.freeze([
             'semantic-identity',
             'kif-module-trust-profile', 'kif-generics-profile', 'kif-generics-codec',
             'kif-generics-nominal-producer', 'kif-generics-nominal-reader', 'kif-generics-function-templates',
+            'kif-generics-combined',
             'visibility-spec', 'visibility-syntax', 'visibility-access',
             're-exports-spec', 'aggregate-layout', 'reuse-candidate'
         ]

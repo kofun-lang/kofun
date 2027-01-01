@@ -78,7 +78,8 @@ export function refusalCases() {
     reject("named-module", "module demo.provider", box);
     reject("public-function", box, "pub fn visible(x: Int) -> Int { return x }");
     reject("internal-function", "internal fn local(x: Int) -> Int { return x }", box);
-    reject("generic-function", box, "pub fn identity[T](x: T) -> T { return x }");
+    // Box with a valid generic function is a combined provider. The
+    // combined gate still checks the single-profile refusals in both orders.
     reject("module-constant", box, "let LIMIT = 42");
     reject("plain-record", box, "pub type Point = { x: Int }");
     reject("plain-adt", box, "internal type Flag = | Off | On");
