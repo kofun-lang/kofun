@@ -153,6 +153,8 @@ cc	invoke	5	required-today	optional	tests/conformance/adt-exhaustiveness/run.sh
 cc	invoke	1	required-today	required	tests/conformance/adt-match-c11/check.sh
 cc	invoke	1	required-today	required	tests/conformance/adt-match-c11/runner.mjs
 cc	invoke	1	required-today	required	tests/conformance/adt-match-results/check.sh
+cc	invoke	1	required-today	required	tests/conformance/adt-match-seeded/check.mjs
+cc	invoke	1	required-today	required	tests/conformance/adt-match-seeded/check.sh
 cc	invoke	2	required-today	required	tests/conformance/adt-pattern-hir/check.sh
 cc	invoke	1	required-today	required	tests/conformance/adt-pattern-hir/execute.mjs
 cc	invoke	1	required-today	required	tests/conformance/adt-pattern-ownership/check.sh
@@ -358,6 +360,7 @@ node	invoke	1	required-today	required	tests/backlog/check.sh
 node	invoke	3	required-today	required	tests/backlog/self-test.sh
 node	invoke	1	required-today	required	tests/conformance/adt-match-c11/check.sh
 node	invoke	1	required-today	required	tests/conformance/adt-match-results/check.sh
+node	invoke	1	required-today	required	tests/conformance/adt-match-seeded/check.sh
 node	invoke	1	required-today	required	tests/conformance/adt-pattern-hir/check.sh
 node	invoke	1	required-today	required	tests/conformance/adt-pattern-ownership/check.sh
 node	invoke	1	required-today	required	tests/conformance/adt-usefulness-stage2/check.sh
@@ -565,6 +568,8 @@ node	source	1	required-today	required	tests/conformance/adt-match-results/check.
 node	source	1	required-today	required	tests/conformance/adt-match-results/families.mjs
 node	source	1	required-today	required	tests/conformance/adt-match-results/joins.mjs
 node	source	1	required-today	required	tests/conformance/adt-match-results/model.mjs
+node	source	1	required-today	required	tests/conformance/adt-match-seeded/cases.mjs
+node	source	1	required-today	required	tests/conformance/adt-match-seeded/check.mjs
 node	source	1	required-today	required	tests/conformance/adt-pattern-hir/check.mjs
 node	source	1	required-today	required	tests/conformance/adt-pattern-hir/execute.mjs
 node	source	1	required-today	required	tests/conformance/adt-pattern-hir/expected.mjs
@@ -872,6 +877,7 @@ shell-build-driver	source	1	required-today	required	tests/cli_stage2_outcomes.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt-exhaustiveness/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt-match-c11/check.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt-match-results/check.sh
+shell-build-driver	source	1	required-today	required	tests/conformance/adt-match-seeded/check.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt-matrix/check.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt-pattern-hir/check.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/adt-pattern-ownership/check.sh

@@ -3,6 +3,7 @@ adt-exhaustiveness	10924402202
 adt-match-c11	445029910007
 adt-match-matrix	163734210257
 adt-match-results	268263319571
+adt-match-seeded	90000000000
 adt-match-v2-contract	330168696
 adt-pattern-hir	60466787146
 adt-pattern-ownership	117945124464

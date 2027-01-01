@@ -12,6 +12,7 @@ adt-exhaustiveness
 adt-match-c11
 adt-match-matrix
 adt-match-results
+adt-match-seeded
 adt-match-v2-contract
 adt-pattern-hir
 adt-pattern-ownership

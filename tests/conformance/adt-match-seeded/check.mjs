@@ -1,0 +1,144 @@
+import assert from "node:assert/strict";
+import { execFile, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { bytes, loadCompiler, text } from "../../../bootstrap/stage2/host-driver.mjs";
+import { analyse, features, sample } from "./cases.mjs";
+
+const [work, root] = process.argv.slice(2);
+const requested = process.env.KOFUN_ADT_SEEDS;
+const range = /^(\d+)(?:-(\d+))?$/.exec(requested || "1-160");
+assert.ok(range, "KOFUN_ADT_SEEDS is a seed or a range such as 40-80");
+const first = Number(range[1]), last = Number(range[2] ?? range[1]);
+assert.ok(first <= last, "empty seed range");
+const seeds = Array.from({ length: last - first + 1 }, (_, i) => first + i);
+const run = promisify(execFile);
+const EXTENSIONS = [".c", ".ir", ".tokens"];
+
+async function outcome(file, args, cwd) {
+    try {
+        const { stdout, stderr } = await run(file, args, { cwd, encoding: "utf8", maxBuffer: 16 << 20, timeout: 120000 });
+        return { status: 0, stdout, stderr };
+    } catch (error) {
+        return { status: error.code, signal: error.signal, stdout: error.stdout, stderr: error.stderr };
+    }
+}
+
+// The flat enum check keeps its own wording. It must still name the same arm,
+// or the same missing constructors. Returns whether the general check spoke.
+function checkDiagnostic(c, out) {
+    const { redundant, missing, root: open } = c.verdict;
+    if (redundant) {
+        const span = c.spans[redundant.arm];
+        const [start, end] = redundant.alt === null ? span.arm : span.alts[redundant.alt];
+        const general = `error[E2S26]: unreachable match ${redundant.alt === null ? "arm" : "alternative"} at bytes ${start}..${end}\n`;
+        const flat = out.startsWith("error[E2S26]: ") && out.endsWith(` at byte ${start}\n`);
+        assert.ok(out === general || flat, `expected ${general}received ${out}`);
+        return out === general;
+    } else {
+        const general = out.includes("missing pattern `" + missing + "`");
+        const flat = out.includes("missing constructors " + open.join(", ") + " at byte");
+        assert.ok(out.startsWith("error[E2S25]: ") && (general || flat),
+            `expected E2S25 for ${missing}, received ${out}`);
+        return general;
+    }
+}
+
+async function check(c) {
+    const directory = path.join(work, String(c.seed));
+    fs.mkdirSync(directory);
+    const local = name => path.join(directory, name);
+    const input = local("case.kofun");
+    const products = EXTENSIONS.map(e => local("case" + e));
+    fs.writeFileSync(input, c.source);
+    const rejected = Boolean(c.verdict.redundant || c.verdict.missing);
+    if (rejected) for (const f of products) fs.writeFileSync(f, "previous\n");
+    const built = await outcome(path.join(work, "seed"), ["--compile-outcome", input, ...products]);
+    assert.equal(built.stderr, "");
+    if (rejected) {
+        assert.equal(built.status, 1, built.stdout);
+        // The flat check publishes its structural IR and tokens before it
+        // refuses. Neither check may replace the C.
+        const kept = checkDiagnostic(c, built.stdout) ? products : products.slice(0, 1);
+        for (const f of kept) assert.equal(fs.readFileSync(f, "utf8"), "previous\n", "a refusal changed " + f);
+        return built.stdout;
+    }
+    assert.equal(built.status, 0, "refused a valid match: " + built.stdout);
+    const builds = [["O0", "-O0"], ["O2", "-O2", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]];
+    for (const [name, ...options] of builds) {
+        const program = local(name);
+        const cc = await outcome(process.env.CC || "cc", ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
+            ...options, "-I" + path.join(root, "bootstrap/stage2"), products[0], "-o", program]);
+        assert.equal(cc.status, 0, cc.stderr);
+        const ran = await outcome(program, [], directory);
+        assert.equal(ran.status, 0, name + " " + ran.stderr);
+        assert.equal(ran.stderr, "", name);
+        assert.deepEqual(ran.stdout.trim().split("\n").map(Number), c.expected, name + " results");
+    }
+    return null;
+}
+
+const cases = seeds.map(sample);
+const failures = [];
+const refusals = new Map();
+let next = 0;
+await Promise.all(Array.from({ length: Math.min(8, os.availableParallelism()) }, async () => {
+    while (next < cases.length) {
+        const c = cases[next++];
+        try { refusals.set(c.seed, await check(c)); }
+        catch (error) { failures.push({ seed: c.seed, message: error.message }); }
+    }
+}));
+failures.sort((a, b) => a.seed - b.seed);
+for (const f of failures.slice(0, 5)) {
+    console.error(`FAIL seed ${f.seed}: ${f.message.slice(0, 600)}\n--- replay: KOFUN_ADT_SEEDS=${f.seed} task adt-match-seeded\n${cases[f.seed - first].source}`);
+}
+assert.equal(failures.length, 0, `${failures.length} of ${cases.length} seeds failed`);
+
+// The maintained Kofun source must publish the same bytes as the C seed.
+let printed;
+const host = loadCompiler({
+    print(value) { printed += text(value) + "\n"; },
+    validate(source) {
+        const file = path.join(work, "validate.kofun");
+        fs.writeFileSync(file, Buffer.from(source, "latin1"));
+        const result = spawnSync(path.join(work, "validator"), ["--validate", file], { encoding: "utf8" });
+        assert.equal(result.status, 0, result.stderr);
+        return bytes(result.stdout.trimEnd());
+    },
+});
+let compared = 0;
+for (const c of cases.filter((_, i) => i % 12 === 0)) {
+    const directory = path.join(work, String(c.seed));
+    const input = path.join(directory, "case.kofun");
+    const products = EXTENSIONS.map(e => path.join(directory, "hosted" + e));
+    printed = "";
+    const refusal = refusals.get(c.seed);
+    assert.equal(Number(host.compile_file(...[input, ...products].map(bytes))), refusal ? 1 : 0, `seed ${c.seed}: ${printed}`);
+    if (refusal) assert.equal(printed, refusal, `seed ${c.seed}`);
+    else for (const [i, e] of EXTENSIONS.entries())
+        assert.deepEqual(fs.readFileSync(products[i]), fs.readFileSync(path.join(directory, "case" + e)), `seed ${c.seed} ${e}`);
+    ++compared;
+}
+
+const count = kind => cases.filter(c => kind === "accepted"
+    ? !c.verdict.missing && !c.verdict.redundant : c.verdict[kind]).length;
+const summary = ["accepted", "missing", "redundant"].map(k => [k, count(k)]);
+if (!requested) {
+    // Generator drift must not leave a gate that passes on nothing.
+    for (const [kind, n] of summary) assert.ok(n >= 25, `only ${n} ${kind} cases`);
+    const accepted = cases.filter(c => c.expected.length).map(features);
+    for (const key of ["guard", "alternative", "nested", "binding", "valued"])
+        assert.ok(accepted.filter(f => f[key]).length >= 5, "too few accepted cases with " + key);
+    // The compiler agreed with the oracle on every seed above, so a broken
+    // rule that changes a verdict here is a rule these seeds can catch.
+    for (const mutant of ["guards-cover", "reverse-order"]) {
+        assert.ok(cases.some(c => JSON.stringify(analyse(c.decls, c.list, mutant)) !== JSON.stringify(c.verdict)),
+            mutant + " changes no verdict");
+    }
+}
+console.log(`PASS: seeds ${first}..${last} agree with the oracle (${summary.map(([k, n]) => n + " " + k).join(", ")}), ` +
+    `${cases.reduce((n, c) => n + c.expected.length, 0)} calls at -O0 and -O2 with sanitizers`);
+console.log(`PASS: ${compared} of them are byte-identical through the maintained Kofun source`);
