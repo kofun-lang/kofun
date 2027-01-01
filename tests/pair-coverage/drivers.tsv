@@ -216,6 +216,7 @@ visibility-syntax
 wasi-command-backend-shell
 wasi-command-clock-random-exit
 wasi-command-memory
+wasi-command-preopen-read
 wasi-command-profile
 wasi-command-projection-contract
 wasi-command-stdio

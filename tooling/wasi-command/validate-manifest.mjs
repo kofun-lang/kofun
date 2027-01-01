@@ -62,7 +62,7 @@ if (parsed.profile !== 'wasm32-wasi-command1') {
 // wrote.
 try {
     // Check the manifest alone. Only the source checker can decide which
-    // grants are used. Both masks come from the same bytes as the digest.
+    // grants are used. All grants come from the same bytes as the digest.
     const result = project(
         { reachable: [] },
         { capabilities: parsed.capabilities, memoryPages: parsed.memoryPages },
@@ -79,6 +79,7 @@ try {
     const effects = Number(parsed.capabilities['monotonic-clock']) |
         (Number(parsed.capabilities.random) << 1) | (Number(parsed.capabilities.exit) << 2)
     process.stdout.write(`effects ${effects}\n`)
+    process.stdout.write(`preopenRead ${Number(parsed.capabilities['preopen-read'])}\n`)
     // Bind exactly the bytes whose grants were checked, even if the path changes.
     process.stdout.write(`sha256 ${createHash('sha256').update(bytes).digest('hex')}\n`)
 } catch (error) {

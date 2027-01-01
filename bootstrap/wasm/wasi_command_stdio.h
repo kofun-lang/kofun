@@ -1,4 +1,4 @@
-/* #1299 and #1300 share the command-only handle, Bytes and Result checker.
+/* Streams, effects and preopened files share the handle, Bytes and Result checker.
  * The root slot never crosses a host call.
  * There are no loops or recursive calls to main in this source profile.
  * Each byte object therefore needs at most one slice per invocation. */
@@ -12,6 +12,10 @@ enum {
     STREAM_WRITE_ZERO = 65536
 };
 
+static bool preopen_name(const uint8_t *bytes, size_t length, bool guest);
+static bool parse_preopen(Parser *p, size_t line, Statement *step, StreamValue *value);
+static void emit_preopen(const Parser *p, const Statement *step, Buffer *body);
+
 static int command_authority(const Parser *p) {
     if (token_is(p, "Stdin")) return 0;
     if (token_is(p, "Stdout")) return 1;
@@ -19,6 +23,7 @@ static int command_authority(const Parser *p) {
     if (token_is(p, "MonotonicClock")) return COMMAND_CLOCK;
     if (token_is(p, "Random")) return COMMAND_RANDOM;
     if (token_is(p, "Exit")) return COMMAND_EXIT;
+    if (token_is(p, "Preopen")) return COMMAND_PREOPEN;
     return -1;
 }
 
@@ -80,9 +85,10 @@ static bool stream_storage(Parser *p, StreamValue *value, size_t size) {
     return true;
 }
 
-static bool stream_literal(Parser *p, StreamValue *value) {
+static bool stream_literal(Parser *p, StreamValue *value, bool guest) {
     if (p->token.kind != TOKEN_TEXT) {
-        parse_error(p, "Bytes.from_utf8 requires a Text literal");
+        parse_error(p, guest ? "Preopen.authorize requires a literal guest name" :
+                               "Bytes.from_utf8 requires a Text literal");
         return false;
     }
     const char *start = p->token.start + 1;
@@ -108,6 +114,12 @@ static bool stream_literal(Parser *p, StreamValue *value) {
         free(decoded.data);
         return false;
     }
+    if (guest && !preopen_name(decoded.data, decoded.length, true)) {
+        parse_error(p, "Preopen.authorize requires an absolute guest alias of 2..255 bytes");
+        free(decoded.data);
+        return false;
+    }
+    value->relative_name = !guest && preopen_name(decoded.data, decoded.length, false);
     value->kind = VALUE_BYTES;
     if (!stream_storage(p, value, decoded.length)) {
         free(decoded.data);
@@ -145,6 +157,9 @@ static bool command_derive(Parser *p, int fd, StreamValue *value) {
         parse_error(p, "a command authority can only be derived once");
         return false;
     }
+    if (fd == COMMAND_PREOPEN &&
+        (!expect(p, TOKEN_COMMA, "expected a preopen guest alias") ||
+         !stream_literal(p, value, true))) return false;
     p->streams.derived |= 1u << fd;
     value->kind = VALUE_HANDLE;
     value->descriptor = (uint32_t)fd;
@@ -240,6 +255,8 @@ static int parse_command_binding(Parser *p, const char *name, size_t length) {
     if (fd >= 0) {
         if (consume_word(p, "authorize")) {
             if (!command_derive(p, fd, &value)) return -1;
+        } else if (fd == COMMAND_PREOPEN) {
+            if (!parse_preopen(p, line, &step, &value)) return -1;
         } else if (fd == COMMAND_EXIT) {
             parse_error(p, "Exit.exit terminates the command and cannot be bound");
             return -1;
@@ -252,9 +269,9 @@ static int parse_command_binding(Parser *p, const char *name, size_t length) {
         }
     } else if (is_bytes && consume_word(p, "from_utf8")) {
         if (!expect(p, TOKEN_LEFT_PAREN, "expected Bytes.from_utf8 literal") ||
-            !stream_literal(p, &value)) return -1;
+            !stream_literal(p, &value, false)) return -1;
     } else {
-        bool kind = error == VALUE_CLOCK_ERROR && token_is(p, "kind");
+        bool kind = !is_bytes && error != VALUE_RANDOM_ERROR && token_is(p, "kind");
         const char *method = is_bytes ? "length" : kind ? "kind" : "errno";
         if (!expect_word(p, method, "unsupported command value operation") ||
             !expect(p, TOKEN_LEFT_PAREN, "expected command value argument")) return -1;
@@ -263,11 +280,16 @@ static int parse_command_binding(Parser *p, const char *name, size_t length) {
                               error == VALUE_RANDOM_ERROR ? "expected RandomError" : "expected IoError";
         int slot = stream_local(p, is_bytes ? VALUE_BYTES : error, message);
         if (slot < 0) return -1;
-        step.kind = is_bytes ? STATEMENT_BYTE_LENGTH : kind ? STATEMENT_CLOCK_KIND : STATEMENT_ERRNO;
+        step.kind = is_bytes ? STATEMENT_BYTE_LENGTH : kind ? STATEMENT_ERROR_KIND : STATEMENT_ERRNO;
         step.stream = p->bindings[slot].stream;
     }
     if (!expect(p, TOKEN_RIGHT_PAREN, "expected end of command operation")) return -1;
-    if (p->streams.unreachable) step.kind = STATEMENT_STREAM_LOCAL;
+    /* Keep the file shape for the ownership checks even in a dead block. */
+    if (p->streams.unreachable) {
+        if (step.kind == STATEMENT_FILE_OPEN || step.kind == STATEMENT_FILE_READ)
+            step.stream.address = 0;
+        else step.kind = STATEMENT_STREAM_LOCAL;
+    }
     step.binding = commit_binding(p, name, length);
     p->bindings[step.binding].stream = value;
     return add_statement(p, step);
@@ -307,7 +329,8 @@ static int parse_command_action(Parser *p) {
 
 static bool command_result(ValueKind kind) {
     return kind == VALUE_READ_RESULT || kind == VALUE_WRITE_RESULT ||
-           kind == VALUE_CLOCK_RESULT || kind == VALUE_RANDOM_RESULT;
+           kind == VALUE_CLOCK_RESULT || kind == VALUE_RANDOM_RESULT ||
+           kind == VALUE_OPEN_RESULT;
 }
 
 static bool command_results_consumed(Parser *p, size_t scope) {
@@ -345,6 +368,10 @@ static int parse_command_match(Parser *p) {
         next_token(p);
         if (!expect(p, TOKEN_LEFT_PAREN, "expected a command Result payload")) return -1;
         size_t scope = p->binding_count;
+        if (ok && result.kind == VALUE_OPEN_RESULT && token_is(p, "_")) {
+            parse_error(p, "the Ok arm must bind the opened File");
+            return -1;
+        }
         if (!token_is(p, "_")) {
             if (ok && result.kind == VALUE_WRITE_RESULT) {
                 parse_error(p, "match a Unit write result with Ok(_)");
@@ -358,7 +385,9 @@ static int parse_command_match(Parser *p) {
                 return -1;
             int bound = commit_binding(p, p->token.start, p->token.length);
             StreamValue payload = result;
-            if (result.kind == VALUE_CLOCK_RESULT) {
+            if (result.kind == VALUE_OPEN_RESULT) {
+                payload.kind = ok ? VALUE_FILE : VALUE_IO_ERROR;
+            } else if (result.kind == VALUE_CLOCK_RESULT) {
                 payload.kind = ok ? VALUE_INT : VALUE_CLOCK_ERROR;
                 if (ok && !p->streams.unreachable) step.clock_payload = bound;
             } else if (result.kind == VALUE_RANDOM_RESULT) {
@@ -373,6 +402,12 @@ static int parse_command_match(Parser *p) {
         if (!expect(p, TOKEN_RIGHT_PAREN, "expected end of command Result pattern") ||
             !expect(p, TOKEN_FAT_ARROW, "expected => after command Result pattern") ||
             !parse_block(p, ok ? &step.body : &step.alternative)) return -1;
+        if (ok && result.kind == VALUE_OPEN_RESULT &&
+            (step.body < 0 || p->statements[step.body].kind != STATEMENT_FILE_READ ||
+             p->statements[step.body].stream.result_slot != (uint32_t)slot)) {
+            parse_error(p, "the Ok arm must begin with Preopen.read(take file, bound)");
+            return -1;
+        }
         p->binding_count = scope;
         if (i == 0 && !expect(p, TOKEN_COMMA, "expected comma between command Result arms")) return -1;
     }
@@ -428,6 +463,34 @@ static void command_extent(Buffer *b, const Parser *p, uint32_t ref,
     wcm_trap_if(b);
 }
 
+/* Clear the length as well as the requested byte range. A failed call
+ * cannot publish a partial result or retain the preceding invocation's data. */
+static void command_clear_bytes(Buffer *b, uint32_t ref, uint32_t length, uint32_t cursor) {
+    wcm_get(b, ref);
+    wcm_i64(b, 0);
+    wcm_memory(b, WCM_OP_I64_STORE, 3, 0);
+    wcm_i32(b, 0);
+    wcm_set(b, cursor);
+    wcm_block(b);
+    wcm_loop(b);
+    wcm_get(b, cursor);
+    wcm_get(b, length);
+    byte(b, WCM_OP_I32_GE_U);
+    wcm_br_if(b, 1);
+    wcm_get(b, ref);
+    wcm_get(b, cursor);
+    byte(b, OP_I32_ADD);
+    wcm_i32(b, 0);
+    wcm_memory(b, WCM_OP_I32_STORE8, 0, WCM_HEADER_BYTES);
+    wcm_get(b, cursor);
+    wcm_i32(b, 1);
+    byte(b, OP_I32_ADD);
+    wcm_set(b, cursor);
+    wcm_br(b, 0);
+    wcm_end(b);
+    wcm_end(b);
+}
+
 static void command_errno(Buffer *b, uint32_t result) {
     wcm_tee(b, result);
     wcm_i32(b, UINT16_MAX);
@@ -442,7 +505,29 @@ static Buffer stream_body(const Parser *p, bool reading, uint32_t import) {
     wcm_locals(b, SLOTS - 3, 0);
     /* Authorize the descriptor separately even when both outputs share
      * fd_write. Only the streams used in this command are reachable. */
-    if (reading) {
+    bool files = command_uses(p, HOST_PATH_OPEN);
+    if (reading && files) {
+        /* A preopen grant cannot authorize stdin. Only the exact open
+         * result can be used for a file transfer. */
+        wcm_get(b, FD);
+        wcm_if(b);
+        wcm_get(b, FD);
+        wcm_i32(b, 4);
+        byte(b, WCM_OP_I32_LT_U);
+        wcm_trap_if(b);
+        wcm_get(b, FD);
+        wcm_i32(b, p->streams.preopen_scratch);
+        wcm_memory(b, WCM_OP_I32_LOAD, 2, 0);
+        byte(b, OP_I32_NE);
+        wcm_trap_if(b);
+        byte(b, OP_ELSE);
+        if (!(p->streams.used & 1u)) byte(b, OP_UNREACHABLE);
+        wcm_get(b, CAPACITY);
+        wcm_i32(b, STREAM_LIMIT);
+        byte(b, OP_I32_GT_U);
+        wcm_trap_if(b);
+        wcm_end(b);
+    } else if (reading) {
         wcm_get(b, FD);
         wcm_trap_if(b);
     } else {
@@ -459,8 +544,10 @@ static Buffer stream_body(const Parser *p, bool reading, uint32_t import) {
         wcm_trap_if(b);
     }
 
-    command_extent(b, p, REF, CAPACITY,
-                   !reading && command_uses(p, HOST_RANDOM) ? RANDOM_LIMIT : STREAM_LIMIT);
+    uint32_t limit = STREAM_LIMIT;
+    if (reading && files) ++limit;
+    if (!reading && command_uses(p, HOST_RANDOM)) limit = RANDOM_LIMIT;
+    command_extent(b, p, REF, CAPACITY, limit);
     if (reading) {
         wcm_get(b, REF);
         wcm_i64(b, 0);
@@ -587,6 +674,10 @@ static void emit_command_statement(const Emitter *emitter, const Statement *step
     switch (step->kind) {
     case STATEMENT_STREAM_LOCAL:
         return; /* checked handle, release or constant data */
+    case STATEMENT_FILE_OPEN:
+    case STATEMENT_FILE_READ:
+        emit_preopen(p, step, body);
+        return;
     case STATEMENT_TRANSFER: {
         HostField field = value->descriptor == 0 ? HOST_READ : HOST_WRITE;
         wcm_i32(body, value->descriptor);
@@ -640,9 +731,9 @@ static void emit_command_statement(const Emitter *emitter, const Statement *step
         wcm_memory(body, WCM_OP_I64_LOAD, 3, 0);
         wcm_set(body, (uint32_t)step->binding);
         return;
-    case STATEMENT_CLOCK_KIND:
-        /* Host errno fits in the low 16 bits. The two semantic errors
-         * have distinct upper tags and no host detail. */
+    case STATEMENT_ERROR_KIND:
+        /* The low 16 bits hold the provider errno. Upper bits select
+         * the error variant for this Result. */
         wcm_get(body, value->result_slot);
         wcm_i64(body, 16);
         byte(body, WCM_OP_I64_SHR_U);

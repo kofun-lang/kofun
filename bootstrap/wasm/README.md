@@ -183,7 +183,7 @@ task wasi-command-stdio
 | `Stdin.read(edit input, n)` | Read up to a literal bound of 0 through 65,536 bytes or EOF. The result is `Result[Bytes, IoError]`. |
 | `Stdout.write(edit output, data)`, `Stderr.write(edit error, data)` | Borrow Bytes and write to completion. The result is `Result[Unit, IoError]`. |
 | `Bytes.from_utf8("ok\n")`, `Bytes.length(data)` | Encode a validated UTF-8 literal, or get a byte count. Input stays raw, including zero bytes and invalid UTF-8. |
-| `IoError.errno(e)` | Observes the bounded host errno on failure. Zero identifies WriteZero, a write that made no progress with bytes pending. |
+| `IoError.errno(e)` | Observes the bounded host errno on failure. For standard streams, zero identifies WriteZero, a write that made no progress with bytes pending. |
 | `Stdout.release(take output)` and peers | End the local handle's lifetime. Using it again is a compile error. Scope exit drops live handles. |
 
 Bind operations with `let`. Consume a result once with `match take` in the
@@ -194,17 +194,17 @@ or cross ordinary helper signatures.
 
 The compiler checks grants at each operation. Descriptors 0, 1 and 2 are
 borrowed from the host and never closed or rebound. Reads require
-`fd_read`. Both outputs use `fd_write` with separate grants. The command
-uses no preopen or `fd_close`. Each call transfers at most two 1,024-byte
+`fd_read`. Both outputs use `fd_write` with separate grants. Stream operations alone
+use no preopen or `fd_close`. Each call transfers at most two 1,024-byte
 vectors. The next request starts at the actual count returned. An invalid
 count or errno outside the Preview 1 range traps.
 
 Each byte object has a distinct aligned extent within the page ceiling.
 The compiler reserves the literal lengths, read bounds, random fills and
-clock slots, including headers, alignment and vector scratch space. A command that
-does not fit fails before publication. The adapter keeps no live host
-resource between calls. The host borrows memory during a call, copies
-observations, and discards the invocation on a trap or cancellation.
+clock slots, including headers, alignment and vector scratch space. A command
+that does not fit fails before publication. The host borrows memory during
+a call, copies observations, and discards the invocation on a trap or
+cancellation.
 
 ## Clock, random bytes and exit
 
@@ -261,10 +261,68 @@ bin/kofun build sample.kofun --target wasm32-wasi-command1 \
 task wasi-command-clock-random-exit
 ```
 
+## Read-only preopened files
+
+A command can name one guest directory and a relative UTF-8 literal.
+The host supplies the ordered directory mapping separately. Save this
+example as `read.kofun`. It checks that the file contains three bytes.
+
+```kofun
+fn main(take root: RootAuthority) -> Int {
+    let dir = Preopen.authorize(edit root, "/fixtures")
+    let name = Bytes.from_utf8("docs/data.bin")
+    let opened = Preopen.open(edit dir, name)
+    match take opened {
+        Ok(file) => {
+            let r = Preopen.read(take file, 4096)
+            match take r {
+                Ok(data) => {
+                    let n = Bytes.length(data)
+                    if n != 3 { return 3 }
+                    return 0
+                },
+                Err(_) => { return 2 },
+            }
+        },
+        Err(_) => { return 1 },
+    }
+}
+```
+
+The example needs `exit` for its nonzero returns. The manifest names
+capabilities and the memory ceiling. No host path is an input to the build.
+
+```sh
+node --input-type=module > read.json <<'JS'
+import { canonical, makeManifest } from "./spec/wasi-command-profile-v1/model.mjs";
+const grants = makeManifest(["preopen-read", "exit"]);
+process.stdout.write(canonical({ ...grants, memoryPages: 1 }));
+JS
+bin/kofun build read.kofun --target wasm32-wasi-command1 \
+    --wasi-manifest read.json -o read.wasm
+node --input-type=module <<'JS'
+import { readFileSync } from "node:fs";
+import { PreopenHost } from "./tooling/wasi-command/preopen-host.mjs";
+const { memoryPages, ...manifest } = JSON.parse(readFileSync("read.json", "utf8"));
+const files = { "docs/data.bin": Buffer.of(0, 0xff, 42) };
+const host = new PreopenHost({ manifest, preopens: [{ guest: "/fixtures", files }] });
+console.log(host.run(readFileSync("read.wasm")));
+JS
+task wasi-command-preopen-read
+```
+
+The [projection](../../spec/wasi-command-projection-v1/PROFILE.md#read-only-preopens)
+defines the name checks, error kinds and ownership rules. The reference
+adapter takes a snapshot of in-memory regular files for one invocation.
+It has no physical path resolution, symlinks, listing or mutation API.
+A different host must enforce confinement to its supplied regular files
+and reclaim open files if the invocation traps or is cancelled. Clearing
+the symlink-follow flag alone cannot impose those guarantees on a host.
+
 ## WASI command memory
 
 A command exports one memory, `kofun_wasi_command_version` and `_start`.
-A program without stream operations imports nothing. With a
+A program without reachable host operations imports nothing. With a
 `--wasi-manifest`, the manifest's `memoryPages` becomes the module's memory
 maximum (#1297); without one the module keeps its single fixed page.
 
@@ -406,8 +464,9 @@ independently rather than implied here.
 its command-capability boundary executable as a reference model, and
 `spec/wasi-command-projection-v1/PROFILE.md` decides which checked source
 operation reaches which import. The command backend supports the bounded
-standard streams, monotonic clock, random fills and command exit described
-above. Arguments, environment access and preopens remain outside this subset.
+standard streams, monotonic clock, random fills, command exit and read-only
+preopens described above. Arguments and environment access remain outside
+this subset.
 
 When linear-memory objects do arrive, their byte layout is already decided:
 `spec/aggregate-layout-v1.md` defines the `wasm32` target with 4-byte

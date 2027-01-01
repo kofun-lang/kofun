@@ -48,40 +48,12 @@ static Buffer clock_body(const Parser *p, uint32_t host) {
     return b;
 }
 
-/* Clear the length as well as the requested byte range. A failed call
- * cannot publish a partial fill or retain the preceding invocation's data. */
-static void clear_random(Buffer *b, uint32_t ref, uint32_t length, uint32_t cursor) {
-    wcm_get(b, ref);
-    wcm_i64(b, 0);
-    wcm_memory(b, WCM_OP_I64_STORE, 3, 0);
-    wcm_i32(b, 0);
-    wcm_set(b, cursor);
-    wcm_block(b);
-    wcm_loop(b);
-    wcm_get(b, cursor);
-    wcm_get(b, length);
-    byte(b, WCM_OP_I32_GE_U);
-    wcm_br_if(b, 1);
-    wcm_get(b, ref);
-    wcm_get(b, cursor);
-    byte(b, OP_I32_ADD);
-    wcm_i32(b, 0);
-    wcm_memory(b, WCM_OP_I32_STORE8, 0, WCM_HEADER_BYTES);
-    wcm_get(b, cursor);
-    wcm_i32(b, 1);
-    byte(b, OP_I32_ADD);
-    wcm_set(b, cursor);
-    wcm_br(b, 0);
-    wcm_end(b);
-    wcm_end(b);
-}
-
 static Buffer random_body(const Parser *p, uint32_t host) {
     enum { REF, LENGTH, CURSOR, ERROR };
     Buffer b = {0};
     wcm_locals(&b, 2, 0);
     command_extent(&b, p, REF, LENGTH, RANDOM_LIMIT);
-    clear_random(&b, REF, LENGTH, CURSOR);
+    command_clear_bytes(&b, REF, LENGTH, CURSOR);
     wcm_get(&b, REF);
     wcm_i32(&b, WCM_HEADER_BYTES);
     byte(&b, OP_I32_ADD);
@@ -90,7 +62,7 @@ static Buffer random_body(const Parser *p, uint32_t host) {
     command_errno(&b, ERROR);
     wcm_get(&b, ERROR);
     wcm_if(&b);
-    clear_random(&b, REF, LENGTH, CURSOR);
+    command_clear_bytes(&b, REF, LENGTH, CURSOR);
     wcm_return_local(&b, ERROR);
     wcm_end(&b);
     wcm_get(&b, REF);
@@ -142,10 +114,35 @@ static void command_signatures(const Parser *p, Buffer *types, Buffer *functions
         case HOST_EXIT:
             wcm_type(types, 1, 0);
             break;
+        case HOST_CLOSE:
+            wcm_type(types, 1, 1);
+            break;
+        case HOST_PRESTAT:
+            wcm_type(types, 2, 1);
+            break;
+        case HOST_PRESTAT_NAME:
+            wcm_type(types, 3, 1);
+            break;
+        case HOST_PATH_OPEN: {
+            /* fd, lookup flags, name, length, open flags, base and
+             * inheriting rights (both i64), descriptor flags, out fd */
+            static const uint8_t signature[] = {
+                0x60, 9, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f
+            };
+            bytes(types, signature, sizeof(signature));
+            break;
+        }
         default:
             fatal("invalid command import");
         }
         ++index;
+    }
+    if (command_uses(p, HOST_PATH_OPEN)) {
+        wcm_type(types, 4, 1);
+        wcm_type(types, 2, 1);
+        uleb(functions, index);     /* file open */
+        uleb(functions, index + 1); /* file read and close */
+        uleb(functions, index + 1); /* name UTF-8 validation */
     }
 }
 
@@ -158,4 +155,9 @@ static void command_adapters(const Parser *p, Buffer *code) {
         wcm_append_body(code, clock_body(p, command_index(p, HOST_CLOCK)));
     if (command_uses(p, HOST_RANDOM))
         wcm_append_body(code, random_body(p, command_index(p, HOST_RANDOM)));
+    if (command_uses(p, HOST_PATH_OPEN)) {
+        wcm_append_body(code, file_open_body(p));
+        wcm_append_body(code, file_read_body(p));
+        wcm_append_body(code, wcm_utf8_check_body(WCM_FAULT_NONE, p->streams.end));
+    }
 }

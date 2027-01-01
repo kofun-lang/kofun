@@ -89,14 +89,15 @@ typedef struct {
     int argument_count;
 } Node;
 
-/* The low three bits identify standard descriptors. The other three
- * are independent grants in the second mask from validate-manifest.mjs.
+/* Bits 0..2 select standard descriptors, 3..5 select clock, random and
+ * exit, and bit 6 is the separate read-only preopen grant.
  * Handles are compiler values and never enter guest arithmetic. */
-enum { COMMAND_CLOCK = 3, COMMAND_RANDOM, COMMAND_EXIT };
+enum { COMMAND_CLOCK = 3, COMMAND_RANDOM, COMMAND_EXIT, COMMAND_PREOPEN };
 typedef enum {
     VALUE_INT, VALUE_HANDLE, VALUE_BYTES, VALUE_READ_RESULT,
     VALUE_WRITE_RESULT, VALUE_IO_ERROR, VALUE_CONSUMED,
-    VALUE_CLOCK_RESULT, VALUE_CLOCK_ERROR, VALUE_RANDOM_RESULT, VALUE_RANDOM_ERROR
+    VALUE_CLOCK_RESULT, VALUE_CLOCK_ERROR, VALUE_RANDOM_RESULT, VALUE_RANDOM_ERROR,
+    VALUE_OPEN_RESULT, VALUE_FILE
 } ValueKind;
 
 typedef struct {
@@ -105,6 +106,7 @@ typedef struct {
     uint32_t result_slot;
     uint32_t address;
     uint32_t capacity;
+    bool relative_name;
 } StreamValue;
 
 typedef struct {
@@ -117,7 +119,7 @@ typedef struct {
 typedef struct {
     unsigned grants, derived, used;
     bool unreachable;
-    uint32_t pages, end, segments;
+    uint32_t pages, end, segments, preopen_scratch;
     Buffer data;
 } CommandStreams;
 
@@ -142,8 +144,10 @@ typedef enum {
     STATEMENT_ERRNO,
     STATEMENT_CLOCK,
     STATEMENT_RANDOM,
-    STATEMENT_CLOCK_KIND,
-    STATEMENT_EXIT
+    STATEMENT_ERROR_KIND,
+    STATEMENT_EXIT,
+    STATEMENT_FILE_OPEN,
+    STATEMENT_FILE_READ
 } StatementKind;
 
 typedef struct {
@@ -158,6 +162,7 @@ typedef struct {
     uint32_t clock_id;
     int64_t precision;
     StreamValue stream;
+    StreamValue path;
     bool terminates;
 } Statement;
 
@@ -1437,6 +1442,12 @@ static bool parse_block(Parser *parser, int *first) {
         }
         int statement = parse_statement(parser);
         if (statement < 0) break;
+        if (last >= 0 && parser->statements[last].kind == STATEMENT_FILE_OPEN &&
+            (parser->statements[statement].kind != STATEMENT_RESULT ||
+             parser->statements[statement].binding != parser->statements[last].binding)) {
+            parse_error(parser, "Preopen.open requires an immediate match take");
+            break;
+        }
         if (parser->statements[statement].kind == STATEMENT_RETURN)
             parser->statements[statement].terminates = true;
         if (last < 0) {
@@ -1806,16 +1817,22 @@ enum {
     ERROR_MODULO_ZERO = 7
 };
 
-/* User functions follow the target's imports in declaration order. */
-/* Keep the Preview 1 order in one place. Each field except proc_exit
- * has a private adapter at the same ordinal after the user functions. */
-typedef enum { HOST_READ, HOST_WRITE, HOST_CLOCK, HOST_RANDOM, HOST_EXIT, HOST_COUNT } HostField;
+/* User functions follow the Preview 1 imports. Fields before HOST_EXIT
+ * have one adapter each. File helpers follow them and share fd_read. */
+typedef enum {
+    HOST_READ, HOST_WRITE, HOST_CLOCK, HOST_RANDOM, HOST_EXIT,
+    HOST_CLOSE, HOST_PRESTAT, HOST_PRESTAT_NAME, HOST_PATH_OPEN, HOST_COUNT
+} HostField;
 static const struct { const char *name; unsigned mask; } command_hosts[HOST_COUNT] = {
-    [HOST_READ]   = { "fd_read", 1u },
-    [HOST_WRITE]  = { "fd_write", 6u },
-    [HOST_CLOCK]  = { "clock_time_get", 1u << COMMAND_CLOCK },
-    [HOST_RANDOM] = { "random_get", 1u << COMMAND_RANDOM },
-    [HOST_EXIT]   = { "proc_exit", 1u << COMMAND_EXIT }
+    [HOST_READ]         = { "fd_read", 1u | (1u << COMMAND_PREOPEN) },
+    [HOST_WRITE]        = { "fd_write", 6u },
+    [HOST_CLOCK]        = { "clock_time_get", 1u << COMMAND_CLOCK },
+    [HOST_RANDOM]       = { "random_get", 1u << COMMAND_RANDOM },
+    [HOST_EXIT]         = { "proc_exit", 1u << COMMAND_EXIT },
+    [HOST_CLOSE]        = { "fd_close", 1u << COMMAND_PREOPEN },
+    [HOST_PRESTAT]      = { "fd_prestat_get", 1u << COMMAND_PREOPEN },
+    [HOST_PRESTAT_NAME] = { "fd_prestat_dir_name", 1u << COMMAND_PREOPEN },
+    [HOST_PATH_OPEN]    = { "path_open", 1u << COMMAND_PREOPEN }
 };
 
 static bool command_uses(const Parser *p, HostField field) {
@@ -2553,6 +2570,7 @@ static Buffer emit_profile_module(void) {
 #include "wasi_command_memory.h"
 static void emit_command_exit(Buffer *b, const Parser *p, uint32_t status);
 #include "wasi_command_stdio.h"
+#include "wasi_command_preopen.h"
 #include "wasi_command_effects.h"
 
 static Buffer emit_wasi_command_module(
@@ -2571,12 +2589,13 @@ static Buffer emit_wasi_command_module(
     bytes(&module, header, sizeof(header));
 
     /* Imports precede user functions, _start, then the checked adapters. */
-    const uint32_t adapters = command_index(parser, HOST_EXIT);
+    const bool files = command_uses(parser, HOST_PATH_OPEN);
+    const uint32_t adapters = command_index(parser, HOST_EXIT) + (files ? FILE_HELPERS : 0);
     const uint32_t streams = command_index(parser, HOST_CLOCK);
     Buffer types = {0};
     Buffer functions = {0};
     Buffer hosts = {0};
-    uleb(&types, count + imports + streams);
+    uleb(&types, count + imports + streams + (files ? 2 : 0));
     uleb(&functions, count + adapters);
     for (size_t i = 0; i < parser->function_count; ++i) {
         const Function *function = &parser->functions[i];
@@ -2777,11 +2796,11 @@ int main(int argc, char **argv) {
     }
     if ((!flagged && argc != 3) ||
         (profile && argc != 4) ||
-        (wasi_command && (argc < 4 || argc > 8))) {
+        (wasi_command && (argc < 4 || argc > 9))) {
         fprintf(
             stderr,
             "usage: kofun-wasm-core [--hostabi1] INPUT.kofun OUTPUT.wasm\n"
-            "       kofun-wasm-core --wasi-command1 INPUT.kofun OUTPUT.wasm [MANIFEST_SHA256 [MEMORY_PAGES [STDIO_MASK [EFFECT_MASK]]]]\n"
+            "       kofun-wasm-core --wasi-command1 INPUT.kofun OUTPUT.wasm [MANIFEST_SHA256 [MEMORY_PAGES [STDIO_MASK [EFFECT_MASK [PREOPEN_READ]]]]]\n"
             "       kofun-wasm-core --wasi-command1-memory-probe OUTPUT.wasm MEMORY_PAGES\n"
         );
         return 2;
@@ -2803,12 +2822,19 @@ int main(int argc, char **argv) {
             return 2;
         }
         grants = (unsigned)(argv[6][0] - '0');
-        if (argc == 8) {
+        if (argc >= 8) {
             if (argv[7][0] < '0' || argv[7][0] > '7' || argv[7][1] != '\0') {
                 fprintf(stderr, "kofun wasm32: invalid WASI command effect mask\n");
                 return 2;
             }
             grants |= (unsigned)(argv[7][0] - '0') << COMMAND_CLOCK;
+        }
+        if (argc == 9) {
+            if (strcmp(argv[8], "1") == 0) grants |= 1u << COMMAND_PREOPEN;
+            else if (strcmp(argv[8], "0") != 0) {
+                fprintf(stderr, "kofun wasm32: invalid WASI preopen-read grant\n");
+                return 2;
+            }
         }
     }
 
