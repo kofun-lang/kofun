@@ -852,6 +852,7 @@ shell-build-driver	source	1	required-today	required	tests/assertions/check.sh
 shell-build-driver	source	1	required-today	required	tests/backlog/check-stamps.sh
 shell-build-driver	source	1	required-today	required	tests/backlog/check.sh
 shell-build-driver	source	1	required-today	required	tests/backlog/self-test.sh
+shell-build-driver	source	1	required-today	required	tests/authority_audit_metadata.sh
 shell-build-driver	source	1	required-today	required	tests/build_system.sh
 shell-build-driver	source	1	required-today	required	tests/cli.sh
 shell-build-driver	source	1	required-today	required	tests/cli_stage2_outcomes.sh

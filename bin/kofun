@@ -92,6 +92,7 @@ usage:
   kofun build [TARGET...] [FROST_OPTIONS]  # with ./kofun.toml
   kofun package lock
   kofun package fetch [--offline]
+  kofun package audit
   kofun new DIRECTORY --template cli
   kofun run INPUT.kofun
   kofun check INPUT.kofun
