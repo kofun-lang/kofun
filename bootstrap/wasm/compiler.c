@@ -31,6 +31,9 @@ typedef struct {
 
 typedef enum {
     TOKEN_EOF,
+    TOKEN_DOT,
+    TOKEN_FAT_ARROW,
+    TOKEN_TEXT,
     TOKEN_IDENTIFIER,
     TOKEN_INTEGER,
     TOKEN_LEFT_PAREN,
@@ -86,10 +89,34 @@ typedef struct {
     int argument_count;
 } Node;
 
+/* Stream handles stay in the checker. Byte objects have bounded,
+ * non-overlapping extents in the command's own memory. */
+typedef enum {
+    VALUE_INT, VALUE_HANDLE, VALUE_BYTES, VALUE_READ_RESULT,
+    VALUE_WRITE_RESULT, VALUE_IO_ERROR, VALUE_CONSUMED
+} ValueKind;
+
+typedef struct {
+    ValueKind kind;
+    uint32_t descriptor;
+    uint32_t result_slot;
+    uint32_t address;
+    uint32_t capacity;
+} StreamValue;
+
 typedef struct {
     char name[NAME_CAPACITY];
     size_t length;
+    size_t depth;
+    StreamValue stream;
 } Binding;
+
+typedef struct {
+    unsigned grants, derived, used;
+    bool unreachable;
+    uint32_t pages, end, segments;
+    Buffer data;
+} CommandStreams;
 
 /* A Kofun Bool never becomes a value in this slice: a comparison exists only
  * as the i32 branch condition of one `if`, which is what the encoding contract
@@ -104,7 +131,12 @@ typedef enum {
     STATEMENT_BIND,
     STATEMENT_PRINT,
     STATEMENT_RETURN,
-    STATEMENT_IF
+    STATEMENT_IF,
+    STATEMENT_STREAM_LOCAL,
+    STATEMENT_TRANSFER,
+    STATEMENT_RESULT,
+    STATEMENT_BYTE_LENGTH,
+    STATEMENT_ERRNO
 } StatementKind;
 
 typedef struct {
@@ -114,6 +146,9 @@ typedef struct {
     int condition;
     int body;
     int next;
+    int alternative;
+    StreamValue stream;
+    bool terminates;
 } Statement;
 
 typedef struct {
@@ -149,6 +184,7 @@ typedef struct {
     const char *error;
     size_t error_line;
     bool wasi_command;
+    CommandStreams streams;
     Token scoped_construct;
     Node nodes[MAX_NODES];
     size_t node_count;
@@ -404,6 +440,24 @@ static void next_token(Parser *parser) {
     }
 
     parser->token.length = 1;
+    if (parser->wasi_command && value == '"') {
+        while (parser->cursor < parser->length) {
+            char ch = parser->source[parser->cursor++];
+            if (ch == '"') {
+                parser->token.kind = TOKEN_TEXT;
+                parser->token.length = (size_t)(parser->source + parser->cursor - parser->token.start);
+                return;
+            }
+            if ((unsigned char)ch < 32) break;
+            if (ch == '\\' && parser->cursor < parser->length) {
+                char escaped = parser->source[parser->cursor++];
+                if (!escaped || !strchr("nrt0\\\"", escaped)) break;
+            }
+        }
+        parser->token.kind = TOKEN_EOF;
+        parse_error(parser, "invalid command UTF-8 literal or escape");
+        return;
+    }
     switch (value) {
         case '(':
             parser->token.kind = TOKEN_LEFT_PAREN;
@@ -421,7 +475,11 @@ static void next_token(Parser *parser) {
             parser->token.kind = TOKEN_COLON;
             return;
         case '=':
-            if (peek_is(parser, '=')) {
+            if (parser->wasi_command && peek_is(parser, '>')) {
+                ++parser->cursor;
+                parser->token.kind = TOKEN_FAT_ARROW;
+                parser->token.length = 2;
+            } else if (peek_is(parser, '=')) {
                 ++parser->cursor;
                 parser->token.kind = TOKEN_EQUAL_EQUAL;
                 parser->token.length = 2;
@@ -518,7 +576,11 @@ static void next_token(Parser *parser) {
             );
             return;
         case '.': {
-            if (!parser->wasi_command) {
+            if (parser->wasi_command) {
+                parser->token.kind = TOKEN_DOT;
+                return;
+            }
+            {
                 size_t line = parser->line;
                 size_t start = skip_trivia(parser, parser->cursor, &line);
                 size_t end = start;
@@ -726,6 +788,8 @@ static bool check_new_binding(
 static int commit_binding(Parser *parser, const char *name, size_t length) {
     int slot = (int)parser->binding_count++;
     Binding *target = &parser->bindings[slot];
+    target->depth = parser->block_nesting;
+    target->stream = (StreamValue){0};
     memcpy(target->name, name, length);
     target->name[length] = '\0';
     target->length = length;
@@ -997,6 +1061,10 @@ static int parse_primary(Parser *parser) {
             parse_error_at(parser, "the owned RootAuthority cannot be used as an Int or called", line);
             return -1;
         }
+        if (binding >= 0 && parser->bindings[binding].stream.kind != VALUE_INT) {
+            parse_error_at(parser, "a command stream value cannot be used as an Int", line);
+            return -1;
+        }
         if (parser->token.kind == TOKEN_LEFT_PAREN) {
             return parse_call(parser, name, length, line);
         }
@@ -1109,6 +1177,12 @@ static int add_statement(Parser *parser, Statement statement) {
     return index;
 }
 
+static bool stream_qualifier(const Parser *parser);
+static int parse_stream_binding(Parser *parser, const char *name, size_t length);
+static int parse_stream_release(Parser *parser);
+static int parse_stream_match(Parser *parser);
+static bool stream_results_consumed(Parser *parser, size_t scope);
+
 static int parse_binding_statement(Parser *parser) {
     if (parser->token.kind != TOKEN_IDENTIFIER) {
         parse_error(parser, "expected binding name after `let`");
@@ -1121,7 +1195,8 @@ static int parse_binding_statement(Parser *parser) {
         return -1;
     }
     next_token(parser);
-    if (consume(parser, TOKEN_COLON)) {
+    bool annotated = consume(parser, TOKEN_COLON);
+    if (annotated) {
         if (!expect_word(parser, "Int",
                          "wasm32 arithmetic Core supports only Int bindings")) {
             return -1;
@@ -1130,6 +1205,8 @@ static int parse_binding_statement(Parser *parser) {
     if (!expect(parser, TOKEN_EQUAL, "expected `=` in wasm32 Core binding")) {
         return -1;
     }
+    if (!annotated && stream_qualifier(parser))
+        return parse_stream_binding(parser, name, length);
     int expression = parse_expression(parser);
     if (expression < 0) return -1;
     int slot = commit_binding(parser, name, length);
@@ -1216,6 +1293,25 @@ static int parse_return_statement(Parser *parser) {
 
 static bool parse_block(Parser *parser, int *first);
 
+static bool block_ends_with_return(const Parser *parser, int first);
+
+/* A literal comparison can rule out a host call without executing user
+ * arithmetic. Both arms still undergo the ordinary type and ownership checks.
+ * For data-dependent conditions either path may reach a stream operation. */
+static int command_comparison(const Parser *p, int left, TokenKind op, int right) {
+    const Node *a = &p->nodes[left], *b = &p->nodes[right];
+    if (!p->wasi_command || a->kind != NODE_LITERAL || b->kind != NODE_LITERAL) return -1;
+    switch (op) {
+    case TOKEN_EQUAL_EQUAL:   return a->value == b->value;
+    case TOKEN_BANG_EQUAL:    return a->value != b->value;
+    case TOKEN_LESS:          return a->value < b->value;
+    case TOKEN_LESS_EQUAL:    return a->value <= b->value;
+    case TOKEN_GREATER:       return a->value > b->value;
+    case TOKEN_GREATER_EQUAL: return a->value >= b->value;
+    default: return -1;
+    }
+}
+
 static int parse_if_statement(Parser *parser) {
     if (parser->condition_count == MAX_CONDITIONS) {
         parse_error(parser, "too many `if` conditions in wasm32 Core");
@@ -1251,7 +1347,11 @@ static int parse_if_statement(Parser *parser) {
     };
 
     int body = -1;
+    bool outer = parser->streams.unreachable;
+    int known = command_comparison(parser, left, comparison, right);
+    parser->streams.unreachable = outer || known == 0;
     if (!parse_block(parser, &body)) return -1;
+    parser->streams.unreachable = outer || (known == 1 && block_ends_with_return(parser, body));
     if (token_is(parser, "else")) {
         parse_error(parser, "wasm32 Core does not support `else`");
         return -1;
@@ -1269,7 +1369,12 @@ static int parse_if_statement(Parser *parser) {
 static int parse_statement(Parser *parser) {
     if (consume_word(parser, "let")) return parse_binding_statement(parser);
     if (consume_word(parser, "print")) return parse_print_statement(parser);
-    if (consume_word(parser, "return")) return parse_return_statement(parser);
+    if (parser->wasi_command && consume_word(parser, "match")) return parse_stream_match(parser);
+    if (stream_qualifier(parser)) return parse_stream_release(parser);
+    if (consume_word(parser, "return")) {
+        if (parser->wasi_command && !stream_results_consumed(parser, 0)) return -1;
+        return parse_return_statement(parser);
+    }
     if (consume_word(parser, "if")) return parse_if_statement(parser);
     parse_error(
         parser,
@@ -1289,18 +1394,21 @@ static bool parse_block(Parser *parser, int *first) {
         return false;
     }
     ++parser->block_nesting;
+    bool unreachable = parser->streams.unreachable;
     size_t scope = parser->binding_count;
     int last = -1;
     while (parser->error == NULL &&
            parser->token.kind != TOKEN_RIGHT_BRACE &&
            parser->token.kind != TOKEN_EOF) {
         if (parser->wasi_command && last >= 0 &&
-            parser->statements[last].kind == STATEMENT_RETURN) {
+            parser->statements[last].terminates) {
             parse_error(parser, "statement follows return in a WASI command block");
             break;
         }
         int statement = parse_statement(parser);
         if (statement < 0) break;
+        if (parser->statements[statement].kind == STATEMENT_RETURN)
+            parser->statements[statement].terminates = true;
         if (last < 0) {
             *first = statement;
         } else {
@@ -1310,7 +1418,9 @@ static bool parse_block(Parser *parser, int *first) {
     }
     /* A binding leaves scope with its block; the released slots are reused by
      * the next sibling block, and `local_slots` keeps the deepest frame. */
+    if (parser->wasi_command && !parser->error) stream_results_consumed(parser, scope);
     parser->binding_count = scope;
+    parser->streams.unreachable = unreachable;
     --parser->block_nesting;
     if (parser->error != NULL) return false;
     return expect(parser, TOKEN_RIGHT_BRACE,
@@ -1566,7 +1676,7 @@ static bool block_ends_with_return(const Parser *parser, int first) {
          index = parser->statements[index].next) {
         last = index;
     }
-    return last >= 0 && parser->statements[last].kind == STATEMENT_RETURN;
+    return last >= 0 && parser->statements[last].terminates;
 }
 
 static bool parse_bodies(Parser *parser) {
@@ -1621,6 +1731,7 @@ static bool parse_program(Parser *parser) {
 enum {
     OP_UNREACHABLE = 0x00,
     OP_IF = 0x04,
+    OP_ELSE = 0x05,
     OP_END = 0x0b,
     OP_RETURN = 0x0f,
     OP_CALL = 0x10,
@@ -1665,8 +1776,11 @@ enum {
     ERROR_MODULO_ZERO = 7
 };
 
-/* Only bare wasm32 begins with two imports. Commands start at function 0.
- * Both targets number the user's functions in declaration order. */
+/* User functions follow the target's imports in declaration order. */
+static uint32_t stream_import_count(const Parser *p) {
+    return ((p->streams.used & 1u) != 0) + ((p->streams.used & 6u) != 0);
+}
+
 enum {
     PRINT_INDEX = 0,
     PANIC_INDEX = 1,
@@ -1811,7 +1925,8 @@ static void emit_expression(const Emitter *emitter, int index, Buffer *body) {
         }
         instruction_index(
             body, OP_CALL,
-            (uint32_t)((parser->wasi_command ? 0 : FUNCTION_INDEX_BASE) + node->callee)
+            (parser->wasi_command ? stream_import_count(parser) : FUNCTION_INDEX_BASE) +
+                (uint32_t)node->callee
         );
         instruction_index(body, OP_LOCAL_SET, target);
         return;
@@ -1973,11 +2088,17 @@ static void emit_expression(const Emitter *emitter, int index, Buffer *body) {
     fatal("internal unsupported wasm32 expression");
 }
 
+static void emit_stream_statement(const Emitter *emitter, const Statement *step, Buffer *body);
+
 static void emit_statements(const Emitter *emitter, int first, Buffer *body) {
     const Parser *parser = emitter->parser;
     for (int index = first; index >= 0;
          index = parser->statements[index].next) {
         const Statement *statement = &parser->statements[index];
+        if (statement->kind >= STATEMENT_STREAM_LOCAL) {
+            emit_stream_statement(emitter, statement, body);
+            continue;
+        }
         if (statement->kind == STATEMENT_IF) {
             const Condition *condition =
                 &parser->conditions[statement->condition];
@@ -2373,25 +2494,13 @@ static Buffer emit_profile_module(void) {
     return module;
 }
 
-/*
- * The wasm32-wasi-command1 shape, for a program that reaches no host operation.
- *
- * #1293's projection contract fixes what this must and must not contain, and
- * the "grants without reachable operations emit nothing" property is the whole
- * of this slice: a command module whose program performs no checked operation
- * imports **nothing**, not even from `wasi_snapshot_preview1`. An import
- * emitted "just in case" is the defect that contract exists to refuse, because
- * it makes the module's declared surface wider than its behaviour.
- *
- * What Preview 1 requires of a command is the rest: one exported linear memory,
- * no imported memory, and `_start` with no parameters and no result. `main` is
- * deliberately not exported — a command is entered through `_start`, and
- * exporting both would leave a host free to pick.
- */
+/* Emit Preview 1 imports only for checked operations. Auxiliary transfer
+ * functions follow _start. With no I/O the original indices and bytes hold. */
 #define KOFUN_WASI_COMMAND_PROFILE_VERSION 1
 
 #define KOFUN_WASM_WASI_COMMAND_MEMORY_EMITTER
 #include "wasi_command_memory.h"
+#include "wasi_command_stdio.h"
 
 static Buffer emit_wasi_command_module(
     const Parser *parser,
@@ -2399,7 +2508,8 @@ static Buffer emit_wasi_command_module(
     uint32_t memory_pages
 ) {
     const Function *entry = &parser->functions[parser->main_index];
-    const uint64_t count = parser->function_count + 1;
+    const uint32_t count = (uint32_t)parser->function_count + 1;
+    const uint32_t imports = stream_import_count(parser);
     Buffer module = {0};
     static const uint8_t header[] = {
         0x00, 0x61, 0x73, 0x6d,
@@ -2411,8 +2521,8 @@ static Buffer emit_wasi_command_module(
      * No imports separate the declaration indices from their call sites. */
     Buffer types = {0};
     Buffer functions = {0};
-    uleb(&types, count);
-    uleb(&functions, count);
+    uleb(&types, count + (imports ? 2 : 0));
+    uleb(&functions, count + imports);
     for (size_t i = 0; i < parser->function_count; ++i) {
         const Function *function = &parser->functions[i];
         byte(&types, 0x60);
@@ -2428,7 +2538,20 @@ static Buffer emit_wasi_command_module(
     uleb(&types, 0);
     uleb(&types, 0);
     uleb(&functions, parser->function_count);
+    if (imports) {
+        wcm_type(&types, 4, 1);
+        wcm_type(&types, 3, 1);
+        for (uint32_t i = 0; i < imports; ++i) uleb(&functions, count + 1);
+    }
     section(&module, 1, &types);
+    if (imports) {
+        Buffer hosts = {0};
+        uleb(&hosts, imports);
+        if (parser->streams.used & 1u) stream_import(&hosts, "fd_read", count);
+        if (parser->streams.used & 6u) stream_import(&hosts, "fd_write", count);
+        section(&module, 2, &hosts);
+        free(hosts.data);
+    }
     section(&module, 3, &functions);
 
     /* One page to start, and the manifest's page ceiling as the maximum
@@ -2440,7 +2563,8 @@ static Buffer emit_wasi_command_module(
     Buffer memory = {0};
     uleb(&memory, 1);
     byte(&memory, 0x01); /* min and max both present */
-    uleb(&memory, 1);
+    uint32_t end = parser->streams.end;
+    uleb(&memory, end ? (end + KOFUN_WASM_PAGE_BYTES - 1) / KOFUN_WASM_PAGE_BYTES : 1);
     uleb(&memory, memory_pages == 0 ? 1 : memory_pages);
     section(&module, 5, &memory);
 
@@ -2470,11 +2594,11 @@ static Buffer emit_wasi_command_module(
     uleb(&exports, 0);
     wasm_string(&exports, "_start");
     byte(&exports, 0x00);
-    uleb(&exports, parser->function_count);
+    uleb(&exports, imports + parser->function_count);
     section(&module, 7, &exports);
 
     Buffer code = {0};
-    uleb(&code, count);
+    uleb(&code, count + imports);
     emit_user_bodies(&code, parser);
     Buffer start = {0};
     uleb(&start, 0); /* no locals, including no saved copy of the root */
@@ -2482,7 +2606,7 @@ static Buffer emit_wasi_command_module(
         byte(&start, OP_I32_CONST);
         sleb(&start, 1);
     }
-    instruction_index(&start, OP_CALL, (uint32_t)parser->main_index);
+    instruction_index(&start, OP_CALL, imports + (uint32_t)parser->main_index);
     if (entry->returns_int) {
         /* A normal return from _start means zero. Fail closed even if the
          * static check of the supported return subset ever drifts. */
@@ -2495,7 +2619,18 @@ static Buffer emit_wasi_command_module(
     byte(&start, OP_END);
     uleb(&code, start.length);
     bytes(&code, start.data, start.length);
+    if (parser->streams.used & 1u)
+        wcm_append_body(&code, stream_body(parser, true, 0));
+    if (parser->streams.used & 6u)
+        wcm_append_body(&code, stream_body(parser, false, imports - 1));
     section(&module, 10, &code);
+    if (parser->streams.segments) {
+        Buffer data = {0};
+        uleb(&data, parser->streams.segments);
+        bytes(&data, parser->streams.data.data, parser->streams.data.length);
+        section(&module, 11, &data);
+        free(data.data);
+    }
 
     /* The profile says the manifest's SHA-256 binds into the artifact and does
      * not fix an encoding, so #1296 chose one: a custom section carrying the
@@ -2596,21 +2731,32 @@ int main(int argc, char **argv) {
     }
     if ((!flagged && argc != 3) ||
         (profile && argc != 4) ||
-        (wasi_command && (argc < 4 || argc > 6))) {
+        (wasi_command && (argc < 4 || argc > 7))) {
         fprintf(
             stderr,
             "usage: kofun-wasm-core [--hostabi1] INPUT.kofun OUTPUT.wasm\n"
-            "       kofun-wasm-core --wasi-command1 INPUT.kofun OUTPUT.wasm [MANIFEST_SHA256 [MEMORY_PAGES]]\n"
+            "       kofun-wasm-core --wasi-command1 INPUT.kofun OUTPUT.wasm [MANIFEST_SHA256 [MEMORY_PAGES [STDIO_MASK]]]\n"
             "       kofun-wasm-core --wasi-command1-memory-probe OUTPUT.wasm MEMORY_PAGES\n"
         );
         return 2;
     }
     uint32_t wasi_memory_pages = 0;
-    if (wasi_command && argc == 6 && !parse_memory_pages(argv[5], &wasi_memory_pages)) {
+    if (wasi_command && argc >= 6 && !parse_memory_pages(argv[5], &wasi_memory_pages)) {
         fprintf(stderr,
                 "kofun wasm32: wasm32-wasi-command1 memory pages must be 1..65536, got %s\n",
                 argv[5]);
         return 2;
+    }
+
+    unsigned grants = 0;
+    if (wasi_command && argc == 7) {
+        if (argv[6][0] < '0' || argv[6][0] > '7' || argv[6][1] != '\0' ||
+            strlen(wasi_manifest_digest) != 64 ||
+            strspn(wasi_manifest_digest, "0123456789abcdef") != 64) {
+            fprintf(stderr, "kofun wasm32: invalid WASI manifest digest or stdio mask\n");
+            return 2;
+        }
+        grants = (unsigned)(argv[6][0] - '0');
     }
 
     const char *input = argv[flagged ? 2 : 1];
@@ -2625,12 +2771,15 @@ int main(int argc, char **argv) {
         command_parser->source = source;
         command_parser->length = length;
         command_parser->wasi_command = true;
+        command_parser->streams.grants = grants;
+        command_parser->streams.pages = wasi_memory_pages ? wasi_memory_pages : 1;
         if (!parse_program(command_parser)) {
             fprintf(stderr, "kofun wasm32: line %zu: %s\n",
                     command_parser->error_line,
                     command_parser->error == NULL
                         ? "invalid wasm32-wasi-command1 source"
                         : command_parser->error);
+            free(command_parser->streams.data.data);
             free(command_parser);
             free(source);
             return 1;
@@ -2639,8 +2788,9 @@ int main(int argc, char **argv) {
             /* A root or a manifest grant alone enables no host operation. */
             fprintf(stderr, "kofun wasm32: line %zu: %s\n",
                     command_parser->first_print_line,
-                    "wasm32-wasi-command1 has no host operations in this slice; "
+                    "wasm32-wasi-command1 implicit print has no host operations in this slice; "
                     "remove the print, or use --target wasm32");
+            free(command_parser->streams.data.data);
             free(command_parser);
             free(source);
             return 1;
@@ -2649,6 +2799,7 @@ int main(int argc, char **argv) {
             command_parser, wasi_manifest_digest, wasi_memory_pages);
         bool command_written = write_module(output, &command_module);
         free(command_module.data);
+        free(command_parser->streams.data.data);
         free(command_parser);
         free(source);
         return command_written ? 0 : 1;
