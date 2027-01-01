@@ -17,7 +17,8 @@ bin/kofun check "$work/provider.kofun" --emit-kif-v3 "$work/provider.kif"
 
 This opt-in command checks a single anonymous synthetic root in edition
 `kofun-2026`. The logical source path follows the existing KIF CLI mapping.
-The profile accepts only generic record and ADT declarations. Qualify each
+The [combined provider](../kif-generics-combined/README.md) accepts generic
+records and ADTs alongside direct-return generic functions. Qualify each
 as `pub`, `internal` or `private`. Unqualified declarations are private.
 Every declaration is checked, including private ones. Only the first two
 views have records. Public members can reach only public types, and
@@ -30,7 +31,7 @@ a type declared in the same module. Built-in type names remain reserved in
 this profile. Constructors share one module value namespace. Each record
 has its own field scope. Records are nonempty. ADTs have at least two constructors, each
 with zero or one named payload. By-value cycles are rejected. A named
-module, import, function, constant, ordinary type or unsupported shape
+module, import, ordinary function, constant, ordinary type or unsupported shape
 rejects the entire request with EKI02 and status 3. Use the ordinary
 `--emit-kif` path for supported v2 providers.
 
@@ -59,5 +60,5 @@ changes. [The refusal cases](refusals.mjs) exercise malformed and
 unsupported graphs and every structural limit. The gate also checks
 old-reader rebuild requests and preservation of existing files.
 
-Consumer lookup, source-free use of nominal interfaces, generic functions,
-traits and re-exports remain separate work under #1275.
+The [nominal reader](../kif-generics-nominal-reader/README.md) uses these
+interfaces after source removal. Traits and re-exports remain under #1275.

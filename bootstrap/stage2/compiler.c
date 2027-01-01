@@ -53474,14 +53474,16 @@ static const char *kn_envelope(CheckedPlaceArena *a, const char *path, const cha
     return kn_field(a, "4b49460000030000", payload);
 }
 
-static const char *kn_document(NominalInterface *k, const char *source, const char *path) {
-    if (!scoped_hir_logical_path(path) || strlen(source) > 65536)
-        return "error[EKI02]: unsupported provider input";
+/* Emit checked rows into the provider's common budget and value scope.
+ * Even private constructors reserve their names before filtering. */
+static const char *kn_rows(NominalInterface *k, const char *source, const char *path) {
     CheckedPlaceArena *a = &k->arena;
     const char *tokens = cp_keep(a, lex_source(source));
     if (cp_error_p(tokens)) return tokens;
     const char *table = cp_keep(a, ga_table_for(source, path, true));
     if (cp_error_p(table)) return table;
+    /* No declarations at all is an error; declarations that are all private
+     * yield a valid empty interface (no exported rows). */
     if (!*table) return "error[EKI02]: no nominal declarations";
     int64_t count = ga_count(table);
     for (int64_t i = 0; i < count; ++i) {
@@ -53494,8 +53496,15 @@ static const char *kn_document(NominalInterface *k, const char *source, const ch
         if (k->rows.length > 1048576) return "error[EKI02]: nominal facts limit";
     }
     const char *cycle = cp_keep(a, ga_cycle(source, table));
-    if (*cycle) return cycle;
-    return kn_envelope(a, path, k->rows.data);
+    return *cycle ? cycle : NULL;
+}
+
+static const char *kn_document(NominalInterface *k, const char *source, const char *path) {
+    if (!scoped_hir_logical_path(path) || strlen(source) > 65536)
+        return "error[EKI02]: unsupported provider input";
+    const char *error = kn_rows(k, source, path);
+    if (error) return error;
+    return kn_envelope(&k->arena, path, k->rows.data);
 }
 
 static char *kif_nominal_document(const char *source, const char *path) {
@@ -53570,6 +53579,10 @@ static bool kf_rows(NominalInterface *k, GfProgram *p, const char *path) {
         else gf_take(p, "private");
         if (!gf_header(p)) return false;
         const GfDecl *d = &p->decl[p->owner];
+        /* Constructors and functions share the module value namespace, so a
+         * function may not spell an ADT constructor, in either view. */
+        if (k->constructors.data != NULL &&
+            ga_has_bar(k->constructors.data, p->t[d->name].word)) return false;
         if (!d->arity || d->arity > 2 || !d->count) return false;
         int length = d->last - d->body;
         if ((length != 2 && !(length == 3 && !strcmp(p->t[d->body + 2].word, ";"))) ||
@@ -53586,6 +53599,16 @@ static bool kf_rows(NominalInterface *k, GfProgram *p, const char *path) {
     return true;
 }
 
+static bool kf_check_rows(NominalInterface *k, const char *source, const char *path) {
+    GfProgram *p = allocate(sizeof(*p));
+    memset(p, 0, sizeof(*p));
+    p->source = source;
+    bool checked = kf_rows(k, p, path);
+    free(p->error);
+    gf_destroy(p);
+    return checked;
+}
+
 static char *kif_function_document(const char *source, const char *path) {
     if (!scoped_hir_logical_path(path) || strlen(source) > 65536)
         return owned_text("error[EKI02]: unsupported provider input");
@@ -53594,14 +53617,67 @@ static char *kif_function_document(const char *source, const char *path) {
     free(tokens);
     NominalInterface k = {0};
     buffer_init(&k.rows);
-    GfProgram *p = allocate(sizeof(*p));
-    memset(p, 0, sizeof(*p));
-    p->source = source;
-    bool checked = kf_rows(&k, p, path);
-    free(p->error);
-    gf_destroy(p);
+    bool checked = kf_check_rows(&k, source, path);
     char *result = owned_text(checked ? kn_envelope(&k.arena, path, k.rows.data)
                                      : "error[EKI02]: unsupported function template");
+    free(k.rows.data);
+    capture_release(&k.arena, NULL);
+    return result;
+}
+
+/* Walk every declaration once. The existing HIR passes own the grammar and
+ * check the complete declarations, including private ones. This walk only
+ * finds boundaries, so it cannot silently drop an unsupported top-level item. */
+static bool kif_partition(const char *source, Buffer *types, Buffer *functions) {
+    int64_t length = source_length(source);
+    for (int64_t at = skip_lexical_trivia(source, 0); at < length;) {
+        int64_t start = type_declaration_start(source, at), end;
+        Buffer *part = types;
+        if (start >= 0) {
+            end = type_declaration_end(source, start);
+        } else {
+            int64_t open = function_declaration_start(source, at);
+            if (open < 0) return false;
+            while (open < length && !token_equal(source, open, "{"))
+                open = skip_lexical_trivia(source, token_end(source, open));
+            if (open >= length) return false;
+            end = balanced_end(source, open, "{", "}");
+            part = functions;
+        }
+        if (end <= at) return false;
+        buffer_format(part, "%.*s\n", (int)(end - at), source + at);
+        at = skip_lexical_trivia(source, end);
+    }
+    return types->length || functions->length;
+}
+
+static char *kif_combined_document(const char *source, const char *path, const char **profile) {
+    if (!scoped_hir_logical_path(path) || strlen(source) > 65536)
+        return owned_text("error[EKI02]: unsupported provider input");
+    char *tokens = lex_source(source);
+    if (cp_error_p(tokens)) return tokens;
+    free(tokens);
+
+    NominalInterface k = {0};
+    buffer_init(&k.instances);
+    buffer_init(&k.constructors);
+    buffer_init(&k.rows);
+    Buffer types, functions;
+    buffer_init(&types);
+    buffer_init(&functions);
+    const char *error = NULL;
+    if (!kif_partition(source, &types, &functions))
+        error = "error[EKI02]: expected type or function declarations";
+    if (!error && types.length) error = kn_rows(&k, types.data, path);
+    if (!error && functions.length && !kf_check_rows(&k, functions.data, path))
+        error = "error[EKI02]: unsupported function template";
+    char *result = owned_text(error ? error : kn_envelope(&k.arena, path, k.rows.data));
+    if (!error && profile)
+        *profile = !functions.length ? "nominal" : !types.length ? "function" : "combined";
+    free(types.data);
+    free(functions.data);
+    free(k.instances.data);
+    free(k.constructors.data);
     free(k.rows.data);
     capture_release(&k.arena, NULL);
     return result;

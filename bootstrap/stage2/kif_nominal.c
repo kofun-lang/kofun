@@ -3,29 +3,7 @@
  * lookup cannot hide an invalid record in another declaration or view. */
 #include "kif_generics_internal.h"
 
-enum {
-    APPLICATION = 0x102, DECLARATION = 0x103, NOMINAL = 3, CONSTRUCTED = 4,
-    DECLARATIONS = 64, CONSTRUCTORS = 64, LINKS = 262144
-};
-
-typedef struct {
-    Record *record;
-    unsigned arity, shape, count;
-    const uint8_t *binders;
-    Slice members;
-    uint64_t dependencies;
-    size_t instance_count;
-    uint8_t instances[INSTANCES][32];
-} Declaration;
-
-typedef struct {
-    Index index;
-    Declaration declarations[DECLARATIONS];
-    size_t declaration_count;
-    Slice constructors[DECLARATIONS * CONSTRUCTORS];
-    size_t constructor_count, links;
-    KofunKifNominalAnswer result;
-} Module;
+enum { NOMINAL = 3, CONSTRUCTED = 4, LINKS = 262144 };
 
 static Status index_record(Module *m, Record *r) {
     if (r->kind == DECLARATION) {
@@ -56,7 +34,9 @@ static Status index_record(Module *m, Record *r) {
         uint8_t expected[32];
         hash("kofun.id.constructed-type/v3", r->body, expected);
         if (memcmp(expected, r->id, 32)) return KOFUN_NOMINAL_REFERENCE;
-    } else if (r->kind != BINDER) return KOFUN_NOMINAL_SCHEMA;
+    } else if (r->kind != BINDER && r->kind != FUNCTION && r->kind != BODY) {
+        return KOFUN_NOMINAL_SCHEMA;
+    }
     if (r->kind != APPLICATION && !charge_row(&m->index, r)) return KOFUN_NOMINAL_LIMIT;
     return KOFUN_NOMINAL_OK;
 }
@@ -262,15 +242,28 @@ static Status validate_names(Module *m, const uint8_t module[32]) {
     return KOFUN_NOMINAL_OK;
 }
 
-static Status validate_graph(Module *m) {
+static Status validate_graph(Module *m, const uint8_t module[32]) {
     for (size_t i = 0; i < m->declaration_count; ++i) {
         Status status = validate_declaration(m, &m->declarations[i]);
         if (status) return status;
     }
     if (!unique(m->constructors, m->constructor_count)) return KOFUN_NOMINAL_NONCANONICAL;
+    /* A constructor is a value. Its spelling is available even when the
+     * conflicting function is in the other view and only its ID is stored. */
+    for (size_t i = 0; i < m->constructor_count; ++i) {
+        Slice name = m->constructors[i];
+        uint8_t id[32];
+        kofun_kif_function_symbol_id(module, (const char *)name.bytes, (uint16_t)name.length, id);
+        Record *r = lookup(&m->index, id);
+        if (r && r->kind == FUNCTION) return KOFUN_NOMINAL_NONCANONICAL;
+    }
     for (size_t i = 0; i < m->index.count; ++i) {
         Record *r = &m->index.records[i];
-        if (r->kind != DECLARATION && r->view != r->required_view)
+        /* Both passes have bound their own scopes. Preserve the diagnostic
+         * of each single-profile reader for a binder without an owner. */
+        if (r->kind == BINDER && !r->required_view)
+            return m->declaration_count ? KOFUN_NOMINAL_NONCANONICAL : KOFUN_NOMINAL_REFERENCE;
+        if (r->kind == APPLICATION && r->view != r->required_view)
             return KOFUN_NOMINAL_NONCANONICAL;
     }
     /* At most 64 declarations. Close all by-value paths, including
@@ -283,6 +276,16 @@ static Status validate_graph(Module *m) {
         if (m->declarations[k].dependencies & (UINT64_C(1) << k)) return KOFUN_NOMINAL_CYCLE;
     }
     return KOFUN_NOMINAL_OK;
+}
+
+Status kofun_kif_validate_module(Module *m, Slice views[2], const uint8_t module[32]) {
+    Status status = index_views(&m->index, views);
+    for (size_t i = 0; i < m->index.count && !status; ++i)
+        status = index_record(m, &m->index.records[i]);
+    if (!status) status = validate_names(m, module);
+    if (!status) status = kofun_kif_validate_functions(m, module);
+    if (!status) status = validate_graph(m, module);
+    return status;
 }
 
 static Status resolve(Module *m, const KofunKifNominalQuery *query) {
@@ -370,11 +373,7 @@ KofunKifNominalStatus kofun_kif_nominal_lookup(
     if (status) return status;
     Module *m = calloc(1, sizeof(*m));
     if (!m) return KOFUN_NOMINAL_MEMORY;
-    status = index_views(&m->index, views);
-    for (size_t i = 0; i < m->index.count && !status; ++i)
-        status = index_record(m, &m->index.records[i]);
-    if (!status) status = validate_names(m, query->provider_module);
-    if (!status) status = validate_graph(m);
+    status = kofun_kif_validate_module(m, views, query->provider_module);
     if (!status) status = resolve(m, query);
     if (!status) *answer = m->result;
     free(m->index.records);

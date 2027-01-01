@@ -33,6 +33,8 @@ after a successful query. The driver format is private to this gate.
 - Verify edition, compatibility, both identities and digests, record order
   and framing. Validate all records, even in the package-only section
   during an external lookup. Only the owning package can use that section.
+  For a [combined provider](../kif-generics-combined/README.md) this includes
+  every function signature and its unique checked body template.
 - Recompute binder and application IDs. Check owner, ordinal, field and
   constructor uniqueness, by-value edges, canonical primitive IDs,
   visibility at every nested reference and the most visible use of each

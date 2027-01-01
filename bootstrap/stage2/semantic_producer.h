@@ -171,6 +171,14 @@ uint8_t *kofun_stage2_function_envelope(
     const char *logical_path, size_t *length
 );
 
+/* Accept either or both declaration kinds. On success an optional profile
+ * receives a static label ("nominal", "function" or "combined") selected
+ * before private declarations are omitted. */
+uint8_t *kofun_stage2_combined_envelope(
+    const uint8_t *source, size_t source_length,
+    const char *logical_path, size_t *length, const char **profile
+);
+
 bool kofun_stage2_compile_interface(
     const KofunStage2SemanticInput *input,
     KofunSemanticBytes edition,

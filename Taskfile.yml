@@ -581,10 +581,15 @@ tasks:
     cmds:
       - task: kif-generics-nominal-reader
 
+  kif-generics-combined:
+    desc: "Check nominal and direct-return functions in one KIF v3 provider"
+    cmds:
+      - task: kif-generics-function-templates
+
   stage2-kif-producer:
     desc: "Verify committed Stage 2 declarations publish KIF"
     cmds:
-      - task: kif-generics-function-templates
+      - task: kif-generics-combined
 
   visibility-filtering:
     desc: "Verify compiler-produced public and package-internal KIF views"

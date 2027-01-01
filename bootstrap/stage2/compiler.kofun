@@ -43016,9 +43016,10 @@ fn kif_record(view: Text, id: Text, kind: Text, body: Text) -> Text {
     return "r|" + id + kind + rank + "|" + kif_field(kind, id + body) + "\n"
 }
 
-fn kif_nominal_rows(source: Text, table: Text) -> Text {
+fn kif_nominal_rows(source: Text, table: Text, functions: Text) -> Text {
     let mut instances = ""
-    let mut constructors = ""
+    # Constructors and functions share one value namespace, even when private.
+    let mut constructors = functions
     let mut rows = ""
     let mut index = 0
     while index < generic_adt_count(table) {
@@ -43132,19 +43133,25 @@ fn kif_nominal_envelope(path: Text, rows: Text) -> Text {
 
 # Return hex so the two halves compare the complete envelope, including
 # embedded zero bytes. The KIF publication adapter owns the binary write.
+fn kif_type_rows(source: Text, path: Text, functions: Text) -> Text {
+    let table = generic_adt_table_for(source, path, true)
+    if starts_with(table, "error[") { return table }
+    if len(table) == 0 { return "error[EKI02]: no nominal declarations" }
+    let rows = kif_nominal_rows(source, table, functions)
+    if starts_with(rows, "error[") { return rows }
+    let cycle = generic_adt_cycle(source, table)
+    if len(cycle) > 0 { return cycle }
+    return rows
+}
+
 fn kif_nominal_document(source: Text, path: Text) -> Text {
     if !scoped_hir_logical_path(path) || len(source) > 65536 {
         return "error[EKI02]: unsupported provider input"
     }
     let tokens = lex(source)
     if starts_with(tokens, "error[") { return tokens }
-    let table = generic_adt_table_for(source, path, true)
-    if starts_with(table, "error[") { return table }
-    if len(table) == 0 { return "error[EKI02]: no nominal declarations" }
-    let rows = kif_nominal_rows(source, table)
+    let rows = kif_type_rows(source, path, "")
     if starts_with(rows, "error[") { return rows }
-    let cycle = generic_adt_cycle(source, table)
-    if len(cycle) > 0 { return cycle }
     return kif_nominal_envelope(path, rows)
 }
 
@@ -43213,12 +43220,7 @@ fn kif_function_rows(header: Text, path: Text, view: Text, selected: Int) -> Tex
     return rows + kif_record(view, id, "0109", owner + inputs + digest)
 }
 
-fn kif_function_document(source: Text, path: Text) -> Text {
-    if !scoped_hir_logical_path(path) || len(source) > 65536 {
-        return "error[EKI02]: unsupported provider input"
-    }
-    let tokens = lex(source)
-    if starts_with(tokens, "error[") { return tokens }
+fn kif_template_rows(source: Text, path: Text) -> Text {
     let refused = "error[EKI02]: unsupported function template"
     let names = gf_identifiers(source)
     if starts_with(names, "error[") { return refused }
@@ -43262,6 +43264,67 @@ fn kif_function_document(source: Text, path: Text) -> Text {
         at = skip_lexical_trivia(source, close)
     }
     if functions == 0 { return refused }
+    return rows
+}
+
+fn kif_function_document(source: Text, path: Text) -> Text {
+    if !scoped_hir_logical_path(path) || len(source) > 65536 {
+        return "error[EKI02]: unsupported provider input"
+    }
+    let tokens = lex(source)
+    if starts_with(tokens, "error[") { return tokens }
+    let rows = kif_template_rows(source, path)
+    if starts_with(rows, "error[") { return rows }
+    return kif_nominal_envelope(path, rows)
+}
+
+# Partition only at declaration boundaries. Both checked passes see every
+# declaration of their kind, share the logical path and publish one envelope.
+fn kif_combined_document(source: Text, path: Text) -> Text {
+    let refused = "error[EKI02]: unsupported provider input"
+    if !scoped_hir_logical_path(path) || len(source) > 65536 { return refused }
+    let tokens = lex(source)
+    if starts_with(tokens, "error[") { return tokens }
+    let mut types = ""
+    let mut functions = ""
+    let mut names = ""
+    let mut at = skip_lexical_trivia(source, 0)
+    while at < len(source) {
+        let start = type_declaration_start(source, at)
+        let mut end = -1
+        if start >= 0 {
+            end = type_declaration_end(source, start)
+            if end <= at { return refused }
+            types = types + text_slice(source, at, end) + "\n"
+        } else {
+            let fn_start = function_declaration_start(source, at)
+            if fn_start < 0 { return refused }
+            let name = gf_next(source, fn_start)
+            if name >= len(source) || token_kind(source, name) != "identifier" { return refused }
+            names = names + "|" + token_text(source, name) + "|"
+            let mut open = name
+            while open < len(source) && token_text(source, open) != "{" {
+                open = gf_next(source, open)
+            }
+            if open >= len(source) { return refused }
+            end = balanced_end(source, open, "{", "}")
+            if end <= at { return refused }
+            functions = functions + text_slice(source, at, end) + "\n"
+        }
+        at = skip_lexical_trivia(source, end)
+    }
+    if len(types) == 0 && len(functions) == 0 { return refused }
+    let mut rows = ""
+    if len(types) > 0 {
+        rows = kif_type_rows(types, path, names)
+        if starts_with(rows, "error[") { return rows }
+    }
+    if len(functions) > 0 {
+        let templates = kif_template_rows(functions, path)
+        if starts_with(templates, "error[") { return templates }
+        rows = rows + templates
+    }
+    if len(rows) > 1048576 { return "error[EKI02]: provider facts limit" }
     return kif_nominal_envelope(path, rows)
 }
 
