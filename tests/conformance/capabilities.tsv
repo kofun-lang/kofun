@@ -1,7 +1,10 @@
 backend	corpus	state	evidence	reason
+c11-stage1	adt	unsupported	-	The Stage 1 C11 Core has no type declaration surface; it refuses with EA103 at the declaration
+c11-stage1	adt-exhaustiveness	unsupported	-	The Stage 1 C11 Core has no type declaration surface; it refuses with EA103 at the declaration
 c11-stage1	const-generics	unsupported	-	The Stage 1 C11 Core has no const type parameter surface and no per-literal specialization
-c11-stage1	decimal-fixed	unsupported	-	The Stage 1 C11 Core has no compiler-known Fixed value and no const-specialization surface
 c11-stage1	decimal-arithmetic	unsupported	-	The Stage 1 C11 Core does not lower Decimal or Float values
+c11-stage1	decimal-fixed	unsupported	-	The Stage 1 C11 Core has no compiler-known Fixed value and no const-specialization surface
+c11-stage1	enum-match-value	unsupported	-	The Stage 1 C11 Core has no type declaration surface; it refuses with EA103 at the declaration
 c11-stage1	functions	unsupported	-	The Stage 1 C11 Core takes at most five parameters, requires main to return Void, and does not accept unary - as a binary operand
 c11-stage1	int-bits-lowering	unsupported	-	The Stage 1 C11 Core has no postfix method surface, so RFC-0013's eight Int bit operations do not parse; it refuses with EA103 at the start of the declaration rather than at the operation
 c11-stage1	list	unsupported	-	The Stage 1 C11 Core does not lower List values
@@ -10,9 +13,12 @@ c11-stage1	optional-coalescing	unsupported	-	The Stage 1 C11 Core has no executa
 c11-stage1	scoped-parallelism-production	unsupported	-	The Stage 1 Core has no Stage 2 scoped task path and refuses the Int control with EA103 before producing an executable
 c11-stage1	text	unsupported	-	The Stage 1 C11 Core does not lower Text values
 c11-stage1	trait-dictionary-stage2	unsupported	-	Stage 1 does not lower trait implementations or bounded dictionary calls
+c11-stage2	adt	supported	tests/conformance/run.sh	-
+c11-stage2	adt-exhaustiveness	supported	tests/conformance/run.sh	-
 c11-stage2	const-generics	supported	tests/conformance/run.sh	-
-c11-stage2	decimal-fixed	supported	tests/conformance/run.sh	-
 c11-stage2	decimal-arithmetic	supported	tests/conformance/run.sh	-
+c11-stage2	decimal-fixed	supported	tests/conformance/run.sh	-
+c11-stage2	enum-match-value	supported	tests/conformance/run.sh	-
 c11-stage2	functions	supported	tests/conformance/run.sh	-
 c11-stage2	int-bits-lowering	supported	tests/conformance/run.sh	-
 c11-stage2	list	unsupported	-	The Stage 2 C11 Core supports capacity-64 List[Int] locals, direct signatures, and nominal record fields and field reads; general List[T], List[Text], growth, heap-backed lists, and nested aggregate lowering remain unsupported
@@ -21,9 +27,12 @@ c11-stage2	optional-coalescing	supported	tests/conformance/optional-coalescing/r
 c11-stage2	scoped-parallelism-production	supported	tests/conformance/run.sh	-
 c11-stage2	text	unsupported	-	The Stage 2 C11 Core supports Text literals, direct parameters and results, UTF-8 output, and Text fields and field reads in the bounded nominal-record bridge; the general Text corpus remains unsupported
 c11-stage2	trait-dictionary-stage2	supported	tests/conformance/run.sh	-
+native-aarch64	adt	unsupported	-	The direct AArch64 backend lowers top-level functions only and refuses a type declaration
+native-aarch64	adt-exhaustiveness	unsupported	-	The direct AArch64 backend lowers top-level functions only and refuses a type declaration
 native-aarch64	const-generics	unsupported	-	The direct AArch64 backend does not specialize per distinct const literal
-native-aarch64	decimal-fixed	unsupported	-	The direct AArch64 backend has no Decimal/Fixed runtime and no const specialization
 native-aarch64	decimal-arithmetic	unsupported	-	The direct AArch64 backend has no arbitrary-precision Decimal runtime
+native-aarch64	decimal-fixed	unsupported	-	The direct AArch64 backend has no Decimal/Fixed runtime and no const specialization
+native-aarch64	enum-match-value	unsupported	-	The direct AArch64 backend lowers top-level functions only and refuses a type declaration
 native-aarch64	functions	supported	bootstrap/native/check.sh	-
 native-aarch64	int-bits-lowering	unsupported	-	The direct AArch64 backend does not lower RFC-0013's eight Int bit operations; it names the operation and refuses
 native-aarch64	list	supported	bootstrap/native/check.sh	-
@@ -32,9 +41,12 @@ native-aarch64	optional-coalescing	unsupported	-	The direct AArch64 backend has 
 native-aarch64	scoped-parallelism-production	supported	tests/conformance/run.sh	-
 native-aarch64	text	supported	bootstrap/native/check.sh	-
 native-aarch64	trait-dictionary-stage2	unsupported	-	The direct AArch64 backend does not lower trait implementations or bounded dictionary calls
+native-x86_64	adt	unsupported	-	The direct x86-64 backend lowers top-level functions only and refuses a type declaration
+native-x86_64	adt-exhaustiveness	unsupported	-	The direct x86-64 backend lowers top-level functions only and refuses a type declaration
 native-x86_64	const-generics	unsupported	-	The direct x86-64 backend does not specialize per distinct const literal
-native-x86_64	decimal-fixed	unsupported	-	The direct x86-64 backend has no Decimal/Fixed runtime and no const specialization
 native-x86_64	decimal-arithmetic	unsupported	-	The direct x86-64 backend has no arbitrary-precision Decimal runtime
+native-x86_64	decimal-fixed	unsupported	-	The direct x86-64 backend has no Decimal/Fixed runtime and no const specialization
+native-x86_64	enum-match-value	unsupported	-	The direct x86-64 backend lowers top-level functions only and refuses a type declaration
 native-x86_64	functions	supported	bootstrap/native/check.sh	-
 native-x86_64	int-bits-lowering	unsupported	-	The direct x86-64 backend does not lower RFC-0013's eight Int bit operations; it names the operation and refuses
 native-x86_64	list	supported	bootstrap/native/check.sh	-
@@ -43,9 +55,12 @@ native-x86_64	optional-coalescing	unsupported	-	The direct x86-64 backend has no
 native-x86_64	scoped-parallelism-production	supported	tests/conformance/run.sh	-
 native-x86_64	text	supported	bootstrap/native/check.sh	-
 native-x86_64	trait-dictionary-stage2	unsupported	-	The direct x86-64 backend does not lower trait implementations or bounded dictionary calls
+wasm32-node	adt	unsupported	-	The wasm32 backend lowers top-level functions only and refuses a type declaration
+wasm32-node	adt-exhaustiveness	unsupported	-	The wasm32 backend lowers top-level functions only and refuses a type declaration
 wasm32-node	const-generics	unsupported	-	The wasm32 backend does not specialize per distinct const literal
-wasm32-node	decimal-fixed	unsupported	-	The wasm32 backend is an intentionally Int-only bare target with no Decimal/Fixed runtime
 wasm32-node	decimal-arithmetic	unsupported	-	The wasm32 backend has no arbitrary-precision Decimal runtime
+wasm32-node	decimal-fixed	unsupported	-	The wasm32 backend is an intentionally Int-only bare target with no Decimal/Fixed runtime
+wasm32-node	enum-match-value	unsupported	-	The wasm32 backend lowers top-level functions only and refuses a type declaration
 wasm32-node	functions	supported	bootstrap/wasm/check.sh	-
 wasm32-node	int-bits-lowering	unsupported	-	The wasm32 backend does not lower RFC-0013's eight Int bit operations; it names the operation and refuses
 wasm32-node	list	unsupported	-	The wasm32 Core does not lower List values

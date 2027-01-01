@@ -1,0 +1,21 @@
+# Executable manifest for kofun.backend-differential/v1.
+
+fn corpus_name() -> Text {
+    return "adt-exhaustiveness"
+}
+
+fn expected_cases() -> Int {
+    return 3
+}
+
+fn case_names() -> List[Text] {
+    return [
+        "guard_fallthrough.kofun",
+        "missing_constructor.kofun",
+        "redundant_catch_all.kofun"
+    ]
+}
+
+fn observations_sha256() -> Text {
+    return "a27091392ef6e90f997c65e79071d38bc9c2fe62f0bdf09baffa1e254cc39ead"
+}

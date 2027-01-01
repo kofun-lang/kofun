@@ -77,7 +77,7 @@ export const GROUPS = Object.freeze([
             'text-results', 'int-bits', 'int-bits-lowering', 'list-int-values', 'record-values', 'text-escapes', 'unused-function', 'bounded-bytes', 'bytes-carrier', 'bytes-mutation', 'bytes-read-file', 'bytes-read-stream', 'bytes-text', 'command-operands', 'core-bool-results', 'core-text-io', 'effect-plan', 'record-bytes-fields', 'record-list', 'http-client-carriers', 'http-client-headers', 'http-client-origin', 'http-client-errors', 'http-client-request', 'http-client-response-head', 'authority-type-carrier', 'while-list-int', 'else-if-chain',
             'list-int-signatures',
             'adt-exhaustiveness', 'adt-usefulness-v2',
-            'enum-match-value', 'module-constants',
+            'enum-match-value', 'adt-match-matrix', 'module-constants',
             'decimal', 'decimal-arithmetic', 'decimal-fixed', 'decimal-fixed-carrier', 'decimal-fixed-crossings', 'decimal-fixed-conversion', 'decimal-fixed-arithmetic', 'callable-purity', 'decimal-fixed-identity', 'decimal-fixed-runtime',
             'date-time', 'syntax'
         ]

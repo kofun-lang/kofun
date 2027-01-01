@@ -1,0 +1,15 @@
+# contract: kofun.backend-differential/v1
+# expect-reject: value-match arms of different types
+
+type Reply =
+    | Pending
+    | Ready(value: Int)
+
+fn main() -> Int {
+    let reply: Reply = Pending
+    let value: Int = match reply {
+        Pending => { 1 },
+        Ready(_) => { "two" },
+    }
+    return value
+}

@@ -45,3 +45,10 @@ Run:
 ```sh
 sh tests/conformance/adt/run.sh
 ```
+
+## Corpus and fixtures
+
+The `.kofun` files in this directory are the backend-differential corpus
+registered in `../capabilities.tsv`; `task adt-match-matrix` runs it and holds
+each `unsupported` row to an executed refusal. The inputs of the standalone
+analyzer (`run.sh`) are in `fixtures/`.
