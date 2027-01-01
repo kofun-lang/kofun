@@ -18,16 +18,18 @@ Use the answer **only after exit 0**. This example prints the substituted
 `type` as a hex TypeRef. Pass the whole file for identity and digest checks.
 
 ```sh
-consumer=consumer.kofun
-answer=answer.hir
-if message=$(./tool resolve api.kif "$caller" demo.api "$consumer" "$answer" \
-    --provider "$package" "$module" 2>&1); then
-  sed -n 's/^record-field|.*|type=\([0-9a-f]*\)|type-id=.*/\1/p' "$answer"
-else
-  status=$?
-  printf '%s -> %s (exit %s) %s\n' "$consumer" "$answer" "$status" "$message" >&2
-  exit "$status"
-fi
+(
+  consumer=consumer.kofun
+  answer=answer.hir
+  if message=$(./tool resolve api.kif "$caller" demo.api "$consumer" "$answer" \
+      --provider "$package" "$module" 2>&1); then
+    sed -n 's/^record-field|.*|type=\([0-9a-f]*\)|type-id=.*/\1/p' "$answer"
+  else
+    status=$?
+    printf '%s -> %s (exit %s) %s\n' "$consumer" "$answer" "$status" "$message" >&2
+    exit "$status"
+  fi
+)
 ```
 
 On exit 1 the tool reports a rejection on stdout. On exit 2 it prints
@@ -39,7 +41,10 @@ in the filename limit for the temporary file suffix.
 
 Without `--provider`, `resolve` reads v1/v2 and reports a rebuild request
 on v3. If you already have a v3 file, supply the expected IDs. The explicit
-form requires v3.
+form requires v3. For a `schema` refusal, check the interface version.
+For `provider`, check both expected IDs against your dependency binding.
+For `visibility`, check whether the consumer's package can access the
+requested declaration.
 
 ## Reproduce from source
 
@@ -48,15 +53,15 @@ PackageId and ModuleId of the anonymous single file with logical source
 `provider.kofun`. These example IDs come from the independent
 [identity model](../kif-generics-nominal-producer/oracle.mjs) for that
 logical name. The example stops on failure before printing the answer.
+After a successful run, the tool and sample files are in `$work`.
 
 ```sh
-set -eu
-root=$PWD
-work=$(mktemp -d)
-cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Ibootstrap/stage2 \
-  bootstrap/stage2/kif_v1_tool.c bootstrap/stage2/kif_v1.c \
-  unicode/kofun_unicode.c bootstrap/stage2/sha256.c -o "$work/tool"
-(
+work=$(mktemp -d) && (
+  set -eu
+  root=$PWD
+  cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Ibootstrap/stage2 \
+    bootstrap/stage2/kif_v1_tool.c bootstrap/stage2/kif_v1.c \
+    unicode/kofun_unicode.c bootstrap/stage2/sha256.c -o "$work/tool"
   cd "$work"
   cat >provider.kofun <<'KOFUN'
 pub type Box[T] = { value: T }
