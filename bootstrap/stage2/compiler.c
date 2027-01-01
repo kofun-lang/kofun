@@ -17976,11 +17976,8 @@ static char *core_parameters(
     const char *source,
     const char *hir,
     int64_t function_start,
-    bool checking_entry,
-    bool root_runtime
+    bool checking_entry
 ) {
-    bool root_main = root_runtime &&
-        function_start_named(source, "main") == function_start;
     int64_t parameters = parameter_open(source, function_start);
     if (parameters < 0) {
         return malformed_core_parameters_error();
@@ -18228,14 +18225,9 @@ static char *core_parameters(
             free(parameter_type);
         }
         free(binding_id);
-        /* #1242. An authority parameter is a *recognized* type with no carrier
-         * ABI yet, which is a different answer from E2S15's "that is not a
-         * type". #1241 chose `refuse-before-authority-carrier-abi` for `build`
-         * and `run` while `check` may still emit typed facts, and this message
-         * is the existing way to say exactly that: it is already in
-         * `unsupported_lowering_error`, so `compile_file` returns 3 rather than
-         * 1, the sidecar is written, and only codegen is withheld. The
-         * precedent is `List[Int]` under an ownership mode, one branch above. */
+        /* #1242. Recognize the type even when no carrier is available.
+         * Defer E2S10 until the entrypoint and its helpers are checked.
+         * #1536 supplies the exact main parameter outside the ordinary ABI. */
         {
             char *authority_name = token_copy(source, type_cursor);
             if (authority_type_name(authority_name)) {
@@ -18256,22 +18248,6 @@ static char *core_parameters(
                 if (authority_type_is_owned(authority_name) &&
                     !ownership_mode_token(source, cursor)) {
                     error = authority_copy_parameter(authority_name, cursor);
-                } else if (!checking_entry || (root_runtime && !root_main)) {
-                    error = authority_carrier_error(source, type_cursor);
-                } else if (root_runtime && root_main) {
-                    if (token_equal(source, type_cursor, "RootAuthority") &&
-                        strcmp(ownership_mode_token(source, cursor), "take") == 0) {
-                        char *root_binding = hir_definition_id_at(hir, name_at);
-                        Buffer rooted;
-                        buffer_init(&rooted);
-                        buffer_format(&rooted, "KofunRootAuthority *k_b%s", root_binding);
-                        free(root_binding);
-                        type_end = token_end(source, type_cursor);
-                        free(declarator);
-                        declarator = rooted.data;
-                    } else {
-                        error = authority_carrier_error(source, type_cursor);
-                    }
                 } else if (checking_entry) {
                     type_end = token_end(source, type_cursor);
                     if (!emitted.length) buffer_format(&emitted, "%" PRId64, type_cursor);
@@ -18329,7 +18305,7 @@ static char *core_parameters(
                 cursor
             );
         }
-        if (!checking_entry || root_runtime) {
+        if (!checking_entry) {
             if (count > 0) buffer_append(&emitted, ", ");
             buffer_append(&emitted, declarator);
         }
@@ -20883,7 +20859,7 @@ static int64_t core_body_open(
     int64_t function_start,
     bool is_main
 ) {
-    char *parameters = core_parameters(source, hir, function_start, false, false);
+    char *parameters = core_parameters(source, hir, function_start, false);
     bool valid = strncmp(parameters, "error[", 6) != 0;
     free(parameters);
     return valid ? core_checked_body_open(source, function_start, is_main, false) : -1;
@@ -39124,11 +39100,85 @@ static char *authority_entry_arguments(const char *source, const char *view, con
 
 static char *mc_transfer_view(const char *, const char *);
 
+/* #1536. The address of the current owner and the invocation generation
+ * are both required. Issuer and entry use distinct slots. A failed entry
+ * can only retire the remaining owner and report failure. */
+static const char *root_authority_prelude(void) {
+    return
+        "typedef struct { uint64_t generation; } KofunRootIdentity;\n"
+        "typedef struct { KofunRootIdentity identity; } KofunRootAuthority;\n"
+        "static struct {\n"
+        "    KofunRootIdentity invocation;\n"
+        "    KofunRootAuthority issuer;\n"
+        "    KofunRootAuthority *owner;\n"
+        "    enum { ROOT_IDLE, ROOT_OPEN, ROOT_ISSUED, ROOT_ENTERED, ROOT_RELEASED, ROOT_FAILED } phase;\n"
+        "} kofun_root;\n"
+        "\n"
+        "static bool kofun_root_begin(void) {\n"
+        "    if (kofun_root.phase != ROOT_IDLE || kofun_root.invocation.generation == UINT64_MAX) return false;\n"
+        "    ++kofun_root.invocation.generation;\n"
+        "    kofun_root.phase = ROOT_OPEN;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static bool kofun_root_issue(void) {\n"
+        "    if (kofun_root.phase != ROOT_OPEN) {\n"
+        "        if (kofun_root.phase != ROOT_IDLE) kofun_root.phase = ROOT_FAILED;\n"
+        "        return false;\n"
+        "    }\n"
+        "    kofun_root.issuer.identity = kofun_root.invocation;\n"
+        "    kofun_root.owner = &kofun_root.issuer;\n"
+        "    kofun_root.phase = ROOT_ISSUED;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static bool kofun_root_transfer(KofunRootAuthority *destination, KofunRootIdentity invocation) {\n"
+        "    if (kofun_root.phase != ROOT_ISSUED || kofun_root.owner != &kofun_root.issuer ||\n"
+        "        !destination || destination == &kofun_root.issuer || destination->identity.generation ||\n"
+        "        invocation.generation != kofun_root.invocation.generation ||\n"
+        "        invocation.generation != kofun_root.issuer.identity.generation) return false;\n"
+        "    kofun_root.issuer.identity.generation = 0;\n"
+        "    destination->identity = invocation;\n"
+        "    kofun_root.owner = destination;\n"
+        "    kofun_root.phase = ROOT_ENTERED;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "/* Only the current, moved-to slot in the caller's original invocation can grant a borrow. */\n"
+        "static bool kofun_root_edit_borrow(const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    return kofun_root.phase == ROOT_ENTERED && root && root == kofun_root.owner &&\n"
+        "        invocation.generation == kofun_root.invocation.generation &&\n"
+        "        root->identity.generation == invocation.generation;\n"
+        "}\n"
+        "\n"
+        "static void kofun_root_retire(void) {\n"
+        "    kofun_root.owner->identity.generation = 0;\n"
+        "    kofun_root.owner = NULL;\n"
+        "    kofun_root.phase = ROOT_RELEASED;\n"
+        "}\n"
+        "\n"
+        "static bool kofun_root_release(KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_root_edit_borrow(root, invocation)) return false;\n"
+        "    kofun_root_retire();\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static bool kofun_root_finish(void) {\n"
+        "    bool clean = kofun_root.phase == ROOT_RELEASED && !kofun_root.owner &&\n"
+        "        !kofun_root.issuer.identity.generation;\n"
+        "    if (kofun_root.owner) kofun_root_retire();\n"
+        "    kofun_root.phase = ROOT_IDLE;\n"
+        "    return clean;\n"
+        "}\n"
+        "\n";
+}
+
 static char *lower_c_body(
     const char *source,
     const char *hir,
     LowerCWorkspace *workspace,
-    int64_t root_input
+    int64_t root_input,
+    const char *root_binding
 ) {
     int64_t length = source_length(source);
     char *identity_check = validate_struct_identity(source);
@@ -39298,6 +39348,7 @@ static char *lower_c_body(
     if (strncmp(pipeline_check, "error[", 6) == 0) return pipeline_check;
     free(pipeline_check);
     int64_t carrier_at = -1;
+    int64_t helper_carrier = -1;
     workspace->transfer_view = mc_transfer_view(source, hir);
     const char *call_source = workspace->transfer_view ? workspace->transfer_view : source;
     if (checking_entry) {
@@ -39465,7 +39516,8 @@ static char *lower_c_body(
             c_result = c_result_record;
         }
         int64_t arity = parameter_count(source, cursor);
-        char *parameters = core_parameters(source, hir, cursor, checking_entry);
+        bool root_main = is_main && root_binding != NULL;
+        char *parameters = core_parameters(source, hir, cursor, checking_entry || root_main);
         if (strncmp(parameters, "error[", 6) == 0) {
             free(name);
             free(c_name);
@@ -39475,10 +39527,13 @@ static char *lower_c_body(
         }
         const char *c_parameters =
             parameters[0] == '\0' ? "void" : parameters;
-        if (checking_entry && carrier_at < 0 && parameters[0]) carrier_at = decimal_value(parameters);
+        if (checking_entry && parameters[0]) {
+            if (carrier_at < 0) carrier_at = decimal_value(parameters);
+            if (!is_main && helper_carrier < 0) helper_carrier = decimal_value(parameters);
+        }
         if (is_main) {
             ++main_count;
-            if (!checking_entry && arity != 0) {
+            if (!checking_entry && !root_main && arity != 0) {
                 free(parameters);
                 free(name);
                 free(c_name);
@@ -39523,18 +39578,20 @@ static char *lower_c_body(
             free(bodies.data);
             return error.data;
         }
-        char *parameter_cleanup = bytes_parameter_releases(
-            source,
-            hir,
-            cursor,
-            false
-        );
-        char *parameter_comma = bytes_parameter_releases(
-            source,
-            hir,
-            cursor,
-            true
-        );
+        char *parameter_cleanup;
+        char *parameter_comma;
+        if (root_main) {
+            Buffer cleanup, comma;
+            buffer_init(&cleanup);
+            buffer_init(&comma);
+            buffer_format(&cleanup, "kofun_root_release(k_b%s, invocation); ", root_binding);
+            buffer_format(&comma, "kofun_root_release(k_b%s, invocation), ", root_binding);
+            parameter_cleanup = cleanup.data;
+            parameter_comma = comma.data;
+        } else {
+            parameter_cleanup = bytes_parameter_releases(source, hir, cursor, false);
+            parameter_comma = bytes_parameter_releases(source, hir, cursor, true);
+        }
         /* The private Bool extension belongs to checked generic bodies. */
         char *ordinary = NULL;
         if (gf_checked(body_hir) && gf_nominal_local(source, open)) {
@@ -39575,6 +39632,26 @@ static char *lower_c_body(
         if (checking_entry) {
             /* Only errors from the body check matter without a carrier. */
         } else if (is_main) {
+            if (root_main) {
+                buffer_append(&bodies, root_authority_prelude());
+                buffer_format(&bodies,
+                    "static int kofun_root_entry(KofunRootAuthority *k_b%s, KofunRootIdentity invocation) {\n"
+                    "    if (!kofun_root_edit_borrow(k_b%s, invocation)) return 1;\n",
+                    root_binding, root_binding);
+                buffer_append(&bodies, body);
+                buffer_append(&bodies, "}\n");
+                free(body);
+                body = owned_text(
+                    "    KofunRootIdentity invocation = kofun_root.invocation;\n"
+                    "    KofunRootAuthority root = {0};\n"
+                    "    int status = 1;\n"
+                    "    if (kofun_root_issue() && kofun_root_transfer(&root, invocation)) {\n"
+                    "        status = kofun_root_entry(&root, invocation);\n"
+                    "    }\n"
+                    "    if (!kofun_root_finish() || kofun_failed) return 1;\n"
+                    "    return status;\n"
+                );
+            }
             buffer_append(
                 &bodies,
                 uses_command || uses_args
@@ -39612,6 +39689,19 @@ static char *lower_c_body(
                 "    (void)kofun_to_text;\n"
                 "    (void)kofun_text_concat;\n"
             );
+            const char *decimal_cleanup = fractional_values
+                ? "    if (atexit(kofun_decimal_arena_release) != 0) return 1;\n" : "";
+            if (root_main) {
+                buffer_append(&bodies, decimal_cleanup);
+                decimal_cleanup = "";
+                buffer_append(&bodies,
+                    "    if (!kofun_root_begin()) return 1;\n"
+                    "    kofun_failed = false;\n"
+                    "    kofun_text_next_slot = 0;\n");
+                if (uses_args) {
+                    buffer_append(&bodies, "    kofun_program_args = (KofunTextList){0};\n");
+                }
+            }
             if (uses_command) {
                 buffer_append(
                     &bodies,
@@ -39637,13 +39727,7 @@ static char *lower_c_body(
                 buffer_append(&bodies, lambda_references);
                 free(lambda_references);
             }
-            if (fractional_values) {
-                buffer_append(
-                    &bodies,
-                    "    if (atexit(kofun_decimal_arena_release) != 0) "
-                    "return 1;\n"
-                );
-            }
+            buffer_append(&bodies, decimal_cleanup);
             buffer_append(&bodies, body);
             buffer_append(&bodies, "}\n");
         } else {
@@ -39701,7 +39785,15 @@ static char *lower_c_body(
         KOFUN_AUTHORITY_ENTRY_OBSERVE(transfer);
 #endif
         free(transfer);
-        return authority_carrier_error(source, carrier_at);
+        if (helper_carrier >= 0) return authority_carrier_error(source, helper_carrier);
+        /* There is no recipient for another move or a resource operation.
+         * A local shadow with the same spelling has a different binding. */
+        char *binding = hir_definition_id_at(hir, root_input);
+        if (binding_is_read(hir, binding) || !root_authority_prelude()[0]) {
+            free(binding);
+            return authority_carrier_error(source, carrier_at);
+        }
+        return binding;
     }
 
     int64_t text_site_count = count_text_sites(bodies.data);
@@ -40755,13 +40847,15 @@ static char *lower_c_body(
     return output.data;
 }
 
-static char *lower_c_for_entry(const char *source, const char *hir, int64_t root_input) {
+static char *lower_c_pass(
+    const char *source, const char *hir, int64_t root_input, const char *root_binding
+) {
     LowerCWorkspace workspace;
     memset(&workspace, 0, sizeof(workspace));
     FunctionEndCache cache = {.source = source};
     FunctionEndCache *previous = function_end_cache;
     function_end_cache = &cache;
-    char *result = lower_c_body(source, hir, &workspace, root_input);
+    char *result = lower_c_body(source, hir, &workspace, root_input, root_binding);
     function_end_cache = previous;
     free(workspace.entry_view);
     free(workspace.transfer_view);
@@ -40769,6 +40863,17 @@ static char *lower_c_for_entry(const char *source, const char *hir, int64_t root
     for (int64_t index = 0; index < workspace.record_result_count; ++index) {
         free(workspace.record_result_types[index]);
     }
+    return result;
+}
+
+/* Keep the private authority view out of the product. Complete its checks
+ * first, including the deferred helper refusals. Only the checked binding
+ * crosses into ordinary C11 lowering. Other programs still take one pass. */
+static char *lower_c_for_entry(const char *source, const char *hir, int64_t root_input) {
+    char *checked = lower_c_pass(source, hir, root_input, NULL);
+    if (root_input < 0 || !strncmp(checked, "error[", 6)) return checked;
+    char *result = lower_c_pass(source, hir, -1, checked);
+    free(checked);
     return result;
 }
 
