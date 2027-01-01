@@ -155,6 +155,7 @@ result-propagation
 reuse-candidate
 rfc-registry
 roadmap
+root-authority-runtime
 rust-shim
 schedule-trace
 scoped-parallelism

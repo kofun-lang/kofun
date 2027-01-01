@@ -11826,14 +11826,9 @@ fn core_parameters(
                 annotation_type_text(source, type_cursor)
             ) + " k_b" + hir_definition_id_at(hir, name_at)
         }
-        # #1242. An authority parameter is a *recognized* type that has no
-        # carrier ABI yet, which is a different answer from E2S15's "that is
-        # not a type". #1241 chose `refuse-before-authority-carrier-abi` for
-        # `build` and `run` while `check` may still emit typed facts, and this
-        # message is the existing way to say exactly that: it is already in
-        # `unsupported_lowering_error`, so `compile_file` returns 3 rather than
-        # 1, the sidecar is written, and only codegen is withheld. The
-        # precedent is `List[Int]` under an ownership mode, one branch above.
+        # #1242. Recognize the type even when no carrier is available.
+        # Defer E2S10 until the entrypoint and its helpers are checked.
+        # #1536 supplies the exact main parameter outside the ordinary ABI.
         if authority_type_name(token_text(source, type_cursor)) {
             # #1242. An Owned authority arrives by whole-binding transfer or
             # by borrow; a parameter head with no ownership mode is a copy in,
@@ -26865,7 +26860,89 @@ fn assignment_value_leaves_int(source: Text, hir: Text, function_open: Int, star
     return actual == "DecimalError" || actual == "List" || starts_with(actual, "List[")
 }
 
+# #1536. The address of the current owner and the invocation generation
+# are both required. Issuer and entry use distinct slots. A failed entry
+# can only retire the remaining owner and report failure.
+fn root_authority_prelude() -> Text {
+    return
+    "typedef struct { uint64_t generation; } KofunRootIdentity;\n" +
+    "typedef struct { KofunRootIdentity identity; } KofunRootAuthority;\n" +
+    "static struct {\n" +
+    "    KofunRootIdentity invocation;\n" +
+    "    KofunRootAuthority issuer;\n" +
+    "    KofunRootAuthority *owner;\n" +
+    "    enum { ROOT_IDLE, ROOT_OPEN, ROOT_ISSUED, ROOT_ENTERED, ROOT_RELEASED, ROOT_FAILED } phase;\n" +
+    "} kofun_root;\n" +
+    "\n" +
+    "static bool kofun_root_begin(void) {\n" +
+    "    if (kofun_root.phase != ROOT_IDLE || kofun_root.invocation.generation == UINT64_MAX) return false;\n" +
+    "    ++kofun_root.invocation.generation;\n" +
+    "    kofun_root.phase = ROOT_OPEN;\n" +
+    "    return true;\n" +
+    "}\n" +
+    "\n" +
+    "static bool kofun_root_issue(void) {\n" +
+    "    if (kofun_root.phase != ROOT_OPEN) {\n" +
+    "        if (kofun_root.phase != ROOT_IDLE) kofun_root.phase = ROOT_FAILED;\n" +
+    "        return false;\n" +
+    "    }\n" +
+    "    kofun_root.issuer.identity = kofun_root.invocation;\n" +
+    "    kofun_root.owner = &kofun_root.issuer;\n" +
+    "    kofun_root.phase = ROOT_ISSUED;\n" +
+    "    return true;\n" +
+    "}\n" +
+    "\n" +
+    "static bool kofun_root_transfer(KofunRootAuthority *destination, KofunRootIdentity invocation) {\n" +
+    "    if (kofun_root.phase != ROOT_ISSUED || kofun_root.owner != &kofun_root.issuer ||\n" +
+    "        !destination || destination == &kofun_root.issuer || destination->identity.generation ||\n" +
+    "        invocation.generation != kofun_root.invocation.generation ||\n" +
+    "        invocation.generation != kofun_root.issuer.identity.generation) return false;\n" +
+    "    kofun_root.issuer.identity.generation = 0;\n" +
+    "    destination->identity = invocation;\n" +
+    "    kofun_root.owner = destination;\n" +
+    "    kofun_root.phase = ROOT_ENTERED;\n" +
+    "    return true;\n" +
+    "}\n" +
+    "\n" +
+    "/* Only the current, moved-to slot in the caller's original invocation can grant a borrow. */\n" +
+    "static bool kofun_root_edit_borrow(const KofunRootAuthority *root, KofunRootIdentity invocation) {\n" +
+    "    return kofun_root.phase == ROOT_ENTERED && root && root == kofun_root.owner &&\n" +
+    "        invocation.generation == kofun_root.invocation.generation &&\n" +
+    "        root->identity.generation == invocation.generation;\n" +
+    "}\n" +
+    "\n" +
+    "static void kofun_root_retire(void) {\n" +
+    "    kofun_root.owner->identity.generation = 0;\n" +
+    "    kofun_root.owner = NULL;\n" +
+    "    kofun_root.phase = ROOT_RELEASED;\n" +
+    "}\n" +
+    "\n" +
+    "static bool kofun_root_release(KofunRootAuthority *root, KofunRootIdentity invocation) {\n" +
+    "    if (!kofun_root_edit_borrow(root, invocation)) return false;\n" +
+    "    kofun_root_retire();\n" +
+    "    return true;\n" +
+    "}\n" +
+    "\n" +
+    "static bool kofun_root_finish(void) {\n" +
+    "    bool clean = kofun_root.phase == ROOT_RELEASED && !kofun_root.owner &&\n" +
+    "        !kofun_root.issuer.identity.generation;\n" +
+    "    if (kofun_root.owner) kofun_root_retire();\n" +
+    "    kofun_root.phase = ROOT_IDLE;\n" +
+    "    return clean;\n" +
+    "}\n" +
+    "\n"
+}
+
+# Keep the private authority view out of the product. Complete its checks
+# first, including the deferred helper refusals. Only the checked binding
+# crosses into ordinary C11 lowering. Other programs still take one pass.
 fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
+    let checked = lower_c_pass(source, hir, root_input, "")
+    if root_input < 0 || starts_with(checked, "error[") { return checked }
+    return lower_c_pass(source, hir, -1, checked)
+}
+
+fn lower_c_pass(source: Text, hir: Text, root_input: Int, root_binding: Text) -> Text {
     let identity_check = validate_struct_identity(source)
     if len(identity_check) > 0 {
         return identity_check
@@ -27147,6 +27224,7 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
         return pipeline_check
     }
     let mut carrier_at = -1
+    let mut helper_carrier = -1
     let call_source = mc_transfer_view(source, hir)
     let mut body_source = call_source
     let mut body_hir = hir
@@ -27240,7 +27318,8 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
             )
         }
         let arity = parameter_count(source, cursor)
-        let parameters = core_parameters(source, hir, cursor, checking_entry)
+        let root_main = is_main && root_binding != ""
+        let parameters = core_parameters(source, hir, cursor, checking_entry || root_main)
         if starts_with(parameters, "error[") {
             return parameters
         }
@@ -27248,10 +27327,13 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
         if len(c_parameters) == 0 {
             c_parameters = "void"
         }
-        if checking_entry && carrier_at < 0 && parameters != "" { carrier_at = decimal_value(parameters) }
+        if checking_entry && parameters != "" {
+            if carrier_at < 0 { carrier_at = decimal_value(parameters) }
+            if !is_main && helper_carrier < 0 { helper_carrier = decimal_value(parameters) }
+        }
         if is_main {
             main_count = main_count + 1
-            if !checking_entry && arity != 0 {
+            if !checking_entry && !root_main && arity != 0 {
                 return "error[E2S15]: Core main must have zero parameters"
             }
         } else if !checking_entry {
@@ -27272,6 +27354,13 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
         if gf_checked(body_hir) && gf_nominal_local(source, open) {
             function_hir = text_slice(body_hir, 0, len(body_hir) - len("generic-functions|checked\n"))
         }
+        let mut cleanup = bytes_parameter_releases(source, hir, cursor, false)
+        let mut comma = bytes_parameter_releases(source, hir, cursor, true)
+        if root_main {
+            let release = "kofun_root_release(k_b" + root_binding + ", invocation)"
+            cleanup = release + "; "
+            comma = release + ", "
+        }
         let mut body = lower_body(
             body_source,
             function_hir,
@@ -27279,8 +27368,8 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
             is_main,
             true,
             open,
-            bytes_parameter_releases(source, hir, cursor, false),
-            bytes_parameter_releases(source, hir, cursor, true)
+            cleanup,
+            comma
         )
         if !starts_with(body, "error[") {
             body = unused_parameter_discards(source, hir, cursor) + body
@@ -27295,6 +27384,30 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
             if fractional_values {
                 decimal_cleanup =
                 "    if (atexit(kofun_decimal_arena_release) != 0) return 1;\n"
+            }
+            if root_main {
+                bodies = bodies + root_authority_prelude() +
+                "static int kofun_root_entry(KofunRootAuthority *k_b" + root_binding +
+                ", KofunRootIdentity invocation) {\n" +
+                "    if (!kofun_root_edit_borrow(k_b" + root_binding + ", invocation)) return 1;\n" +
+                body + "}\n"
+                if uses_args {
+                    command_main_setup = "    kofun_program_args = (KofunTextList){0};\n" + command_main_setup
+                }
+                command_main_setup = decimal_cleanup +
+                "    if (!kofun_root_begin()) return 1;\n" +
+                "    kofun_failed = false;\n" +
+                "    kofun_text_next_slot = 0;\n" + command_main_setup
+                decimal_cleanup = ""
+                body =
+                "    KofunRootIdentity invocation = kofun_root.invocation;\n" +
+                "    KofunRootAuthority root = {0};\n" +
+                "    int status = 1;\n" +
+                "    if (kofun_root_issue() && kofun_root_transfer(&root, invocation)) {\n" +
+                "        status = kofun_root_entry(&root, invocation);\n" +
+                "    }\n" +
+                "    if (!kofun_root_finish() || kofun_failed) return 1;\n" +
+                "    return status;\n"
             }
             bodies = bodies + command_main_open +
             "    (void)kofun_failed;\n" +
@@ -27352,7 +27465,14 @@ fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
         if carrier_at < 0 { return authority_flow_unsupported(root_input) }
         let transfer = authority_checked_entrypoint(source, hir, root_input)
         if starts_with(transfer, "error[") { return transfer }
-        return authority_carrier_error(source, carrier_at)
+        if helper_carrier >= 0 { return authority_carrier_error(source, helper_carrier) }
+        # There is no recipient for another move or a resource operation.
+        # A local shadow with the same spelling has a different binding.
+        let binding = hir_definition_id_at(hir, root_input)
+        if binding_is_read(hir, binding) || root_authority_prelude() == "" {
+            return authority_carrier_error(source, carrier_at)
+        }
+        return binding
     }
     let text_site_count = count_text_sites(bodies)
     if text_site_count > 256 {
