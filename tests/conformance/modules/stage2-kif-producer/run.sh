@@ -284,3 +284,14 @@ KOFUN_STAGE2_KIF_BUILD_DIR="$WORK/cli-build" \
     "$FUNCTIONS" "$PRODUCER" "$KIF_TOOL" "$WORK/validator" "$ROOT/bin/kofun"
 node "$ROOT/tests/conformance/modules/kif-generics-function-templates/check.mjs" \
     "$FUNCTIONS" "$READER" "$PRODUCER"
+
+# Reuse the same O0 and O2 provider and reader builds and the changed
+# readers that prove each lookup validates the other declaration kind.
+COMBINED=$(mktemp -d "$WORK/combined.XXXXXX")
+node "$ROOT/tests/conformance/modules/kif-generics-combined/check.mjs" \
+    "$COMBINED" "$PRODUCER" "$WORK/validator" "$READER"
+
+# Use the same production emitter and resolver after deleting the provider.
+PROJECTION=$(mktemp -d "$WORK/projection.XXXXXX")
+node "$ROOT/tests/conformance/modules/kif-generics-stage2/check.mjs" \
+    "$PROJECTION" "$PRODUCER" "$KIF_TOOL" "$WORK/interface.kif"

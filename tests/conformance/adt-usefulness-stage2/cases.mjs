@@ -22,10 +22,6 @@ function repeated(name, source, pattern) {
     const start = source.lastIndexOf(pattern);
     return { name, source, code: "E2S26", part: "alternative", start, end: start + pattern.length };
 }
-function complete(name, source, pattern) {
-    const start = source.indexOf(pattern);
-    return { name, source, code: "E2S24", start, end: start };
-}
 
 export function examples() {
     const type = "Outer[Inner]";
@@ -45,14 +41,16 @@ fn read(v: Opt[Opt[Int]]) -> Int {
 fn main() {}
 `;
     return [
-        complete("complete", sourceOf(zero + one), "Some(Zero)"),
+        { name: "complete", source: sourceOf(zero + one),
+            checks: [["inspect(None)", 0], ["inspect(Some(Zero))", 1], ["inspect(Some(One(5)))", 2]] },
         missing("missing", sourceOf(zero), type, witness),
         repeated("repeated", sourceOf("Some(Zero) | " + zero + one), "Some(Zero)"),
         missing("guarded", sourceOf(zero + "Some(One(n)) if n > 0 => { return 2 }, "), type, witness),
         missing("take", sourceOf(zero).replace("match v", "match take v"), type, witness),
         missing("bare-inner", opt, "Opt[Opt[Int]]", "Some(Some(_))"),
         repeated("guard-redundant", colors("Red | Red"), "Red"),
-        complete("guard-distinct", colors("Red | Green"), "Red | Green if"),
+        { name: "guard-distinct", source: colors("Red | Green"),
+            checks: [["test(Red)", 0], ["test(Green)", 0]] },
     ];
 }
 
@@ -177,19 +175,35 @@ fn inspect(v: Choice) -> Int {
 }
 fn main() {}
 `;
-    if (!over) return complete("visits-65536", source, "Value(0");
+    if (!over) return { name: "visits-65536", source, checks: [
+        ["inspect(Value(59))", 1], ["inspect(Empty)", 1], ["inspect(Value(60))", 1],
+        ["inspect(Value(205))", 1], ["inspect(Value(206))", 1],
+    ] };
     return { name: "visits-65537", source, code: "E2S235", start: source.indexOf("match v"),
         reason: "usefulness analysis exceeds 65536 operations" };
 }
 
 export function limits() {
+    let wrapped = "79";
+    for (let i = 1; i <= 15; i++) wrapped = `Wrap${i}(${wrapped})`;
+    const alternatives = [["classify(Choice3)", 0], ["classify(Choice2)", 0], ["classify(Some(81))", 81]];
+    const checks = {
+        "constructors-64": [["classify(Some(73))", 73], ["classify(C64)", 0], ["classify(None)", 0]],
+        "arms-64": [["classify(Some(61))", 0], ["classify(Some(62))", 62]],
+        "alternatives-flat-8": alternatives,
+        "alternatives-grouped-8": alternatives,
+        "alternatives-inner-8": [["classify(None)", 0], ["classify(Some(Choice3))", 1], ["classify(Some(Choice2))", 1]],
+        "alternatives-split-8": alternatives,
+        "nodes-512": [["classify(Some(49))", 0], ["classify(Some(50))", 50]],
+        "depth-16": [[`classify(${wrapped})`, 79], ["classify(Empty15)", 0]],
+        "nodes-two-matches": [["classify(Some(29))", 0], ["classify(Some(30))", 30],
+            ["classifyAgain(Some(29))", 0], ["classifyAgain(Some(34))", 34]],
+    };
     const cases = limitCases().map(({ name, source, limit, at }) => {
         // Keep the unchanged flat E2S31 boundary separate.
         if (name.startsWith("constructors-")) source = source.replace("None =>", "(None) =>");
         if (limit) return { name, source, code: "E2S235", output: budget(limit, at) };
-        const first = source.split("\n").find(line =>
-            /^        (?:\(|Some\(\d|Some\(\(|Choice|Wrap)/.test(line));
-        return complete(name, source, first.trim());
+        return { name, source, checks: checks[name] };
     });
     return [...cases, visits(false), visits(true)];
 }

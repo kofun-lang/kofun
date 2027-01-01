@@ -52,6 +52,77 @@ builds uncalled
 builds all_called
 builds unused_parameter
 
+# #1972. A local that is only stored to, or only declared. C reports the first
+# as set-but-unused, so a store must not count as a use. Each right-hand side
+# prints, and the golden pins one evaluation each in source order.
+builds assigned_only
+"$compiler" -std=c11 -O0 -Wall -Wextra -Werror -pedantic \
+    -I "$root/unicode" "$work/assigned_only.c" -o "$work/assigned_only.O0" ||
+    assert_fail 'assigned_only does not build at -O0'
+"$work/assigned_only.O0" >"$work/assigned_only.O0.stdout"
+cmp "$fixtures/assigned_only.stdout" "$work/assigned_only.O0.stdout" ||
+    assert_fail 'assigned_only differs from its golden at -O0'
+node "$fixtures/hosted.mjs" "$fixtures/assigned_only.kofun" \
+    "$work/hosted.c" "$work/hosted.ir" "$work/hosted.tokens" ||
+    assert_fail 'compiler.kofun did not compile assigned_only'
+cmp "$work/assigned_only.c" "$work/hosted.c" ||
+    assert_fail 'the two compiler sources emit different C for assigned_only'
+
+# The stored value is never read, and its evaluation still happens: a
+# right-hand side that traps stops the program where it did before.
+"$work/kofun-stage2" "$fixtures/assigned_trap.kofun" \
+    "$work/assigned_trap.c" "$work/assigned_trap.ir" "$work/assigned_trap.tokens" \
+    >"$work/assigned_trap.compile" ||
+    assert_fail 'assigned_trap did not compile'
+"$compiler" -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
+    -I "$root/unicode" "$work/assigned_trap.c" -o "$work/assigned_trap.bin" ||
+    assert_fail 'assigned_trap emitted C that a strict C11 compiler rejects'
+status=0
+"$work/assigned_trap.bin" >"$work/assigned_trap.stdout" \
+    2>"$work/assigned_trap.stderr" || status=$?
+assert_num 'assigned_trap exit status' "$status" -eq 1
+assert_grep 'assigned_trap reports the division' \
+    -Fq -- 'division by zero' "$work/assigned_trap.stderr"
+printf '1\n' | cmp - "$work/assigned_trap.stdout" ||
+    assert_fail 'assigned_trap printed past its trap'
+
+# #1978. Clang diagnoses unreferenced static inline helpers in the main
+# translation unit. Compare both emitters before trying each available host.
+printf '%s\n' 'fn main() { print(0) }' >"$work/minimal.kofun"
+printf '0\n' >"$work/minimal.expected"
+cat >"$work/helpers.kofun" <<'KOFUN'
+fn main() {
+    let items = [7, 8]
+    print(items[0])
+    print(len(items))
+    if is_digit("1") && is_space(" ") { print(1) }
+    if starts_with("abc", "a") && contains("abc", "b") { print(2) }
+    print(find("abc", "b"))
+    print(stage2_unicode_scalar_at("abc", 0))
+    print(text_slice("abc", 1, 2))
+    print("x" + to_text(4))
+}
+KOFUN
+printf '7\n2\n1\n2\n1\n97\nb\nx4\n' >"$work/helpers.expected"
+for program in minimal helpers; do
+    "$work/kofun-stage2" "$work/$program.kofun" "$work/$program.c" \
+        "$work/$program.ir" "$work/$program.tokens" >"$work/$program.compile"
+    node "$fixtures/hosted.mjs" "$work/$program.kofun" \
+        "$work/hosted.c" "$work/hosted.ir" "$work/hosted.tokens"
+    cmp "$work/$program.c" "$work/hosted.c" ||
+        assert_fail "runtime helper references differ for $program"
+    for host in gcc clang; do
+        command -v "$host" >/dev/null 2>&1 || continue
+        for opt in -O0 -O2; do
+            "$host" -std=c11 "$opt" -Wall -Wextra -Werror -pedantic \
+                -I "$root/unicode" "$work/$program.c" -o "$work/$program.bin"
+            "$work/$program.bin" >"$work/$program.stdout"
+            cmp "$work/$program.expected" "$work/$program.stdout" ||
+                assert_fail "$program output differs with $host $opt"
+        done
+    done
+done
+
 # #1720. A `let`-bound lambda nobody calls. The reference is emitted per lifted
 # lambda, so the fixture binds two uncalled ones: a fix that referenced only
 # the first would leave the second unbuildable. The symbol is read out of the

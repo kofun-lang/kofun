@@ -33,6 +33,8 @@ after a successful query. The driver format is private to this gate.
 - Verify edition, compatibility, both identities and digests, record order
   and framing. Validate all records, even in the package-only section
   during an external lookup. Only the owning package can use that section.
+  For a [combined provider](../kif-generics-combined/README.md) this includes
+  every function signature and its unique checked body template.
 - Recompute binder and application IDs. Check owner, ordinal, field and
   constructor uniqueness, by-value edges, canonical primitive IDs,
   visibility at every nested reference and the most visible use of each
@@ -58,6 +60,8 @@ specified wrong answer. The gate also checks an in-memory success, failure
 and repeat success, source remapping, declaration order, cold and existing
 outputs, old schemas and the upper bounds.
 
-This API implements the nominal subset for a resolved provider. General
-import and consumer syntax remain under #1275. The existing v1/v2 resolver
-continues to require a rebuild when offered a v3 interface.
+The [consumer resolver](../kif-generics-stage2/README.md) shares this
+reader's member lookup and verified digest for the requesting package's
+view. It can return a field or pass fields to a generic function in the
+same checked module. Without an explicit provider binding, the v1/v2
+resolver still requests a rebuild on a v3 interface.

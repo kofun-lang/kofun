@@ -129,25 +129,205 @@ The operation-free subset executes checked `Int` expressions, helpers
 and early returns. An `Int` helper parameter can have an ownership mode
 and an external label, in that order. A labelled call requires a function
 declaration in scope. Checked arithmetic failures trap. A normal return
-from `_start` reports status zero. Until status transport is implemented
-(#1300), each return from an `Int` main must be a literal zero. The
-existing no-result `fn main()` form also runs. A nonzero or computed
-status is refused before publishing the module.
+from `_start` reports status zero. A no-result `fn main()` or a literal
+`return 0` needs no exit grant. A reachable nonzero or computed return
+requires `exit`. After main returns, the wrapper calls `proc_exit` only for
+nonzero status. Both returns and explicit exits accept 0 through 255.
+An invalid literal is refused at build time. An out-of-range computed
+value traps before conversion to a host status.
 
 ```sh
 task wasi-command-backend-shell
 ```
 
+## Bounded standard streams
+
+A root-aware command can read stdin and write stdout or stderr. For example,
+this program copies at most 8,192 bytes. Each operation returns a checked
+result. This example stops on either error. Normal exit is still zero.
+
+```kofun
+fn main(take root: RootAuthority) -> Int {
+    let input = Stdin.authorize(edit root)
+    let output = Stdout.authorize(edit root)
+    let r = Stdin.read(edit input, 8192)
+    match take r {
+        Ok(data) => {
+            let sent = Stdout.write(edit output, data)
+            match take sent { Ok(_) => {}, Err(e) => { return 0 }, }
+        },
+        Err(e) => { return 0 },
+    }
+    return 0
+}
+```
+
+Save the program as `echo.kofun`. From the repository root, write the
+[canonical manifest](../../spec/wasi-command-projection-v1/PROFILE.md)
+with only the required grants and build it.
+
+```sh
+node --input-type=module > streams.json <<'JS'
+import { canonical, makeManifest } from "./spec/wasi-command-profile-v1/model.mjs";
+const grants = makeManifest(["stdin", "stdout"]);
+process.stdout.write(canonical({ ...grants, memoryPages: 1 }));
+JS
+bin/kofun build echo.kofun --target wasm32-wasi-command1 \
+    --wasi-manifest streams.json -o echo.wasm
+task wasi-command-stdio
+```
+
+| Operation | Checked behavior |
+| --- | --- |
+| `Stdin.authorize(edit root)`, `Stdout.authorize(edit root)`, `Stderr.authorize(edit root)` | Derive each handle at most once, in the outer block of root-aware main. |
+| `Stdin.read(edit input, n)` | Read up to a literal bound of 0 through 65,536 bytes or EOF. The result is `Result[Bytes, IoError]`. |
+| `Stdout.write(edit output, data)`, `Stderr.write(edit error, data)` | Borrow Bytes and write to completion. The result is `Result[Unit, IoError]`. |
+| `Bytes.from_utf8("ok\n")`, `Bytes.length(data)` | Encode a validated UTF-8 literal, or get a byte count. Input stays raw, including zero bytes and invalid UTF-8. |
+| `IoError.errno(e)` | Observes the bounded host errno on failure. For standard streams, zero identifies WriteZero, a write that made no progress with bytes pending. |
+| `Stdout.release(take output)` and peers | End the local handle's lifetime. Using it again is a compile error. Scope exit drops live handles. |
+
+Bind operations with `let`. Consume a result once with `match take` in the
+same block. Both arms are required. A read error exposes no partial Bytes.
+A failed write can leave a prefix at the destination. Bytes, handles and
+results are local to this command subset. They cannot enter Int expressions
+or cross ordinary helper signatures.
+
+The compiler checks grants at each operation. Descriptors 0, 1 and 2 are
+borrowed from the host and never closed or rebound. Reads require
+`fd_read`. Both outputs use `fd_write` with separate grants. Stream operations alone
+use no preopen or `fd_close`. Each call transfers at most two 1,024-byte
+vectors. The next request starts at the actual count returned. An invalid
+count or errno outside the Preview 1 range traps.
+
+Each byte object has a distinct aligned extent within the page ceiling.
+The compiler reserves the literal lengths, read bounds, random fills and
+clock slots, including headers, alignment and vector scratch space. A command
+that does not fit fails before publication. The host borrows memory during
+a call, copies observations, and discards the invocation on a trap or
+cancellation.
+
+## Clock, random bytes and exit
+
+Each operation needs the corresponding grant in the command manifest.
+Derive each authority at most once in the outer block of root-aware main.
+Release it at scope exit or with `Random.release(take rng)` and its peers.
+The checked Result rules for standard streams also apply here.
+
+| Operation | Grant and import | Checked behavior |
+| --- | --- | --- |
+| `MonotonicClock.now(edit clock)` | `monotonic-clock`, `clock_time_get` | Read monotonic nanoseconds as `Result[Int, ClockError]`. The default ID is 1 and precision is 0 ns. |
+| `MonotonicClock.now(edit clock, id, precision)` | Same | The ID is a u32 literal. Only 1 reaches the provider. Precision is a nonnegative Int literal in ns, passed unchanged. |
+| `Random.fill(edit rng, n)` | `random`, `random_get` | Request a literal 0 through 131,072 bytes in one call, including an empty request. The result is `Result[Bytes, RandomError]`. |
+| `Exit.exit(take quit, status)` | `exit`, `proc_exit` | Consume the handle and terminate immediately, even for status zero. A returning provider traps. |
+
+For a clock read, first derive `let clock = MonotonicClock.authorize(edit root)`.
+In the error arm, `ClockError.kind(e)` gives 1 for provider failure, 2 for an
+unsupported ID and 3 for a timestamp above 9,223,372,036,854,775,807 ns.
+`ClockError.errno(e)` gives the host errno for kind 1 and zero otherwise.
+`RandomError.errno(e)` gives the provider errno. A failed fill clears the
+object and publishes no Bytes. The host supplies the time and byte source.
+The grants provide neither a clock sandbox nor a guarantee of entropy quality.
+
+This command writes 16 raw bytes. It exits with 1 if the fill fails and 2
+if the write fails. Save it as `sample.kofun`.
+
+```kofun
+fn main(take root: RootAuthority) -> Int {
+    let rng = Random.authorize(edit root)
+    let output = Stdout.authorize(edit root)
+    let quit = Exit.authorize(edit root)
+    let batch = Random.fill(edit rng, 16)
+    match take batch {
+        Ok(data) => {
+            let sent = Stdout.write(edit output, data)
+            match take sent {
+                Ok(_) => { return 0 },
+                Err(_) => { return 2 },
+            }
+        },
+        Err(_) => { Exit.exit(take quit, 1) },
+    }
+}
+```
+
+```sh
+node --input-type=module > sample.json <<'JS'
+import { canonical, makeManifest } from "./spec/wasi-command-profile-v1/model.mjs";
+const grants = makeManifest(["random", "stdout", "exit"]);
+process.stdout.write(canonical({ ...grants, memoryPages: 1 }));
+JS
+bin/kofun build sample.kofun --target wasm32-wasi-command1 \
+    --wasi-manifest sample.json -o sample.wasm
+task wasi-command-clock-random-exit
+```
+
+## Read-only preopened files
+
+A command can name one guest directory and a relative UTF-8 literal.
+The host supplies the ordered directory mapping separately. Save this
+example as `read.kofun`. It checks that the file contains three bytes.
+
+```kofun
+fn main(take root: RootAuthority) -> Int {
+    let dir = Preopen.authorize(edit root, "/fixtures")
+    let name = Bytes.from_utf8("docs/data.bin")
+    let opened = Preopen.open(edit dir, name)
+    match take opened {
+        Ok(file) => {
+            let r = Preopen.read(take file, 4096)
+            match take r {
+                Ok(data) => {
+                    let n = Bytes.length(data)
+                    if n != 3 { return 3 }
+                    return 0
+                },
+                Err(_) => { return 2 },
+            }
+        },
+        Err(_) => { return 1 },
+    }
+}
+```
+
+The example needs `exit` for its nonzero returns. The manifest names
+capabilities and the memory ceiling. No host path is an input to the build.
+
+```sh
+node --input-type=module > read.json <<'JS'
+import { canonical, makeManifest } from "./spec/wasi-command-profile-v1/model.mjs";
+const grants = makeManifest(["preopen-read", "exit"]);
+process.stdout.write(canonical({ ...grants, memoryPages: 1 }));
+JS
+bin/kofun build read.kofun --target wasm32-wasi-command1 \
+    --wasi-manifest read.json -o read.wasm
+node --input-type=module <<'JS'
+import { readFileSync } from "node:fs";
+import { PreopenHost } from "./tooling/wasi-command/preopen-host.mjs";
+const { memoryPages, ...manifest } = JSON.parse(readFileSync("read.json", "utf8"));
+const files = { "docs/data.bin": Buffer.of(0, 0xff, 42) };
+const host = new PreopenHost({ manifest, preopens: [{ guest: "/fixtures", files }] });
+console.log(host.run(readFileSync("read.wasm")));
+JS
+task wasi-command-preopen-read
+```
+
+The [projection](../../spec/wasi-command-projection-v1/PROFILE.md#read-only-preopens)
+defines the name checks, error kinds and ownership rules. The reference
+adapter takes a snapshot of in-memory regular files for one invocation.
+It has no physical path resolution, symlinks, listing or mutation API.
+A different host must enforce confinement to its supplied regular files
+and reclaim open files if the invocation traps or is cancelled. Clearing
+the symlink-follow flag alone cannot impose those guarantees on a host.
+
 ## WASI command memory
 
-`wasm32-wasi-command1` (#1296) emits the minimal Preview 1 command shape: one
-exported memory, `kofun_wasi_command_version`, `_start`, and no imports,
-because a program that reaches no checked operation must emit none. With a
+A command exports one memory, `kofun_wasi_command_version` and `_start`.
+A program without reachable host operations imports nothing. With a
 `--wasi-manifest`, the manifest's `memoryPages` becomes the module's memory
 maximum (#1297); without one the module keeps its single fixed page.
 
-`wasi_command_memory.h` is the adapter-private storage the operation slices
-(#1298–#1301) will hand to `wasi_snapshot_preview1`: byte sequences
+`wasi_command_memory.h` defines the storage layout used for Preview 1
+calls. The representations are byte sequences
 `{ u64 length; u8[] }`, pointer vectors `{ u64 count; u32[] }`, iovec vectors
 `{ u64 count; { u32 buf; u32 len }[] }` — all under the AggregateLayout v1
 header above, 8-aligned — plus a checked UTF-8 conversion and the
@@ -283,10 +463,10 @@ independently rather than implied here.
 `spec/wasi-command-profile-v1.md` reserves `wasm32-wasi-command1` and makes
 its command-capability boundary executable as a reference model, and
 `spec/wasi-command-projection-v1/PROFILE.md` decides which checked source
-operation reaches which import. This backend runs the operation-free command
-entrypoint and provides the command-memory carriers described above. It imports no
-`wasi_snapshot_preview1` function, refuses every host operation at its span,
-and claims no WASI capability.
+operation reaches which import. The command backend supports the bounded
+standard streams, monotonic clock, random fills, command exit and read-only
+preopens described above. Arguments and environment access remain outside
+this subset.
 
 When linear-memory objects do arrive, their byte layout is already decided:
 `spec/aggregate-layout-v1.md` defines the `wasm32` target with 4-byte

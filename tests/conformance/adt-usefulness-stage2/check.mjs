@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { bytes, loadCompiler, text } from "../../../bootstrap/stage2/host-driver.mjs";
 import { families } from "./families.mjs";
+import { checkOutput, withCalls } from "../adt-pattern-hir/execute.mjs";
 import { cellBoundary, examples, limits, mixed } from "./cases.mjs";
 
 const directory = process.argv[2];
@@ -32,10 +33,6 @@ function expected({ name, code, start, end, part, type, witness, output, reason 
     if (output) return output;
     if (reason) return "error[" + code + "]: " + reason + " at byte " + start + "\n";
     assert.ok(start >= 0 && end >= start, name);
-    if (code === "E2S24") {
-        return "error[E2S24]: general pattern syntax is parsed but not executable in Stage 2 Core at byte " +
-            start + "\n";
-    }
     if (code === "E2S26") return "error[E2S26]: unreachable match " + part + " at bytes " + start + ".." + end + "\n";
     assert.equal(code, "E2S25");
     return "error[E2S25]: non-exhaustive match on `" + type + "`; missing pattern `" + witness +
@@ -72,7 +69,8 @@ function check(sample, { projection = false, repeat = false } = {}) {
         assert.notEqual(other, document);
         assert.equal(other.split("\n").slice(2).join("\n"), document.split("\n").slice(2).join("\n"));
     }
-    const status = code === "E2S24" ? 3 : code ? 1 : 0;
+    if (code === undefined) fs.writeFileSync(input, withCalls(source, sample.checks));
+    const status = code ? 1 : 0;
     const diagnostic = code ? expected(sample) : files[0] + "\n";
     let baseline;
     for (const engine of [...seeds, "hosted"]) {
@@ -110,6 +108,7 @@ function check(sample, { projection = false, repeat = false } = {}) {
             }
         }
     }
+    if (sample.checks) checkOutput(files[0], sample.checks);
 }
 
 const simple = [...examples(), ...families()];

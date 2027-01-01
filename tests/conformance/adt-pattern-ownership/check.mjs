@@ -34,20 +34,9 @@ function compile(sample, file, prior) {
     if (!sample.cli) return;
     const files = [".c", ".ir", ".tokens"].map(ext => file + ext);
     const args = [file, ...files];
-    const status = sample.cli === "ok" ? 0 : sample.cli === "general" ? 3 : 1;
-    let expected = sample.cliDiagnostic ?? sample.diagnostic;
-    if (sample.cli === "general") {
-        const at = sample.source.indexOf("{ ", sample.source.indexOf("match ")) + 2;
-        expected = "error[E2S24]: general pattern syntax is parsed but not executable in Stage 2 Core at byte " + at;
-    }
-    if (sample.cli === "concrete") {
-        const at = sample.source.indexOf("match take v") + "match take ".length;
-        expected = "error[E2S32]: concrete enum binding `v` is match-only in this Core slice at byte " + at;
-    }
-    if (sample.cli === "bounded") {
-        const at = sample.source.indexOf("match take v") + "match take ".length;
-        expected = "error[E2S32]: `match take` scrutinee must be the bounded Result[Fixed[S], DecimalError] at byte " + at;
-    }
+    const status = sample.cli === "ok" ? 0 : 1;
+    // A mixed Bool/ADT file can compile even when the ADT-only view rejects it.
+    const expected = status ? sample.cliDiagnostic ?? sample.diagnostic : files[0];
     let baseline;
     for (const engine of [...seeds, "hosted"]) {
         for (const output of files) {
@@ -66,11 +55,11 @@ function compile(sample, file, prior) {
             assert.deepEqual(snapshot(files), before);
             message = run(engine, ["--compile-outcome", ...args], status);
         }
-        assert.equal(message, (expected ?? files[0]) + "\n", sample.name + " " + engine);
+        assert.equal(message, expected + "\n", sample.name + " " + engine);
         const after = snapshot(files);
         if (!status) assert.ok(after.every(product => product?.length));
-        else if (["bounded", "concrete", "flat"].includes(sample.cli)) {
-            // The existing flat checker and Result-only lowering refuse after parsing.
+        else if (sample.cli === "flat") {
+            // Core diagnostics after parsing preserve C and publish the two parse products.
             assert.deepEqual(after[0], before[0]);
             assert.match(after[1].toString(), /^kofun-stage2-ir\/v1\n/);
             assert.match(after[2].toString(), /^kofun-token-tape\/v1\n/);

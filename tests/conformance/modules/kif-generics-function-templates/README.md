@@ -15,8 +15,8 @@ bin/kofun check provider.kofun --emit-kif-v3 provider.kif
 ```
 
 The provider checks the whole file before publication, including unused,
-internal and private functions. A file contains only function declarations
-or only nominal declarations. A function uses the checked generic
+internal and private functions. A [combined provider](../kif-generics-combined/README.md)
+can also declare generic records and ADTs. A function uses the checked generic
 signature and a single `return parameter` with an optional trailing
 semicolon. There is no entrypoint requirement. The header and body pass
 resolve the type and value bindings before ordinary specialization would
@@ -70,6 +70,10 @@ and interface even when both parameter types and modes agree.
 
 ## Source-free query
 
+To check a qualified call written in a consumer, use the
+[consumer resolver](../kif-generics-stage2/README.md). It derives the
+actual types from the parameter or its fields before specialization.
+
 `bootstrap/stage2/kif_function.h` exposes `kofun_kif_function_lookup`.
 The caller supplies the trusted provider package and module IDs, caller
 package ID, declaration spelling and a batch of calls to one declaration.
@@ -111,7 +115,7 @@ The count tests use 129 unary functions to cross only the function
 limit. With at most two binders per function, a 257th binder cannot be
 used by 128 functions. The extra binder must hit the limit before the
 orphan check. A smaller file exercises the orphan check separately.
-The largest accepted file has 128 functions, 256 binders and 512 values.
+The largest function-only fixture has 128 functions, 256 binders and 512 values.
 
 Record cost includes both sections. Padding a signature to the exact
 1 MiB charge reaches the trailing-byte check (`malformed`). Adding one

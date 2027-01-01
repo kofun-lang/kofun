@@ -226,13 +226,18 @@ function checkEntrypoints() {
     build('granted-print', withRoot('print(7) return 0'), /no host operations/, true)
     build('positional', 'fn pair(x: Int, key y: Int) -> Int { return x + y }\n' +
         withRoot('let n = pair(key: 1, 2) return 0'), /positional argument/)
+    // A reachable nonzero or dynamic status needs proc_exit. A dead
+    // return cannot add an import. Invalid literals always fail checking.
     for (const [name, action] of [
-        ['seven', 'return 7'], ['negative', 'return -1'], ['wide', 'return 256'],
-        ['computed', 'return 2 + 3'], ['indirect', 'return twice(3)'],
+        ['seven', 'return 7'], ['computed', 'return 2 + 3'], ['indirect', 'return twice(3)'],
         ['conditional', 'if 1 == 1 { return 1 } return 0'],
-        ['unselected', 'if 1 == 2 { return 1 } return 0'],
     ]) build(name, guard + (name === 'seven' ? plain.replace('return 0', action) : withRoot(action)),
-        /literal zero exit status/)
+        /requires the exit manifest grant/)
+    build('negative', withRoot('return -1'), /exit status must be in 0\.\.255/)
+    build('wide', withRoot('return 256'), /exit status must be in 0\.\.255/)
+    const dead = build('unselected', withRoot('if 1 == 2 { return 1 } return 0'))
+    entry(dead, 0, true, true)
+    invokeTwice(dead, false)
     process.stdout.write('checked command entrypoints\n')
 }
 

@@ -1,7 +1,11 @@
-type MaybeInt =
-    | Missing
-    | Present(value: Int)
+# contract: kofun.backend-differential/v1
+# expect-reject: a constructor that the type does not declare
 
-fn bad() -> MaybeInt {
-    return Absent
+type Reply =
+    | Pending
+    | Ready(value: Int)
+
+fn main() -> Int {
+    let reply: Reply = Missing(1)
+    return 0
 }

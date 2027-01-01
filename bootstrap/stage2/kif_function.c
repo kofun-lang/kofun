@@ -4,16 +4,9 @@
 #include "kif_generics_internal.h"
 
 enum {
-    FUNCTION = 0x104, BODY = 0x109, PLAIN = 1, READ = 2, TAKE = 3,
-    FUNCTIONS = 128, BINDERS = 256, PARAMETERS = 512,
-    REF = 33, CORE = 5 + REF
+    PLAIN = 1, READ = 2, TAKE = 3, BINDERS = 256, PARAMETERS = 512,
+    REF = 33, CORE = 5 + REF, FUNCTION_NAME_BYTES = 127
 };
-
-typedef struct {
-    Record *decl, *template_record;
-    const uint8_t *binders, *parameters, *result, *modes, *digest;
-    unsigned arity, count, slot, layout, cleanup;
-} Function;
 
 static int primitive(const Index *index, const uint8_t *type) {
     if (type[0] == PRIMITIVE) {
@@ -119,20 +112,16 @@ static Status validate_body(Function *f) {
     return KOFUN_NOMINAL_OK;
 }
 
-static Status resolve_function(Index *index, const KofunKifFunctionQuery *q, Function *target) {
-    Slice name = {(const uint8_t *)q->declaration, strlen(q->declaration)};
-    if (name.length > 127 || !identifier(name)) return KOFUN_NOMINAL_ARGUMENT;
-    uint8_t id[32];
+Status kofun_kif_validate_functions(KifGenericModule *m, const uint8_t module[32]) {
+    Index *index = &m->index;
     for (size_t i = 0; i < sizeof(keywords) / sizeof(*keywords); ++i) {
-        kofun_kif_function_symbol_id(q->provider_module, keywords[i], (uint16_t)strlen(keywords[i]), id);
+        uint8_t id[32];
+        kofun_kif_function_symbol_id(module, keywords[i], (uint16_t)strlen(keywords[i]), id);
         if (lookup(index, id)) return KOFUN_NOMINAL_NONCANONICAL;
     }
-    kofun_kif_function_symbol_id(q->provider_module, q->declaration, (uint16_t)name.length, id);
-
     size_t functions = 0, binders = 0, parameters = 0;
     for (size_t i = 0; i < index->count; ++i) {
         Record *r = &index->records[i];
-        if (!charge_row(index, r)) return KOFUN_NOMINAL_LIMIT;
         if (r->kind == BODY) {
             if (r->body.length < 32) return KOFUN_NOMINAL_MALFORMED;
             Record *owner = lookup(index, r->body.bytes);
@@ -143,8 +132,11 @@ static Status resolve_function(Index *index, const KofunKifFunctionQuery *q, Fun
         } else if (r->kind == FUNCTION) {
             if (++functions > FUNCTIONS) return KOFUN_NOMINAL_LIMIT;
         } else if (r->kind == BINDER) {
+            /* Type declarations have their own arity and count bounds. */
+            Record *owner = lookup(index, r->body.bytes);
+            if (owner && owner->kind == DECLARATION) continue;
             if (++binders > BINDERS) return KOFUN_NOMINAL_LIMIT;
-        } else return KOFUN_NOMINAL_SCHEMA;
+        }
     }
     for (size_t i = 0; i < index->count; ++i) {
         Record *r = &index->records[i];
@@ -157,20 +149,36 @@ static Status resolve_function(Index *index, const KofunKifFunctionQuery *q, Fun
         if (parameters > PARAMETERS) return KOFUN_NOMINAL_LIMIT;
         status = validate_body(&f);
         if (status) return status;
-        if (!memcmp(id, r->id, 32)) *target = f;
+        m->functions[m->function_count++] = f;
     }
-    for (size_t i = 0; i < index->count; ++i) {
-        Record *r = &index->records[i];
-        if (r->kind == BINDER && !r->required_view) return KOFUN_NOMINAL_REFERENCE;
-    }
-    if (!target->decl) return KOFUN_NOMINAL_NOT_FOUND;
-    if (target->decl->view == KOFUN_KIF_VISIBILITY_INTERNAL &&
-        memcmp(q->requesting_package, q->provider_package, 32)) return KOFUN_NOMINAL_VISIBILITY;
     return KOFUN_NOMINAL_OK;
 }
 
+static Status resolve_function(const KifGenericModule *m, const char *declaration, Function *target) {
+    Slice name = {(const uint8_t *)declaration, strlen(declaration)};
+    if (name.length > FUNCTION_NAME_BYTES || !identifier(name)) return KOFUN_NOMINAL_ARGUMENT;
+    uint8_t id[32];
+    kofun_kif_function_symbol_id(m->module_id, declaration, (uint16_t)name.length, id);
+    for (size_t i = 0; i < m->function_count; ++i) {
+        if (!memcmp(id, m->functions[i].decl->id, 32)) {
+            *target = m->functions[i];
+            break;
+        }
+    }
+    if (!target->decl) return KOFUN_NOMINAL_NOT_FOUND;
+    if (target->decl->view < m->view) return KOFUN_NOMINAL_VISIBILITY;
+    return KOFUN_NOMINAL_OK;
+}
+
+/* Optional detail for a source diagnostic. The expected type borrows the
+ * validated signature or the explicit type arguments for this call. */
+typedef struct {
+    size_t argument;
+    const uint8_t *expected;
+} CallMismatch;
+
 static Status specialize(const Index *index, const Function *f, const KofunKifFunctionCall *call,
-                         KofunKifFunctionAnswer *out) {
+                         KofunKifFunctionAnswer *out, CallMismatch *mismatch) {
     if (call->arity != f->arity || call->count != f->count || (call->borrowed >> f->count))
         return KOFUN_NOMINAL_ARGUMENT;
     static const char profile[] = "kofun.generics-execution/v1";
@@ -207,13 +215,19 @@ static Status specialize(const Index *index, const Function *f, const KofunKifFu
         int binder = ordinal(f, type);
         if (binder >= 0) type = call->types[binder].bytes;
         Slice value = call->values[i];
-        if (!value.bytes || !same(value, (Slice){type, REF})) return KOFUN_NOMINAL_ARGUMENT;
+        if (!value.bytes || !same(value, (Slice){type, REF})) {
+            if (mismatch) *mismatch = (CallMismatch){i + 1, type};
+            return KOFUN_NOMINAL_ARGUMENT;
+        }
         memcpy(out->parameters[i], type, REF);
         if (primitive(index, type) == 2) {
             unsigned bit = 1u << i;
             out->text |= bit;
             if (f->modes[i] == TAKE) {
-                if (call->borrowed & bit) return KOFUN_NOMINAL_ARGUMENT;
+                if (call->borrowed & bit) {
+                    if (mismatch) *mismatch = (CallMismatch){i + 1, NULL};
+                    return KOFUN_NOMINAL_ARGUMENT;
+                }
                 out->taken |= bit;
             }
         }
@@ -234,13 +248,12 @@ KofunKifNominalStatus kofun_kif_function_lookup(
         capacity < q->call_count || zero_id(q->provider_package) || zero_id(q->provider_module) ||
         zero_id(q->requesting_package)) return KOFUN_NOMINAL_ARGUMENT;
     if (q->call_count > KOFUN_FUNCTION_CALLS) return KOFUN_NOMINAL_LIMIT;
-    Slice views[2];
-    Status status = envelope((Slice){bytes, length}, q->provider_package, q->provider_module, views);
+    KifGenericModule *m;
+    Status status = kif_generic_open((Slice){bytes, length}, q->provider_package,
+        q->provider_module, q->requesting_package, &m, NULL);
     if (status) return status;
-    Index index = {0};
     Function f = {0};
-    status = index_views(&index, views);
-    if (!status) status = resolve_function(&index, q, &f);
+    status = resolve_function(m, q->declaration, &f);
     KofunKifFunctionAnswer *pending = NULL;
     if (!status) {
         pending = calloc(q->call_count, sizeof(*pending));
@@ -249,7 +262,7 @@ KofunKifNominalStatus kofun_kif_function_lookup(
     const uint8_t *instances[INSTANCES];
     size_t count = 0;
     for (size_t i = 0; !status && i < q->call_count; ++i) {
-        status = specialize(&index, &f, &q->calls[i], &pending[i]);
+        status = specialize(&m->index, &f, &q->calls[i], &pending[i], NULL);
         if (status) break;
         const uint8_t *id = pending[i].instance_id;
         size_t j = 0;
@@ -261,6 +274,6 @@ KofunKifNominalStatus kofun_kif_function_lookup(
     }
     if (!status) memcpy(answers, pending, q->call_count * sizeof(*answers));
     free(pending);
-    free(index.records);
+    kif_generic_close(m);
     return status;
 }

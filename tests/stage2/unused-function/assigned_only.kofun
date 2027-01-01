@@ -1,0 +1,36 @@
+type Point = { x: Int }
+
+fn mark(n: Int) -> Int {
+    print(n)
+    return n
+}
+
+fn origin() -> Point {
+    let point: Point = Point(x: mark(7))
+    return point
+}
+
+fn main() {
+    let mut count = 0
+    count = mark(1)
+
+    let mut flag = true
+    flag = mark(2) < 0
+
+    let mut items = [mark(3)]
+    items = [mark(4)]
+
+    let mut outer: Int = 0
+    if true {
+        outer = mark(5)
+        let mut inner = 0
+        inner = mark(6)
+    }
+
+    let made: Point = origin()
+    let written: Point = Point(x: mark(8))
+    let maybe: Int? = mark(9)
+    let chosen = if true { mark(10) } else { mark(11) }
+
+    print(12)
+}

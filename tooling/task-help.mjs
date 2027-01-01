@@ -36,7 +36,9 @@ export const GROUPS = Object.freeze([
             'wasm-host-abi', 'wasm-host-profile', 'wasi-command-profile',
             'wasi-host-matrix-policy', 'atomic-write-authority-contract',
             'wasi-command-projection-contract', 'wasi-command-backend-shell', 'wasi-command-memory',
+            'wasi-command-stdio', 'wasi-command-clock-random-exit', 'wasi-command-preopen-read',
             'adt-match-v2-contract',
+            'adt-match-c11',
             'adt-match-results',
             'adt-pattern-hir',
             'adt-pattern-ownership',
@@ -75,7 +77,7 @@ export const GROUPS = Object.freeze([
             'text-results', 'int-bits', 'int-bits-lowering', 'list-int-values', 'record-values', 'text-escapes', 'unused-function', 'bounded-bytes', 'bytes-carrier', 'bytes-mutation', 'bytes-read-file', 'bytes-read-stream', 'bytes-text', 'command-operands', 'core-bool-results', 'core-text-io', 'effect-plan', 'record-bytes-fields', 'record-list', 'http-client-carriers', 'http-client-headers', 'http-client-origin', 'http-client-errors', 'http-client-request', 'http-client-response-head', 'authority-type-carrier', 'while-list-int', 'else-if-chain',
             'list-int-signatures',
             'adt-exhaustiveness', 'adt-usefulness-v2',
-            'enum-match-value', 'module-constants',
+            'enum-match-value', 'adt-match-matrix', 'module-constants',
             'decimal', 'decimal-arithmetic', 'decimal-fixed', 'decimal-fixed-carrier', 'decimal-fixed-crossings', 'decimal-fixed-conversion', 'decimal-fixed-arithmetic', 'callable-purity', 'decimal-fixed-identity', 'decimal-fixed-runtime',
             'date-time', 'syntax'
         ]
@@ -91,6 +93,7 @@ export const GROUPS = Object.freeze([
             'semantic-identity',
             'kif-module-trust-profile', 'kif-generics-profile', 'kif-generics-codec',
             'kif-generics-nominal-producer', 'kif-generics-nominal-reader', 'kif-generics-function-templates',
+            'kif-generics-combined', 'kif-generics-stage2',
             'visibility-spec', 'visibility-syntax', 'visibility-access',
             're-exports-spec', 'aggregate-layout', 'reuse-candidate'
         ]
@@ -102,7 +105,7 @@ export const GROUPS = Object.freeze([
             'preflight',
             'task-help', 'gate-reachability', 'optional-tool-skips', 'discovery', 'discovery-sanitizer-reuse',
             'cli-framework', 'native-cli-action-binding-decision', 'tui-framework', 'build-system',
-            'verify-object-reuse', 'compile-census', 'packages', 'typed-sidecar-spec', 'typed-sidecar-codec',
+            'verify-object-reuse', 'compile-census', 'packages', 'authority-audit-metadata', 'typed-sidecar-spec', 'typed-sidecar-codec',
             'typed-sidecar-captures', 'typed-sidecar-projector', 'upgrade-patch', 'documentation-index', 'ownership-view',
             'workspace-upgrade-transaction-decision',
             'artifact-qualification', 'lsp', 'roadmap',

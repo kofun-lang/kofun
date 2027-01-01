@@ -72,6 +72,79 @@ that every row names one.
 Every one of #1098's 13 frozen imports is reachable from some row, and the
 gate fails if one stops being.
 
+### Bounded source forms for clock, random and exit
+
+In the command backend, derive each owned authority at most once in the
+outer block of root-aware main. The source forms are
+`MonotonicClock.authorize(edit root)`, `Random.authorize(edit root)` and
+`Exit.authorize(edit root)`. They grant no imports by themselves.
+`T.release(take handle)` ends the corresponding local lifetime early.
+The compiler rejects aliases, wrong handles, reuse and escape.
+
+- `MonotonicClock.now(edit clock, id, precision)` takes a literal u32 ID
+  and a nonnegative Int precision in ns. Omitting both selects ID 1 and
+  precision 0. Only ID 1 reaches the host. Preserve nanoseconds exactly.
+  A u64 above the Int maximum is a typed overflow. In the error arm,
+  `ClockError.kind(e)` distinguishes Host (1), WrongClockIdentity (2) and
+  Overflow (3). `ClockError.errno(e)` is zero for the latter two.
+- `Random.fill(edit rng, n)` takes a literal 0 through 131,072. It borrows
+  a command-owned byte range for one provider call, even for length zero.
+  Only success publishes the Bytes. On provider error, clear any partial
+  data and expose `RandomError.errno(e)`.
+- Consume each Result with one exhaustive `match take` in its block.
+  Each payload lives only in its own arm. Error details fit a Preview 1
+  errno. Invalid host return codes trap.
+- `Exit.exit(take quit, status)` consumes the authority and calls
+  `proc_exit` immediately, including for zero. For the return mapping in
+  §1 the backend requires the same grant for a reachable nonzero literal
+  or computed status. Only a nonzero return calls `proc_exit` after main.
+  Reject out-of-range literals. Trap on out-of-range computed Ints before
+  narrowing or if `proc_exit` returns.
+
+The [command example](../../bootstrap/wasm/README.md#clock-random-bytes-and-exit)
+and `task wasi-command-clock-random-exit` exercise this subset.
+
+### Read-only preopens
+
+The [executable example](../../bootstrap/wasm/README.md#read-only-preopened-files)
+uses the following subset on `wasm32-wasi-command1`.
+
+- Derive one local `Preopen.authorize(edit root, "/fixtures")` in the
+  outer block of root-aware main. Scope exit or `Preopen.release(take dir)`
+  ends it. Only reachable uses need `preopen-read` and host imports.
+- The guest alias is an absolute UTF-8 literal of 2–255 bytes. The child
+  is a relative `Bytes.from_utf8` literal of 1–4,096 bytes. After the
+  initial slash of an alias, both names have 1–64 slash-separated components
+  of 1–255 bytes. Reject NUL, backslash, drive prefixes,
+  a leading byte order mark, invalid UTF-8, empty components, `.` and `..` before lookup. Keep hidden
+  names and compare encoded bytes exactly, without Unicode normalization.
+- Bind `Preopen.open(edit dir, name)` and immediately `match take` its
+  `Result[File, IoError]`. Discover at most 64 consecutive guest names
+  from fd 3 in the supplied order. `fd_prestat_get` returning BADF ends
+  the list. Only a match permits `path_open`. Request FD_READ alone,
+  zero inheriting rights and no flags. A missing grant fails at build
+  time. An empty mapping with a grant yields a missing-alias error.
+- Start the Ok arm by binding `Preopen.read(take file, n)`. The File
+  cannot be copied, dropped, converted to an Int or used again. Read to
+  EOF with a literal byte ceiling of 0–65,536. Reserve one additional
+  byte to detect overflow. Close once before dispatching the
+  `Result[Bytes, IoError]`. Clear partial bytes on failure. Read errno
+  takes precedence over close errno, then overflow. The invocation host
+  reclaims outstanding files on traps and cancellation. A preopen or
+  standard descriptor is never owned by the command.
+- The [invocation host](../../tooling/wasi-command/preopen-host.mjs)
+  accepts distinct guest aliases and regular-file bytes only. It rejects
+  symlinks and overlapping file/directory entries. It reports NOENT for
+  missing children and ISDIR for directory prefixes. The host must not
+  resolve ambient paths. `fd_read` on descriptor 0 still requires `stdin`.
+
+`IoError.kind(e)` distinguishes stream errno (1), WriteZero (2), missing
+guest alias (3), byte limit (4), discovery errno (5), open errno (6), read
+errno (7) and close errno (8). `IoError.errno(e)` returns the host's u16
+errno or zero for kinds 2–4. Malformed successful output records or
+out-of-range errno trap. `task wasi-command-preopen-read` exercises the
+compiler, the frozen reference host and invocation cleanup.
+
 ## 3. Absent versus empty environment: no distinction is offered
 
 Preview 1 cannot represent it. `environ_sizes_get` yields a count, so an absent

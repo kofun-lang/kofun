@@ -1,0 +1,23 @@
+# contract: kofun.backend-differential/v1
+# expect-stdout: 20
+# expect-stdout: 30
+# expect-stdout: 40
+
+type Reply =
+    | Pending
+    | Ready(value: Int)
+
+fn pick(reply: Reply) -> Int {
+    return match reply {
+        Ready(value) if value == 1 => { 20 },
+        Ready(_) => { 30 },
+        Pending => { 40 },
+    }
+}
+
+fn main() -> Int {
+    print(pick(Ready(1)))
+    print(pick(Ready(2)))
+    print(pick(Pending))
+    return 0
+}

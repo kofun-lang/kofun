@@ -4,6 +4,7 @@
 #endif
 #define KOFUN_MODULE_SYMBOLS_NO_MAIN
 #include "module_symbols.c"
+#include "module_alias.h"
 #include "visibility_access.h"
 #include "kif_v1.h"
 #if defined(__GNUC__)
@@ -530,49 +531,9 @@ static bool parse_import(ImportResolver *resolver, size_t module_index, size_t *
     if (!parse_source_path(resolver, module, &current, "as", &binding->path,
             &binding->components, &binding->component_count, &end)) return false;
     resolver->import_count += 1u;
-    if (current < module->token_count && !module->tokens[current].line_break_before) {
-        Token *alias;
-        static const char *hard_keywords[] = {
-            "fn", "let", "mut", "own", "read", "edit", "take", "return",
-            "if", "else", "for", "in", "while", "break", "continue", "match",
-            "true", "false", "null", "law", "monad", "meta", "type"
-        };
-        size_t keyword_index;
-        if (!token_equals(module, &module->tokens[current], "as")) {
-            set_error(program, "E2S59",
-                "malformed module alias in `%s` at bytes %zu..%zu; hint: use `import a.b as name`",
-                module->logical_path, module->tokens[current].start, module->tokens[current].end);
-            return false;
-        }
-        current += 1u;
-        if (current >= module->token_count || module->tokens[current].line_break_before) {
-            set_error(program, "E2S59",
-                "module alias is missing after `as` in `%s` at bytes %zu..%zu; hint: add one identifier",
-                module->logical_path, module->tokens[current - 1u].start,
-                module->tokens[current - 1u].end);
-            return false;
-        }
-        alias = &module->tokens[current];
-        if (alias->kind != TOKEN_IDENTIFIER ||
-            token_equals(module, alias, "_")) {
-            set_error(program, "E2S59",
-                "module alias must be one identifier in `%s` at bytes %zu..%zu; hint: use `import a.b as name`",
-                module->logical_path, alias->start, alias->end);
-            return false;
-        }
-        for (keyword_index = 0u;
-            keyword_index < sizeof(hard_keywords) / sizeof(hard_keywords[0]);
-            keyword_index += 1u) {
-            if (token_equals(module, alias, hard_keywords[keyword_index])) break;
-        }
-        if (keyword_index != sizeof(hard_keywords) / sizeof(hard_keywords[0]) ||
-            token_equals(module, alias, "as")) {
-            set_error(program, "E2S59",
-                "module alias `%.*s` is a keyword in `%s` at bytes %zu..%zu; hint: choose a non-keyword identifier",
-                (int)(alias->end - alias->start), module->source + alias->start,
-                module->logical_path, alias->start, alias->end);
-            return false;
-        }
+    const Token *alias;
+    if (!parse_module_alias(program, module, &current, "E2S59", &alias)) return false;
+    if (alias) {
         qualifier_length = alias->end - alias->start;
         memcpy(binding->qualifier, module->source + alias->start, qualifier_length);
         binding->qualifier[qualifier_length] = '\0';
@@ -580,13 +541,6 @@ static bool parse_import(ImportResolver *resolver, size_t module_index, size_t *
         binding->alias_start = alias->start;
         binding->alias_end = alias->end;
         binding->end = alias->end;
-        current += 1u;
-        if (current < module->token_count && !module->tokens[current].line_break_before) {
-            set_error(program, "E2S59",
-                "module alias must end after one identifier in `%s` at bytes %zu..%zu; hint: use `import a.b as name`",
-                module->logical_path, module->tokens[current].start, module->tokens[current].end);
-            return false;
-        }
     } else {
         binding->end = end;
         qualifier_length = binding->components[binding->component_count - 1u].end -

@@ -134,7 +134,7 @@ grep -Fq '= kofun_match_value.payload_Protocol;' "$WORK/construct_match.c" ||
     fail 'a match arm did not read the record back from its union member'
 grep -Fq '.tag = INT64_C(1), .payload = kofun_add(' "$WORK/mixed_int_payload.c" ||
     fail 'a one-Int constructor beside a record payload did not use the named initializer'
-build "$WORK/classic" "$ROOT/tests/conformance/adt/enum_payload_functions.kofun"
+build "$WORK/classic" "$ROOT/tests/conformance/adt/fixtures/enum_payload_functions.kofun"
 grep -Fq '    int64_t payload;' "$WORK/classic.c" ||
     fail 'a source with no record payload lost its two-word enum value'
 if grep -Fq 'union' "$WORK/classic.c" || grep -Fq '.tag = INT64_C' "$WORK/classic.c"; then
@@ -200,7 +200,7 @@ node "$ROOT/tests/conformance/record-list/pair.mjs" "$COMPILER" "$WORK/pair" \
     "$CASES/payload_list_field_refused.kofun" \
     "$CASES/payload_two_fields_refused.kofun" \
     "$CASES/payload_enum_field_refused.kofun" \
-    "$ROOT/tests/conformance/adt/enum_payload_functions.kofun" \
+    "$ROOT/tests/conformance/adt/fixtures/enum_payload_functions.kofun" \
     "$WORK/projection/distinct.kofun" ||
     fail 'the two halves disagree'
 

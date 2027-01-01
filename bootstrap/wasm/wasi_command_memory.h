@@ -306,8 +306,9 @@ static void wcm_locals(Buffer *b, uint32_t i32_count, uint32_t i64_count) {
 
 /* Pushes i32 1 when [ptr, ptr + len) lies inside the allocated arena:
  * ptr >= base and, in i64, ptr + len <= cursor. A zero-length range at the
- * cursor is inside. */
-static void wcm_push_range_ok(Buffer *b, uint32_t ptr, uint32_t len) {
+ * cursor is inside. Commands use their fixed storage end. The allocation
+ * probe passes zero to use its live arena cursor. */
+static void wcm_push_range_ok(Buffer *b, uint32_t ptr, uint32_t len, uint32_t fixed_end) {
     wcm_get(b, ptr);
     wcm_i32(b, WCM_ARENA_BASE);
     byte(b, WCM_OP_I32_GE_U);
@@ -316,7 +317,8 @@ static void wcm_push_range_ok(Buffer *b, uint32_t ptr, uint32_t len) {
     wcm_get(b, len);
     wcm_extend_u(b);
     byte(b, OP_I64_ADD);
-    wcm_cursor_get(b);
+    if (fixed_end) wcm_i32(b, fixed_end);
+    else wcm_cursor_get(b);
     wcm_extend_u(b);
     byte(b, WCM_OP_I64_LE_U);
     byte(b, OP_I32_AND);
@@ -514,7 +516,7 @@ static Buffer wcm_scope_leave_body(WcmFault fault) {
 static Buffer wcm_range_check_body(void) {
     Buffer b = {0};
     wcm_locals(&b, 0, 0);
-    wcm_push_range_ok(&b, 0, 1);
+    wcm_push_range_ok(&b, 0, 1, 0);
     wcm_end(&b);
     return b;
 }
@@ -594,7 +596,7 @@ static Buffer wcm_iovec_set_body(WcmFault fault) {
     wcm_trap_unless_object(&b, VEC);
     wcm_trap_unless_index(&b, VEC, INDEX);
     if (fault != WCM_FAULT_IOVEC_RANGE) {
-        wcm_push_range_ok(&b, BUF, LEN);
+        wcm_push_range_ok(&b, BUF, LEN, 0);
         byte(&b, OP_I32_EQZ);
         wcm_trap_if(&b);
     }
@@ -628,12 +630,12 @@ static void wcm_push_in_range(Buffer *b, uint32_t value, int low, int high) {
  * above U+10FFFF), else the offset of the lead byte of the first ill-formed
  * sequence. Truncation at the end of the range counts as ill-formed at its
  * lead byte. */
-static Buffer wcm_utf8_check_body(WcmFault fault) {
+static Buffer wcm_utf8_check_body(WcmFault fault, uint32_t fixed_end) {
     enum { PTR = 0, LEN = 1, I = 2, B = 3, NEED = 4, LOW = 5, HIGH = 6, J = 7, C = 8 };
     Buffer b = {0};
     wcm_locals(&b, 7, 0);
 
-    wcm_push_range_ok(&b, PTR, LEN);
+    wcm_push_range_ok(&b, PTR, LEN, fixed_end);
     byte(&b, OP_I32_EQZ);
     wcm_trap_if(&b);
 
@@ -940,7 +942,7 @@ static Buffer emit_wasi_command_memory_probe_module(uint32_t pages) {
     wcm_append_body(&code, wcm_vector_get_body());
     wcm_append_body(&code, wcm_object_alloc_body(WCM_IOVEC_STRIDE));
     wcm_append_body(&code, wcm_iovec_set_body(fault));
-    wcm_append_body(&code, wcm_utf8_check_body(fault));
+    wcm_append_body(&code, wcm_utf8_check_body(fault, 0));
     wcm_append_body(&code, wcm_text_from_bytes_body());
     section(&module, 10, &code);
 

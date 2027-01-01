@@ -53,12 +53,11 @@
 # Remeasured 2026-12-31 for #1948 on ba205d03: 564 built, 1388 refused by
 # name, 12 other-driver exceptions. The Stage 1 seed, a native fixture and
 # two driver programs build. The frontend's accept_expressions now gets E2S15.
-bootstrap/native/fixtures/function_int64_too_large.kofun	other-driver	Native backend fixture. `task native` builds it through the native image writer, which is where its INT64 bound is decided; the C path emits INT64_C(9223372036854775808) and gcc calls that unsigned.
+# #1960. The mirrored Wasm argument-order inputs now build through C11.
+# The positive 2^63 native fixture gets E2S12 before C emission.
 bootstrap/native/fixtures/function_text_wrong_argument.kofun	other-driver	Native backend must-fail fixture: the refusal it proves is the native lowering's, so the C path reaching cc is the wrong invocation rather than a missing diagnostic.
 bootstrap/selfhost/frontend/reject_arithmetic_operands.kofun	other-driver	Selfhost A1 frontend MUST-FAIL fixture. The refusal it proves belongs to A1's checker, so the default driver emitting C at all is the wrong invocation; that C is expected not to compile.
 bootstrap/selfhost/frontend/reject_unary_operand.kofun	other-driver	Selfhost A1 frontend must-fail fixture, same reasoning as reject_arithmetic_operands.
-bootstrap/wasm/fixtures/argument_order.kofun	other-driver	Wasm backend fixture; `task wasm` lowers it to a module and never hands it to cc.
-bootstrap/wasm/fixtures/argument_order_mirrored.kofun	other-driver	Wasm backend fixture, the mirrored half of argument_order.
 bootstrap/wasm/fixtures/reject_function_value.kofun	other-driver	Wasm backend must-fail fixture; the refusal it proves is the wasm lowering's.
 bootstrap/wasm/fixtures/reject_non_int_parameter.kofun	other-driver	Wasm backend must-fail fixture, same reasoning as reject_function_value.
 tests/wasm-list-v1/negative-index.kofun	other-driver	wasm-list-v1 fixture, exercised by `task wasm-list-v1` through the wasm path.

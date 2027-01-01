@@ -9,6 +9,8 @@
 # stale pin. Regenerate by copying the verify list plus `roadmap`.
 adt
 adt-exhaustiveness
+adt-match-c11
+adt-match-matrix
 adt-match-results
 adt-match-v2-contract
 adt-pattern-hir
@@ -26,6 +28,7 @@ atomic-publish-if-absent-decision
 atomic-write-authority-contract
 audited-claim
 authority-affine-state
+authority-audit-metadata
 authority-entrypoint
 authority-structural-kind
 authority-type-carrier
@@ -211,9 +214,12 @@ visibility-filtering
 visibility-spec
 visibility-syntax
 wasi-command-backend-shell
+wasi-command-clock-random-exit
 wasi-command-memory
+wasi-command-preopen-read
 wasi-command-profile
 wasi-command-projection-contract
+wasi-command-stdio
 wasi-host-matrix-policy
 wasm
 wasm-host-abi

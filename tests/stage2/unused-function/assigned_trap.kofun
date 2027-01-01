@@ -1,0 +1,10 @@
+fn zero() -> Int {
+    return 0
+}
+
+fn main() {
+    let mut x = 1
+    print(1)
+    x = 1 // zero()
+    print(9)
+}

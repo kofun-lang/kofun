@@ -47,10 +47,13 @@ function candidate(name, body, options = {}) {
 
 function pass(name, body, path, options = {}) {
     const item = candidate(name, body, options);
-    assert.equal(item.source, item.marked);
+    const parts = item.marked.split("§");
+    assert.equal(parts.length, options.cliDiagnostic ? 2 : 1, name);
+    const cliDiagnostic = options.cliDiagnostic &&
+        options.cliDiagnostic + " at byte " + Buffer.byteLength(parts[0]);
     const last = options.take === false ? "return" : terminal;
     const events = options.events ?? [path, last];
-    return { ...item, events, cli: options.cli, copyType: options.copyType };
+    return { ...item, events, cli: options.cli, cliDiagnostic, copyType: options.copyType };
 }
 
 const innerOpt = leaf => ({ type: "Opt[Opt[" + leaf + "]]", take: false,
@@ -69,6 +72,11 @@ const copyInner = { declarations: "type Tag = | A | B\ntype Wrap = | Done | More
     type: "Wrap", pattern: "More(x)", copyType: ["Tag", "adt"] };
 const ownedBranch = { before: "if n > 0 { ", extra: ", n: Int", pattern: "_", fallback: "" };
 const copyBranch = { ...ownedBranch, declarations: "type Packet = | Empty | Full(n: Int)", type: "Packet" };
+// The ownership path is valid. Core still expects a constructor in a
+// concrete enum initializer, even in a function without a match.
+const alias = { cli: "flat", cliDiagnostic: "error[E2S32]: constructor `v` does not belong to enum `Packet`" };
+// These paths return before the default return appended by candidate().
+const redundant = { cli: "flat", cliDiagnostic: "error[E2S14]: statement follows `return`" };
 const siblingTake = "} else { match take v { _ => { let b = 0 }, } } ";
 const branch = "if true { let a = drain(x) }";
 const read = { take: false };
@@ -79,10 +87,10 @@ export function positive() {
     const all = [
         pass("guard", "return drain(take x)", "", guarded),
         pass("guard-reordered", "return drain(take x)", "", { ...guarded, order: true }),
-        pass("guard-snapshot", "return drain(x)", "", { ...guarded, cli: "bounded",
+        pass("guard-snapshot", "return drain(x)", "", { ...guarded, cli: "ok",
             guard: "inspect(v) > 0", events: ["rollback move return", "read drop return", terminal] }),
         pass("guard-repeat", "return 0", "", {
-            guard: "inspect(v) > 0", cli: "bounded",
+            guard: "inspect(v) > 0", cli: "ok",
             fallback: "Some(y) if inspect(v) > 0 => { return 1 }, " + zero,
             events: ["rollback drop return", "rollback drop return", terminal] }),
         pass("preselection", "return len(x)", "", { ...read, guard: "len(x) > 0",
@@ -93,12 +101,12 @@ export function positive() {
         pass("compute", 'return drain(x + "!")', "read drop return"),
         pass("pipeline-derived", 'return "!" + x |> drain()', "read drop return"),
         pass("read-owned", "return len(x)", "read return", { ...read, mode: "take" }),
-        pass("whole", "return 1", terminal, { cli: "bounded" }),
+        pass("whole", "return 1", terminal, { cli: "ok" }),
         pass("wildcard", "return 1", terminal, { pattern: "Some(_)" }),
-        pass("or", "return 1", "", { pattern: "None | Some(_)", fallback: "", events: [terminal], cli: "general" }),
+        pass("or", "return 1", "", { pattern: "None | Some(_)", fallback: "", events: [terminal], cli: "ok" }),
         pass("or-read", "return 1", "", { ...read, pattern: "(None | Some(_))", fallback: "",
             events: ["return"] }),
-        pass("nested", "return len(x)", "read return", { ...read, ...nested, cli: "general" }),
+        pass("nested", "return len(x)", "read return", { ...read, ...nested, cli: "ok" }),
         pass("nested-reversed", "return len(x)", "read return", { ...read, ...nested,
             declarations: wrap + "\n" + opt, order: true }),
         pass("nested-match", "match x { Some(y) => { return len(y) }, _ => { return 0 }, } return 1",
@@ -111,20 +119,20 @@ export function positive() {
             { ...inner, events: ["reserve fork read transfer return else read transfer return else transfer return merge",
                 terminal, "rollback read drop return", "rollback read drop return", terminal] }),
         pass("nested-sibling", "if true { " + takeInner + " } else { return inspect(x) } return 0", "",
-            { ...inner, cli: "concrete", events: ["fork " + select + " else read drop return merge return",
+            { ...inner, cli: "ok", events: ["fork " + select + " else read drop return merge return",
                 terminal, "drop end", "drop end"] }),
         pass("nested-twin", "if true { " + takeInner + " } else { " + takeInner + " } return 0", "",
-            { ...inner, cli: "concrete", events: ["fork " + select + " else " + select + " merge return",
+            { ...inner, cli: "ok", events: ["fork " + select + " else " + select + " merge return",
                 terminal, "drop end", "drop end", "drop end", "drop end"] }),
         pass("nested-exit", "if true { " + takeInner + " return 1 } return inspect(x)", "",
-            { ...inner, cli: "concrete", events: ["fork " + select + " return else merge read drop return",
+            { ...inner, cli: "ok", events: ["fork " + select + " return else merge read drop return",
                 terminal, "drop end", "drop end"] }),
         pass("nested-copy", "match take x { A => { let a = 0 }, B => { let b = 0 }, } return 0", "",
             { ...copyInner, events: [select + " return", terminal, "drop end", "drop end"] }),
         pass("branch-explicit", "if true { return drain(take x) } return len(x)",
-            "fork move return else merge read drop return", { cli: "bounded" }),
+            "fork move return else merge read drop return", { cli: "ok" }),
         pass("nested-live", "match t { A => { return 0 }, B => { let n = len(x) }, } return drain(x)", "",
-            { ...tagged, cli: "bounded", events: [
+            { ...tagged, cli: "ok", events: [
                 "fork drop return else read merge move return", terminal, "return", "end"] }),
         pass("nested-disjoint", "match t { A => { return drain(x) }, B => { return len(x) }, } return 0", "",
             { ...tagged, events: ["fork move return else read drop return merge", terminal, "return", "return"] }),
@@ -173,7 +181,7 @@ export function positive() {
         pass("block-value", "{ x }", "", { ...value, fallback: '_ => { "" },',
             events: ["result end", "drop end"] }),
         pass("max-flow-depth", "if true { ".repeat(16) + "return 0 " + "} ".repeat(16) + "return 0",
-            "fork ".repeat(16) + terminal + " else merge".repeat(16) + " " + terminal, { cli: "bounded" }),
+            "fork ".repeat(16) + terminal + " else merge".repeat(16) + " " + terminal, { cli: "ok" }),
         pass("both", branch + " else { let b = drain(x) } return 0", "fork move else move merge return"),
         pass("one-returns", "if true { return drain(x) } return len(x)", "fork move return else merge read drop return"),
         pass("chain-all", branch + " else if false { let b = drain(x) } else { let c = drain(x) } return 0",
@@ -193,19 +201,19 @@ export function positive() {
             declarations: "type Packet = | Empty | Full(n: Int)", type: "Packet", pattern: "x",
             result: "Packet", fallback: "", events: ["copy return"], copyType: ["Packet", "adt"] }),
         pass("owner-sibling", "let a = 0", "", { ...ownedBranch, events: ["drop end"],
-            after: "} else { return inspect(v) } ", cli: "bounded" }),
+            after: "} else { return inspect(v) } ", cli: "ok" }),
         pass("owner-copy-sibling", "return 1", "", { ...copyBranch, events: [terminal],
-            after: "} else { let saved: Packet = v return 0 } ", cli: "concrete" }),
+            after: "} else { let saved: Packet = §v return 0 } ", ...alias }),
         pass("owner-copy-before", "return 1", "", { ...copyBranch, events: [terminal],
-            before: "if n > 0 { let saved: Packet = v } else { ", after: "} ", cli: "concrete" }),
+            before: "if n > 0 { let saved: Packet = §v } else { ", after: "} ", ...alias }),
         pass("owner-early", "return 1", "", { ...ownedBranch, events: [terminal],
-            after: "} return inspect(v) ", cli: "bounded" }),
+            after: "} return inspect(v) §", ...redundant }),
         pass("owner-after", "let a = 0", "", { ...ownedBranch, events: ["drop end"],
-            after: "return 1 } return inspect(v) ", cli: "bounded" }),
+            after: "return 1 } return inspect(v) §", ...redundant }),
         pass("owner-twins", "let a = 0", "", { ...ownedBranch, events: ["drop end", "drop end"],
-            after: siblingTake, cli: "bounded" }),
+            after: siblingTake, cli: "ok" }),
         pass("owner-loop-exit", "return 1", "", { ...ownedBranch, before: "while n > 0 { ",
-            after: "} return inspect(v) ", events: [terminal], cli: "bounded" }),
+            after: "} return inspect(v) §", events: [terminal], ...redundant }),
         pass("end", "let n = len(x)", "read drop end"),
         pass("end-moved", "let n = drain(x)", "move end"),
     ];
@@ -419,6 +427,17 @@ export function negative() {
     const stop = missing.source.indexOf("} return 0", start) + 1;
     all.push({ ...missing, cli: "error", diagnostic:
         "error[E2S25]: non-exhaustive match on `Wrap`; missing pattern `Done` at bytes " + start + ".." + stop });
+    // A standalone return or initializer can conditionally consume a
+    // subject even without an enclosing if, loop or match arm.
+    const right = "yes(match take v { Some(x) => { len(x) }, None => { 0 }, })";
+    for (const [name, before, op, after] of [
+        ["subject-lazy-return", "return true ", "||", ""],
+        ["subject-lazy-let", "let b: Bool = false ", "&&", " return b"],
+    ]) {
+        const source = opt + "\nfn yes(n: Int) -> Bool { return n > 0 }\n" +
+            "fn item(take v: Opt[Text]) -> Bool { " + before + op + " " + right + after + " }\nfn main() {}\n";
+        all.push({ name, source, cli: "error", diagnostic: "error[E2S122]: " + join + " at byte " + source.indexOf(op) });
+    }
     const depth = limitCases().find(sample => sample.limit === "depth");
     all.push({ name: "over-depth", source: depth.source, cli: "error", diagnostic: budget("depth", depth.at).trim() });
     // Distinct alternatives share the same role. A repeated take cannot

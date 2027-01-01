@@ -19,11 +19,12 @@
 
 #include <errno.h>
 
-/* Both profiles own the complete provider. They share the lexer memo
- * lifetime and byte conversion but never merge partial projections. */
+/* All profiles share the source lifetime and check their complete input.
+ * The single-profile entry points still refuse the other declaration kind. */
 static uint8_t *generic_envelope(
     const uint8_t *source, size_t source_length,
-    const char *logical_path, size_t *length, bool functions
+    const char *logical_path, size_t *length,
+    char *(*single_profile)(const char *, const char *), const char **profile
 ) {
     if (!source || !logical_path || !length || source_length > 65536u ||
         memchr(source, 0, source_length)) return NULL;
@@ -34,8 +35,8 @@ static uint8_t *generic_envelope(
      * key. Consecutive providers may reuse that address and length. */
     source_length_text = NULL;
     token_end_memo_source = NULL;
-    char *hex = functions ? kif_function_document(input, logical_path)
-                          : kif_nominal_document(input, logical_path);
+    char *hex = single_profile ? single_profile(input, logical_path)
+                               : kif_combined_document(input, logical_path, profile);
     source_length_text = NULL;
     token_end_memo_source = NULL;
     free(input);
@@ -54,14 +55,21 @@ uint8_t *kofun_stage2_nominal_envelope(
     const uint8_t *source, size_t source_length,
     const char *logical_path, size_t *length
 ) {
-    return generic_envelope(source, source_length, logical_path, length, false);
+    return generic_envelope(source, source_length, logical_path, length, kif_nominal_document, NULL);
 }
 
 uint8_t *kofun_stage2_function_envelope(
     const uint8_t *source, size_t source_length,
     const char *logical_path, size_t *length
 ) {
-    return generic_envelope(source, source_length, logical_path, length, true);
+    return generic_envelope(source, source_length, logical_path, length, kif_function_document, NULL);
+}
+
+uint8_t *kofun_stage2_combined_envelope(
+    const uint8_t *source, size_t source_length,
+    const char *logical_path, size_t *length, const char **profile
+) {
+    return generic_envelope(source, source_length, logical_path, length, NULL, profile);
 }
 
 enum {

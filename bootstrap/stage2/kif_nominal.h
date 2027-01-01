@@ -59,6 +59,9 @@ typedef struct {
     size_t type_length;
     uint8_t type_bytes[KOFUN_NOMINAL_REF_BYTES];
     uint8_t type_id[32];
+    /* The validated caller view, even for a public field read locally. */
+    bool package_internal;
+    uint8_t semantic_digest[32];
 } KofunKifNominalAnswer;
 
 /* Uses the caller's trusted package and module IDs. Validate both sections

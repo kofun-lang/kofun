@@ -229,10 +229,10 @@ check_golden_bound() {
         'the diagnostic wording — the producer truncates silently past it'
 }
 
-# 8. The pinned driver set still names exactly the tasks `verify` runs. Like
-#    check 6 this is a basis nothing in `verify` reads, and it is the sharper of
-#    the two: `drivers.tsv` is derived from Taskfile.yml, which any issue may
-#    edit, while its only reader is a measurement that costs hours. #1321 added
+# 8. The pinned driver set still names exactly the tasks `verify` runs. Unlike
+#    check 6, `verify` now reads this basis too (in `verify-shards`). It is the
+#    sharper of the two: `drivers.tsv` is derived from Taskfile.yml, which any
+#    issue may edit, while the measurement built on it costs hours. #1321 added
 #    a `verify` task and did not pin it, and that was discovered at the top of a
 #    2.5-hour run. The rule belongs to `measure.sh` and is run from there,
 #    through an entry point that skips the measurement (#1596).

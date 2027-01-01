@@ -14,6 +14,7 @@
 // transcribed it — #1296's first slice shipped a gate that did exactly that and
 // passed a module the normative validator refused.
 
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 
 import { CAPABILITIES } from '../../spec/wasi-command-profile-v1/contract.mjs'
@@ -29,8 +30,8 @@ if (path === undefined) {
 let bytes
 let parsed
 try {
-    bytes = readFileSync(path, 'utf8')
-    parsed = JSON.parse(bytes)
+    bytes = readFileSync(path)
+    parsed = JSON.parse(bytes.toString('utf8'))
 } catch (error) {
     process.stderr.write(`MalformedManifest: ${path}: ${error.message}\n`)
     process.exit(1)
@@ -42,7 +43,7 @@ try {
 // `canonical()` -- compact JSON and one trailing newline -- is refused rather
 // than normalised. Normalising would make the digest a digest of something the
 // caller did not write.
-if (bytes !== canonical(parsed)) {
+if (!bytes.equals(Buffer.from(canonical(parsed)))) {
     process.stderr.write(
         `NonCanonicalManifest: ${path}: bytes differ from the model's canonical spelling; write it with canonical() from spec/wasi-command-profile-v1/model.mjs\n`,
     )
@@ -60,10 +61,8 @@ if (parsed.profile !== 'wasm32-wasi-command1') {
 // it is incomplete rather than defaulted: a silent default is a grant nobody
 // wrote.
 try {
-    // `reachable: []` is this slice — no checked operation is lowered yet, so
-    // the projection's job here is the manifest's own validity. The grant rules
-    // run unchanged, which is what makes this the same check the later slice
-    // needs rather than a stand-in for it.
+    // Check the manifest alone. Only the source checker can decide which
+    // grants are used. All grants come from the same bytes as the digest.
     const result = project(
         { reachable: [] },
         { capabilities: parsed.capabilities, memoryPages: parsed.memoryPages },
@@ -74,6 +73,15 @@ try {
     // driver reads it back rather than parsing the manifest a second time,
     // so the number the module declares is the number the model accepted.
     process.stdout.write(`memoryPages ${result.memoryPages}\n`)
+    const { stdin, stdout, stderr } = parsed.capabilities
+    const streams = Number(stdin) | (Number(stdout) << 1) | (Number(stderr) << 2)
+    process.stdout.write(`stdio ${streams}\n`)
+    const effects = Number(parsed.capabilities['monotonic-clock']) |
+        (Number(parsed.capabilities.random) << 1) | (Number(parsed.capabilities.exit) << 2)
+    process.stdout.write(`effects ${effects}\n`)
+    process.stdout.write(`preopenRead ${Number(parsed.capabilities['preopen-read'])}\n`)
+    // Bind exactly the bytes whose grants were checked, even if the path changes.
+    process.stdout.write(`sha256 ${createHash('sha256').update(bytes).digest('hex')}\n`)
 } catch (error) {
     if (error instanceof Refusal) {
         // `Refusal.message` already begins with the code — writing both

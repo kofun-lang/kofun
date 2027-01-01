@@ -47,7 +47,9 @@ function unchanged(operation) {
 }
 function checkProvider(sample, name, file) {
     fs.writeFileSync(file, sample.source);
-    assert.equal(direct(file, warm, 0, { logical: name }).stderr, "");
+    const emitted = direct(file, warm, 0, { logical: name });
+    assert.equal(emitted.stderr, "");
+    assert.match(emitted.stdout, /nominal KIF v3/);
     const actual = fs.readFileSync(warm);
     assert.equal(run(driver, ["--nominal", file, name], 0).stdout, actual.toString("hex") + "\n");
     const decoded = decodeDocument(actual);

@@ -1,5 +1,7 @@
 adt	910988203
 adt-exhaustiveness	10924402202
+adt-match-c11	445029910007
+adt-match-matrix	163734210257
 adt-match-results	268263319571
 adt-match-v2-contract	330168696
 adt-pattern-hir	60466787146
@@ -17,6 +19,7 @@ atomic-publish-if-absent-decision	117333810
 atomic-write-authority-contract	595602467
 audited-claim	282711487
 authority-affine-state	81151297177
+authority-audit-metadata	1333708450
 authority-entrypoint	52769329792
 authority-structural-kind	706386876
 authority-type-carrier	1742137858
@@ -202,9 +205,12 @@ visibility-filtering	4530339683
 visibility-spec	70738278
 visibility-syntax	391356079
 wasi-command-backend-shell	1046095413
+wasi-command-clock-random-exit	11557053120
 wasi-command-memory	8309112909
+wasi-command-preopen-read	13978479553
 wasi-command-profile	379357427
 wasi-command-projection-contract	455923347
+wasi-command-stdio	6746425923
 wasi-host-matrix-policy	261209990
 wasm	31479114771
 wasm-host-abi	2540974383

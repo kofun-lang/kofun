@@ -4,7 +4,12 @@
 
 #define KOFUN_MODULE_SYMBOLS_NO_MAIN
 #include "module_symbols.c"
+#include "module_alias.h"
 #include "confusable_visible_set.c"
+/* Keep the existing standalone tool link line. The generic resolver uses
+ * the same complete graph validation as the two source-free readers. */
+#include "kif_nominal.c"
+#include "kif_function.c"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -904,14 +909,12 @@ static void emit_resolution_labels(
     }
 }
 
-static bool emit_kif_resolution(
-    const KofunKifInterface *interface,
-    bool package_internal,
-    const char *dependency_path,
-    const char *qualifier,
-    const KifQualifiedCall *calls,
-    size_t count,
-    const char *output_path
+/* Both resolver profiles commit only after checking the full consumer.
+ * A failed emitter or pre-rename fault cannot replace the last answer. */
+static bool publish_resolution(
+    const char *output_path,
+    void (*emit)(FILE *, const void *),
+    const void *answer
 ) {
     size_t output_length = strlen(output_path);
     char *temporary = NULL;
@@ -919,10 +922,7 @@ static bool emit_kif_resolution(
     int descriptor = -1;
     bool temporary_exists = false;
     bool committed = false;
-    char module_hex[65];
-    char digest_hex[65];
     int formatted_length;
-    size_t index;
     if (output_length > SIZE_MAX - 40u) return false;
     temporary = malloc(output_length + 40u);
     if (temporary == NULL) goto done;
@@ -938,6 +938,58 @@ static bool emit_kif_resolution(
     output = fdopen(descriptor, "wb");
     if (output == NULL) goto done;
     descriptor = -1;
+    emit(output, answer);
+    {
+        bool write_failed = ferror(output) != 0;
+        bool flush_failed = fflush(output) != 0;
+        bool sync_failed = !flush_failed && kofun_file_sync(fileno(output)) != 0;
+        int close_status = fclose(output);
+        output = NULL;
+        if (write_failed || flush_failed || sync_failed ||
+            close_status != 0) {
+            goto done;
+        }
+    }
+#if defined(KOFUN_TEST_DIAGNOSTIC_FAULTS)
+    {
+        const char *fault = getenv("KOFUN_KIF_RESOLVE_FAULT");
+        if (fault != NULL && strcmp(fault, "before-rename") == 0) {
+            goto done;
+        }
+    }
+#endif
+    if (kofun_file_replace(temporary, output_path) != 0) goto done;
+    temporary_exists = false;
+    if (kofun_file_sync_parent(temporary) != 0) goto done;
+    committed = true;
+done:
+    if (output != NULL) (void)fclose(output);
+    if (descriptor >= 0) (void)close(descriptor);
+    if (temporary_exists) (void)remove(temporary);
+    free(temporary);
+    return committed;
+}
+
+typedef struct {
+    const KofunKifInterface *interface;
+    bool package_internal;
+    const char *dependency_path;
+    const char *qualifier;
+    const KifQualifiedCall *calls;
+    size_t count;
+} KifCallResolution;
+
+static void emit_kif_resolution(FILE *output, const void *context) {
+    const KifCallResolution *resolution = context;
+    const KofunKifInterface *interface = resolution->interface;
+    bool package_internal = resolution->package_internal;
+    const char *dependency_path = resolution->dependency_path;
+    const char *qualifier = resolution->qualifier;
+    const KifQualifiedCall *calls = resolution->calls;
+    size_t count = resolution->count;
+    size_t index;
+    char module_hex[65];
+    char digest_hex[65];
     bytes_to_hex(interface->module_id, KOFUN_KIF_ID_BYTES, module_hex);
     bytes_to_hex(package_internal ? interface->package_internal_semantic_digest
             : interface->public_semantic_digest,
@@ -995,35 +1047,6 @@ static bool emit_kif_resolution(
                 calls[index].start, calls[index].end);
         }
     }
-    {
-        bool write_failed = ferror(output) != 0;
-        bool flush_failed = fflush(output) != 0;
-        bool sync_failed = !flush_failed && kofun_file_sync(fileno(output)) != 0;
-        int close_status = fclose(output);
-        output = NULL;
-        if (write_failed || flush_failed || sync_failed ||
-            close_status != 0) {
-            goto done;
-        }
-    }
-#if defined(KOFUN_TEST_DIAGNOSTIC_FAULTS)
-    {
-        const char *fault = getenv("KOFUN_KIF_RESOLVE_FAULT");
-        if (fault != NULL && strcmp(fault, "before-rename") == 0) {
-            goto done;
-        }
-    }
-#endif
-    if (kofun_file_replace(temporary, output_path) != 0) goto done;
-    temporary_exists = false;
-    if (kofun_file_sync_parent(temporary) != 0) goto done;
-    committed = true;
-done:
-    if (output != NULL) (void)fclose(output);
-    if (descriptor >= 0) (void)close(descriptor);
-    if (temporary_exists) (void)remove(temporary);
-    free(temporary);
-    return committed;
 }
 
 static bool reject_resolution_path_alias(
@@ -1050,23 +1073,26 @@ static bool reject_resolution_path_alias(
     return true;
 }
 
+#include "kif_record_consumer.c"
+
 static int resolve_mode(
     const char *input_path,
     const char *consumer_package_text,
     const char *dependency_path,
     const char *consumer_path,
-    const char *output_path
+    const char *output_path,
+    const char *provider_package,
+    const char *provider_module
 ) {
     uint8_t *bytes = NULL;
     size_t length = 0u;
     uint8_t consumer_package[32];
-    KifReadResult result;
+    KifReadResult result = {0};
     Program program;
     Module *module = &program.modules[0];
     char qualifier[IDENTIFIER_LIMIT + 1u];
     KifQualifiedCall *calls = NULL;
     size_t call_count = 0u;
-    bool package_internal;
     int status = 1;
     memset(&program, 0, sizeof(program));
     program.module_count = 1u;
@@ -1085,32 +1111,61 @@ static int resolve_mode(
         printf("error[KIF-io-commit-failure]: cannot read bounded KIF input\n");
         return 1;
     }
-    result = kofun_kif_read(bytes, length, kofun_kif_default_limits());
-    free(bytes);
-    if (result.status != KOFUN_KIF_OK) {
-        printf("error[KIF-%s]: %s\n", kofun_kif_status_name(result.status), result.message);
-        return 1;
+    if (!provider_package) {
+        result = kofun_kif_read(bytes, length, kofun_kif_default_limits());
+        if (result.status != KOFUN_KIF_OK) {
+            printf("error[KIF-%s]: %s\n", kofun_kif_status_name(result.status), result.message);
+            /* Use the version only for a retry hint. Never infer a binding. */
+            if (result.status == KOFUN_KIF_UNSUPPORTED_SCHEMA && length >= 8 &&
+                be16(bytes + 4) == 3 && be16(bytes + 6) == 0) {
+                puts("For KIF v3 record fields or generic calls, retry with --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR.");
+            }
+            free(bytes);
+            return 1;
+        }
+        free(bytes);
+        bytes = NULL;
     }
-    package_internal = memcmp(consumer_package, result.interface->package_id,
-        KOFUN_KIF_ID_BYTES) == 0;
     memcpy(module->logical_path, "kif-consumer.kofun", sizeof("kif-consumer.kofun"));
     if (strlen(consumer_path) > HOST_PATH_LIMIT) {
         set_error(&program, "E2S48", "KIF consumer path exceeds adapter limit");
         goto done;
     }
     memcpy(module->host_path, consumer_path, strlen(consumer_path) + 1u);
-    if (!read_source(&program, module) || !tokenize(&program, module) ||
-        !parse_dependency_import(&program, module, dependency_path, qualifier) ||
+    if (!read_source(&program, module)) goto done;
+    KofunUnicodeError unicode_error;
+    if (provider_package && !kofun_unicode_validate_source(
+            (const uint8_t *)module->source, module->source_length, &unicode_error)) {
+        if (unicode_error.status == KOFUN_UNICODE_NON_NFC_IDENTIFIER) {
+            set_error(&program, "KIF-v3-consumer", "identifier at byte %zu must use NFC spelling",
+                unicode_error.byte_offset);
+        } else {
+            set_error(&program, "KIF-v3-consumer", "invalid Unicode source");
+        }
+        goto done;
+    }
+    if (!tokenize(&program, module)) goto done;
+    if (provider_package) {
+        if (resolve_generic_consumer(&program, module, bytes, length, consumer_package,
+                dependency_path, provider_package, provider_module, output_path)) status = 0;
+        goto done;
+    }
+    bool package_internal = memcmp(consumer_package, result.interface->package_id,
+        KOFUN_KIF_ID_BYTES) == 0;
+    if (!parse_dependency_import(&program, module, dependency_path, qualifier) ||
         !collect_kif_calls(&program, module, result.interface, package_internal,
             qualifier, &calls, &call_count)) goto done;
-    if (!emit_kif_resolution(result.interface, package_internal, dependency_path,
-            qualifier, calls, call_count, output_path)) {
+    KifCallResolution answer = {
+        result.interface, package_internal, dependency_path, qualifier, calls, call_count
+    };
+    if (!publish_resolution(output_path, emit_kif_resolution, &answer)) {
         set_error(&program, "E2S68", "cannot commit KIF qualified-import HIR");
         goto done;
     }
     status = 0;
 done:
     if (program.failed) printf("%s\n", program.error);
+    free(bytes);
     free(calls);
     destroy_program(&program);
     kofun_kif_destroy(result.interface);
@@ -1415,9 +1470,10 @@ static int resolve_visible_mode(
             kofun_visible_confusable_status_name(result.status));
         goto done;
     }
-    if (!emit_kif_resolution(read.interface, package_internal,
-            dependency_path, "selective-visible", NULL, 0u,
-            output_path)) {
+    KifCallResolution answer = {
+        read.interface, package_internal, dependency_path, "selective-visible", NULL, 0u
+    };
+    if (!publish_resolution(output_path, emit_kif_resolution, &answer)) {
         set_error(&program, "E2S68",
             "cannot commit KIF selective-visible HIR");
         goto done;
@@ -1431,6 +1487,11 @@ done:
     kofun_kif_destroy(read.interface);
     return status;
 }
+
+static const char resolve_usage[] =
+    "resolve KIF CONSUMER_PACKAGE_ID DEPENDENCY_PATH CONSUMER OUTPUT_HIR\n"
+    "       KIF v3 record fields and generic calls require --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR.\n"
+    "       For a v3 import like `import demo.api as lib`, use demo.api for DEPENDENCY_PATH.\n";
 
 int main(int argc, char **argv) {
     /* Keep the included collector's standalone projection compiled and audited. */
@@ -1450,13 +1511,14 @@ int main(int argc, char **argv) {
         return read_mode(argv[2], argc == 4 ? argv[3] : NULL);
     }
     if (argc >= 2 && strcmp(argv[1], "resolve") == 0) {
+        if (argc == 10 && strcmp(argv[7], "--provider") == 0) {
+            return resolve_mode(argv[2], argv[3], argv[4], argv[5], argv[6], argv[8], argv[9]);
+        }
         if (argc != 7) {
-            fprintf(stderr,
-                "usage: %s resolve KIF CONSUMER_PACKAGE_ID DEPENDENCY_PATH CONSUMER OUTPUT_HIR\n",
-                argv[0]);
+            fprintf(stderr, "usage: %s %s", argv[0], resolve_usage);
             return 2;
         }
-        return resolve_mode(argv[2], argv[3], argv[4], argv[5], argv[6]);
+        return resolve_mode(argv[2], argv[3], argv[4], argv[5], argv[6], NULL, NULL);
     }
     if (argc >= 2 && strcmp(argv[1], "resolve-visible") == 0) {
         if (argc != 8) {
@@ -1471,8 +1533,8 @@ int main(int argc, char **argv) {
     fprintf(stderr,
         "usage: %s write INVENTORY MODULE_ID EDITION OUTPUT [DUMP]\n"
         "       %s read INPUT [DUMP]\n"
-        "       %s resolve KIF CONSUMER_PACKAGE_ID DEPENDENCY_PATH CONSUMER OUTPUT_HIR\n"
+        "       %s %s"
         "       %s resolve-visible KIF CONSUMER_PACKAGE_ID CONSUMER_MODULE_ID DEPENDENCY_PATH CONSUMER OUTPUT_HIR\n",
-        argv[0], argv[0], argv[0], argv[0]);
+        argv[0], argv[0], argv[0], resolve_usage, argv[0]);
     return 2;
 }
