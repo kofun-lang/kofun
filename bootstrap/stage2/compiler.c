@@ -17791,8 +17791,11 @@ static char *core_parameters(
     const char *source,
     const char *hir,
     int64_t function_start,
-    bool checking_entry
+    bool checking_entry,
+    bool root_runtime
 ) {
+    bool root_main = root_runtime &&
+        function_start_named(source, "main") == function_start;
     int64_t parameters = parameter_open(source, function_start);
     if (parameters < 0) {
         return malformed_core_parameters_error();
@@ -18068,6 +18071,22 @@ static char *core_parameters(
                 if (authority_type_is_owned(authority_name) &&
                     !ownership_mode_token(source, cursor)) {
                     error = authority_copy_parameter(authority_name, cursor);
+                } else if (!checking_entry || (root_runtime && !root_main)) {
+                    error = authority_carrier_error(source, type_cursor);
+                } else if (root_runtime && root_main) {
+                    if (token_equal(source, type_cursor, "RootAuthority") &&
+                        strcmp(ownership_mode_token(source, cursor), "take") == 0) {
+                        char *root_binding = hir_definition_id_at(hir, name_at);
+                        Buffer rooted;
+                        buffer_init(&rooted);
+                        buffer_format(&rooted, "KofunRootAuthority *k_b%s", root_binding);
+                        free(root_binding);
+                        type_end = token_end(source, type_cursor);
+                        free(declarator);
+                        declarator = rooted.data;
+                    } else {
+                        error = authority_carrier_error(source, type_cursor);
+                    }
                 } else if (checking_entry) {
                     type_end = token_end(source, type_cursor);
                     if (!emitted.length) buffer_format(&emitted, "%" PRId64, type_cursor);
@@ -18125,7 +18144,7 @@ static char *core_parameters(
                 cursor
             );
         }
-        if (!checking_entry) {
+        if (!checking_entry || root_runtime) {
             if (count > 0) buffer_append(&emitted, ", ");
             buffer_append(&emitted, declarator);
         }
@@ -20541,7 +20560,7 @@ static int64_t core_body_open(
     int64_t function_start,
     bool is_main
 ) {
-    char *parameters = core_parameters(source, hir, function_start, false);
+    char *parameters = core_parameters(source, hir, function_start, false, false);
     bool valid = strncmp(parameters, "error[", 6) != 0;
     free(parameters);
     return valid ? core_checked_body_open(source, function_start, is_main, false) : -1;
