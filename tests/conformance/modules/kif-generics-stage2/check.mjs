@@ -1,6 +1,7 @@
 // #1275. Produce a real v3 interface, delete its source and pass only one
 // trusted dependency binding to the production qualified-import resolver.
 import assert from "node:assert/strict";
+import { checkAliases, withAlias } from "./aliases.mjs";
 import { checkCalls } from "./calls.mjs";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -70,6 +71,20 @@ function invoke(source, { caller = external, dependency = "demo.api", ids = bind
     return message;
 }
 
+let aliasChecks = 0;
+function checkQualified(source, caller, expected) {
+    assert.equal(invoke(source, { caller }), "");
+    const answer = fs.readFileSync(out);
+    assert.deepEqual(answer, expected);
+
+    // A no-op on the alias path must not pass by reusing the direct answer.
+    fs.unlinkSync(out);
+    assert.equal(invoke(withAlias(source, "lib"), { caller }), "");
+    assert.deepEqual(fs.readFileSync(out), expected);
+    ++aliasChecks;
+    return answer;
+}
+
 // Derive the entire answer from model identities and the expected concrete
 // member. No field of the resolver output is used as input to the oracle.
 function expected(doc, name, types, ordinal, result, local, visibility) {
@@ -93,10 +108,8 @@ const project = (type = "Box[Int]", member = "value", result = "Int") =>
     ") -> " + result + " { return item." + member + " }\n";
 function check(doc, name, args, member, ordinal, result, local = false, visibility = "public") {
     const source = project(name + "[" + args.join(", ") + "]", member, result);
-    assert.equal(invoke(source, { caller: local ? packageId : external }), "");
-    const answer = fs.readFileSync(out);
-    assert.deepEqual(answer, expected(doc, name, args, ordinal, result, local, visibility));
-    return answer;
+    return checkQualified(source, local ? packageId : external,
+        expected(doc, name, args, ordinal, result, local, visibility));
 }
 
 const primitives = ["Int", "Bool", "Text", "Unit"];
@@ -163,6 +176,7 @@ for (const args of [["--help"], ["resolve", "--help"],
     ["resolve", kif, external, "demo.api", consumer, out, "--provider", packageId]]) {
     const usage = run(tool, args, 2);
     assert.match(usage, /KIF v3 record fields and generic calls require --provider PACKAGE_ID MODULE_ID after OUTPUT_HIR/);
+    assert(usage.includes("import demo.api as lib`, use demo.api for DEPENDENCY_PATH"));
     assert.deepEqual(fs.readFileSync(out), previous);
 }
 const lookup = reason => "KIF-record-lookup:" + reason;
@@ -199,7 +213,7 @@ for (const source of [
     base.replace("module demo.consumer\n", ""), base.replace("demo.consumer", "demo.api"),
     base.replace("import demo.api", ""), base.replace("import", "pub import"),
     base.replace("import", "import demo.api\nimport"), base.replace("import", "import other.api\nimport"),
-    base.replace("demo.api", "demo.api as api"), base.replace("demo.api", "demo.api.{Box}"),
+    base.replace("demo.api", "demo.api as lib"), base.replace("demo.api", "demo.api.{Box}"),
     base.replace("demo.api", "demo.\napi"), base.replace("api.Box", "Box"),
     base.replace("api.Box", "wrong.Box"), base.replaceAll("item", "api"),
     base.replace("fn project", "fn api"), base.replace("import", "# import"),
@@ -298,6 +312,11 @@ for (const prior of [false, true]) {
 assert.deepEqual(boxAnswer(mixed, false), publicAnswer);
 console.log("PASS: " + refusals + " cold and prior-output refusals, input aliases and failed publication");
 
+const beforeAliases = refusals;
+checkAliases({ base, publicAnswer, packageAnswer, packageId, moduleId, external, invoke, reject, out });
+console.log("PASS: module alias scope, trust and retry, " + (refusals - beforeAliases) + " transactional refusals");
+
 const beforeCalls = refusals;
-checkCalls({ logical, nominal, types, publish, invoke, reject, moved, kif, out, legacy, consumer });
+checkCalls({ logical, nominal, types, publish, invoke, reject, checkQualified, moved, kif, out, legacy, consumer });
 console.log("PASS: " + (refusals - beforeCalls) + " cold and prior-output call refusals");
+console.log("PASS: " + aliasChecks + " direct and aliased answers match independent field and call models");

@@ -647,6 +647,7 @@ node	source	1	required-today	required	tests/conformance/modules/kif-generics-nom
 node	source	1	required-today	required	tests/conformance/modules/kif-generics-nominal-reader/controls.mjs
 node	source	1	required-today	required	tests/conformance/modules/kif-generics-nominal-reader/fixtures.mjs
 node	source	1	required-today	required	tests/conformance/modules/kif-generics-nominal-reader/invalid.mjs
+node	source	1	required-today	required	tests/conformance/modules/kif-generics-stage2/aliases.mjs
 node	source	1	required-today	required	tests/conformance/modules/kif-generics-stage2/calls.mjs
 node	source	1	required-today	required	tests/conformance/modules/kif-generics-stage2/check.mjs
 node	source	1	required-today	required	tests/conformance/move-call-crossings/check.mjs
