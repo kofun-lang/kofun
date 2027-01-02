@@ -173,9 +173,10 @@ enters the published basis.
 
 **Announce a release freeze, and end it.** Cutting a release means `main` must
 hold still between the commit CI proved and the tag
-([`docs/RELEASING.md`](RELEASING.md) step 7). Say so before the `VERSION`
-commit, say so again after the tag, and if it runs long, thaw and re-freeze
-rather than holding everyone open-endedly.
+([`docs/RELEASING.md`](RELEASING.md), "Release window"). Post the `FREEZE`
+before the first merge of the queue, with its expiry and fallback owner, and
+post the `THAW` after the tag is published and verified. A window that will
+publish nothing ends with an `ABORT`, not by going quiet.
 
 ## Not every agent is on the same channel
 
