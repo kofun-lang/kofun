@@ -1,7 +1,7 @@
 # Seeded match programs
 
 Hand-written cases cover the constructs one at a time. This gate generates
-combinations of nested constructors, Int literals, or-patterns, guards and
+combinations of nested and generic constructors, Int literals, or-patterns, guards and
 bindings, so a wrong verdict or a wrong arm shows up without anyone having to
 think of the program first.
 
@@ -23,6 +23,12 @@ Statement matches end at the last arm. No extra `return` follows them.
 Every enum has one to four constructors. The default run requires accepted
 patterns that name a one-constructor enum inside another pattern (#1995).
 
-Not generated: generic enums, `take`, Text or record payloads, and the profile
-limits, which [`adt-usefulness-stage2`](../adt-usefulness-stage2/README.md)
+Two of the three enums may take a type parameter, which is how Text reaches a
+payload (#2001 tracks concrete Text payloads). A quarter of the programs consume
+the value with `match take`, binding only a whole payload, and a quarter add a
+value match whose arm calls a function. Both move every match of the unit to
+the checked-plan lowering, which once skipped coverage (#2003).
+
+Not generated: record payloads, Bool literals in generic payloads, and the
+profile limits, which [`adt-usefulness-stage2`](../adt-usefulness-stage2/README.md)
 covers.

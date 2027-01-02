@@ -47349,6 +47349,10 @@ fn ar_results(source: Text, hir: Text, types: Text, rows: Text, trace: Text,
             out = out + text_slice(known, branch, capture_line_end(known, branch) + 1)
             branch = hir_record_start(known, "mc-if", branch + 1)
         }
+        # The plan is then the only lowering of these matches, so no flat
+        # checker will see them.
+        let uncovered = ac_check(types, rows, 65536, true)
+        if starts_with(uncovered, "error[") && !starts_with(uncovered, "error[E2S24]") { return uncovered }
         let plan = mc_plan(source, types, rows, out, trace)
         if starts_with(plan, "error[") { return plan }
         return trace + plan

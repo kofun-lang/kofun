@@ -66,7 +66,10 @@ async function check(c) {
         return built.stdout;
     }
     assert.equal(built.status, 0, "refused a valid match: " + built.stdout);
-    const builds = [["O0", "-O0"], ["O2", "-O2", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]];
+    // GCC loses the tag test around a nested payload read once sanitizers are
+    // on (#2004), so that one warning is off for the sanitized build only.
+    const builds = [["O0", "-O0"], ["O2", "-O2", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+        "-Wno-maybe-uninitialized"]];
     for (const [name, ...options] of builds) {
         const program = local(name);
         const cc = await outcome(process.env.CC || "cc", ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
@@ -123,6 +126,36 @@ for (const c of cases.filter((_, i) => i % 12 === 0)) {
     ++compared;
 }
 
+// #2003. A unit on the checked-plan lowering has no flat checker behind it.
+// The seeds rarely produce a flat invalid match, so each shape is pinned here.
+const E = "type E = | A | B\n\n", ID = "fn id(x: Int) -> Int { return x }\n\n";
+const CALLING = "fn g(v: E) -> Int { return match v { A => { id(1) + id(2) }, _ => { 0 } } }\n\n";
+const taking = arms => E + "fn f(take v: E) -> Int { match take v { " + arms + " } return 9 }\n\nfn main() {}\n";
+const REFUSED = [
+    ["E2S25", taking("A => { return 0 },")],
+    ["E2S25", taking("A if 1 > 0 => { return 0 }, B => { return 1 },")],
+    ["E2S26", taking("A => { return 0 }, A => { return 1 }, _ => { return 2 },")],
+    ["E2S25", "type O[T] = | N | S(item: T)\n\nfn f(take v: O[Text]) -> Int { match take v { S(x) => { return len(x) }, } return 9 }\n\nfn main() {}\n"],
+    ["E2S25", ID + E + "fn f(v: E) -> Int { return match v { A => { id(1) + id(2) }, } }\n\nfn main() {}\n"],
+    ["E2S25", ID + E + CALLING + "fn f(v: E) -> Int { match v { A => { return 7 }, } return 9 }\n\nfn main() {}\n"],
+    ["E2S26", ID + E + CALLING + "fn f(v: E) -> Int { match v { A => { return 7 }, A => { return 8 }, _ => { return 6 }, } return 9 }\n\nfn main() {}\n"],
+];
+for (const [i, [code, source]] of REFUSED.entries()) {
+    const directory = path.join(work, "refused" + i);
+    fs.mkdirSync(directory);
+    const input = path.join(directory, "case.kofun");
+    const products = EXTENSIONS.map(e => path.join(directory, "case" + e));
+    fs.writeFileSync(input, source);
+    const built = await outcome(path.join(work, "seed"), ["--compile-outcome", input, ...products]);
+    assert.equal(built.status, 1, "accepted an invalid match:\n" + source);
+    assert.ok(built.stdout.startsWith(`error[${code}]: `), built.stdout + source);
+    assert.ok(!fs.existsSync(products[0]), "a refusal published C:\n" + source);
+    printed = "";
+    assert.equal(Number(host.compile_file(...[input, ...products].map(bytes))), 1, printed + source);
+    assert.equal(printed, built.stdout, source);
+}
+console.log(`PASS: ${REFUSED.length} invalid matches on the checked-plan lowering are refused by both compilers`);
+
 const count = kind => cases.filter(c => kind === "accepted"
     ? !c.verdict.missing && !c.verdict.redundant : c.verdict[kind]).length;
 const summary = ["accepted", "missing", "redundant"].map(k => [k, count(k)]);
@@ -130,8 +163,12 @@ if (!requested) {
     // Generator drift must not leave a gate that passes on nothing.
     for (const [kind, n] of summary) assert.ok(n >= 25, `only ${n} ${kind} cases`);
     const accepted = cases.filter(c => c.expected.length).map(features);
-    for (const key of ["guard", "alternative", "nested", "nestedSingle", "binding", "valued"])
+    for (const key of ["guard", "alternative", "nested", "nestedSingle", "binding", "valued", "generic", "text", "take", "calls"])
         assert.ok(accepted.filter(f => f[key]).length >= 5, "too few accepted cases with " + key);
+    // Both lowering routes must be refusing, not only accepting (#2003).
+    const refused = cases.filter(c => c.verdict.missing || c.verdict.redundant).map(features);
+    for (const key of ["take", "calls"])
+        assert.ok(refused.filter(f => f[key]).length >= 10, "too few refused cases with " + key);
     // The compiler agreed with the oracle on every seed above, so a broken
     // rule that changes a verdict here is a rule these seeds can catch.
     for (const mutant of ["guards-cover", "reverse-order"]) {
