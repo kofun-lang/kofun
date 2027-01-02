@@ -157,25 +157,30 @@ for (const [i, [code, source]] of REFUSED.entries()) {
 }
 console.log(`PASS: ${REFUSED.length} invalid matches on the checked-plan lowering are refused by both compilers`);
 
-// #2001. A concrete Text payload, with no nested pattern anywhere in the file.
-{
-    const directory = path.join(work, "text");
+// #2001, #2006. A concrete Text or Bool payload, with no nested pattern anywhere
+// in the file.
+const PAYLOADS = [
+    ["Text", "fn f(v: E) -> Int { match v { T(s) => { return len(s) }, N => { return 0 }, } }\n\n" +
+        "fn main() { print(f(T(\"ab\"))) }\n", "2\n"],
+    ["Bool", "fn f(v: E) -> Int { match v { T(x) => { if x { return 1 }\n return 2 }, N => { return 3 }, } }\n\n" +
+        "fn main() { print(f(T(true))) print(f(T(false))) }\n", "1\n2\n"],
+];
+for (const [type, body, expected] of PAYLOADS) {
+    const directory = path.join(work, type.toLowerCase());
     fs.mkdirSync(directory);
     const input = path.join(directory, "case.kofun");
     const products = EXTENSIONS.map(e => path.join(directory, "case" + e));
-    fs.writeFileSync(input, "type E =\n    | T(item: Text)\n    | N\n\n" +
-        "fn f(v: E) -> Int { match v { T(s) => { return len(s) }, N => { return 0 }, } }\n\n" +
-        "fn main() { print(f(T(\"ab\"))) }\n");
+    fs.writeFileSync(input, `type E =\n    | T(item: ${type})\n    | N\n\n` + body);
     const built = await outcome(path.join(work, "seed"), ["--compile-outcome", input, ...products]);
     assert.equal(built.status, 0, built.stdout);
     const cc = await strictC([products[0], "-o", path.join(directory, "run")]);
     assert.equal(cc.status, 0, cc.stderr);
-    assert.equal((await outcome(path.join(directory, "run"), [], directory)).stdout, "2\n");
+    assert.equal((await outcome(path.join(directory, "run"), [], directory)).stdout, expected);
     const hosted = EXTENSIONS.map(e => path.join(directory, "hosted" + e));
     printed = "";
     assert.equal(Number(host.compile_file(...[input, ...hosted].map(bytes))), 0, printed);
     for (const [i, file] of hosted.entries()) assert.deepEqual(fs.readFileSync(file), fs.readFileSync(products[i]));
-    console.log("PASS: a concrete Text payload compiles and runs without a nested pattern");
+    console.log(`PASS: a concrete ${type} payload compiles and runs without a nested pattern`);
 }
 
 const count = kind => cases.filter(c => kind === "accepted"

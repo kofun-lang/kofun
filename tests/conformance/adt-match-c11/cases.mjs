@@ -403,13 +403,14 @@ fn main() -> Int {
 // Flat payloads outside the legacy Core representation must fail before C emission.
 function flatPayloadRefusals() {
     return [
-        reject("flat-unsupported-bool", `type Outer = | Wrap(item: Bool) | Empty
-fn item(x: Outer) -> Bool {
-    return match x { §Wrap(v) => v, Empty => false, }
+        // #2001, #2006. Text and Bool are the exceptions: a flat pattern runs
+        // them as a nested one does.
+        accept("flat-supported-bool", `type Shell = | Wrap(item: Bool) | Empty
+fn item(x: Shell) -> Bool {
+    return match x { (Wrap(v)) => v, Empty => false, }
 }
-fn main() {}
-`, "E2S32", "unsupported constructor payload"),
-        // #2001. Text is the exception: a flat pattern runs it as a nested one does.
+fn main() -> Int { if item(Wrap(true)) { print(1) } else { print(0) } if item(Empty) { print(1) } else { print(0) } return 0 }
+`, "1\n0\n"),
         accept("flat-supported-text", `type Shell = | Wrap(item: Text) | Empty
 fn item(x: Shell) -> Int {
     return match x { (Wrap(v)) => len(v), Empty => 0, }
