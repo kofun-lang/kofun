@@ -44,3 +44,68 @@ fn sometimes_pass(take p: EnvironmentPartition, flag: Int) -> Int {
 }
 
 fn read_partition(read p: EnvironmentPartition) -> Int { return 9 }
+
+fn match_grant(take r: Result[EnvironmentAuthority, EnvironmentGrantError]) -> Int {
+    match take r {
+        Ok(a) => { return 11 },
+        Err(e) => { return 12 }
+    }
+}
+
+fn keep_grant(take r: Result[EnvironmentAuthority, EnvironmentGrantError], take spare: EnvironmentAuthority) -> EnvironmentAuthority {
+    match take r {
+        Ok(a) => { return a },
+        Err(_) => { return spare }
+    }
+}
+
+fn match_restrict(take r: Result[EnvironmentAuthority, EnvironmentAttenuationFailure]) -> Int {
+    match take r {
+        Err(f) => { return hold_failure(take f) },
+        Ok(_) => { return 13 }
+    }
+}
+
+fn match_split(take r: Result[EnvironmentPartition, EnvironmentAttenuationFailure]) -> Int {
+    match take r {
+        Ok(p) => {
+            let n = hold_partition(take p)
+            return n
+        },
+        Err(_) => { return 14 }
+    }
+}
+
+fn match_after(take r: Result[EnvironmentPartition, EnvironmentAttenuationFailure], take q: Result[EnvironmentAuthority, EnvironmentGrantError]) -> Int {
+    match take r {
+        Ok(p) => { let kept = take p },
+        Err(f) => { let seen = 0 }
+    }
+    match take q {
+        Ok(a) => {
+            let moved = take a
+            return 15
+        },
+        Err(_) => { return 16 }
+    }
+}
+
+fn match_nested(take r: Result[EnvironmentAuthority, EnvironmentGrantError], take q: Result[EnvironmentAuthority, EnvironmentGrantError]) -> Int {
+    match take r {
+        Ok(a) => {
+            match take q {
+                Ok(b) => {
+                    let moved = take a
+                    return 17
+                },
+                Err(_) => { return 18 }
+            }
+        },
+        Err(_) => {
+            match take q {
+                Ok(a) => { return 19 },
+                Err(_) => { return 20 }
+            }
+        }
+    }
+}

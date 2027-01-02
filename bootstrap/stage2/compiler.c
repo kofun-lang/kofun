@@ -58273,23 +58273,53 @@ typedef struct {
     int64_t count;
 } AuthorityFlow;
 
+/* #1542. An owned Result arm binding has no HIR row. Its private ID is the
+ * byte offset of its name, above every HIR binding ID. */
+#define AF_ARM_ID INT64_C(1000000000000)
+
 static void environment_action(const AuthorityFlow *fn, Buffer *rows, int64_t at);
+static bool environment_user_value(const char *source, const char *name);
 static char *af_unsupported(const AuthorityFlow *fn, int64_t at);
 static char *af_sequence(const AuthorityFlow *fn, Buffer *rows, const char *shadow,
                          int64_t previous, int64_t start, int64_t limit);
 
+/* The arm binding wins over an older declaration of the same name, but not
+ * over one made inside its arm. */
+static int64_t af_arm_binding(const AuthorityFlow *fn, const char *shadow, int64_t id,
+                              int64_t previous, int64_t at) {
+    char *name = token_copy(fn->source, at);
+    Buffer key;
+    buffer_init(&key);
+    buffer_format(&key, "|@%s=", name);
+    free(name);
+    const char *found = strstr(shadow, key.data);
+    const char *value = found ? found + key.length : NULL;
+    free(key.data);
+    if (!value || *value == '-') return id;
+    if (previous >= 0 && token_equal(fn->source, previous, ".")) return id;
+    if (token_equal(fn->source, fixed_match_next(fn->source, at), ":")) return id;
+    int64_t arm = strtoll(value, NULL, 10);
+    if (id >= 0) {
+        char binding[32];
+        snprintf(binding, sizeof(binding), "%" PRId64, id);
+        char *declared = hir_binding_field(fn->hir, binding, 8);
+        bool inner = decimal_value(declared) > arm - AF_ARM_ID;
+        free(declared);
+        if (inner) return id;
+    }
+    return arm;
+}
+
 /* The binding ID is global to the HIR. Only a payload in an enclosing
  * match arm can hide a resolved parameter at this point. */
-static const AuthorityParam *af_operation_param(const AuthorityFlow *fn,
-                                                const char *shadow, int64_t at) {
+static const AuthorityParam *af_operation_param(const AuthorityFlow *fn, const char *shadow,
+                                                int64_t previous, int64_t at) {
     if (strcmp(token_kind(fn->source, at), "identifier") != 0) return NULL;
     char *binding = hir_use_binding_id(fn->hir, at);
-    if (!*binding) {
-        free(binding);
-        return NULL;
-    }
-    int64_t id = decimal_value(binding);
+    int64_t id = *binding ? decimal_value(binding) : -1;
     free(binding);
+    id = af_arm_binding(fn, shadow, id, previous, at);
+    if (id < 0) return NULL;
     if (*shadow) {
         char key[sizeof("|-9223372036854775808|")];
         snprintf(key, sizeof(key), "|%" PRId64 "|", id);
@@ -58310,7 +58340,7 @@ static bool af_direct_callee(const AuthorityFlow *fn, int64_t at) {
 
 static char *af_operation(const AuthorityFlow *fn, Buffer *rows, const char *shadow,
                           int64_t previous, int64_t at) {
-    const AuthorityParam *param = af_operation_param(fn, shadow, at);
+    const AuthorityParam *param = af_operation_param(fn, shadow, previous, at);
     if (!param) return NULL;
     const char *source = fn->source;
     int64_t end = token_end(source, at), next = skip_trivia(source, end);
@@ -58470,14 +58500,24 @@ static char *af_branch(const AuthorityFlow *fn, Buffer *rows, const char *shadow
 /* The match binding hides the corresponding parameter only in this arm. */
 static char *af_arm_shadow(const AuthorityFlow *fn, const char *shadow, int64_t name) {
     if (name < 0) return NULL;
+    char *word = token_copy(fn->source, name);
+    Buffer key, extended;
+    buffer_init(&key);
+    buffer_format(&key, "|@%s=", word);
+    free(word);
+    buffer_init(&extended);
+    bool hidden = strstr(shadow, key.data) != NULL;
+    if (hidden) buffer_format(&extended, "%s-|", key.data);
+    free(key.data);
+    buffer_append(&extended, shadow);
     for (int64_t i = 0; i < fn->count; ++i) {
-        if (token_equal(fn->source, name, fn->params[i].name)) {
-            Buffer extended;
-            buffer_init(&extended);
-            buffer_format(&extended, "%s|%" PRId64 "|", shadow, fn->params[i].id);
+        if (fn->params[i].id < AF_ARM_ID && token_equal(fn->source, name, fn->params[i].name)) {
+            buffer_format(&extended, "|%" PRId64 "|", fn->params[i].id);
             return extended.data;
         }
     }
+    if (hidden) return extended.data;
+    free(extended.data);
     return NULL;
 }
 
@@ -58501,6 +58541,141 @@ static char *af_match_owner(const AuthorityFlow *fn, const char *shadow,
     return owned_text(end > start && skip_trivia(source, end) == open ? "Bool" : "");
 }
 
+/* The three Result carriers that hold authority. */
+static const char *af_payload(const char *type, const char *variant) {
+    bool ok = !strcmp(variant, "Ok");
+    if (!strcmp(type, "Result[EnvironmentAuthority,EnvironmentGrantError]"))
+        return ok ? "EnvironmentAuthority" : "EnvironmentGrantError";
+    if (!strcmp(type, "Result[EnvironmentAuthority,EnvironmentAttenuationFailure]"))
+        return ok ? "EnvironmentAuthority" : "EnvironmentAttenuationFailure";
+    if (!strcmp(type, "Result[EnvironmentPartition,EnvironmentAttenuationFailure]"))
+        return ok ? "EnvironmentPartition" : "EnvironmentAttenuationFailure";
+    return "";
+}
+
+/* The carrier parameter that `take name {` consumes, or NULL. */
+static const AuthorityParam *af_carrier(const AuthorityFlow *fn, const char *shadow,
+                                        int64_t start, int64_t open) {
+    const char *source = fn->source;
+    if (!token_equal(source, start, "take")) return NULL;
+    int64_t name = fixed_match_next(source, start);
+    if (strcmp(token_kind(source, name), "identifier") || fixed_match_next(source, name) != open)
+        return NULL;
+    char *binding = hir_use_binding_id(fn->hir, name);
+    if (!*binding) {
+        free(binding);
+        return NULL;
+    }
+    int64_t id = decimal_value(binding);
+    free(binding);
+    char key[sizeof("|-9223372036854775808|")];
+    snprintf(key, sizeof(key), "|%" PRId64 "|", id);
+    if (strstr(shadow, key)) return NULL;
+    for (int64_t i = 0; i < fn->count; ++i) {
+        const AuthorityParam *param = &fn->params[i];
+        if (param->id != id) continue;
+        return !strcmp(param->mode, "take") && *af_payload(param->type, "Ok") ? param : NULL;
+    }
+    return NULL;
+}
+
+static void af_push(AuthorityFlow *fn, AuthorityParam param) {
+    AuthorityParam *storage = realloc(fn->params, (size_t)(fn->count + 1) * sizeof(*storage));
+    if (!storage) fail("stage2 seed: out of memory");
+    fn->params = storage;
+    fn->params[fn->count++] = param;
+}
+
+/* An owned arm binding gets its own state slot. It is not live before its
+ * arm is entered. */
+static void af_arm_parameters(AuthorityFlow *fn, int64_t open, int64_t close) {
+    const char *source = fn->source;
+    for (int64_t at = open; at < close; at = fixed_match_next(source, at)) {
+        if (!token_equal(source, at, "match")) continue;
+        int64_t brace = pattern_match_open(source, at);
+        const AuthorityParam *scrutinee = af_carrier(fn, "", fixed_match_next(source, at), brace);
+        if (!scrutinee) continue;
+        /* The table moves as it grows, so keep the type, not the row. */
+        const char *type = scrutinee->type;
+        int64_t cursor = fixed_match_next(source, brace);
+        for (int arm = 0; arm < 2 && cursor < close; ++arm) {
+            int64_t name = fixed_match_next(source, fixed_match_next(source, cursor));
+            int64_t block = fixed_match_next(source,
+                fixed_match_next(source, fixed_match_next(source, name)));
+            if (!token_equal(source, block, "{")) break;
+            char *variant = token_copy(source, cursor);
+            const char *payload = af_payload(type, variant);
+            free(variant);
+            if (environment_owned_value(source, payload)) {
+                af_push(fn, (AuthorityParam){
+                    .id = AF_ARM_ID + name, .start = name, .end = token_end(source, name),
+                    .name = token_copy(source, name), .type = owned_text(payload),
+                    .mode = owned_text("take")
+                });
+            }
+            int64_t end = balanced_end(source, block, "{", "}");
+            if (end <= block) break;
+            cursor = skip_trivia(source, end);
+            if (token_equal(source, cursor, ",")) cursor = fixed_match_next(source, cursor);
+        }
+    }
+}
+
+/* An exhaustive `Ok`/`Err` statement match. The scrutinee is already moved;
+ * each owned payload becomes live on entry to its arm. */
+static char *af_carrier_match(const AuthorityFlow *fn, Buffer *rows, const char *shadow,
+                              int64_t at, int64_t open, int64_t close) {
+    const char *source = fn->source;
+    buffer_format(rows, "choice|%" PRId64 "\n", at);
+    int64_t cursor = fixed_match_next(source, open);
+    const char *seen = "";
+    for (int64_t count = 0; count < 2; ++count) {
+        int64_t head = fixed_match_next(source, cursor);
+        int64_t name = fixed_match_next(source, head);
+        int64_t paren = fixed_match_next(source, name);
+        int64_t arrow = fixed_match_next(source, paren);
+        int64_t block = fixed_match_next(source, arrow);
+        const char *variant = token_equal(source, cursor, "Ok") ? "Ok" :
+            token_equal(source, cursor, "Err") ? "Err" : "";
+        if (cursor >= close || !*variant || !strcmp(seen, variant) ||
+            environment_user_value(source, variant) || !token_equal(source, head, "(") ||
+            strcmp(token_kind(source, name), "identifier") || !token_equal(source, paren, ")") ||
+            !token_equal(source, arrow, "=>") || !token_equal(source, block, "{"))
+            return af_unsupported(fn, at);
+        int64_t end = balanced_end(source, block, "{", "}");
+        if (end <= block || end > close) return af_unsupported(fn, at);
+        int64_t slot = 0;
+        while (slot < fn->count && fn->params[slot].id != AF_ARM_ID + name) ++slot;
+        bool tracked = slot < fn->count;
+        char *binding = token_copy(source, name);
+        char *extra = NULL;
+        if (strcmp(binding, "_")) {
+            char *hidden = af_arm_shadow(fn, shadow, name);
+            Buffer extended;
+            buffer_init(&extended);
+            if (tracked) buffer_format(&extended, "|@%s=%" PRId64 "|", binding, AF_ARM_ID + name);
+            else buffer_format(&extended, "|@%s=-|", binding);
+            buffer_append(&extended, hidden ? hidden : shadow);
+            free(hidden);
+            extra = extended.data;
+        }
+        free(binding);
+        buffer_format(rows, "arm|%" PRId64 "|%" PRId64 "\n", at, count);
+        if (tracked) buffer_format(rows, "bind|%" PRId64 "\n", slot);
+        char *error = af_sequence(fn, rows, extra ? extra : shadow, block,
+                                  fixed_match_next(source, block), end - 1);
+        free(extra);
+        if (error) return error;
+        seen = variant;
+        cursor = skip_trivia(source, end);
+        if (token_equal(source, cursor, ",")) cursor = fixed_match_next(source, cursor);
+        else if (count == 0) return af_unsupported(fn, at);
+    }
+    if (cursor != close) return af_unsupported(fn, at);
+    buffer_format(rows, "join|%" PRId64 "\n", at);
+    return NULL;
+}
+
 static char *af_match(const AuthorityFlow *fn, Buffer *rows, const char *shadow,
                       int64_t at, int64_t limit, bool statement, int64_t *after) {
     const char *source = fn->source;
@@ -58511,6 +58686,10 @@ static char *af_match(const AuthorityFlow *fn, Buffer *rows, const char *shadow,
     size_t begin = rows->length;
     char *error = af_sequence(fn, rows, shadow, at, start, open);
     if (error) return error;
+    if (statement && af_carrier(fn, shadow, start, open)) {
+        *after = close + 1;
+        return af_carrier_match(fn, rows, shadow, at, open, close);
+    }
     buffer_format(rows, "choice|%" PRId64 "\n", at);
     int64_t cursor = fixed_match_next(source, open), count = 0;
     char *owner = af_match_owner(fn, shadow, start, open);
@@ -58936,6 +59115,9 @@ static char *af_walk(AuthorityWalk *run, AuthorityPaths *paths, const char *star
             af_clear(paths);
             *paths = joined;
             next = strchr(close, '\n') + 1;
+        } else if (!strncmp(row, "bind|", 5)) {
+            int64_t slot = af_number(row, 1);
+            for (size_t i = 0; i < paths->count; ++i) paths->rows[i][slot] = (AuthorityMove){0, 0};
         } else if (!strncmp(row, "loop|", 5)) {
             int64_t at = af_number(row, 1);
             const char *back = af_boundary(next, stop, "back|", at);
@@ -59020,6 +59202,9 @@ static char *af_run_program(AuthorityFlow *fn, Buffer *ops, Buffer *out, int64_t
     size_t width = (size_t)fn->count * sizeof(AuthorityMove);
     paths.rows[0] = allocate(width);
     memset(paths.rows[0], 0, width);
+    for (int64_t i = 0; i < fn->count; ++i)
+        if (fn->params[i].id >= AF_ARM_ID)
+            paths.rows[0][i] = (AuthorityMove){fn->params[i].start, fn->params[i].end};
     char *error = af_walk(&walk, &paths, ops->data, ops->data + ops->length);
     af_clear(&paths);
     return error;
@@ -59037,7 +59222,9 @@ static char *af_function(AuthorityFlow *fn, const char *facts, Buffer *out) {
     char *hex = scoped_hir_text_hex(name);
     char *id = scoped_hir_hash_frame("kofun.stage2.authority-owner/v1", hex, "", "", "");
     buffer_format(out, "owner|%s|%" PRId64 "\n", id, start);
-    if (fn->count == 1 && !strcmp(name, "main") &&
+    int64_t declared = fn->count;
+    af_arm_parameters(fn, open, close);
+    if (declared == 1 && !strcmp(name, "main") &&
         af_entry_parameter(source, start, open, fn->params)) {
         buffer_format(out, "entry-candidate|%" PRId64 "\n", fn->params[0].start);
     }
@@ -59045,8 +59232,8 @@ static char *af_function(AuthorityFlow *fn, const char *facts, Buffer *out) {
     for (int64_t i = 0; i < fn->count; ++i) {
         AuthorityParam *p = &fn->params[i];
         char *ty = gr_primitive_id(p->type);
-        buffer_format(out, "binding|%" PRId64 "|%s|%s|%" PRId64 "|%" PRId64 "|live\n",
-                      i, ty, p->mode, p->start, p->end);
+        buffer_format(out, "binding|%" PRId64 "|%s|%s|%" PRId64 "|%" PRId64 "|%s\n",
+                      i, ty, p->mode, p->start, p->end, p->id >= AF_ARM_ID ? "inactive" : "live");
         free(ty);
     }
     Buffer ops;
@@ -60753,8 +60940,25 @@ static const char *ec_match(CheckedPlaceArena *a, const char *v_source, const ch
         v_last = "None";
         v_payload = "text";
         v_error = "";
+    } else if ((strcmp(v_kind, "grant_result") == 0)) {
+        v_payload = "authority";
+        v_error = "grant";
+    } else if ((strcmp(v_kind, "restrict_result") == 0)) {
+        v_payload = "authority";
+        v_error = "failure";
+    } else if ((strcmp(v_kind, "partition_result") == 0)) {
+        v_payload = "partition";
+        v_error = "failure";
     } else if ((strcmp(v_kind, "key_result") != 0)) {
         return capture_return_text(a, mark, ec_bad(a, v_start));
+    }
+    /* An owned Result is consumed by name, so its envelope is emptied. */
+    const char *v_root = "";
+    if (ec_owned(v_kind)) {
+        if (!v_take || (strcmp(v_mode, "new") == 0)) {
+            return capture_return_text(a, mark, ec_bad(a, v_at));
+        }
+        v_root = ", root, invocation";
     }
     const char *v_id = cp_format(a, "m%s", cp_format(a, "%" PRId64, (int64_t)(v_at)));
     const char *v_code = cp_format(
@@ -60810,8 +61014,8 @@ static const char *ec_match(CheckedPlaceArena *a, const char *v_source, const ch
             const char *v_local = cp_format(a, "b%s", cp_format(a, "%" PRId64, (int64_t)(v_bind)));
             v_code = capture_append(a, &build_code, v_code,
                                     cp_format(a, "%s%s", ec_slot(a, v_local, v_ty),
-                                              ec_check(a, cp_format(a, "kofun_env_%s_take_%s(&%s, &%s)", v_kind,
-                                                                    v_extract, v_local, v_id))));
+                                              ec_check(a, cp_format(a, "kofun_env_%s_take_%s(&%s, &%s%s)", v_kind,
+                                                                    v_extract, v_local, v_id, v_root))));
             if ((strcmp(v_name, "_") != 0)) {
                 v_inner =
                     cp_format(a, "%s%s", ec_name(a, v_name, v_ty, cp_format(a, "&%s", v_local), "owned"), v_inside);
@@ -61406,6 +61610,69 @@ static void ec_composites(Buffer *out) {
         "    return true;\n"
         "}\n"
         "\n"
+    );
+    buffer_append(out,
+        "static inline bool kofun_env_grant_result_take_ok(KofunEnvironmentAuthority *dst,\n"
+        "        KofunEnvironmentGrantResult *v, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_grant_result_live(v, root, invocation) || v->tag != KOFUN_ENV_OK) return false;\n"
+        "    if (!kofun_env_authority_move(dst, &v->ok, root, invocation)) return false;\n"
+        "    v->tag = 0;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+    );
+    buffer_append(out,
+        "static inline bool kofun_env_grant_result_take_err(KofunEnvironmentGrantError *dst,\n"
+        "        KofunEnvironmentGrantResult *v, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_grant_result_live(v, root, invocation) || v->tag != KOFUN_ENV_ERR) return false;\n"
+        "    *dst = v->err;\n"
+        "    v->err = (KofunEnvironmentGrantError){0};\n"
+        "    v->tag = 0;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+    );
+    buffer_append(out,
+        "static inline bool kofun_env_restrict_result_take_ok(KofunEnvironmentAuthority *dst,\n"
+        "        KofunEnvironmentRestrictResult *v, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_restrict_result_live(v, root, invocation) || v->tag != KOFUN_ENV_OK) return false;\n"
+        "    if (!kofun_env_authority_move(dst, &v->ok, root, invocation)) return false;\n"
+        "    v->tag = 0;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+    );
+    buffer_append(out,
+        "static inline bool kofun_env_restrict_result_take_err(KofunEnvironmentAttenuationFailure *dst,\n"
+        "        KofunEnvironmentRestrictResult *v, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_restrict_result_live(v, root, invocation) || v->tag != KOFUN_ENV_ERR) return false;\n"
+        "    if (!kofun_env_failure_move(dst, &v->err, root, invocation)) return false;\n"
+        "    v->tag = 0;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+    );
+    buffer_append(out,
+        "static inline bool kofun_env_partition_result_take_ok(KofunEnvironmentPartition *dst,\n"
+        "        KofunEnvironmentPartitionResult *v, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_partition_result_live(v, root, invocation) || v->tag != KOFUN_ENV_OK) return false;\n"
+        "    if (!kofun_env_partition_move(dst, &v->ok, root, invocation)) return false;\n"
+        "    v->tag = 0;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+    );
+    buffer_append(out,
+        "static inline bool kofun_env_partition_result_take_err(KofunEnvironmentAttenuationFailure *dst,\n"
+        "        KofunEnvironmentPartitionResult *v, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_partition_result_live(v, root, invocation) || v->tag != KOFUN_ENV_ERR) return false;\n"
+        "    if (!kofun_env_failure_move(dst, &v->err, root, invocation)) return false;\n"
+        "    v->tag = 0;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+    );
+    buffer_append(out,
         "static inline void kofun_env_retain_composites(void) {\n"
         "    (void)kofun_env_partition_move;\n"
         "    (void)kofun_env_partition_release;\n"
@@ -61425,6 +61692,12 @@ static void ec_composites(Buffer *out) {
         "    (void)kofun_env_partition_result_release;\n"
         "    (void)kofun_env_partition_result_ok;\n"
         "    (void)kofun_env_partition_result_err;\n"
+        "    (void)kofun_env_grant_result_take_ok;\n"
+        "    (void)kofun_env_grant_result_take_err;\n"
+        "    (void)kofun_env_restrict_result_take_ok;\n"
+        "    (void)kofun_env_restrict_result_take_err;\n"
+        "    (void)kofun_env_partition_result_take_ok;\n"
+        "    (void)kofun_env_partition_result_take_err;\n"
         "}\n"
         "\n"
     );
