@@ -1,0 +1,83 @@
+fn key(k: EnvironmentKey) -> EnvironmentKey { return k }
+
+fn copyKeys(v: List[EnvironmentKey]) -> List[EnvironmentKey] {
+    let copy: List[EnvironmentKey] = v
+    return copy
+}
+
+fn allKeys(take v: List[EnvironmentKey]) -> List[EnvironmentKey] {
+    let result = copyKeys(v)
+    return result
+}
+
+fn countKeys(take v: List[EnvironmentKey]) -> Int {
+    return len(v)
+}
+
+fn grantError(v: EnvironmentGrantError) -> EnvironmentGrantError { return v }
+fn why(v: EnvironmentAttenuationReason) -> EnvironmentAttenuationReason { return v }
+fn invalid(v: InvalidEnvironmentKey) -> InvalidEnvironmentKey { return v }
+fn readError(v: EnvironmentReadError) -> EnvironmentReadError { return v }
+
+fn parsed(v: Result[EnvironmentKey, InvalidEnvironmentKey]) -> Result[EnvironmentKey, InvalidEnvironmentKey] {
+    return v
+}
+
+fn parseTag(take v: Result[EnvironmentKey, InvalidEnvironmentKey]) -> Int {
+    let result = parsed(v)
+    match take result {
+        Err(e) => { let unused = invalid(e) return 11 },
+        Ok(k) => { let copy = key(k) return 22 },
+    }
+}
+
+fn opt(v: Option[Text]) -> Option[Text] { return v }
+
+fn data(take v: Result[Option[Text], EnvironmentReadError]) -> Result[Option[Text], EnvironmentReadError] {
+    let moved = take v
+    return moved
+}
+
+fn readSize(take v: Result[Option[Text], EnvironmentReadError]) -> Int {
+    let r = data(take v)
+    match take r {
+        Ok(value) => {
+            match take value {
+                None => { return 42 },
+                Some(s) => { return len(s) },
+            }
+        },
+        Err(e) => { let reason = readError(e) return 71 },
+    }
+}
+
+fn peek(v: Result[Option[Text], EnvironmentReadError]) -> Int {
+    match v {
+        Ok(_) => { return 17 },
+        Err(_) => { return 23 },
+    }
+}
+
+fn unused(take v: Result[Option[Text], EnvironmentReadError], n: Int) -> Int {
+    if n == 0 { return 33 }
+    return 12 // n
+}
+
+fn consume(take a: EnvironmentAuthority) -> Int { return 2 }
+fn inspect(read a: EnvironmentAuthority) -> Int { return 5 }
+fn pass(take a: EnvironmentAuthority) -> EnvironmentAuthority { return a }
+
+fn choose(take a: EnvironmentAuthority, n: Int) -> Int {
+    if n == 0 { return 3 }
+    return 7 // n
+}
+
+fn forward(take a: EnvironmentAuthority) -> Int {
+    let moved = take a
+    let b = pass(take moved)
+    return consume(take b)
+}
+
+fn fail(take a: EnvironmentAuthority, n: Int) -> Int { return 1 // n }
+
+fn main(take root: RootAuthority) -> Int { return 0 }

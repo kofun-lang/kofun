@@ -1641,6 +1641,11 @@ tasks:
     cmds:
       - "node tests/conformance/root-authority-runtime/check.mjs"
 
+  environment-authority-base-carriers:
+    desc: "Verify Stage 2 C11 environment keys, Result payloads and root-bound authority cleanup"
+    cmds:
+      - "sh tests/conformance/environment-authority-base-carriers/run.sh"
+
   authority-affine-state:
     desc: "Verify authority transfers, branch and loop states, borrow escapes and exit obligations"
     cmds:
@@ -1888,6 +1893,7 @@ tasks:
             environment-authority-operations \
             authority-entrypoint \
             root-authority-runtime \
+            environment-authority-base-carriers \
             authority-affine-state \
             aggregate-bridge \
             generics \
