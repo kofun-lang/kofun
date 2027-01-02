@@ -16,6 +16,8 @@ assert.ok(first <= last, "empty seed range");
 const seeds = Array.from({ length: last - first + 1 }, (_, i) => first + i);
 const run = promisify(execFile);
 const EXTENSIONS = [".c", ".ir", ".tokens"];
+const strictC = args => outcome(process.env.CC || "cc", ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
+    "-I" + path.join(root, "bootstrap/stage2"), ...args]);
 
 async function outcome(file, args, cwd) {
     try {
@@ -72,8 +74,7 @@ async function check(c) {
         "-Wno-maybe-uninitialized"]];
     for (const [name, ...options] of builds) {
         const program = local(name);
-        const cc = await outcome(process.env.CC || "cc", ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
-            ...options, "-I" + path.join(root, "bootstrap/stage2"), products[0], "-o", program]);
+        const cc = await strictC([...options, products[0], "-o", program]);
         assert.equal(cc.status, 0, cc.stderr);
         const ran = await outcome(program, [], directory);
         assert.equal(ran.status, 0, name + " " + ran.stderr);
@@ -167,8 +168,7 @@ console.log(`PASS: ${REFUSED.length} invalid matches on the checked-plan lowerin
         "fn main() { print(f(T(\"ab\"))) }\n");
     const built = await outcome(path.join(work, "seed"), ["--compile-outcome", input, ...products]);
     assert.equal(built.status, 0, built.stdout);
-    const cc = await outcome(process.env.CC || "cc", ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
-        "-I" + path.join(root, "bootstrap/stage2"), products[0], "-o", path.join(directory, "run")]);
+    const cc = await strictC([products[0], "-o", path.join(directory, "run")]);
     assert.equal(cc.status, 0, cc.stderr);
     assert.equal((await outcome(path.join(directory, "run"), [], directory)).stdout, "2\n");
     const hosted = EXTENSIONS.map(e => path.join(directory, "hosted" + e));
