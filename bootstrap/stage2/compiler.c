@@ -66560,6 +66560,7 @@ static char *adt_build_layout(
     char *member_name[64];
     const char *member_c[64];
     char *member_c_owned[64];
+    int64_t member_width[64];
     int64_t member_count = 0;
     int64_t payload_width = 0, payload_align = 1;
     bool has_payload = false;
@@ -66595,6 +66596,7 @@ static char *adt_build_layout(
                         member_name[member_count] = ctor_ident;
                         member_c[member_count] = c;
                         member_c_owned[member_count] = c_owned;
+                        member_width[member_count] = width;
                         member_count += 1;
                     }
                 }
@@ -66610,9 +66612,20 @@ static char *adt_build_layout(
                 member_c[0], member_name[0]);
         } else {
             buffer_append(&definition, "    union {\n");
+            /* #2004. A narrower member is padded to the union's width, so
+             * initializing any member initializes every byte a nested read can
+             * reach. GCC with sanitizers loses the tag test and reports the
+             * bytes past a narrow member as maybe-uninitialized. */
             for (int64_t m = 0; m < member_count; ++m) {
-                buffer_format(&definition, "        %s payload_%s;\n",
-                    member_c[m], member_name[m]);
+                if (member_width[m] < payload_width) {
+                    buffer_format(&definition,
+                        "        struct { %s payload_%s; unsigned char kofun_pad_%s[%"
+                        PRId64 "]; };\n", member_c[m], member_name[m],
+                        member_name[m], payload_width - member_width[m]);
+                } else {
+                    buffer_format(&definition, "        %s payload_%s;\n",
+                        member_c[m], member_name[m]);
+                }
             }
             buffer_append(&definition, "    };\n");
         }

@@ -52080,7 +52080,19 @@ fn executable_record_layouts(source: Text, rows: Text) -> Text {
                         let rest = text_slice(row, pipe_at + 1, len(row))
                         let second_pipe = find(rest, "|")
                         let mtype = text_slice(rest, 0, second_pipe)
-                        declarations = declarations + "        " + mtype + " payload_" + mname + ";\n"
+                        let sizes = text_slice(rest, second_pipe + 1, len(rest))
+                        let mwidth = decimal_value(text_slice(sizes, 0, find(sizes, "|")))
+                        # #2004. A narrower member is padded to the union's width,
+                        # so initializing any member initializes every byte a
+                        # nested read can reach. GCC with sanitizers loses the tag
+                        # test and reports the bytes past a narrow member.
+                        if mwidth < payload_width {
+                            declarations = declarations + "        struct { " + mtype + " payload_" +
+                                mname + "; unsigned char kofun_pad_" + mname + "[" +
+                                to_text(payload_width - mwidth) + "]; };\n"
+                        } else {
+                            declarations = declarations + "        " + mtype + " payload_" + mname + ";\n"
+                        }
                         m = m + 1
                     }
                     declarations = declarations + "    };\n"

@@ -68,10 +68,7 @@ async function check(c) {
         return built.stdout;
     }
     assert.equal(built.status, 0, "refused a valid match: " + built.stdout);
-    // GCC loses the tag test around a nested payload read once sanitizers are
-    // on (#2004), so that one warning is off for the sanitized build only.
-    const builds = [["O0", "-O0"], ["O2", "-O2", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-        "-Wno-maybe-uninitialized"]];
+    const builds = [["O0", "-O0"], ["O2", "-O2", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]];
     for (const [name, ...options] of builds) {
         const program = local(name);
         const cc = await strictC([...options, products[0], "-o", program]);
