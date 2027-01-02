@@ -29291,6 +29291,159 @@ fn authority_flow_parameters(source: Text, hir: Text, scope: Text) -> Text {
     return result
 }
 
+# #1542. The three Result carriers that hold authority.
+fn authority_flow_payload(ty: Text, variant: Text) -> Text {
+    if ty == "Result[EnvironmentAuthority,EnvironmentGrantError]" {
+        if variant == "Ok" { return "EnvironmentAuthority" }
+        return "EnvironmentGrantError"
+    }
+    if ty == "Result[EnvironmentAuthority,EnvironmentAttenuationFailure]" {
+        if variant == "Ok" { return "EnvironmentAuthority" }
+        return "EnvironmentAttenuationFailure"
+    }
+    if ty == "Result[EnvironmentPartition,EnvironmentAttenuationFailure]" {
+        if variant == "Ok" { return "EnvironmentPartition" }
+        return "EnvironmentAttenuationFailure"
+    }
+    return ""
+}
+
+# The carrier type that `take name {` consumes, or "".
+fn authority_flow_carrier(
+    source: Text, hir: Text, params: Text, shadow: Text, start: Int, open: Int
+) -> Text {
+    if token_text(source, start) != "take" { return "" }
+    let name = fixed_match_next(source, start)
+    if token_kind(source, name) != "identifier" || fixed_match_next(source, name) != open { return "" }
+    let id = hir_use_binding_id(hir, name)
+    if id == "" || contains(shadow, "|" + id + "|") { return "" }
+    let row = hir_record_start(params, "param|" + id, 0)
+    if row < 0 || hir_field(params, row, 5) != "take" { return "" }
+    let ty = hir_field(params, row, 4)
+    if authority_flow_payload(ty, "Ok") == "" { return "" }
+    return ty
+}
+
+# An owned arm binding has no HIR row, so give each one its own state slot.
+# It is not live before its arm is entered.
+fn authority_flow_arm_parameters(source: Text, hir: Text, params: Text, open: Int, close: Int) -> Text {
+    let mut result = params
+    let mut index = authority_flow_count(params, "param")
+    let mut at = open
+    while at < close {
+        if token_text(source, at) == "match" {
+            let brace = pattern_match_open(source, at)
+            let ty = authority_flow_carrier(source, hir, params, "", fixed_match_next(source, at), brace)
+            if ty != "" {
+                let mut cursor = fixed_match_next(source, brace)
+                let mut arm = 0
+                while arm < 2 && cursor < close {
+                    let name = fixed_match_next(source, fixed_match_next(source, cursor))
+                    let block = fixed_match_next(source, fixed_match_next(source, fixed_match_next(source, name)))
+                    if token_text(source, block) != "{" { break }
+                    let payload = authority_flow_payload(ty, token_text(source, cursor))
+                    if environment_owned_value(source, payload) {
+                        result = result + "param|a" + to_text(name) + "|" + to_text(index) + "|" +
+                            token_text(source, name) + "|" + payload + "|take|" + to_text(name) + "|" +
+                            to_text(token_end(source, name)) + "\n"
+                        index = index + 1
+                    }
+                    let end = balanced_end(source, block, "{", "}")
+                    if end <= block { break }
+                    cursor = skip_trivia(source, end)
+                    if token_text(source, cursor) == "," { cursor = fixed_match_next(source, cursor) }
+                    arm = arm + 1
+                }
+            }
+        }
+        at = fixed_match_next(source, at)
+    }
+    return result
+}
+
+# The arm binding wins over an older declaration of the same name, but not
+# over one made inside its arm.
+fn authority_flow_arm_binding(
+    source: Text, hir: Text, shadow: Text, binding: Text, previous: Int, at: Int
+) -> Text {
+    let key = "|@" + token_text(source, at) + "="
+    let found = find(shadow, key)
+    if found < 0 { return "" }
+    if previous >= 0 && token_text(source, previous) == "." { return "" }
+    if token_text(source, fixed_match_next(source, at)) == ":" { return "" }
+    let id = text_slice(shadow, found + len(key), text_find_from(shadow, "|", found + len(key)))
+    if id == "-" { return "" }
+    if binding != "" &&
+       decimal_value(hir_binding_field(hir, binding, 8)) > decimal_value(text_slice(id, 1, len(id))) {
+        return ""
+    }
+    return id
+}
+
+# An exhaustive `Ok`/`Err` statement match. The scrutinee is already moved by
+# `test`; each owned payload becomes live on entry to its arm.
+fn authority_flow_carrier_match(
+    source: Text, hir: Text, params: Text, shadow: Text, at: Int, open: Int, close: Int, test: Text
+) -> Text {
+    let site = to_text(at)
+    let mut rows = test + "choice|" + site + "\n"
+    let mut cursor = fixed_match_next(source, open)
+    let mut seen = ""
+    let mut count = 0
+    while count < 2 {
+        let variant = token_text(source, cursor)
+        let head = fixed_match_next(source, cursor)
+        let name = fixed_match_next(source, head)
+        let paren = fixed_match_next(source, name)
+        let arrow = fixed_match_next(source, paren)
+        let block = fixed_match_next(source, arrow)
+        if cursor >= close || (variant != "Ok" && variant != "Err") || seen == variant ||
+           environment_user_value(source, variant) || token_text(source, head) != "(" ||
+           token_kind(source, name) != "identifier" || token_text(source, paren) != ")" ||
+           token_text(source, arrow) != "=>" || token_text(source, block) != "{" {
+            return authority_flow_unsupported(at)
+        }
+        let end = balanced_end(source, block, "{", "}")
+        if end <= block || end > close { return authority_flow_unsupported(at) }
+        let binding = token_text(source, name)
+        let slot = hir_record_start(params, "param|a" + to_text(name), 0)
+        let mut bind = ""
+        let mut id = "-"
+        if slot >= 0 {
+            bind = "bind|" + hir_field(params, slot, 2) + "\n"
+            id = "a" + to_text(name)
+        }
+        let mut inner = shadow
+        if binding != "_" {
+            inner = "|@" + binding + "=" + id + "|" + authority_flow_arm_shadow(source, params, shadow, name)
+        }
+        let arm = authority_flow_sequence(source, hir, params, inner, block,
+            fixed_match_next(source, block), end - 1)
+        if starts_with(arm, "error[") { return arm }
+        rows = rows + "arm|" + site + "|" + to_text(count) + "\n" + bind + arm
+        seen = variant
+        count = count + 1
+        cursor = skip_trivia(source, end)
+        if token_text(source, cursor) == "," { cursor = fixed_match_next(source, cursor) }
+        else if count == 1 { return authority_flow_unsupported(at) }
+    }
+    if cursor != close { return authority_flow_unsupported(at) }
+    return to_text(close + 1) + "\n" + rows + "join|" + site + "\n"
+}
+
+# A slot becomes live on every path that enters its arm.
+fn authority_flow_bind(paths: Text, slot: Int) -> Text {
+    let mut next = ""
+    let mut row = 0
+    while row < len(paths) {
+        let end = capture_line_end(paths, row)
+        let path = text_slice(paths, row, end)
+        next = next + text_slice(path, 0, slot) + "0" + text_slice(path, slot + 1, len(path)) + "\n"
+        row = end + 1
+    }
+    return next
+}
+
 fn authority_flow_unsupported(at: Int) -> Text {
     return lower_error("E2S236", "unsupported authority flow shape", at)
 }
@@ -29301,7 +29454,9 @@ fn authority_flow_operation(
     source: Text, hir: Text, params: Text, shadow: Text, previous: Int, at: Int
 ) -> Text {
     if token_kind(source, at) != "identifier" { return "" }
-    let binding = hir_use_binding_id(hir, at)
+    let mut binding = hir_use_binding_id(hir, at)
+    let bound = authority_flow_arm_binding(source, hir, shadow, binding, previous, at)
+    if bound != "" { binding = bound }
     if binding == "" { return "" }
     let row = hir_record_start(params, "param|" + binding, 0)
     if row < 0 || contains(shadow, "|" + binding + "|") { return "" }
@@ -29435,12 +29590,14 @@ fn authority_flow_branch(
 }
 
 # The match binding hides the corresponding parameter only in this arm.
-fn authority_flow_arm_shadow(source: Text, params: Text, shadow: Text, at: Int) -> Text {
-    if at < 0 { return shadow }
+fn authority_flow_arm_shadow(source: Text, params: Text, incoming: Text, at: Int) -> Text {
+    if at < 0 { return incoming }
     let name = token_text(source, at)
+    let mut shadow = incoming
+    if contains(shadow, "|@" + name + "=") { shadow = "|@" + name + "=-|" + shadow }
     let mut row = hir_record_start(params, "param", 0)
     while row >= 0 {
-        if hir_field(params, row, 3) == name {
+        if hir_field(params, row, 3) == name && !starts_with(hir_field(params, row, 1), "a") {
             return shadow + "|" + hir_field(params, row, 1) + "|"
         }
         row = hir_record_start(params, "param", row + 1)
@@ -29474,6 +29631,9 @@ fn authority_flow_match(
     if close <= open || close >= limit { return authority_flow_unsupported(at) }
     let test = authority_flow_sequence(source, hir, params, shadow, at, start, open)
     if starts_with(test, "error[") { return test }
+    if statement && authority_flow_carrier(source, hir, params, shadow, start, open) != "" {
+        return authority_flow_carrier_match(source, hir, params, shadow, at, open, close, test)
+    }
     let mut rows = test + "choice|" + site + "\n"
     let mut cursor = fixed_match_next(source, open)
     let mut count = 0
@@ -29822,7 +29982,9 @@ fn authority_flow_walk(
             next = capture_line_end(program, close) + 1
         } else {
             let mut state = ""
-            if kind == "loop" {
+            if kind == "bind" {
+                state = trace + "@" + authority_flow_bind(paths, decimal_value(at))
+            } else if kind == "loop" {
                 let back = text_find_from(program, "\nback|" + at + "\n", next - 1) + 1
                 state = authority_flow_loop(params, program, at, next, back, paths, trace)
                 next = capture_line_end(program, back) + 1
@@ -29926,11 +30088,12 @@ fn authority_flow_query(source: Text, hir: Text) -> Text {
     let mut projection = ""
     let mut row = hir_record_start(hir, "hir-function", 0)
     while row >= 0 {
-        let params = authority_flow_parameters(source, hir, hir_field(hir, row, 2))
+        let mut params = authority_flow_parameters(source, hir, hir_field(hir, row, 2))
         if len(params) > 1 {
             let scope = hir_field(hir, row, 3)
             let open = decimal_value(hir_scope_field(hir, scope, 4))
             let close = decimal_value(hir_scope_field(hir, scope, 5)) - 1
+            params = authority_flow_arm_parameters(source, hir, params, open, close)
             let start = hir_field(hir, row, 1)
             let name = function_name(source, decimal_value(start))
             let id = scoped_hir_hash_frame("kofun.stage2.authority-owner/v1", scoped_hir_text_hex(name), "", "", "")
@@ -29942,10 +30105,16 @@ fn authority_flow_query(source: Text, hir: Text) -> Text {
             }
             while param >= 0 {
                 let ty = generic_record_primitive_id(hir_field(params, param, 4))
+                let mut state = "live"
+                let mut bit = "0"
+                if starts_with(hir_field(params, param, 1), "a") {
+                    state = "inactive"
+                    bit = "1"
+                }
                 trace = trace + "binding|" + hir_field(params, param, 2) + "|" + ty + "|" +
                     hir_field(params, param, 5) + "|" + hir_field(params, param, 6) + "|" +
-                    hir_field(params, param, 7) + "|live\n"
-                live = live + "0"
+                    hir_field(params, param, 7) + "|" + state + "\n"
+                live = live + bit
                 param = hir_record_start(params, "param", param + 1)
             }
             let ops = authority_flow_sequence(source, hir, params, "", open, fixed_match_next(source, open), close)
@@ -31404,7 +31573,22 @@ fn ec_match(source: Text, catalog: Text, scope: Text, flow: Text, at: Int, depth
         last = "None"
         payload = "text"
         error = ""
+    } else if kind == "grant_result" {
+        payload = "authority"
+        error = "grant"
+    } else if kind == "restrict_result" {
+        payload = "authority"
+        error = "failure"
+    } else if kind == "partition_result" {
+        payload = "partition"
+        error = "failure"
     } else if kind != "key_result" { return ec_bad(start) }
+    # An owned Result is consumed by name, so its envelope is emptied.
+    let mut root = ""
+    if ec_owned(kind) {
+        if !take || mode == "new" { return ec_bad(at) }
+        root = ", root, invocation"
+    }
     let id = "m" + to_text(at)
     let mut code = capture_tail(value) + ec_slot(id, kind) +
         ec_assign(kind, "&" + id, addr, take || mode == "new")
@@ -31446,7 +31630,7 @@ fn ec_match(source: Text, catalog: Text, scope: Text, flow: Text, at: Int, depth
             }
             let local = "b" + to_text(bind)
             code = code + ec_slot(local, ty) +
-                ec_check("kofun_env_" + kind + "_take_" + extract + "(&" + local + ", &" + id + ")")
+                ec_check("kofun_env_" + kind + "_take_" + extract + "(&" + local + ", &" + id + root + ")")
             if name != "_" { inner = ec_name(name, ty, "&" + local, "owned") + inside }
             cursor = fixed_match_next(source, close)
         }
@@ -31917,6 +32101,55 @@ fn ec_composites(catalog: Text) -> Text {
     out = out + "    return true;\n"
     out = out + "}\n"
     out = out + "\n"
+    out = out + "static inline bool kofun_env_grant_result_take_ok(KofunEnvironmentAuthority *dst,\n"
+    out = out + "        KofunEnvironmentGrantResult *v, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_grant_result_live(v, root, invocation) || v->tag != KOFUN_ENV_OK) return false;\n"
+    out = out + "    if (!kofun_env_authority_move(dst, &v->ok, root, invocation)) return false;\n"
+    out = out + "    v->tag = 0;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_grant_result_take_err(KofunEnvironmentGrantError *dst,\n"
+    out = out + "        KofunEnvironmentGrantResult *v, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_grant_result_live(v, root, invocation) || v->tag != KOFUN_ENV_ERR) return false;\n"
+    out = out + "    *dst = v->err;\n"
+    out = out + "    v->err = (KofunEnvironmentGrantError){0};\n"
+    out = out + "    v->tag = 0;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_restrict_result_take_ok(KofunEnvironmentAuthority *dst,\n"
+    out = out + "        KofunEnvironmentRestrictResult *v, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_restrict_result_live(v, root, invocation) || v->tag != KOFUN_ENV_OK) return false;\n"
+    out = out + "    if (!kofun_env_authority_move(dst, &v->ok, root, invocation)) return false;\n"
+    out = out + "    v->tag = 0;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_restrict_result_take_err(KofunEnvironmentAttenuationFailure *dst,\n"
+    out = out + "        KofunEnvironmentRestrictResult *v, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_restrict_result_live(v, root, invocation) || v->tag != KOFUN_ENV_ERR) return false;\n"
+    out = out + "    if (!kofun_env_failure_move(dst, &v->err, root, invocation)) return false;\n"
+    out = out + "    v->tag = 0;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_partition_result_take_ok(KofunEnvironmentPartition *dst,\n"
+    out = out + "        KofunEnvironmentPartitionResult *v, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_partition_result_live(v, root, invocation) || v->tag != KOFUN_ENV_OK) return false;\n"
+    out = out + "    if (!kofun_env_partition_move(dst, &v->ok, root, invocation)) return false;\n"
+    out = out + "    v->tag = 0;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_partition_result_take_err(KofunEnvironmentAttenuationFailure *dst,\n"
+    out = out + "        KofunEnvironmentPartitionResult *v, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_partition_result_live(v, root, invocation) || v->tag != KOFUN_ENV_ERR) return false;\n"
+    out = out + "    if (!kofun_env_failure_move(dst, &v->err, root, invocation)) return false;\n"
+    out = out + "    v->tag = 0;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
     out = out + "static inline void kofun_env_retain_composites(void) {\n"
     out = out + "    (void)kofun_env_partition_move;\n"
     out = out + "    (void)kofun_env_partition_release;\n"
@@ -31936,6 +32169,12 @@ fn ec_composites(catalog: Text) -> Text {
     out = out + "    (void)kofun_env_partition_result_release;\n"
     out = out + "    (void)kofun_env_partition_result_ok;\n"
     out = out + "    (void)kofun_env_partition_result_err;\n"
+    out = out + "    (void)kofun_env_grant_result_take_ok;\n"
+    out = out + "    (void)kofun_env_grant_result_take_err;\n"
+    out = out + "    (void)kofun_env_restrict_result_take_ok;\n"
+    out = out + "    (void)kofun_env_restrict_result_take_err;\n"
+    out = out + "    (void)kofun_env_partition_result_take_ok;\n"
+    out = out + "    (void)kofun_env_partition_result_take_err;\n"
     out = out + "}\n"
     out = out + "\n"
     return out

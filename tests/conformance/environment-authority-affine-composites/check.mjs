@@ -84,10 +84,11 @@ for (const optimization of ["-O0", "-O2"]) {
     assert.equal(ran.status, 0, ran.stderr);
     assert.equal(ran.stdout + ran.stderr, "");
 }
-console.log("PASS: partitions, failures and grant, restriction and split results move whole and drop once");
+console.log("PASS: partitions, failures and grant, restriction and split results move whole, match and drop once");
 
 const hold = "fn hold(take p: EnvironmentPartition) -> Int { return 2 }\n";
 const result = "Result[EnvironmentAuthority, EnvironmentGrantError]";
+const matched = ok => "fn f(take r: " + result + ") -> Int { match take r { Ok(a) => " + ok + ", Err(e) => { return 2 } }}";
 for (const [name, code, source] of [
     ["twice", "E354", "fn f(take p: EnvironmentPartition) -> Int { let a = take p\n let b = take p\n return 1 }"],
     ["call-twice", "E354", "fn f(take p: EnvironmentPartition) -> Int { let a = hold(take p)\n let b = hold(take p)\n return 1 }"],
@@ -102,8 +103,20 @@ for (const [name, code, source] of [
     ["implicit-call", "E2S236", "fn f(take p: EnvironmentPartition) -> Int { return hold(p) }"],
     ["wrong-kind", "E2S236", "fn f(take p: EnvironmentAttenuationFailure) -> Int { return hold(take p) }"],
     ["edit", "E2S236", "fn f(edit p: EnvironmentPartition) -> Int { return 1 }"],
+    ["arm-twice", "E354", matched("{ let x = take a\n let y = take a\n return 1 }")],
+    ["arm-branch", "E354", matched("{ if 1 > 0 { let x = take a }\n let y = take a\n return 1 }")],
+    ["arm-copy", "E353", matched("{ let x = a\n return 1 }")],
+    ["matched-again", "E354", "fn f(take r: " + result + ") -> Int { match take r { Ok(a) => { let x = 1 }, Err(e) => { let y = 2 } }\n match take r { Ok(a) => { return 1 }, Err(e) => { return 2 } } }"],
+    ["matched-then-used", "E354", "fn f(take r: " + result + ") -> " + result + " { match take r { Ok(a) => { let x = 1 }, Err(e) => { let y = 2 } }\n return r }"],
+    ["match-without-take", "E2S236", "fn f(take r: " + result + ") -> Int { match r { Ok(a) => { return 1 }, Err(e) => { return 2 } } }"],
+    ["match-borrow", "E2S236", "fn f(read r: " + result + ") -> Int { match take r { Ok(a) => { return 1 }, Err(e) => { return 2 } } }"],
+    ["match-guard", "E2S236", "fn f(take r: " + result + ") -> Int { match take r { Ok(a) if 1 > 0 => { return 1 }, Err(e) => { return 2 } } }"],
+    ["match-value", "E2S236", "fn f(take r: " + result + ") -> Int { let v = match take r { Ok(a) => 1, Err(e) => 2 }\n return v }"],
+    ["match-one-arm", "E2S236", "fn f(take r: " + result + ") -> Int { match take r { Ok(a) => { return 1 } } }"],
+    ["match-same-arm", "E2S236", "fn f(take r: " + result + ") -> Int { match take r { Ok(a) => { return 1 }, Ok(b) => { return 2 } } }"],
+    ["match-call", "E2S236", "fn g(take r: " + result + ") -> " + result + " { return r }\nfn f(take r: " + result + ") -> Int { match g(take r) { Ok(a) => { return 1 }, Err(e) => { return 2 } } }"],
 ]) compile(name, source + "\n" + hold + "\n" + main, code);
-console.log("PASS: reuse, copies, borrow escapes and mismatched composites are refused before output");
+console.log("PASS: reuse, copies, borrow escapes and unsupported match shapes are refused before output");
 
 // A program's own type of the same name stays an ordinary value.
 const own = compile("user-type",

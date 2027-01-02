@@ -214,6 +214,133 @@ static void check_partition_result(KofunRootAuthority *root, KofunRootIdentity i
     destroyed(from, 1, which, 0);
 }
 
+/* A match empties the envelope, and only the active payload is destroyed. */
+static void check_match(KofunRootAuthority *root, KofunRootIdentity id) {
+    int64_t n = 0;
+    KofunEnvironmentAuthority authority = {0};
+    KofunEnvironmentGrantResult ok = {0};
+    int which = grant(&authority, root, id);
+    assert(kofun_env_grant_result_ok(&ok, &authority, root, id));
+    size_t from = releases;
+    assert(helper_match_grant(root, id, &n, &ok) && n == 11 && kofun_env_grant_result_empty(&ok));
+    destroyed(from, 1, which, 0);
+
+    KofunEnvironmentGrantError error = {KOFUN_ENV_KEY_LIMIT, 4, 5};
+    KofunEnvironmentGrantResult err = {0};
+    assert(kofun_env_grant_result_err(&err, &error));
+    from = releases;
+    assert(helper_match_grant(root, id, &n, &err) && n == 12 && kofun_env_grant_result_empty(&err));
+    destroyed(from, 0, 0, 0);
+
+    /* A returned arm binding moves out; the unused spare is destroyed. */
+    KofunEnvironmentAuthority spare = {0}, out = {0};
+    which = grant(&authority, root, id);
+    int unused = grant(&spare, root, id);
+    assert(kofun_env_grant_result_ok(&ok, &authority, root, id));
+    from = releases;
+    assert(helper_keep_grant(root, id, &out, &ok, &spare));
+    assert(kofun_env_authority_live(&out, root, id));
+    destroyed(from, 1, unused, 0);
+    assert(kofun_env_authority_release(&out, root, id));
+    destroyed(from, 2, unused, which);
+
+    which = grant(&spare, root, id);
+    assert(kofun_env_grant_result_err(&err, &error));
+    from = releases;
+    assert(helper_keep_grant(root, id, &out, &err, &spare));
+    destroyed(from, 0, 0, 0);
+    assert(kofun_env_authority_release(&out, root, id));
+    destroyed(from, 1, which, 0);
+
+    KofunEnvironmentAttenuationFailure failure = {0};
+    KofunEnvironmentRestrictResult restricted = {0};
+    which = fill_failure(&failure, KOFUN_ENV_WOULD_WIDEN, root, id);
+    assert(kofun_env_restrict_result_err(&restricted, &failure, root, id));
+    from = releases;
+    assert(helper_match_restrict(root, id, &n, &restricted) && n == 3);
+    assert(kofun_env_restrict_result_empty(&restricted));
+    destroyed(from, 1, which, 0);
+
+    which = grant(&authority, root, id);
+    assert(kofun_env_restrict_result_ok(&restricted, &authority, root, id));
+    from = releases;
+    assert(helper_match_restrict(root, id, &n, &restricted) && n == 13);
+    destroyed(from, 1, which, 0);
+
+    Partition p = {0};
+    KofunEnvironmentPartitionResult split = {0};
+    fill_partition(&p, root, id);
+    assert(kofun_env_partition_result_ok(&split, &p.value, root, id));
+    from = releases;
+    assert(helper_match_split(root, id, &n, &split) && n == 2);
+    assert(kofun_env_partition_result_empty(&split));
+    destroyed(from, 2, p.remainder, p.delegated);
+
+    which = fill_failure(&failure, KOFUN_ENV_KEY_LIMIT, root, id);
+    assert(kofun_env_partition_result_err(&split, &failure, root, id));
+    from = releases;
+    assert(helper_match_split(root, id, &n, &split) && n == 14);
+    destroyed(from, 1, which, 0);
+
+    /* Two matches in sequence join before the second one. */
+    for (int first = 0; first < 2; ++first) {
+        for (int second = 0; second < 2; ++second) {
+            size_t before = releases, made = granted;
+            if (first) {
+                fill_partition(&p, root, id);
+                assert(kofun_env_partition_result_ok(&split, &p.value, root, id));
+            } else {
+                fill_failure(&failure, KOFUN_ENV_KEY_LIMIT, root, id);
+                assert(kofun_env_partition_result_err(&split, &failure, root, id));
+            }
+            if (second) {
+                grant(&authority, root, id);
+                assert(kofun_env_grant_result_ok(&ok, &authority, root, id));
+            } else {
+                assert(kofun_env_grant_result_err(&ok, &error));
+            }
+            assert(helper_match_after(root, id, &n, &split, &ok) && n == (second ? 15 : 16));
+            assert(kofun_env_partition_result_empty(&split) && kofun_env_grant_result_empty(&ok));
+            assert(releases - before == granted - made);
+        }
+    }
+
+    for (int first = 0; first < 2; ++first) {
+        for (int second = 0; second < 2; ++second) {
+            size_t before = releases, made = granted;
+            KofunEnvironmentGrantResult other = {0};
+            if (first) {
+                grant(&authority, root, id);
+                assert(kofun_env_grant_result_ok(&ok, &authority, root, id));
+            } else {
+                assert(kofun_env_grant_result_err(&ok, &error));
+            }
+            if (second) {
+                grant(&spare, root, id);
+                assert(kofun_env_grant_result_ok(&other, &spare, root, id));
+            } else {
+                assert(kofun_env_grant_result_err(&other, &error));
+            }
+            assert(helper_match_nested(root, id, &n, &ok, &other));
+            assert(n == (first ? (second ? 17 : 18) : (second ? 19 : 20)));
+            assert(kofun_env_grant_result_empty(&ok) && kofun_env_grant_result_empty(&other));
+            assert(releases - before == granted - made);
+        }
+    }
+
+    /* A malformed tag is refused without reading either payload. */
+    which = grant(&authority, root, id);
+    assert(kofun_env_grant_result_ok(&ok, &authority, root, id));
+    unsigned tag = ok.tag;
+    ok.tag = 7;
+    from = releases;
+    assert(!helper_match_grant(root, id, &n, &ok));
+    destroyed(from, 0, 0, 0);
+    ok.tag = tag;
+    assert(kofun_env_grant_result_release(&ok, root, id));
+    destroyed(from, 1, which, 0);
+}
+
 static void probe_entry(KofunRootAuthority *root, KofunRootIdentity invocation) {
     ++entries;
     check_partition(root, invocation);
@@ -221,6 +348,7 @@ static void probe_entry(KofunRootAuthority *root, KofunRootIdentity invocation) 
     check_grant_result(root, invocation);
     check_restrict_result(root, invocation);
     check_partition_result(root, invocation);
+    check_match(root, invocation);
 }
 
 int main(void) {
