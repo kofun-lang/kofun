@@ -66270,8 +66270,9 @@ static bool adt_layout_used(const char *source, int64_t decl) {
     return used;
 }
 
-/* #2001. The flat carrier holds one Int. A Text constructor needs the layout
- * once it is applied or matched; until then no value carries the Text. */
+/* #2001, #2006. The flat carrier holds one Int. A Text or Bool constructor
+ * needs the layout once it is applied or matched; until then no value carries
+ * the payload. */
 static bool adt_payload_applied(const char *source, int64_t ctor) {
     char *name = token_copy(source, ctor);
     bool applied = false;
@@ -66301,7 +66302,9 @@ static bool needs_adt_layout(const char *source, int64_t decl) {
         if (open < next) {
             int64_t member = skip_trivia(source, token_end(source, open));
             int64_t typed = payload_member_type_token(source, member, next);
-            if (typed > member && token_equal(source, typed, "Text") &&
+            if (typed > member &&
+                (token_equal(source, typed, "Text") ||
+                 token_equal(source, typed, "Bool")) &&
                 adt_payload_applied(source, ctor)) return true;
             if (typed > member && !admissible_composite_member_token(source, typed)) {
                 char *name = token_copy(source, typed);
