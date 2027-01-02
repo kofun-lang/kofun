@@ -56991,7 +56991,14 @@ static char *ap_document_view(const char *source, const char *logical_path, bool
                     checked = joined;
                 } else {
                     if (unsupported >= 0 || mc_needs_plan(source, out.data, joined)) {
-                        char *plan = mc_plan(&unit, out.data, joined, checked);
+                        /* The plan is then the only lowering of these
+                         * matches, so no flat checker will see them. */
+                        char *uncovered = NULL;
+                        int64_t ignored = -1;
+                        for (const char *at = strstr(out.data, "\nmatch|"); at && !uncovered;
+                             at = strstr(at + 1, "\nmatch|"))
+                            uncovered = ac_match(&unit, at + 1, &ignored);
+                        char *plan = uncovered ? uncovered : mc_plan(&unit, out.data, joined, checked);
                         free(checked);
                         checked = plan;
                         unsupported = -1;
