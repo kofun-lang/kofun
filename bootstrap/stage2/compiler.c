@@ -58276,6 +58276,9 @@ typedef struct {
 /* #1542. An owned Result arm binding has no HIR row. Its private ID is the
  * byte offset of its name, above every HIR binding ID. */
 #define AF_ARM_ID INT64_C(1000000000000)
+/* One more slot per authority field: field number times this, plus the
+ * binding ID of its composite. */
+#define AF_FIELD_ID INT64_C(10000000000000)
 
 static void environment_action(const AuthorityFlow *fn, Buffer *rows, int64_t at);
 static bool environment_user_value(const char *source, const char *name);
@@ -58338,10 +58341,53 @@ static bool af_direct_callee(const AuthorityFlow *fn, int64_t at) {
     return direct;
 }
 
+static const AuthorityParam *af_field(const AuthorityFlow *fn, int64_t parent, int field) {
+    for (int64_t i = 0; i < fn->count; ++i)
+        if (fn->params[i].id == field * AF_FIELD_ID + parent) return &fn->params[i];
+    return NULL;
+}
+
+/* `take value.field` moves one field. The reason is an ordinary value that
+ * only needs its composite to still be there. Anything else is not handled. */
+static bool af_member(const AuthorityFlow *fn, Buffer *rows, const AuthorityParam *param,
+                      int64_t previous, int64_t at, char **error) {
+    const char *source = fn->source;
+    int64_t dot = skip_trivia(source, token_end(source, at));
+    if (!token_equal(source, dot, ".")) return false;
+    int64_t member = fixed_match_next(source, dot);
+    bool moved = previous >= 0 && token_equal(source, previous, "take") &&
+        move_statement_head(source, previous);
+    bool partition = !strcmp(param->type, "EnvironmentPartition");
+    bool failure = !strcmp(param->type, "EnvironmentAttenuationFailure");
+    if (failure && token_equal(source, member, "reason") && !moved && af_field(fn, param->id, 3)) {
+        buffer_format(rows, "op|%" PRId64 "|peek|%" PRId64 "|%" PRId64 "|0|%" PRId64 "\n",
+                      param->id, at, token_end(source, member), at);
+        return true;
+    }
+    int field = partition && token_equal(source, member, "delegated") ? 1 :
+        partition && token_equal(source, member, "remainder") ? 2 :
+        failure && token_equal(source, member, "authority") ? 3 : 0;
+    const AuthorityParam *slot = field ? af_field(fn, param->id, field) : NULL;
+    if (!slot) return false;
+    if (previous >= 0 && token_equal(source, previous, "=")) {
+        *error = lower_error("E353", "EnvironmentAuthority is an Owned authority and cannot be copied; "
+                             "extract it with `take`", at);
+    } else if (!moved || strcmp(slot->mode, "take") ||
+               token_equal(source, fixed_match_next(source, member), ".")) {
+        *error = af_unsupported(fn, at);
+    } else {
+        buffer_format(rows, "op|%" PRId64 "|take|%" PRId64 "|%" PRId64 "|0|%" PRId64 "\n",
+                      slot->id, previous, token_end(source, member), at);
+    }
+    return true;
+}
+
 static char *af_operation(const AuthorityFlow *fn, Buffer *rows, const char *shadow,
                           int64_t previous, int64_t at) {
     const AuthorityParam *param = af_operation_param(fn, shadow, previous, at);
     if (!param) return NULL;
+    char *member = NULL;
+    if (af_member(fn, rows, param, previous, at, &member)) return member;
     const char *source = fn->source;
     int64_t end = token_end(source, at), next = skip_trivia(source, end);
     bool compared = token_equal(source, next, "==") || token_equal(source, next, "!=") ||
@@ -58617,6 +58663,27 @@ static void af_arm_parameters(AuthorityFlow *fn, int64_t open, int64_t close) {
             if (end <= block) break;
             cursor = skip_trivia(source, end);
             if (token_equal(source, cursor, ",")) cursor = fixed_match_next(source, cursor);
+        }
+    }
+}
+
+static void af_field_parameters(AuthorityFlow *fn) {
+    static const char *const names[] = {"delegated", "remainder", "authority"};
+    int64_t declared = fn->count;
+    for (int64_t i = 0; i < declared; ++i) {
+        bool partition = !strcmp(fn->params[i].type, "EnvironmentPartition");
+        bool failure = !strcmp(fn->params[i].type, "EnvironmentAttenuationFailure");
+        for (int field = partition ? 1 : 3; field <= (partition ? 2 : failure ? 3 : 0); ++field) {
+            /* The table moves as it grows. */
+            AuthorityParam owner = fn->params[i];
+            Buffer name;
+            buffer_init(&name);
+            buffer_format(&name, "%s.%s", owner.name, names[field - 1]);
+            af_push(fn, (AuthorityParam){
+                .id = field * AF_FIELD_ID + owner.id, .start = owner.start, .end = owner.end,
+                .name = name.data, .type = owned_text("EnvironmentAuthority"),
+                .mode = owned_text(owner.mode)
+            });
         }
     }
 }
@@ -58973,6 +59040,34 @@ static bool af_conflict(const char *program, const char *op, int64_t id,
     return false;
 }
 
+/* A field needs its composite; a whole value needs all of its fields. */
+static char *af_partial(const AuthorityFlow *fn, const AuthorityPaths *paths, int64_t slot,
+                        const char *action, AuthorityMove site) {
+    const AuthorityParam *param = &fn->params[slot];
+    int64_t owner = param->id >= AF_FIELD_ID ? param->id % AF_FIELD_ID : -1;
+    for (size_t i = 0; i < paths->count; ++i) {
+        const AuthorityMove *moves = paths->rows[i];
+        for (int64_t j = 0; j < fn->count; ++j) {
+            const AuthorityParam *other = &fn->params[j];
+            if (!moves[j].end) continue;
+            if (owner >= 0 && other->id == owner) return af_reuse(other, false, site, moves[j]);
+            if (owner < 0 && strcmp(action, "peek") && other->id >= AF_FIELD_ID &&
+                other->id % AF_FIELD_ID == param->id) {
+                Buffer error;
+                buffer_init(&error);
+                buffer_format(&error, "error[E354]: `%s` is partly transferred by `take` at bytes "
+                              "%" PRId64 "..%" PRId64 "; this use at bytes %" PRId64 "..%" PRId64
+                              " needs the whole value", param->name, moves[j].start, moves[j].end,
+                              site.start, site.end);
+                stage2_diagnostic_set("E354", site.start, site.end, true, error.data);
+                stage2_diagnostic_related(moves[j].start, moves[j].end, "transferred by `take`");
+                return error.data;
+            }
+        }
+    }
+    return NULL;
+}
+
 static char *af_step(AuthorityWalk *run, AuthorityPaths *paths, const char *op) {
     const AuthorityFlow *fn = run->fn;
     int64_t id = af_number(op, 1);
@@ -58987,6 +59082,7 @@ static char *af_step(AuthorityWalk *run, AuthorityPaths *paths, const char *op) 
     char *error = NULL;
     if (!strcmp(action, "unsupported") || af_conflict(run->program, op, id, action, end))
         error = af_unsupported(fn, af_number(op, 6));
+    if (!error) error = af_partial(fn, paths, slot, action, site);
     for (size_t i = 0; !error && i < paths->count; ++i) {
         AuthorityMove *move = &paths->rows[i][slot];
         if (move->end)
@@ -59000,7 +59096,7 @@ static char *af_step(AuthorityWalk *run, AuthorityPaths *paths, const char *op) 
         if (take || returned) {
             buffer_format(run->output, "move|%" PRId64 "|%" PRId64 "|%" PRId64 "\n", slot, site.start, site.end);
             buffer_format(run->output, "moved|%" PRId64 "|%" PRId64 "|%" PRId64 "\n", slot, site.start, site.end);
-        } else {
+        } else if (strcmp(action, "peek")) {
             buffer_format(run->output, "borrow|%" PRId64 "|%s|%" PRId64 "|%" PRId64 "|%" PRId64 "\n",
                           slot, action, site.start, site.end, end);
         }
@@ -59017,14 +59113,19 @@ static void af_leave(AuthorityWalk *run, AuthorityPaths *paths, int64_t at) {
         const char *separator = "";
         for (int64_t j = run->fn->count; j-- > 0;) {
             const AuthorityParam *p = &run->fn->params[j];
-            if (!moves[j].end && !strcmp(p->mode, "take")) {
+            if (!moves[j].end && !strcmp(p->mode, "take") && p->id < AF_FIELD_ID) {
                 buffer_format(run->output, "%s%" PRId64, separator, p->start);
                 separator = ",";
             }
         }
         buffer_append(run->output, "\n");
         for (int64_t j = run->fn->count; j-- > 0;) {
-            if (!moves[j].end && !strcmp(run->fn->params[j].mode, "take"))
+            const AuthorityParam *p = &run->fn->params[j];
+            bool held = !moves[j].end && !strcmp(p->mode, "take");
+            /* A live field of a live composite. Its composite owns the exit. */
+            for (int64_t k = 0; held && p->id >= AF_FIELD_ID && k < run->fn->count; ++k)
+                if (run->fn->params[k].id == p->id % AF_FIELD_ID && moves[k].end) held = false;
+            if (held)
                 buffer_format(run->output, "internal-dropped|%" PRId64 "|%" PRId64 "\n", j, run->exit);
         }
         ++run->exit;
@@ -59203,7 +59304,7 @@ static char *af_run_program(AuthorityFlow *fn, Buffer *ops, Buffer *out, int64_t
     paths.rows[0] = allocate(width);
     memset(paths.rows[0], 0, width);
     for (int64_t i = 0; i < fn->count; ++i)
-        if (fn->params[i].id >= AF_ARM_ID)
+        if (fn->params[i].id >= AF_ARM_ID && fn->params[i].id < AF_FIELD_ID)
             paths.rows[0][i] = (AuthorityMove){fn->params[i].start, fn->params[i].end};
     char *error = af_walk(&walk, &paths, ops->data, ops->data + ops->length);
     af_clear(&paths);
@@ -59224,6 +59325,7 @@ static char *af_function(AuthorityFlow *fn, const char *facts, Buffer *out) {
     buffer_format(out, "owner|%s|%" PRId64 "\n", id, start);
     int64_t declared = fn->count;
     af_arm_parameters(fn, open, close);
+    af_field_parameters(fn);
     if (declared == 1 && !strcmp(name, "main") &&
         af_entry_parameter(source, start, open, fn->params)) {
         buffer_format(out, "entry-candidate|%" PRId64 "\n", fn->params[0].start);
@@ -59233,7 +59335,8 @@ static char *af_function(AuthorityFlow *fn, const char *facts, Buffer *out) {
         AuthorityParam *p = &fn->params[i];
         char *ty = gr_primitive_id(p->type);
         buffer_format(out, "binding|%" PRId64 "|%s|%s|%" PRId64 "|%" PRId64 "|%s\n",
-                      i, ty, p->mode, p->start, p->end, p->id >= AF_ARM_ID ? "inactive" : "live");
+                      i, ty, p->mode, p->start, p->end,
+                      p->id % AF_FIELD_ID >= AF_ARM_ID ? "inactive" : "live");
         free(ty);
     }
     Buffer ops;
@@ -60647,6 +60750,48 @@ static const char *ec_name(CheckedPlaceArena *a, const char *v_name, const char 
     return capture_return_text(a, mark, cp_format(a, "\nname|%s|%s|%s|%s\n", v_name, v_kind, v_slot, v_mode));
 }
 
+/* A moved field also leaves its composite partial. */
+static const char *ec_spent(CheckedPlaceArena *a, const char *v_slot) {
+    const char *v_dot = strchr(v_slot, '.');
+    if (v_dot == NULL) {
+        return cp_format(a, "spent|%s\n", v_slot);
+    }
+    return cp_format(a, "spent|%s\npartial|%.*s\n", v_slot, (int)(v_dot - v_slot), v_slot);
+}
+
+static const char *ec_field(CheckedPlaceArena *a, const char *v_source, const char *v_scope, const char *v_name,
+                            int64_t v_dot) {
+    CheckedPlaceText *mark = a->texts;
+    int64_t v_row = hir_record_start(v_scope, cp_format(a, "name|%s", v_name), 0);
+    if (v_row < 0 || strcmp(v_name, "_") == 0) {
+        return capture_return_text(a, mark, ec_bad(a, v_dot));
+    }
+    const char *v_kind = cp_field(a, v_scope, v_row, 2);
+    const char *v_slot = cp_field(a, v_scope, v_row, 3);
+    const char *v_mode = cp_field(a, v_scope, v_row, 4);
+    if (strstr(v_scope, cp_format(a, "\nspent|%s\n", v_slot)) != NULL) {
+        return capture_return_text(a, mark, ec_bad(a, v_dot));
+    }
+    int64_t v_member = fixed_match_next(v_source, v_dot);
+    const char *v_field = ec_word(a, v_source, v_member);
+    const char *v_path = v_slot[0] == '&' ? cp_format(a, "&%s.%s", v_slot + 1, v_field)
+                                          : cp_format(a, "&%s->%s", v_slot, v_field);
+    if (strstr(v_scope, cp_format(a, "\nspent|%s\n", v_path)) != NULL) {
+        return capture_return_text(a, mark, ec_bad(a, v_member));
+    }
+    int64_t v_end = fixed_match_next(v_source, v_member);
+    bool v_failure = strcmp(v_kind, "failure") == 0;
+    if (v_failure && strcmp(v_field, "reason") == 0) {
+        return capture_return_text(a, mark, ec_value(a, v_end, "reason", v_path, "read"));
+    }
+    if ((strcmp(v_kind, "partition") == 0 &&
+         (strcmp(v_field, "delegated") == 0 || strcmp(v_field, "remainder") == 0)) ||
+        (v_failure && strcmp(v_field, "authority") == 0)) {
+        return capture_return_text(a, mark, ec_value(a, v_end, "authority", v_path, v_mode));
+    }
+    return capture_return_text(a, mark, ec_bad(a, v_member));
+}
+
 static const char *ec_local(CheckedPlaceArena *a, const char *v_scope, const char *v_name, int64_t v_at,
                             int64_t v_end) {
     CheckedPlaceText *mark = a->texts;
@@ -60655,7 +60800,8 @@ static const char *ec_local(CheckedPlaceArena *a, const char *v_scope, const cha
         return capture_return_text(a, mark, ec_bad(a, v_at));
     }
     const char *v_slot = cp_field(a, v_scope, v_row, 3);
-    if ((strstr(v_scope, cp_format(a, "\nspent|%s\n", v_slot)) != NULL)) {
+    if ((strstr(v_scope, cp_format(a, "\nspent|%s\n", v_slot)) != NULL) ||
+        (strstr(v_scope, cp_format(a, "\npartial|%s\n", v_slot)) != NULL)) {
         return capture_return_text(a, mark, ec_bad(a, v_at));
     }
     return capture_return_text(
@@ -60684,6 +60830,9 @@ static const char *ec_operand(CheckedPlaceArena *a, const char *v_source, const 
     }
     if ((strcmp(token_kind(v_source, v_at), "identifier") != 0)) {
         return capture_return_text(a, mark, ec_bad(a, v_at));
+    }
+    if ((strcmp(ec_word(a, v_source, v_after), ".") == 0)) {
+        return capture_return_text(a, mark, ec_field(a, v_source, v_scope, v_word, v_after));
     }
     if ((strcmp(ec_word(a, v_source, v_after), "(") != 0)) {
         return capture_return_text(a, mark, ec_local(a, v_scope, v_word, v_at, v_after));
@@ -60749,7 +60898,7 @@ static const char *ec_operand(CheckedPlaceArena *a, const char *v_source, const 
         }
         v_steps = capture_append(a, &build_steps, v_steps, cp_format(a, "%s", capture_tail(a, v_value)));
         if (((strcmp(v_mode, "take") == 0) && (strcmp(v_actual, "new") != 0))) {
-            v_steps = capture_append(a, &build_steps, v_steps, cp_format(a, "spent|%s\n", v_slot));
+            v_steps = capture_append(a, &build_steps, v_steps, ec_spent(a, v_slot));
         }
         v_args = cp_format(a, "%s, %s", v_args, v_slot);
         v_cursor = ec_number(a, v_value, 0, 1);
@@ -61125,7 +61274,7 @@ static const char *ec_block(CheckedPlaceArena *a, const char *v_source, const ch
             }
             const char *v_steps = capture_tail(a, v_value);
             if ((v_take && (strcmp(v_mode, "new") != 0))) {
-                v_steps = capture_append(a, &build_steps, v_steps, cp_format(a, "spent|%s\n", v_slot));
+                v_steps = capture_append(a, &build_steps, v_steps, ec_spent(a, v_slot));
             }
             v_rows = capture_append(a, &build_rows, v_rows, cp_format(a, "%s", v_steps));
             if ((strcmp(v_head, "return") == 0)) {
@@ -61214,10 +61363,13 @@ static const char *ec_render(CheckedPlaceArena *a, const char *v_rows) {
                                                     cp_format(a, "    bool %s = true;\n", v_flag));
                     v_release = cp_format(a, "%s && ", v_flag);
                 }
+                /* Only a slot the helper extracts from may be released in part. */
+                const char *v_destroy = strstr(v_rows, cp_format(a, "\npartial|&%s\n", v_id)) != NULL
+                    ? "_release_rest" : "_release";
                 v_drops = cp_format(a,
                                     "    if (%s!kofun_env_%s_empty(&%s) && "
-                                    "!kofun_env_%s_release(&%s, root, invocation)) complete = false;\n%s",
-                                    v_release, v_kind, v_id, v_kind, v_id, v_drops);
+                                    "!kofun_env_%s%s(&%s, root, invocation)) complete = false;\n%s",
+                                    v_release, v_kind, v_id, v_kind, v_destroy, v_id, v_drops);
             } else if ((strcmp(v_kind, "int") == 0)) {
                 v_drops = cp_format(a, "    (void)%s;\n%s", v_id, v_drops);
             } else {
@@ -61673,9 +61825,31 @@ static void ec_composites(Buffer *out) {
         "\n"
     );
     buffer_append(out,
+        "static inline bool kofun_env_partition_release_rest(KofunEnvironmentPartition *v,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    bool complete = v != NULL;\n"
+        "    if (v && !kofun_env_authority_empty(&v->remainder) &&\n"
+        "        !kofun_env_authority_release(&v->remainder, root, invocation)) complete = false;\n"
+        "    if (v && !kofun_env_authority_empty(&v->delegated) &&\n"
+        "        !kofun_env_authority_release(&v->delegated, root, invocation)) complete = false;\n"
+        "    return complete;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_failure_release_rest(KofunEnvironmentAttenuationFailure *v,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!v || (!kofun_env_authority_empty(&v->authority) &&\n"
+        "        !kofun_env_authority_release(&v->authority, root, invocation))) return false;\n"
+        "    v->reason = (KofunEnvironmentAttenuationReason){0};\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+    );
+    buffer_append(out,
         "static inline void kofun_env_retain_composites(void) {\n"
         "    (void)kofun_env_partition_move;\n"
         "    (void)kofun_env_partition_release;\n"
+        "    (void)kofun_env_partition_release_rest;\n"
+        "    (void)kofun_env_failure_release_rest;\n"
         "    (void)kofun_env_partition_new;\n"
         "    (void)kofun_env_failure_move;\n"
         "    (void)kofun_env_failure_release;\n"

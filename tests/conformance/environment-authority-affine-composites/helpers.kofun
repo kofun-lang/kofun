@@ -109,3 +109,45 @@ fn match_nested(take r: Result[EnvironmentAuthority, EnvironmentGrantError], tak
         }
     }
 }
+
+fn take_both(take p: EnvironmentPartition) -> Int {
+    let a = take p.delegated
+    let b = take p.remainder
+    return 21
+}
+
+fn take_delegated(take p: EnvironmentPartition) -> EnvironmentAuthority {
+    let a = take p.delegated
+    return a
+}
+
+fn take_some(take p: EnvironmentPartition, flag: Int) -> Int {
+    if flag > 0 {
+        let a = take p.delegated
+    }
+    return 22
+}
+
+fn drop_authority(take a: EnvironmentAuthority) -> Int { return 23 }
+
+fn pass_field(take p: EnvironmentPartition) -> Int { return drop_authority(take p.remainder) }
+
+fn original(take e: EnvironmentAttenuationFailure) -> EnvironmentAuthority {
+    let a = take e.authority
+    return a
+}
+
+fn reason_of(take e: EnvironmentAttenuationFailure) -> EnvironmentAttenuationReason {
+    let a = take e.authority
+    return e.reason
+}
+
+fn match_field(take r: Result[EnvironmentPartition, EnvironmentAttenuationFailure], take spare: EnvironmentAuthority) -> EnvironmentAuthority {
+    match take r {
+        Ok(p) => {
+            let a = take p.remainder
+            return a
+        },
+        Err(e) => { return spare }
+    }
+}

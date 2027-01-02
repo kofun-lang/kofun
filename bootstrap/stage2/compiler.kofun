@@ -29444,6 +29444,116 @@ fn authority_flow_bind(paths: Text, slot: Int) -> Text {
     return next
 }
 
+fn authority_flow_has_field(ty: Text, field: Text) -> Bool {
+    if ty == "EnvironmentPartition" { return field == "delegated" || field == "remainder" }
+    return ty == "EnvironmentAttenuationFailure" && field == "authority"
+}
+
+fn authority_flow_field_row(params: Text, row: Int, field: Text, index: Int) -> Text {
+    return "param|f" + hir_field(params, row, 1) + "." + field + "|" + to_text(index) + "|" +
+        hir_field(params, row, 3) + "." + field + "|EnvironmentAuthority|" + hir_field(params, row, 5) +
+        "|" + hir_field(params, row, 6) + "|" + hir_field(params, row, 7) + "\n"
+}
+
+# A composite keeps one state slot per authority field beside its own.
+fn authority_flow_field_parameters(params: Text) -> Text {
+    let mut result = params
+    let mut index = authority_flow_count(params, "param")
+    let mut row = hir_record_start(params, "param", 0)
+    while row >= 0 {
+        let ty = hir_field(params, row, 4)
+        if ty == "EnvironmentPartition" {
+            result = result + authority_flow_field_row(params, row, "delegated", index) +
+                authority_flow_field_row(params, row, "remainder", index + 1)
+            index = index + 2
+        } else if ty == "EnvironmentAttenuationFailure" {
+            result = result + authority_flow_field_row(params, row, "authority", index)
+            index = index + 1
+        }
+        row = hir_record_start(params, "param", row + 1)
+    }
+    return result
+}
+
+# `take value.field` moves one field. The reason is an ordinary value that
+# only needs its composite to still be there. Anything else returns "".
+fn authority_flow_member(
+    source: Text, params: Text, binding: Text, ty: Text, previous: Int, at: Int
+) -> Text {
+    let dot = skip_trivia(source, token_end(source, at))
+    if token_text(source, dot) != "." { return "" }
+    let member = fixed_match_next(source, dot)
+    let field = token_text(source, member)
+    let mut before = ""
+    if previous >= 0 { before = token_text(source, previous) }
+    let moved = before == "take" && move_statement_head(source, previous)
+    if ty == "EnvironmentAttenuationFailure" && field == "reason" && !moved &&
+       hir_record_start(params, "param|f" + binding + ".authority", 0) >= 0 {
+        return "op|" + binding + "|peek|" + to_text(at) + "|" + to_text(token_end(source, member)) +
+            "|0|" + to_text(at) + "\n"
+    }
+    if !authority_flow_has_field(ty, field) { return "" }
+    let slot = hir_record_start(params, "param|f" + binding + "." + field, 0)
+    if slot < 0 { return "" }
+    if before == "=" {
+        return lower_error("E353", "EnvironmentAuthority is an Owned authority and cannot be copied; " +
+            "extract it with `take`", at)
+    }
+    if !moved || hir_field(params, slot, 5) != "take" ||
+       token_text(source, fixed_match_next(source, member)) == "." {
+        return authority_flow_unsupported(at)
+    }
+    return "op|f" + binding + "." + field + "|take|" + to_text(previous) + "|" +
+        to_text(token_end(source, member)) + "|0|" + to_text(at) + "\n"
+}
+
+# The byte span of the first move recorded for a slot on this path, or "".
+fn authority_flow_cause(path: Text, index: Text) -> Text {
+    let slot = decimal_value(index)
+    if text_slice(path, slot, slot + 1) != "1" { return "" }
+    let tag = "|" + index + ":"
+    let at = find(path, tag) + len(tag)
+    return text_slice(path, at, text_find_from(path, "|", at))
+}
+
+# A field needs its composite; a whole value needs all of its fields.
+fn authority_flow_partial(
+    params: Text, binding: Text, action: Text, from: Text, end: Text, paths: Text
+) -> Text {
+    let field = starts_with(binding, "f")
+    let mut parent = binding
+    if field { parent = text_slice(binding, 1, find(binding, ".")) }
+    let row = hir_record_start(params, "param|" + parent, 0)
+    let name = hir_field(params, row, 3)
+    let mut at = 0
+    while at < len(paths) {
+        let stop = capture_line_end(paths, at)
+        let path = text_slice(paths, at, stop)
+        if field {
+            let cause = authority_flow_cause(path, hir_field(params, row, 2))
+            if cause != "" {
+                return "error[E354]: `" + name + "` is an environment authority already transferred by " +
+                    "`take` at bytes " + cause + "; this use at bytes " + from + ".." + end +
+                    " has no authority left"
+            }
+        } else if action != "peek" {
+            let mut other = hir_record_start(params, "param", 0)
+            while other >= 0 {
+                if starts_with(hir_field(params, other, 1), "f" + parent + ".") {
+                    let cause = authority_flow_cause(path, hir_field(params, other, 2))
+                    if cause != "" {
+                        return "error[E354]: `" + name + "` is partly transferred by `take` at bytes " +
+                            cause + "; this use at bytes " + from + ".." + end + " needs the whole value"
+                    }
+                }
+                other = hir_record_start(params, "param", other + 1)
+            }
+        }
+        at = stop + 1
+    }
+    return ""
+}
+
 fn authority_flow_unsupported(at: Int) -> Text {
     return lower_error("E2S236", "unsupported authority flow shape", at)
 }
@@ -29462,6 +29572,8 @@ fn authority_flow_operation(
     if row < 0 || contains(shadow, "|" + binding + "|") { return "" }
     let ty = hir_field(params, row, 4)
     let mode = hir_field(params, row, 5)
+    let member = authority_flow_member(source, params, binding, ty, previous, at)
+    if member != "" { return member }
     let end = token_end(source, at)
     let next = skip_trivia(source, end)
     let following = token_text(source, next)
@@ -29843,6 +29955,8 @@ fn authority_flow_step(params: Text, program: Text, op: Int, paths: Text, trace:
     if action == "unsupported" || authority_flow_conflict(program, op, binding, action) {
         return authority_flow_unsupported(decimal_value(hir_field(program, op, 6)))
     }
+    let partial = authority_flow_partial(params, binding, action, from, end, paths)
+    if partial != "" { return partial }
     let mut next = ""
     let mut row = 0
     while row < len(paths) {
@@ -29874,6 +29988,7 @@ fn authority_flow_step(params: Text, program: Text, op: Int, paths: Text, trace:
         row = stop + 1
     }
     let site = from + "|" + end
+    if action == "peek" { return trace + "@" + next }
     if action == "read" || action == "edit" {
         return trace + "borrow|" + index + "|" + action + "|" + site + "|" +
             hir_field(program, op, 5) + "\n@" + next
@@ -29894,9 +30009,18 @@ fn authority_flow_leave(params: Text, at: Text, paths: Text, trace: Text) -> Tex
             let index = hir_field(params, param, 2)
             let bit = row + decimal_value(index)
             if hir_field(params, param, 5) == "take" && text_slice(paths, bit, bit + 1) == "0" {
-                if list != "" { list = "," + list }
-                list = hir_field(params, param, 6) + list
-                drops = "internal-dropped|" + index + "|" + to_text(exit) + "\n" + drops
+                let id = hir_field(params, param, 1)
+                let mut held = true
+                if starts_with(id, "f") {
+                    # A live field of a live composite. Its composite owns the exit.
+                    let owner = hir_record_start(params, "param|" + text_slice(id, 1, find(id, ".")), 0)
+                    let parent = row + decimal_value(hir_field(params, owner, 2))
+                    held = text_slice(paths, parent, parent + 1) == "0"
+                } else {
+                    if list != "" { list = "," + list }
+                    list = hir_field(params, param, 6) + list
+                }
+                if held { drops = "internal-dropped|" + index + "|" + to_text(exit) + "\n" + drops }
             }
             param = hir_record_start(params, "param", param + 1)
         }
@@ -30094,6 +30218,7 @@ fn authority_flow_query(source: Text, hir: Text) -> Text {
             let open = decimal_value(hir_scope_field(hir, scope, 4))
             let close = decimal_value(hir_scope_field(hir, scope, 5)) - 1
             params = authority_flow_arm_parameters(source, hir, params, open, close)
+            params = authority_flow_field_parameters(params)
             let start = hir_field(hir, row, 1)
             let name = function_name(source, decimal_value(start))
             let id = scoped_hir_hash_frame("kofun.stage2.authority-owner/v1", scoped_hir_text_hex(name), "", "", "")
@@ -30107,13 +30232,16 @@ fn authority_flow_query(source: Text, hir: Text) -> Text {
                 let ty = generic_record_primitive_id(hir_field(params, param, 4))
                 let mut state = "live"
                 let mut bit = "0"
-                if starts_with(hir_field(params, param, 1), "a") {
+                if starts_with(hir_field(params, param, 1), "a") ||
+                   starts_with(hir_field(params, param, 1), "fa") {
                     state = "inactive"
                     bit = "1"
                 }
                 trace = trace + "binding|" + hir_field(params, param, 2) + "|" + ty + "|" +
                     hir_field(params, param, 5) + "|" + hir_field(params, param, 6) + "|" +
                     hir_field(params, param, 7) + "|" + state + "\n"
+                # A field is present from the start; its composite says whether it is.
+                if starts_with(hir_field(params, param, 1), "f") { bit = "0" }
                 live = live + bit
                 param = hir_record_start(params, "param", param + 1)
             }
@@ -31394,11 +31522,42 @@ fn ec_name(name: Text, kind: Text, slot: Text, mode: Text) -> Text {
     return "\nname|" + name + "|" + kind + "|" + slot + "|" + mode + "\n"
 }
 
+# A moved field also leaves its composite partial.
+fn ec_spent(slot: Text) -> Text {
+    let mut rows = "spent|" + slot + "\n"
+    let dot = find(slot, ".")
+    if dot >= 0 { rows = rows + "partial|" + text_slice(slot, 0, dot) + "\n" }
+    return rows
+}
+
+fn ec_field(source: Text, scope: Text, name: Text, dot: Int) -> Text {
+    let row = hir_record_start(scope, "name|" + name, 0)
+    if row < 0 || name == "_" { return ec_bad(dot) }
+    let kind = hir_field(scope, row, 2)
+    let slot = hir_field(scope, row, 3)
+    let mode = hir_field(scope, row, 4)
+    if contains(scope, "\nspent|" + slot + "\n") { return ec_bad(dot) }
+    let member = fixed_match_next(source, dot)
+    let field = ec_word(source, member)
+    let mut path = slot + "->" + field
+    if starts_with(slot, "&") { path = text_slice(slot, 1, len(slot)) + "." + field }
+    path = "&" + path
+    if contains(scope, "\nspent|" + path + "\n") { return ec_bad(member) }
+    let end = fixed_match_next(source, member)
+    if kind == "failure" && field == "reason" { return ec_value(end, "reason", path, "read") }
+    if (kind == "partition" && (field == "delegated" || field == "remainder")) ||
+       (kind == "failure" && field == "authority") {
+        return ec_value(end, "authority", path, mode)
+    }
+    return ec_bad(member)
+}
+
 fn ec_local(scope: Text, name: Text, at: Int, end: Int) -> Text {
     let row = hir_record_start(scope, "name|" + name, 0)
     if row < 0 || name == "_" { return ec_bad(at) }
     let slot = hir_field(scope, row, 3)
-    if contains(scope, "\nspent|" + slot + "\n") { return ec_bad(at) }
+    if contains(scope, "\nspent|" + slot + "\n") ||
+       contains(scope, "\npartial|" + slot + "\n") { return ec_bad(at) }
     return ec_value(end, hir_field(scope, row, 2), slot, hir_field(scope, row, 4))
 }
 
@@ -31413,6 +31572,7 @@ fn ec_operand(source: Text, catalog: Text, scope: Text, at: Int, depth: Int) -> 
             "c|" + id + " = INT64_C(" + word + ");\n"
     }
     if token_kind(source, at) != "identifier" { return ec_bad(at) }
+    if ec_word(source, after) == "." { return ec_field(source, scope, word, after) }
     if ec_word(source, after) != "(" { return ec_local(scope, word, at, after) }
     if hir_record_start(scope, "name|" + word, 0) >= 0 { return ec_bad(at) }
     let mut cursor = fixed_match_next(source, after)
@@ -31454,7 +31614,7 @@ fn ec_operand(source: Text, catalog: Text, scope: Text, at: Int, depth: Int) -> 
             return ec_bad(cursor)
         }
         steps = steps + capture_tail(value)
-        if mode == "take" && actual != "new" { steps = steps + "spent|" + slot + "\n" }
+        if mode == "take" && actual != "new" { steps = steps + ec_spent(slot) }
         args = args + ", " + slot
         cursor = ec_number(value, 0, 1)
         pos = pos + 1
@@ -31694,7 +31854,7 @@ fn ec_block(source: Text, catalog: Text, incoming: Text, flow: Text, open: Int, 
             let mode = hir_field(value, 0, 4)
             if (wanted != "" && wanted != kind) || (take && mode == "read") { return ec_bad(cursor) }
             let mut steps = capture_tail(value)
-            if take && mode != "new" { steps = steps + "spent|" + slot + "\n" }
+            if take && mode != "new" { steps = steps + ec_spent(slot) }
             rows = rows + steps
             if head == "return" {
                 let leave = ec_exit(flow, scope, at)
@@ -31753,8 +31913,11 @@ fn ec_render(rows: Text) -> Text {
                     declarations = declarations + "    bool " + flag + " = true;\n"
                     release = flag + " && "
                 }
+                # Only a slot the helper extracts from may be released in part.
+                let mut destroy = "_release(&"
+                if contains(rows, "\npartial|&" + id + "\n") { destroy = "_release_rest(&" }
                 drops = "    if (" + release + "!kofun_env_" + kind + "_empty(&" + id + ") && " +
-                    "!kofun_env_" + kind + "_release(&" + id + ", root, invocation)) complete = false;\n" + drops
+                    "!kofun_env_" + kind + destroy + id + ", root, invocation)) complete = false;\n" + drops
             } else if kind == "int" {
                 drops = "    (void)" + id + ";\n" + drops
             } else {
@@ -32150,9 +32313,29 @@ fn ec_composites(catalog: Text) -> Text {
     out = out + "    return true;\n"
     out = out + "}\n"
     out = out + "\n"
+    out = out + "static inline bool kofun_env_partition_release_rest(KofunEnvironmentPartition *v,\n"
+    out = out + "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    bool complete = v != NULL;\n"
+    out = out + "    if (v && !kofun_env_authority_empty(&v->remainder) &&\n"
+    out = out + "        !kofun_env_authority_release(&v->remainder, root, invocation)) complete = false;\n"
+    out = out + "    if (v && !kofun_env_authority_empty(&v->delegated) &&\n"
+    out = out + "        !kofun_env_authority_release(&v->delegated, root, invocation)) complete = false;\n"
+    out = out + "    return complete;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_failure_release_rest(KofunEnvironmentAttenuationFailure *v,\n"
+    out = out + "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!v || (!kofun_env_authority_empty(&v->authority) &&\n"
+    out = out + "        !kofun_env_authority_release(&v->authority, root, invocation))) return false;\n"
+    out = out + "    v->reason = (KofunEnvironmentAttenuationReason){0};\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
     out = out + "static inline void kofun_env_retain_composites(void) {\n"
     out = out + "    (void)kofun_env_partition_move;\n"
     out = out + "    (void)kofun_env_partition_release;\n"
+    out = out + "    (void)kofun_env_partition_release_rest;\n"
+    out = out + "    (void)kofun_env_failure_release_rest;\n"
     out = out + "    (void)kofun_env_partition_new;\n"
     out = out + "    (void)kofun_env_failure_move;\n"
     out = out + "    (void)kofun_env_failure_release;\n"

@@ -73,21 +73,36 @@ function observe(source) {
     return names.join("\n") + "\n" + source;
 }
 
-const product = compile("helpers", program + "\n" + main);
-fs.writeFileSync(file("product.c"), observe(product));
-for (const optimization of ["-O0", "-O2"]) {
+const product = observe(compile("helpers", program + "\n" + main));
+function probe(source, optimization) {
+    fs.writeFileSync(file("product.c"), source);
     const flags = ["-std=c11", "-pedantic", "-Wall", "-Wextra", "-Werror", optimization];
     const built = run(process.env.CC || "cc",
         [...flags, "-I", work, path.join(here, "probe.c"), "-o", file("probe")]);
     assert.equal(built.status, 0, built.stderr);
-    const ran = run(file("probe"), []);
+    return run(file("probe"), []);
+}
+for (const optimization of ["-O0", "-O2"]) {
+    const ran = probe(product, optimization);
     assert.equal(ran.status, 0, ran.stderr);
     assert.equal(ran.stdout + ran.stderr, "");
 }
-console.log("PASS: partitions, failures and grant, restriction and split results move whole, match and drop once");
+console.log("PASS: partitions, failures and grant, restriction and split results move whole, match, give up fields and drop once");
+
+// The probe has to notice a wrong cleanup order and a skipped one.
+const pair = (first, second) =>
+    "return kofun_env_authority_release(&v->" + first + ", root, invocation) &&\n" +
+    "        kofun_env_authority_release(&v->" + second + ", root, invocation);";
+for (const [name, match, replacement] of [
+    ["reversed", pair("remainder", "delegated"), pair("delegated", "remainder")],
+    ["skipped", "!kofun_env_authority_release(&v->delegated, root, invocation)) complete = false;",
+        "0) complete = false;"],
+]) assert.notEqual(probe(once(product, match, replacement), "-O0").status, 0, name);
+console.log("PASS: reversed and skipped field cleanup are both detected");
 
 const hold = "fn hold(take p: EnvironmentPartition) -> Int { return 2 }\n";
 const result = "Result[EnvironmentAuthority, EnvironmentGrantError]";
+const split = body => "fn f(take p: EnvironmentPartition) -> Int { " + body + " }";
 const matched = ok => "fn f(take r: " + result + ") -> Int { match take r { Ok(a) => " + ok + ", Err(e) => { return 2 } }}";
 for (const [name, code, source] of [
     ["twice", "E354", "fn f(take p: EnvironmentPartition) -> Int { let a = take p\n let b = take p\n return 1 }"],
@@ -103,6 +118,19 @@ for (const [name, code, source] of [
     ["implicit-call", "E2S236", "fn f(take p: EnvironmentPartition) -> Int { return hold(p) }"],
     ["wrong-kind", "E2S236", "fn f(take p: EnvironmentAttenuationFailure) -> Int { return hold(take p) }"],
     ["edit", "E2S236", "fn f(edit p: EnvironmentPartition) -> Int { return 1 }"],
+    ["field-twice", "E354", split("let a = take p.delegated\n let b = take p.delegated\n return 1")],
+    ["field-branch-twice", "E354", split("if 1 > 0 { let a = take p.delegated }\n let b = take p.delegated\n return 1")],
+    ["field-after-whole", "E354", split("let q = take p\n let a = take p.delegated\n return 1")],
+    ["whole-after-field", "E354", split("let a = take p.delegated\n let q = take p\n return 1")],
+    ["call-after-field", "E354", split("let a = take p.delegated\n return hold(take p)")],
+    ["reason-after-move", "E354", "fn why(r: EnvironmentAttenuationReason) -> Int { return 1 }\nfn f(take e: EnvironmentAttenuationFailure) -> Int { let g = take e\n return why(e.reason) }"],
+    ["arm-whole-after-field", "E354", "fn f(take r: Result[EnvironmentPartition, EnvironmentAttenuationFailure]) -> Int { match take r { Ok(p) => { let a = take p.remainder\n return hold(take p) }, Err(e) => { return 2 } } }"],
+    ["field-copy", "E353", split("let a = p.delegated\n return 1")],
+    ["field-bare", "E2S236", split("return hold(p.delegated)")],
+    ["field-of-borrow", "E2S236", "fn f(read p: EnvironmentPartition) -> Int { let a = take p.delegated\n return 1 }"],
+    ["field-of-field", "E2S236", split("let a = take p.delegated.x\n return 1")],
+    ["wrong-field", "E2S122", split("let a = take p.authority\n return 1")],
+    ["reason-take", "E2S122", "fn f(take e: EnvironmentAttenuationFailure) -> Int { let r = take e.reason\n return 1 }"],
     ["arm-twice", "E354", matched("{ let x = take a\n let y = take a\n return 1 }")],
     ["arm-branch", "E354", matched("{ if 1 > 0 { let x = take a }\n let y = take a\n return 1 }")],
     ["arm-copy", "E353", matched("{ let x = a\n return 1 }")],
@@ -116,7 +144,7 @@ for (const [name, code, source] of [
     ["match-same-arm", "E2S236", "fn f(take r: " + result + ") -> Int { match take r { Ok(a) => { return 1 }, Ok(b) => { return 2 } } }"],
     ["match-call", "E2S236", "fn g(take r: " + result + ") -> " + result + " { return r }\nfn f(take r: " + result + ") -> Int { match g(take r) { Ok(a) => { return 1 }, Err(e) => { return 2 } } }"],
 ]) compile(name, source + "\n" + hold + "\n" + main, code);
-console.log("PASS: reuse, copies, borrow escapes and unsupported match shapes are refused before output");
+console.log("PASS: reuse, partial values, copies, borrow escapes and unsupported shapes are refused before output");
 
 // A program's own type of the same name stays an ordinary value.
 const own = compile("user-type",
