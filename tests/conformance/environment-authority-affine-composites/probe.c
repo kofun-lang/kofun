@@ -341,6 +341,75 @@ static void check_match(KofunRootAuthority *root, KofunRootIdentity id) {
     destroyed(from, 1, which, 0);
 }
 
+/* Each extracted field moves once; its sibling stays with the composite. */
+static void check_fields(KofunRootAuthority *root, KofunRootIdentity id) {
+    int64_t n = 0;
+    Partition p = {0};
+    fill_partition(&p, root, id);
+    size_t from = releases;
+    assert(helper_take_both(root, id, &n, &p.value) && n == 21);
+    destroyed(from, 2, p.remainder, p.delegated);
+
+    KofunEnvironmentAuthority out = {0};
+    fill_partition(&p, root, id);
+    from = releases;
+    assert(helper_take_delegated(root, id, &out, &p.value));
+    assert(kofun_env_authority_live(&out, root, id) && kofun_env_partition_empty(&p.value));
+    destroyed(from, 1, p.remainder, 0);
+    assert(kofun_env_authority_release(&out, root, id));
+    destroyed(from, 2, p.remainder, p.delegated);
+
+    /* The join of a branch that extracts and one that does not. */
+    for (int64_t flag = 0; flag <= 1; ++flag) {
+        fill_partition(&p, root, id);
+        from = releases;
+        assert(helper_take_some(root, id, &n, &p.value, &flag) && n == 22);
+        assert(kofun_env_partition_empty(&p.value));
+        destroyed(from, 2, flag ? p.delegated : p.remainder, flag ? p.remainder : p.delegated);
+    }
+
+    fill_partition(&p, root, id);
+    from = releases;
+    assert(helper_pass_field(root, id, &n, &p.value) && n == 23);
+    destroyed(from, 2, p.remainder, p.delegated);
+
+    KofunEnvironmentAttenuationFailure failure = {0};
+    int which = fill_failure(&failure, KOFUN_ENV_WOULD_WIDEN, root, id);
+    from = releases;
+    assert(helper_original(root, id, &out, &failure) && kofun_env_failure_empty(&failure));
+    destroyed(from, 0, 0, 0);
+    assert(kofun_env_authority_release(&out, root, id));
+    destroyed(from, 1, which, 0);
+
+    /* The reason stays readable after its authority has left. */
+    KofunEnvironmentAttenuationReason reason = {0};
+    which = fill_failure(&failure, KOFUN_ENV_DUPLICATE_KEY, root, id);
+    from = releases;
+    assert(helper_reason_of(root, id, &reason, &failure) && reason.tag == KOFUN_ENV_DUPLICATE_KEY);
+    assert(kofun_env_failure_empty(&failure));
+    destroyed(from, 1, which, 0);
+
+    KofunEnvironmentPartitionResult split = {0};
+    KofunEnvironmentAuthority spare = {0};
+    fill_partition(&p, root, id);
+    int unused = grant(&spare, root, id);
+    assert(kofun_env_partition_result_ok(&split, &p.value, root, id));
+    from = releases;
+    assert(helper_match_field(root, id, &out, &split, &spare));
+    destroyed(from, 2, p.delegated, unused);
+    assert(kofun_env_authority_release(&out, root, id));
+    assert(releases == from + 3 && released[from + 2] == p.remainder);
+
+    which = fill_failure(&failure, KOFUN_ENV_KEY_LIMIT, root, id);
+    unused = grant(&spare, root, id);
+    assert(kofun_env_partition_result_err(&split, &failure, root, id));
+    from = releases;
+    assert(helper_match_field(root, id, &out, &split, &spare));
+    destroyed(from, 1, which, 0);
+    assert(kofun_env_authority_release(&out, root, id));
+    destroyed(from, 2, which, unused);
+}
+
 static void probe_entry(KofunRootAuthority *root, KofunRootIdentity invocation) {
     ++entries;
     check_partition(root, invocation);
@@ -349,6 +418,7 @@ static void probe_entry(KofunRootAuthority *root, KofunRootIdentity invocation) 
     check_restrict_result(root, invocation);
     check_partition_result(root, invocation);
     check_match(root, invocation);
+    check_fields(root, invocation);
 }
 
 int main(void) {

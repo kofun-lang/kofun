@@ -14,9 +14,15 @@ active payload into its arm binding. Both arms, `Ok` and `Err`, are required,
 each with a block body and no guard. The payload follows the same ownership
 rules as a parameter and is destroyed when the helper exits.
 
-No source expression creates one of these values, and there is no field access
-yet. The probe in `probe.c` supplies the values to the compiled helpers. Native
-and Wasm targets reject such a unit.
+`take p.delegated`, `take p.remainder` and `take e.authority` move one
+authority out; the sibling field stays with its composite, and `e.reason` stays
+readable. After one extraction the composite is no longer a whole value, so
+using it as one is E354. Borrowing a field, like borrowing a whole owned value
+into another call, is not supported.
+
+No source expression creates one of these values. The probe in `probe.c`
+supplies them to the compiled helpers. Native and Wasm targets reject such a
+unit.
 
 ```sh
 task environment-authority-affine-composites
