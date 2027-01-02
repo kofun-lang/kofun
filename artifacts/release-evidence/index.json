@@ -6,7 +6,7 @@
     "VERSION": "52b5d1528280251012c2c0a19b18a5ad6ea405d8c68e1ca91437e9de4a2874d2",
     "release/claims.json": "dad586291f15d37cb1593ed7bb9e952024e2bc7bc8242f8947a76245e7d55d1e",
     "spec/release-claim.schema.json": "06af4520ca7f4e5d364d5d795a8eeab6ea4dba6185f005c2bd29f778fd5d5366",
-    "bootstrap/manifest.json": "6c614aefced19ce55d788139c3b36abe2cd9e22b75c6187c6622342fa42755c7"
+    "bootstrap/manifest.json": "ce0df4e643d4386654b61c1326f470d013c7d749136ce2dfd5a65af929e4a516"
   },
   "states": {
     "checkpoint": 45,
@@ -937,7 +937,7 @@
     "tests/conformance/records/partial_move.kofun": "7d418d3ab0531f864cbd61256cbdeaeb46f7a65b213d62bf776229ddcfa67b85",
     "tests/conformance/records/stage2_unsupported_field.kofun": "3a2a267549694c0ccf71e682b37992d94ff5b0a59b1b6438726b5384d3c46e82",
     "tests/conformance/scoped-parallelism-production/reject_capture_conflict.kofun": "71b6571266379592aeec398192d95827a648cfec6c931c5e2f5bce974fb6bc23",
-    "tests/conformance/syntax/issues_35_47/enum_payload_unsupported_field.kofun": "e1b4ce6cda998dac0a955ed016c8eb2f81a9effaed91b823011572cf68f6c59e",
+    "tests/conformance/syntax/issues_35_47/enum_payload_unsupported_field.kofun": "a3437a8169d1658417bc7db38dcf82ef5ddf7c18f3d26d99b295e6cfa3aad9f7",
     "tests/diagnostics/README.md": "5ae2141ed8b120ddaaa3a6ddaa57b889acfde35021e3604f599341ceaa9aaade",
     "tests/diagnostics/registry.tsv": "6b0e6313ed475fc70f12eb7ecd7ff1268b468cc37141b1d79c877f789612cfb5",
     "tests/diagnostics/stage2/e2s10_unsupported_statement.kofun": "664c4d3b0d4bcd9265fee34b3ae60d8bf0eb58c9ce5c2b504579c1249aa16f2d",

@@ -51825,6 +51825,24 @@ fn adt_layout_used(source: Text, name: Text) -> Bool {
     return false
 }
 
+# #2001. The flat carrier holds one Int. A Text constructor needs the layout
+# once it is applied or matched; until then no value carries the Text.
+fn adt_payload_applied(source: Text, ctor: Int) -> Bool {
+    let name = token_text(source, ctor)
+    let mut at = next_function_start(source, 0)
+    while at < len(source) {
+        let end = function_end(source, at)
+        if end <= at { return false }
+        while at < end {
+            let named = token_text(source, at) == name
+            at = skip_trivia(source, token_end(source, at))
+            if named && token_text(source, at) == "(" { return true }
+        }
+        at = next_function_start(source, end)
+    }
+    return false
+}
+
 fn needs_adt_layout(source: Text, decl: Int) -> Bool {
     if decl < 0 || !adt_declaration_at(source, decl) { return false }
     if type_parameter_open(source, decl) >= 0 { return executable_adt_generic(source, decl) }
@@ -51837,6 +51855,8 @@ fn needs_adt_layout(source: Text, decl: Int) -> Bool {
         if open < next {
             let member = skip_trivia(source, token_end(source, open))
             let typed = payload_member_type_token(source, member, next)
+            if typed > member && token_text(source, typed) == "Text" &&
+                adt_payload_applied(source, ctor) { return true }
             if typed > member && !admissible_composite_member_token(source, typed) {
                 let nested = adt_declaration_start(source, token_text(source, typed))
                 if nested >= 0 { return adt_layout_used(source, type_name(source, decl)) }

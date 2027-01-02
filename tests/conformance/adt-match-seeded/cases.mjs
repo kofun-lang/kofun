@@ -13,9 +13,8 @@ function random(seed) {
     return { int: n => Math.floor(next() * n), chance: p => next() < p };
 }
 
-// Three acyclic enums. T0 and T1 may take a type parameter. Text reaches a
-// payload only through that parameter (#2001), and `decls.root` is the
-// instantiated scrutinee type.
+// Three acyclic enums. T0 and T1 may take a type parameter, and `decls.root`
+// is the instantiated scrutinee type.
 function types(r) {
     const decls = [0, 1, 2].map(t => ({ name: "T" + t, generic: t < 2 && r.chance(0.35), ctors: [] }));
     const argument = (t, own) => {
@@ -27,7 +26,7 @@ function types(r) {
         const d = decls[t];
         // A generic enum has at least two constructors (E2S216).
         const count = d.generic ? 2 + r.int(3) : 1 + r.int(4);
-        const choices = [null, null, "Int"];
+        const choices = [null, null, "Int", "Text"];
         if (d.generic) choices.push("A", "A", "A");
         for (const u of decls.slice(t + 1))
             for (let n = 0; n < 2; ++n)
