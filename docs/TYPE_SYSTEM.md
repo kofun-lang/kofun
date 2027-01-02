@@ -361,27 +361,7 @@ statement-position enum matches with payload and catch-all bindings. See
 patterns, ownership-aware destructuring, and general arm-type unification
 remain planned.
 
-A separate typed-only Stage 2 checkpoint now accepts one bounded payload
-surface before layout and matching are implemented:
-
-```kofun
-type MaybeInt =
-    | Missing
-    | Present(value: Int)
-
-fn present() -> MaybeInt {
-    return Present(42)
-}
-```
-
-It supports non-generic top-level ADTs with at least two constructors, where a
-constructor has zero fields or exactly one named `Int` field. All constructors
-are collected before function bodies are resolved, and typed IR records
-nominal ADT/constructor identities plus declaration and use spans. The
-checkpoint emits no runtime layout or backend code and does not add payload
-patterns or exhaustiveness; see `tests/conformance/adt/README.md`.
-
-The separate top-level declaration-table checkpoint assigns these bounded ADT
+The separate top-level declaration-table checkpoint assigns bounded ADT
 types and constructors production module-scoped `SymbolId` values alongside
 functions. It proves namespace separation and declaration-order independence,
 but still performs only same-module lookup; imports and cross-module calls are

@@ -1,1 +1,1 @@
-error[E2S25]: non-exhaustive match on ADT `Result` at bytes 150..242; missing: Ok(_), Warn(_); ADT declaration is bytes 22..89; hint: add the missing constructor arms or an unguarded catch-all
+error[E2S25]: non-exhaustive match on `Result`; missing pattern `Ok(_)` at bytes 128..220

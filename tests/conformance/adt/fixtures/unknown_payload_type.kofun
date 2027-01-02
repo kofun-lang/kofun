@@ -1,3 +1,0 @@
-type MaybeText =
-    | Missing
-    | Present(value: Text)

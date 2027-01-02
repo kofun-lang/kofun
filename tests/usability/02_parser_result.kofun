@@ -11,11 +11,8 @@
 #
 # What does *not* run is the sugar and the generic type:
 #
-#   * `Result[T, E]` is a generic ADT. `type Result[T, E] = | Ok(T) | Err(E)`
-#     is refused with "generic ADTs are unsupported in this frontend slice"
-#     (E2S45, tests/conformance/adt/fixtures/generic_unsupported.kofun). So this file
-#     declares a monomorphic, purpose-built `ParseResult` instead. Every
-#     fallible type in a real program would need its own copy.
+#   * `Result[T, E]` is a generic ADT. This file predates generic enums in
+#     Stage 2 and declares a monomorphic, purpose-built `ParseResult` instead.
 #
 #   * Postfix `?` — DD-036, spec/result-propagation-v1.md — is not usable
 #     yet. Stage 2 parses it and refuses every use until a `Result` type

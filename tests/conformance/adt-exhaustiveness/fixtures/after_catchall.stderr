@@ -1,1 +1,1 @@
-error[E2S26]: redundant ADT match arm at bytes 169..172: constructor `Err` is already covered by the arm at bytes 149..150; hint: remove or reorder the redundant arm
+error[E2S26]: pattern after catch-all is unreachable at byte 147

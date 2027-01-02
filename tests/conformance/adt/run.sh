@@ -4,7 +4,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 CASES="$ROOT/tests/conformance/adt/fixtures"
 CC=${CC:-cc}
-WORK=${KOFUN_ADT_FRONTEND_WORK:-"$ROOT/build/adt-frontend"}
+WORK=${KOFUN_ADT_WORK:-"$ROOT/build/adt"}
 . "$ROOT/bootstrap/stage2/build.sh"
 
 fail() {
@@ -15,98 +15,29 @@ fail() {
 command -v "$CC" >/dev/null 2>&1 || fail 'a C11 compiler is required'
 command -v node >/dev/null 2>&1 || fail 'node is required for the pair check'
 case $WORK in
-    */adt-frontend|*/adt-frontend.*) ;;
-    *) fail "work directory must end in adt-frontend[.suffix]: $WORK" ;;
+    */adt|*/adt.*) ;;
+    *) fail "work directory must end in adt[.suffix]: $WORK" ;;
 esac
 rm -rf "$WORK"
 mkdir -p "$WORK"
 
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
-    "$ROOT/bootstrap/stage2/adt_frontend.c" \
-    -o "$WORK/kofun-adt-frontend"
-
-"$WORK/kofun-adt-frontend" "$CASES/maybe_int.kofun" \
-    "$WORK/maybe_int.ir" "$WORK/maybe_int.tokens"
-"$WORK/kofun-adt-frontend" "$CASES/maybe_int.kofun" \
-    "$WORK/maybe_int.second.ir" "$WORK/maybe_int.second.tokens"
-cmp "$WORK/maybe_int.ir" "$WORK/maybe_int.second.ir" ||
-    fail 'repeated ADT IR differs'
-cmp "$WORK/maybe_int.tokens" "$WORK/maybe_int.second.tokens" ||
-    fail 'repeated ADT token tape differs'
-cmp "$CASES/maybe_int.ir" "$WORK/maybe_int.ir" ||
-    fail 'MaybeInt typed IR golden differs'
-"$WORK/kofun-adt-frontend" "$CASES/maybe_int_reordered.kofun" \
-    "$WORK/maybe_int_reordered.ir" "$WORK/maybe_int_reordered.tokens"
-grep -E '^(adt|constructor)\|' "$WORK/maybe_int.ir" |
-    sed 's/|span=[0-9][0-9]*\.\.[0-9][0-9]*//' >"$WORK/maybe.ids"
-grep -E '^(adt|constructor)\|' "$WORK/maybe_int_reordered.ir" |
-    sed 's/|span=[0-9][0-9]*\.\.[0-9][0-9]*//' >"$WORK/reordered.ids"
-cmp "$WORK/maybe.ids" "$WORK/reordered.ids" ||
-    fail 'declaration/function reordering changed nominal identities'
-
-grep -F 'adt|adt-id=adt:MaybeInt|name=MaybeInt' "$WORK/maybe_int.ir" \
-    >/dev/null || fail 'MaybeInt nominal identity is missing'
-grep -F 'constructor-id=constructor:adt:MaybeInt:0' \
-    "$WORK/maybe_int.ir" >/dev/null || fail 'Missing identity is unresolved'
-grep -F 'constructor-id=constructor:adt:MaybeInt:1' \
-    "$WORK/maybe_int.ir" >/dev/null || fail 'Present identity is unresolved'
-grep -F 'construct|function=present|constructor-id=constructor:adt:MaybeInt:1' \
-    "$WORK/maybe_int.ir" >/dev/null ||
-    fail 'constructor use before declaration was not resolved'
-grep -F 'identifier|Present|113|120' "$WORK/maybe_int.tokens" \
-    >/dev/null || fail 'constructor use span is missing from token tape'
-
-"$WORK/kofun-adt-frontend" "$CASES/arithmetic_payload.kofun" \
-    "$WORK/arithmetic_payload.ir" "$WORK/arithmetic_payload.tokens"
-grep -F \
-    'construct|function=arithmetic|constructor-id=constructor:adt:MaybeInt:1' \
-    "$WORK/arithmetic_payload.ir" |
-    grep -F '|payload=Int' >/dev/null ||
-    fail 'arithmetic constructor payload did not type as Int'
-for operator in + '*' // %; do
-    grep -F "punctuation|$operator|" "$WORK/arithmetic_payload.tokens" \
-        >/dev/null || fail "arithmetic payload token $operator is missing"
-done
-
-expect_failure() {
-    stem=$1
-    code=$2
-    set +e
-    "$WORK/kofun-adt-frontend" "$CASES/$stem.kofun" \
-        "$WORK/$stem.ir" "$WORK/$stem.tokens" \
-        >"$WORK/$stem.actual" 2>"$WORK/$stem.internal.stderr"
-    status=$?
-    set -e
-    test "$status" -eq 1 || fail "$stem exited $status instead of 1"
-    test ! -s "$WORK/$stem.internal.stderr" ||
-        fail "$stem wrote internal stderr"
-    test ! -e "$WORK/$stem.ir" || fail "$stem emitted rejected IR"
-    test ! -e "$WORK/$stem.tokens" || fail "$stem emitted rejected tokens"
-    cmp "$CASES/$stem.stderr" "$WORK/$stem.actual" ||
-        fail "$stem diagnostic differs"
-    grep -F "error[$code]:" "$WORK/$stem.actual" >/dev/null ||
-        fail "$stem expected $code"
-    printf '%s\n' "PASS ADT diagnostic: $stem"
-}
-
-expect_failure duplicate_type E2S36
-expect_failure duplicate_constructor E2S37
-expect_failure ambiguous_constructor E2S38
-expect_failure one_variant E2S39
-expect_failure unknown_payload_type E2S40
-expect_failure multiple_payload_fields E2S41
-expect_failure wrong_constructor_arity E2S42
-expect_failure payload_type_mismatch E2S43
-expect_failure unknown_constructor E2S44
-expect_failure generic_unsupported E2S45
-expect_failure recursive_unsupported E2S45
-expect_failure missing_leading_variant_bar E2S46
-
-test -z "$(find "$WORK" -type f \
-    \( -name '*.generated.c' -o -name '*.o' -o -name '*.native' \) -print)" ||
-    fail 'ADT frontend emitted a backend/runtime artifact'
-
 kofun_stage2_build "$ROOT" "$WORK/kofun-stage2"
+
+# Declaration and constructor refusals: exit 1, the exact diagnostic, no C.
+REFUSALS='ambiguous_constructor duplicate_constructor duplicate_type
+missing_leading_variant_bar payload_type_mismatch unknown_constructor
+wrong_constructor_arity'
+for stem in $REFUSALS; do
+    status=0
+    "$WORK/kofun-stage2" --compile-outcome "$CASES/$stem.kofun" "$WORK/$stem.c" \
+        "$WORK/$stem.ir" "$WORK/$stem.tokens" \
+        >"$WORK/$stem.actual" 2>"$WORK/$stem.internal" || status=$?
+    test "$status" -eq 1 || fail "$stem exited $status instead of 1"
+    test ! -s "$WORK/$stem.internal" || fail "$stem wrote internal stderr"
+    test ! -e "$WORK/$stem.c" || fail "$stem emitted C"
+    cmp "$CASES/$stem.stderr" "$WORK/$stem.actual" ||
+        fail "$stem diagnostic differs from its golden"
+done
 "$WORK/kofun-stage2" \
     "$CASES/enum_payload_functions.kofun" \
     "$WORK/enum_payload_functions.c" \
@@ -185,8 +116,7 @@ test "$(grep -c 'KofunEnumValue k_b[0-9]* = kofun_fn_decide();' \
 
 # #1873. A single-`Int` payload is checked on the executable path, in the
 # three positions that lower it: an annotated initializer, a return and an
-# argument. The E2S43 case above runs through the separate ADT frontend, so it
-# never covered this path. Each refusal exits 1 with its golden and writes no
+# argument. Each refusal exits 1 with its golden and writes no
 # C. A malformed inner operation keeps its own code and byte, and the arity and
 # foreign-constructor refusals still come first. Both halves of the pair must
 # agree on every fixture, and the positive builds under strict C11.
@@ -221,12 +151,11 @@ cmp "$PAYLOADS/payload_int_forms.stdout" "$WORK/payload_int_forms.stdout" ||
 node "$ROOT/tests/conformance/callable-purity/pair.mjs" "$WORK/kofun-stage2" \
     "$WORK/payload-pair" "$PAYLOADS"/*.kofun
 
+node "$ROOT/tests/conformance/callable-purity/pair.mjs" "$WORK/kofun-stage2" \
+    "$WORK/refusal-pair" $(for stem in $REFUSALS; do printf '%s ' "$CASES/$stem.kofun"; done)
+
 printf '%s\n' \
-    'PASS: MaybeInt declarations and uses carry deterministic nominal IDs' \
-    'PASS: declarations are collected before constructor body resolution' \
-    'PASS: bounded parenthesized Int arithmetic payloads type without evaluation' \
-    'PASS: zero/one-Int arity and payload typing diagnostics are exact' \
-    'PASS: generic, recursive, multi-field, and malformed forms are explicit' \
+    'PASS: duplicate, ambiguous, malformed, arity and payload constructor errors are exact, in both halves' \
     'PASS: Stage 2 executes payload enum arguments, returns, and catch-all bindings' \
     'PASS: a payload-free constructor is a value in argument and return position, lowering to its declaration-order tag with a zero payload' \
     'PASS: unannotated and annotated enum-returning calls lower to the same concrete-enum carrier' \

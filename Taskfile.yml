@@ -250,7 +250,7 @@ tasks:
       - "sh tests/conformance/patterns/run.sh"
 
   adt:
-    desc: "Verify bounded nominal ADT typed frontend"
+    desc: "Verify concrete enum declarations and constructors"
     cmds:
       - "sh tests/conformance/adt/run.sh"
 
@@ -477,7 +477,7 @@ tasks:
       - "sh tests/stage2/list-int-signatures/run.sh"
 
   adt-exhaustiveness:
-    desc: "Verify resolved flat-ADT match diagnostics"
+    desc: "Verify flat enum match diagnostics"
     cmds:
       - "sh tests/conformance/adt-exhaustiveness/run.sh"
 

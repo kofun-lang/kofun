@@ -453,9 +453,7 @@ statement.** Cost is not the reason to defer.
   round rescans function bodies. That is superlinear but adequate at Stage 2
   unit sizes. A check built on the same query inherits that bound.
 - **Missing from the Stage 2 pair:**
-  - recursive enum payloads (E9; the standalone
-    `bootstrap/stage2/adt_frontend.c` lines 576–584 names the same refusal
-    `E2S45`);
+  - recursive enum payloads (E9);
   - `for` in Core functions (E5);
   - value-reference edges (#1711);
   - binding provenance through match arms. The boundary matches an identifier

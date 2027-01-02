@@ -1,13 +1,13 @@
-module demo.matching
-
 type Result =
     | Ok(value: Int)
     | Err
 
-fn inspect(value: Result) -> Int {
+fn inspect(value: Result, key: Int) -> Int {
     let selected: Int = match value {
-        Ok(_) if value == value => { 1 },
-        Err if value == value => { 0 }
+        Ok(_) if key == 0 => { 1 },
+        Err if key == 0 => { 0 }
     }
     return selected
 }
+
+fn main() {}
