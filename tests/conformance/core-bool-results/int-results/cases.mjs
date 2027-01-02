@@ -254,8 +254,10 @@ export function cases() {
       expected: {output: output + '\n' + output + '\n'},
     });
   }
-  return samples.concat(orderedResults());
+  return samples.concat(orderedResults(), nestedOperands());
 }
+
+const division = 'error[R010]: operator `//` failed: division by zero\n';
 
 // #1960. Output records order and multiplicity. print suppresses output on
 // failure, so each call also creates a file on entry, before it can return.
@@ -265,7 +267,6 @@ function orderedResults() {
     'fn trap() -> Int { write_text("trap", "hit") return 1 // 0 }',
     'fn pair(a: Int, b: Int) -> Int { write_text("pair", "hit") print(7) return a * 10 + b }',
   ];
-  const division = 'error[R010]: operator `//` failed: division by zero\n';
   const overflow = 'error[R010]: integer overflow in operator `+`\n';
   const samples = [];
   function add(name, expr, output, markers, stderr = '') {
@@ -303,5 +304,130 @@ function orderedResults() {
   add('low-first', 'pair(' + low + ', ' + high + ')', '', [], overflow.replace('+', '-'));
   add('negate-min', '-(-9223372036854775808) + mark(2)', '', [],
     'error[R010]: integer overflow in unary operator `-`\n');
+  return samples;
+}
+
+// #1981. Keep the combined reproducer and check each failure independently.
+function nestedOperands() {
+  const mark = 'fn mark(x: Int) -> Int { print(x) return x }';
+  const opt = 'type Opt[T] = | None | Some(value: T)';
+  const row = 'type Row = { a: Int, b: Int }';
+  const samples = [{
+    name: 'order-nested-combined',
+    source: `type Row = { a: Int }
+${opt}
+
+${mark}
+
+fn main() -> Int {
+    let row: Row = Row(a: mark(1) + mark(2))
+    print(row.a)
+    let opt: Opt[Int] = Some(mark(3) + mark(4))
+    let xs: List[Int] = [mark(5) + mark(6)]
+    print(xs[mark(8) // mark(9)])
+    print(len(text_slice("abcdef", mark(1), mark(3))))
+    return 0
+}
+`,
+    expected: {output: '1\n2\n3\n3\n4\n5\n6\n8\n9\n11\n1\n3\n2\n'},
+  }, {
+    name: 'order-nested-siblings',
+    source: `${row}
+${mark}
+fn word(x: Int) -> Text { print(x) return to_text(x) }
+fn main() -> Int {
+    print(find(word(1), word(2)) + len(word(3) + word(4)))
+    write_text(word(5), word(6))
+    let row: Row = Row(b: mark(7), a: mark(8) - mark(9))
+    let xs = [mark(10), mark(11) * mark(12)]
+    print(row.a + xs[1])
+    return 0
+}
+`,
+    expected: {output: '1\n2\n3\n4\n1\n5\n6\n7\n8\n9\n10\n11\n12\n131\n', files: {5: '6'}},
+  }];
+
+  // A temporary belongs to its function. Its assignment stays inside
+  // the branch, loop iteration or lifted lambda that evaluates the value.
+  samples.push({
+    name: 'order-nested-control',
+    source: [mark, 'fn main() -> Int {',
+      '    if false && (len(text_slice("abcd", mark(2), mark(3))) > 0) { print(4) }',
+      '    let add = n => mark(n) + mark(3)',
+      '    let mut i = 1',
+      '    while i < 3 {',
+      '        let xs = [add(i), mark(i + 5)]',
+      '        print(xs[0])',
+      '        i = i + 1',
+      '    }',
+      '    return 0',
+      '}',
+    ].join('\n') + '\n',
+    expected: {output: '1\n3\n6\n4\n2\n3\n7\n5\n'},
+  });
+
+  samples.push({
+    name: 'order-nested-methods',
+    source: [mark, 'fn main() -> Int {',
+      '    print(mark(1).and(mark(2)))',
+      '    print(mark(3).wrapping_add(mark(4), mark(5)))',
+      '    return 0',
+      '}',
+    ].join('\n') + '\n',
+    expected: {output: '1\n2\n0\n3\n4\n5\n7\n'},
+  });
+
+  // Operators at one precedence level form a flat chain. The apparent
+  // declaration in the string literal must survive as ordinary data.
+  samples.push({
+    name: 'order-nested-chain',
+    source: [mark, 'fn main() -> Int {',
+      '    let xs = [mark(8) - mark(2) + mark(1) * mark(3) * mark(4) // mark(2)]',
+      '    print(xs[0])',
+      '    print("\\n@slot int64_t x;\\n")',
+      '    return 0',
+      '}',
+    ].join('\n') + '\n',
+    expected: {output: '8\n2\n1\n3\n4\n2\n12\n\n@slot int64_t x;\n\n'},
+  });
+
+  // Literal paths make an unexpected call observable even after print stops.
+  // Check the following sibling and the enclosing call as well as the RHS.
+  const failed = 'mark(1) // 0 + later()';
+  const later = 'fn later() -> Int { write_text("later", "hit") return 0 }';
+  const sibling = 'fn sibling() -> Int { write_text("sibling", "hit") return 1 }';
+  const pair = 'fn pair(a: Int, b: Int) -> Int { write_text("pair", "hit") return a + b }';
+  const words = [
+    'fn bad() -> Text { return to_text(mark(1) // 0) }',
+    'fn tail() -> Text { write_text("tail", "hit") return "end" }',
+  ];
+  for (const [site, body, helpers] of [
+    ['field', 'let r: Row = Row(b: ' + failed + ', a: sibling()) print(r.a)', [row, later, sibling]],
+    ['payload', 'let x: Opt[Int] = Some(' + failed + ')', [opt, later]],
+    ['element', 'let xs: List[Int] = [' + failed + ', sibling()] print(xs[0])', [later, sibling]],
+    ['subscript', 'let xs = [42] print(xs[' + failed + '])', [later]],
+    ['builtin', 'print(len(text_slice("abc", ' + failed + ', sibling())))', [later, sibling]],
+    ['call', 'let xs = [pair(' + failed + ', sibling())] print(xs[0])', [later, sibling, pair]],
+    ['unary-call', 'let xs = [once(mark(1) // 0)] print(xs[0])', [
+      'fn once(n: Int) -> Int { write_text("once", "hit") return n }',
+    ]],
+    ['plain-call', 'let xs = [pair(mark(1) // 0, sibling())] print(xs[0])', [sibling, pair]],
+    ['wrapped-call', 'print(unpack(Some(mark(1) // 0)))', [
+      opt, 'fn unpack(x: Opt[Int]) -> Int { write_text("unpack", "hit") return 0 }',
+    ]],
+    ['bit', 'print((mark(1) // 0).xor(later()))', [later]],
+    ['receiver', 'print(chars(bad())[later()])', [words[0], later]],
+    ['replace', 'print(replace("a", bad(), tail()))', words],
+    ['concat', 'print(len(bad() + tail()))', words],
+    ['find', 'print(find(bad(), tail()))', words],
+    ['write', 'write_text("called", to_text(mark(1) // 0))', []],
+  ]) {
+    const lines = [mark, ...helpers, 'fn main() -> Int { ' + body + ' return 0 }'];
+    samples.push({
+      name: 'order-nested-fail-' + site,
+      source: lines.join('\n') + '\n',
+      expected: {output: '1\n', status: 1, stderr: division, files: {}},
+    });
+  }
   return samples;
 }

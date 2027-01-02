@@ -115,6 +115,41 @@ grep -q 'stage2_bytes_assign_zeroed(((k_b' "$WORK/parenthesized_carrier.c" ||
 grep -q 'kofun_fn_relay(&((k_b' "$WORK/parenthesized_carrier.c" ||
     fail 'a parenthesized owner was not lent by address'
 
+# #1981. Run the computed index and value in source order. A print after
+# failure is silent, so give the skipped value an observable file effect.
+cat >"$WORK/byte_order.kofun" <<'KOFUN'
+fn mark(n: Int) -> Int { print(n) return n }
+fn later() -> Int { write_text("later", "hit") return 42 }
+fn main() -> Int {
+    let data = stage2_bytes_empty()
+    stage2_bytes_assign_zeroed(data, mark(1))
+    stage2_bytes_byte_set(data, mark(0), mark(65))
+    print(stage2_bytes_byte_at(data, 0))
+    stage2_bytes_byte_set(data, mark(1) // 0, later())
+    return 0
+}
+KOFUN
+. "$ROOT/bootstrap/stage2/build.sh"
+kofun_stage2_build "$ROOT" "$WORK/order-stage2"
+node "$ROOT/tests/conformance/callable-purity/pair.mjs" \
+    "$WORK/order-stage2" "$WORK/order-pair" "$WORK/byte_order.kofun"
+printf '1\n0\n65\n65\n1\n' >"$WORK/order.stdout"
+printf '%s\n' 'error[R010]: operator `//` failed: division by zero' >"$WORK/order.stderr"
+for level in 0 2
+do
+    dir="$WORK/order.O$level"
+    mkdir "$dir"
+    "${CC:-cc}" -std=c11 "-O$level" -g -fsanitize=address,undefined \
+        -I "$ROOT/unicode" "$WORK/order-pair/c/byte_order.c" -o "$dir/run"
+    status=0
+    (cd "$dir" && ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+        ./run >out 2>err) || status=$?
+    test "$status" -eq 1 || fail "byte_set exited $status after a bad index at -O$level"
+    cmp "$WORK/order.stdout" "$dir/out" || fail "byte_set order changed at -O$level"
+    cmp "$WORK/order.stderr" "$dir/err" || fail "wrong index failure at -O$level"
+    test ! -e "$dir/later" || fail "byte_set ran its value after a failed index at -O$level"
+done
+
 # ------------------------------------------------------------ the prelude
 #
 # Extracted from the program the compiler just emitted, ending at the last

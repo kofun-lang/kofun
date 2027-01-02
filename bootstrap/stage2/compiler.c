@@ -10884,6 +10884,149 @@ static char *call_slot_zero(
     return owned_text("INT64_C(0)");
 }
 
+/* #1981. Keep assignments at their expression site, even inside a
+ * conditional operand. Hoist only storage, and only for expressions the
+ * final rendering actually uses. Source literals escape their newlines. */
+static void ordered_locals(char *body, Buffer *locals) {
+    static const char tag[] = "\n@slot ";
+    char *from = body;
+    char *into = body;
+    char *at;
+    while ((at = strstr(from, tag)) != NULL) {
+        char *start = at + sizeof tag - 1;
+        char *end = strchr(start, '\n');
+        if (!end) fail("stage2 seed: truncated operand slot");
+        *end = '\0';
+        buffer_format(locals, "    %s\n", start);
+        size_t length = (size_t)(at - from);
+        memmove(into, from, length);
+        into += length;
+        from = end + 1;
+    }
+    if (into != from) memmove(into, from, strlen(from) + 1);
+}
+
+static char *ordered_body(char *body) {
+    if (!strstr(body, "\n@slot ")) return body;
+    Buffer locals;
+    buffer_init(&locals);
+    ordered_locals(body, &locals);
+    buffer_append(&locals, body);
+    free(body);
+    return locals.data;
+}
+
+static char *hir_field(const char *hir, int64_t line_start, int wanted);
+static bool condition_needs_steps(const char *source, int64_t start, int64_t end);
+
+static bool optional_int_result(const char *source, const char *wanted);
+
+static char *ordered_call_zero(const char *source, const char *callee) {
+    char *ty = function_return_type(source, callee), *zero;
+    if (!strcmp(ty, "Int") && optional_int_result(source, callee)) zero = owned_text("KOFUN_OPTIONAL_INT_NONE");
+    else if (!strcmp(ty, "Bool")) zero = owned_text("false");
+    else if (!strcmp(ty, "Void")) zero = owned_text("(void)0");
+    else if (!strcmp(ty, "Bytes")) zero = owned_text("KOFUN_BYTES_EMPTY");
+    else if (call_slot_carried(source, ty)) zero = call_slot_zero(source, ty);
+    else zero = owned_text("");
+    free(ty);
+    return zero;
+}
+
+static char *ordered_slot(int64_t site, int64_t index) {
+    Buffer slot;
+    buffer_init(&slot);
+    buffer_format(&slot, "kofun_step_%" PRId64 "_%" PRId64, site, index);
+    return slot.data;
+}
+
+/* Sequence each assignment before its failure test. Short-circuit OR
+ * then skips every later operand and the operation itself. */
+static void ordered_store(Buffer *tests, const char *slot, const char *value) {
+    if (tests->length) buffer_format(tests, " || ((%s = %s), kofun_failed)", slot, value);
+    else buffer_format(tests, "(%s = %s), kofun_failed", slot, value);
+}
+
+static void ordered_capture(const char *source, Buffer *tests, const char *slot,
+                            const char *type, const char *value) {
+    char *decl = call_slot_declaration_prefix(source, type);
+    Buffer place;
+    buffer_init(&place);
+    buffer_format(&place, "\n@slot %s%s;\n%s", decl, slot, slot);
+    free(decl);
+    ordered_store(tests, place.data, value);
+    free(place.data);
+}
+
+static char *ordered_apply(Buffer *tests, const char *zero, char *value) {
+    if (!tests->length) {
+        free(tests->data);
+        return value;
+    }
+    Buffer out;
+    buffer_init(&out);
+    buffer_format(&out, "(%s ? %s : %s)", tests->data, zero, value);
+    free(tests->data);
+    free(value);
+    return out.data;
+}
+
+/* A Text subject, a second operand typed by the builtin and, for a
+ * slice, its Int end. The length cache is never an operand. */
+static char *ordered_builtin(const char *source, int64_t at, int64_t end, const char *name,
+                             const char *ty, const char *subject, const char *second,
+                             const char *last, const char *suffix, const char *zero) {
+    bool spill = condition_needs_steps(source, at, end);
+    const char *args[] = {subject, second, last};
+    const char *types[] = {"Text", ty, "Int"};
+    Buffer tests, call;
+    buffer_init(&tests);
+    buffer_init(&call);
+    buffer_format(&call, "%s(", name);
+    for (int i = 0; i < 3 && args[i]; ++i) {
+        if (i) buffer_append(&call, ", ");
+        if (spill) {
+            char *slot = ordered_slot(at, i);
+            ordered_capture(source, &tests, slot, types[i], args[i]);
+            buffer_append(&call, slot);
+            free(slot);
+        } else {
+            buffer_append(&call, args[i]);
+        }
+    }
+    buffer_format(&call, "%s)", suffix);
+    return ordered_apply(&tests, zero, call.data);
+}
+
+/* Keep flat sums and products iterative. Reuse two slots at each
+ * precedence level instead of nesting a conditional per operator. */
+static char *ordered_binary(const char *source, int64_t key, int64_t op, bool last,
+                            const char *name, const char *left, const char *right) {
+    if (key < 0) return format_two(name, left, right);
+    char *a = ordered_slot(key, 0);
+    char *b = ordered_slot(key, 1);
+    bool text = !strcmp(name, "kofun_text_concat");
+    const char *ty = text ? "Text" : "Int";
+    Buffer tests;
+    buffer_init(&tests);
+    if (key == op) {
+        ordered_capture(source, &tests, a, ty, left);
+        ordered_capture(source, &tests, b, ty, right);
+    } else {
+        buffer_append(&tests, left);
+        ordered_store(&tests, b, right);
+    }
+    char *result = format_two(name, a, b);
+    if (!last) {
+        ordered_store(&tests, a, result);
+        free(result);
+    }
+    free(a);
+    free(b);
+    if (!last) return tests.data;
+    return ordered_apply(&tests, text ? "\"\"" : "INT64_C(0)", result);
+}
+
 /* One shape predicate owns both fixed-slot call paths. The `labelled` mode is
  * load-bearing: #1113 consolidates their mechanism without changing either
  * accepted boundary. Labelled calls use the full call-slot carrier vocabulary
@@ -11234,7 +11377,9 @@ static char *emit_fixed_slot_call(
     int64_t parameter_count_value = parameter_count(source, declaration);
     Buffer output;
     buffer_init(&output);
-    buffer_append(&output, "(");
+    char *zero = ordered_call_zero(source, callee);
+    bool guarded = zero[0] && (condition_needs_steps(source, call_start, end) ||
+                               pipeline_subject_for_call(source, call_start) >= 0);
     int64_t argument = skip_trivia(source, token_end(source, open));
     if (mc_argument_plan(source, hir, open, parameter_count_value)) argument = end;
     int64_t source_index = 0;
@@ -11267,15 +11412,14 @@ static char *emit_fixed_slot_call(
             false
         );
         if (strncmp(value, "error[", 6) == 0) {
+            free(zero);
             free(output.data);
             return value;
         }
-        buffer_format(
-            &output,
-            "(kofun_call_arg_%" PRId64 "_0 = %s), ",
-            call_start,
-            value
-        );
+        char target[80];
+        snprintf(target, sizeof target, "kofun_call_arg_%" PRId64 "_0", call_start);
+        if (guarded) ordered_store(&output, target, value);
+        else buffer_format(&output, "(%s = %s), ", target, value);
         free(value);
         source_index = 1;
     }
@@ -11296,6 +11440,7 @@ static char *emit_fixed_slot_call(
             value_start = labelled_argument_value(source, argument);
         }
         if (labelled && (slot < 0 || slot >= parameter_count_value)) {
+            free(zero);
             free(output.data);
             return lower_error(
                 "E2S158",
@@ -11313,16 +11458,14 @@ static char *emit_fixed_slot_call(
             false
         );
         if (strncmp(value, "error[", 6) == 0) {
+            free(zero);
             free(output.data);
             return value;
         }
-        buffer_format(
-            &output,
-            "(kofun_call_arg_%" PRId64 "_%" PRId64 " = %s), ",
-            call_start,
-            slot,
-            value
-        );
+        char target[80];
+        snprintf(target, sizeof target, "kofun_call_arg_%" PRId64 "_%" PRId64, call_start, slot);
+        if (guarded) ordered_store(&output, target, value);
+        else buffer_format(&output, "(%s = %s), ", target, value);
         free(value);
         ++source_index;
         int64_t separator = skip_trivia(source, bound);
@@ -11330,6 +11473,9 @@ static char *emit_fixed_slot_call(
             ? skip_trivia(source, token_end(source, separator))
             : separator;
     }
+    Buffer tests = output;
+    buffer_init(&output);
+    if (!guarded || !tests.length) buffer_format(&output, "(%s", tests.data);
     char *c_name = c_identifier_name(callee);
     buffer_format(&output, "kofun_fn_%s(", c_name);
     free(c_name);
@@ -11359,8 +11505,16 @@ static char *emit_fixed_slot_call(
             slot
         );
     }
-    buffer_append(&output, "))");
-    return output.data;
+    if (!guarded || !tests.length) {
+        buffer_append(&output, "))");
+        free(tests.data);
+        free(zero);
+        return output.data;
+    }
+    buffer_append(&output, ")");
+    char *result = ordered_apply(&tests, zero, output.data);
+    free(zero);
+    return result;
 }
 
 /* Reserve the fixed carrier slots before any statement in the containing
@@ -11947,14 +12101,13 @@ static char *emit_list_int_literal(
     }
     Buffer output;
     buffer_init(&output);
+    const char *empty = "((KofunIntList)(const void *)&(const struct { uint64_t length; }){UINT64_C(0)})";
     if (count == 0) {
-        buffer_append(
-            &output,
-            "((KofunIntList)(const void *)&(const struct { "
-            "uint64_t length; }){UINT64_C(0)})"
-        );
+        buffer_append(&output, empty);
         return output.data;
     }
+    Buffer tests;
+    buffer_init(&tests);
     buffer_format(
         &output,
         "((KofunIntList)(const void *)&(const struct { uint64_t length; "
@@ -11981,6 +12134,7 @@ static char *emit_list_int_literal(
                 actual
             );
             free(actual);
+            free(tests.data);
             free(output.data);
             char *error = lower_error("E2S157", message.data, element);
             free(message.data);
@@ -11989,17 +12143,25 @@ static char *emit_list_int_literal(
         free(actual);
         char *value = mc_list_value(source, hir, element, bound, staged);
         if (strncmp(value, "error[", 6) == 0) {
+            free(tests.data);
             free(output.data);
             return value;
         }
         if (index > 0) buffer_append(&output, ", ");
-        buffer_append(&output, value);
+        if (!staged && count > 1 && token_end(source, element) < bound) {
+            char *slot = ordered_slot(open, index);
+            ordered_capture(source, &tests, slot, "Int", value);
+            buffer_append(&output, slot);
+            free(slot);
+        } else {
+            buffer_append(&output, value);
+        }
         free(value);
         int64_t separator = skip_trivia(source, bound);
         element = skip_trivia(source, token_end(source, separator));
     }
     buffer_append(&output, "}})");
-    return output.data;
+    return ordered_apply(&tests, empty, output.data);
 }
 
 static bool source_calls_builtin(const char *source, const char *hir, const char *name);
@@ -12026,18 +12188,21 @@ static char *emit_text_list_literal(
     Buffer output;
     buffer_init(&output);
     bool with_args = source_calls_builtin(source, hir, "args");
+    const char *empty = with_args ? "((KofunTextList){UINT64_C(0), {NULL}, NULL})"
+                                  : "((KofunTextList){UINT64_C(0), {NULL}})";
     if (count == 0) {
-        buffer_append(&output, with_args
-            ? "((KofunTextList){UINT64_C(0), {NULL}, NULL})"
-            : "((KofunTextList){UINT64_C(0), {NULL}})");
+        buffer_append(&output, empty);
         return output.data;
     }
+    Buffer tests;
+    buffer_init(&tests);
     buffer_format(&output, "((KofunTextList){UINT64_C(%" PRId64 "), {", count);
     int64_t element = skip_trivia(source, token_end(source, open));
     bool staged = mc_list_plan(source, hir, open);
     for (int64_t index = 0; index < count; ++index) {
         int64_t bound = expression_end(source, element);
         if (bound < 0) {
+            free(tests.data);
             free(output.data);
             return lower_error("E2S157", "malformed List[Text] literal", open);
         }
@@ -12056,6 +12221,7 @@ static char *emit_text_list_literal(
                 actual
             );
             free(actual);
+            free(tests.data);
             free(output.data);
             char *error = lower_error("E2S157", message.data, element);
             free(message.data);
@@ -12064,17 +12230,25 @@ static char *emit_text_list_literal(
         free(actual);
         char *value = mc_list_value(source, hir, element, bound, staged);
         if (strncmp(value, "error[", 6) == 0) {
+            free(tests.data);
             free(output.data);
             return value;
         }
         if (index > 0) buffer_append(&output, ", ");
-        buffer_append(&output, value);
+        if (!staged && count > 1 && token_end(source, element) < bound) {
+            char *slot = ordered_slot(open, index);
+            ordered_capture(source, &tests, slot, "Text", value);
+            buffer_append(&output, slot);
+            free(slot);
+        } else {
+            buffer_append(&output, value);
+        }
         free(value);
         int64_t separator = skip_trivia(source, bound);
         element = skip_trivia(source, token_end(source, separator));
     }
     buffer_append(&output, with_args ? "}, NULL})" : "}})");
-    return output.data;
+    return ordered_apply(&tests, empty, output.data);
 }
 
 /* A whole List[Int] value crosses function boundaries in one fixed-capacity
@@ -12501,8 +12675,15 @@ static char *emit_int_bit_chain(
         }
         int64_t argument = skip_trivia(source, token_end(source, open));
         int64_t arguments = 0;
-        Buffer rendered;
+        Buffer rendered, tests;
         buffer_init(&rendered);
+        buffer_init(&tests);
+        if (arity > 0 && condition_needs_steps(source, start, close)) {
+            char *subject = ordered_slot(dot, 0);
+            ordered_capture(source, &tests, subject, "Int", emitted);
+            free(emitted);
+            emitted = subject;
+        }
         while (argument < close && !token_equal(source, argument, ")")) {
             int64_t bound = argument_end(source, argument);
             if (bound < 0) {
@@ -12515,6 +12696,7 @@ static char *emit_int_bit_chain(
                 );
                 char *refusal = lower_error("E2S169", message.data, argument);
                 free(message.data);
+                free(tests.data);
                 free(rendered.data);
                 free(name);
                 free(emitted);
@@ -12537,6 +12719,7 @@ static char *emit_int_bit_chain(
                 );
                 char *refusal = lower_error("E2S169", message.data, label);
                 free(message.data);
+                free(tests.data);
                 free(rendered.data);
                 free(name);
                 free(emitted);
@@ -12556,6 +12739,7 @@ static char *emit_int_bit_chain(
                 free(argument_type);
                 char *refusal = lower_error("E2S168", message.data, argument);
                 free(message.data);
+                free(tests.data);
                 free(rendered.data);
                 free(name);
                 free(emitted);
@@ -12564,13 +12748,21 @@ static char *emit_int_bit_chain(
             free(argument_type);
             char *value = emit_expression(source, hir, argument, bound);
             if (strncmp(value, "error[", 6) == 0) {
+                free(tests.data);
                 free(rendered.data);
                 free(name);
                 free(emitted);
                 return value;
             }
             buffer_append(&rendered, ", ");
-            buffer_append(&rendered, value);
+            if (tests.length) {
+                char *target = ordered_slot(dot, arguments + 1);
+                ordered_capture(source, &tests, target, "Int", value);
+                buffer_append(&rendered, target);
+                free(target);
+            } else {
+                buffer_append(&rendered, value);
+            }
             free(value);
             arguments = arguments + 1;
             int64_t separator = skip_trivia(source, bound);
@@ -12595,6 +12787,7 @@ static char *emit_int_bit_chain(
             );
             char *refusal = lower_error("E2S169", message.data, trailing);
             free(message.data);
+            free(tests.data);
             free(rendered.data);
             free(name);
             free(emitted);
@@ -12612,6 +12805,7 @@ static char *emit_int_bit_chain(
             );
             char *refusal = lower_error("E2S169", message.data, name_at);
             free(message.data);
+            free(tests.data);
             free(rendered.data);
             free(name);
             free(emitted);
@@ -12629,7 +12823,7 @@ static char *emit_int_bit_chain(
         free(rendered.data);
         free(name);
         free(emitted);
-        emitted = wrapped.data;
+        emitted = ordered_apply(&tests, "INT64_C(0)", wrapped.data);
         cursor = close;
     }
     return emitted;
@@ -12638,7 +12832,6 @@ static char *emit_int_bit_chain(
 static char *emit_text_replace(const char *source, const char *hir, int64_t call, int64_t open) {
     Buffer output;
     buffer_init(&output);
-    buffer_append(&output, "(");
     int64_t argument = skip_trivia(source, token_end(source, open));
     for (int index = 0; index < 3; ++index) {
         int64_t bound = argument_end(source, argument);
@@ -12648,16 +12841,20 @@ static char *emit_text_replace(const char *source, const char *hir, int64_t call
         }
         char *value = emit_expression(source, hir, argument, bound);
         if (strncmp(value, "error[", 6) == 0) { free(output.data); return value; }
-        buffer_format(&output, "kofun_replace_args_%" PRId64 "[%d] = %s, ", call, index, value);
+        char target[80];
+        snprintf(target, sizeof target, "kofun_replace_args_%" PRId64 "[%d]", call, index);
+        ordered_store(&output, target, value);
         free(value);
         if (index < 2) {
             int64_t comma = skip_trivia(source, bound);
             argument = skip_trivia(source, token_end(source, comma));
         }
     }
-    buffer_format(&output, "kofun_text_replace(kofun_replace_args_%" PRId64 "[0], "
-        "kofun_replace_args_%" PRId64 "[1], kofun_replace_args_%" PRId64 "[2]))", call, call, call);
-    return output.data;
+    Buffer replace;
+    buffer_init(&replace);
+    buffer_format(&replace, "kofun_text_replace(kofun_replace_args_%" PRId64 "[0], "
+        "kofun_replace_args_%" PRId64 "[1], kofun_replace_args_%" PRId64 "[2])", call, call, call);
+    return ordered_apply(&output, "\"\"", replace.data);
 }
 
 /*
@@ -12882,7 +13079,7 @@ static char *emit_primary(
             buffer_format(&output, "kofun_text_list_index(%s, %s)", receiver, index);
         } else {
             buffer_format(&output, "(kofun_char_receiver_%" PRId64 " = %s, "
-                "kofun_char_list_index(kofun_char_receiver_%" PRId64 ", %s))",
+                "kofun_failed ? \"\" : kofun_char_list_index(kofun_char_receiver_%" PRId64 ", %s))",
                 call, receiver, call, index);
         }
         free(receiver);
@@ -13222,11 +13419,10 @@ static char *emit_primary(
             char *value = emit_expression(source, hir, arg, argument_end(source, arg));
             free(name);
             if (strncmp(value, "error[", 6) == 0) return value;
-            Buffer read;
-            buffer_init(&read);
-            buffer_format(&read, "kofun_read_text(%s)", value);
+            char *read = ordered_builtin(source, cursor, end, "kofun_read_text", "",
+                                         value, NULL, NULL, "", "\"\"");
             free(value);
-            return read.data;
+            return read;
         }
         /* `write_text(path, value)` writes the bounded Text to the path. The
          * helper refuses a path it cannot open for writing, by name, and the
@@ -13244,12 +13440,11 @@ static char *emit_primary(
                 source, hir, value, argument_end(source, value));
             if (strncmp(value_text, "error[", 6) == 0) return value_text;
             free(name);
-            Buffer written;
-            buffer_init(&written);
-            buffer_format(&written, "kofun_write_text(%s, %s)", path_text, value_text);
+            char *written = ordered_builtin(source, cursor, end, "kofun_write_text", "Text",
+                                            path_text, value_text, NULL, "", "(void)0");
             free(path_text);
             free(value_text);
-            return written.data;
+            return written;
         }
         if (
             open < end && token_equal(source, open, "(") &&
@@ -13444,18 +13639,26 @@ static char *emit_primary(
                 free(name);
                 return length;
             }
+            Buffer tests;
+            buffer_init(&tests);
+            if (token_end(source, requested) < argument_end(source, requested)) {
+                char *size = ordered_slot(cursor, 1);
+                ordered_capture(source, &tests, size, "Int", length);
+                free(length);
+                length = size;
+            }
             Buffer assigned;
             buffer_init(&assigned);
             buffer_format(
                 &assigned,
-                "stage2_bytes_assign_zeroed(%s, %s)",
+                tests.length ? "(void)stage2_bytes_assign_zeroed(%s, %s)" : "stage2_bytes_assign_zeroed(%s, %s)",
                 carrier,
                 length
             );
             free(length);
             free(carrier);
             free(name);
-            return assigned.data;
+            return ordered_apply(&tests, "(void)0", assigned.data);
         }
         if (
             open < end && token_equal(source, open, "(") &&
@@ -13558,12 +13761,11 @@ static char *emit_primary(
                 free(name);
                 return emitted;
             }
-            Buffer call;
-            buffer_init(&call);
-            buffer_format(&call, "stage2_command_stderr(%s)", emitted);
+            char *call = ordered_builtin(source, cursor, end, "stage2_command_stderr", "",
+                                         emitted, NULL, NULL, "", "INT64_C(0)");
             free(emitted);
             free(name);
-            return call.data;
+            return call;
         }
         if (
             open < end && token_equal(source, open, "(") &&
@@ -13629,20 +13831,13 @@ static char *emit_primary(
                 free(name);
                 return second_text;
             }
-            Buffer slice;
-            buffer_init(&slice);
-            buffer_format(
-                &slice,
-                "kofun_text_slice(%s, %s, %s)",
-                value_text,
-                first_text,
-                second_text
-            );
+            char *slice = ordered_builtin(source, cursor, end, "kofun_text_slice", "Int",
+                                          value_text, first_text, second_text, "", "\"\"");
             free(second_text);
             free(first_text);
             free(value_text);
             free(name);
-            return slice.data;
+            return slice;
         }
         if (
             open < end && token_equal(source, open, "(") &&
@@ -13669,18 +13864,12 @@ static char *emit_primary(
                 free(name);
                 return needle_text;
             }
-            Buffer found;
-            buffer_init(&found);
-            buffer_format(
-                &found,
-                "kofun_find(%s, %s)",
-                value_text,
-                needle_text
-            );
+            char *found = ordered_builtin(source, cursor, end, "kofun_find", "Text",
+                                          value_text, needle_text, NULL, "", "INT64_C(0)");
             free(needle_text);
             free(value_text);
             free(name);
-            return found.data;
+            return found;
         }
         /* The two bounded host operations share the normal two-argument
          * lowering. User declarations and lexical bindings take precedence. */
@@ -13707,20 +13896,24 @@ static char *emit_primary(
                 free(name);
                 return right_text;
             }
-            Buffer call;
-            buffer_init(&call);
+            char *call;
             if (strcmp(name, "stage2_same_file") == 0) {
-                buffer_format(&call, "kofun_same_file(%s, %s)", left_text, right_text);
+                call = ordered_builtin(source, cursor, end, "kofun_same_file", "Text",
+                                       left_text, right_text, NULL, "", "INT64_C(0)");
             } else {
                 char *slot = text_parameter_length_slot(source, hir, cursor, open, name);
-                buffer_format(&call, "kofun_unicode_scalar_at(%s, %s, %s%s)",
-                    left_text, right_text, slot ? "&" : "", slot ? slot : "NULL");
+                Buffer suffix;
+                buffer_init(&suffix);
+                buffer_format(&suffix, ", %s%s", slot ? "&" : "", slot ? slot : "NULL");
+                call = ordered_builtin(source, cursor, end, "kofun_unicode_scalar_at", "Int",
+                                       left_text, right_text, NULL, suffix.data, "INT64_C(0)");
+                free(suffix.data);
                 free(slot);
             }
             free(right_text);
             free(left_text);
             free(name);
-            return call.data;
+            return call;
         }
         /* #1780. The one-argument Text predicates the compiler's own source
          * uses. `is_xid_continue` pulls the pinned Unicode tables only when
@@ -13777,19 +13970,16 @@ static char *emit_primary(
                 free(name);
                 return needle_text;
             }
-            Buffer predicate;
-            buffer_init(&predicate);
-            buffer_format(
-                &predicate,
-                "kofun_%s(%s, %s)",
-                name,
-                value_text,
-                needle_text
-            );
+            Buffer fn;
+            buffer_init(&fn);
+            buffer_format(&fn, "kofun_%s", name);
+            char *predicate = ordered_builtin(source, cursor, end, fn.data, "Text",
+                                              value_text, needle_text, NULL, "", "false");
+            free(fn.data);
             free(needle_text);
             free(value_text);
             free(name);
-            return predicate.data;
+            return predicate;
         }
         Buffer output;
         buffer_init(&output);
@@ -14292,6 +14482,20 @@ static char *emit_primary(
         }
         int64_t argument = skip_trivia(source, token_end(source, open));
         int64_t arguments = 0;
+        /* Even a single computed argument can fail before entering the
+         * callee. Keep the binding that chose this call's ABI. */
+        bool lexical = lambda_open >= 0 || indirect;
+        int64_t declaration = -1;
+        char *zero = NULL;
+        Buffer tests;
+        buffer_init(&tests);
+        if (condition_needs_steps(source, cursor, end)) {
+            if (lexical) zero = owned_text("INT64_C(0)");
+            else {
+                declaration = function_start_named(source, name);
+                if (declaration >= 0) zero = ordered_call_zero(source, name);
+            }
+        }
         while (argument < end && !token_equal(source, argument, ")")) {
             int64_t bound = argument_end(source, argument);
             char *value = emit_argument(
@@ -14308,13 +14512,32 @@ static char *emit_primary(
              * diagnostic text was emitted inside the call, the compiler still
              * exited 0, and only `cc` reported the failure. */
             if (strncmp(value, "error[", 6) == 0) {
+                free(tests.data);
+                free(zero);
                 free(output.data);
                 free(callee_binding);
                 free(name);
                 return value;
             }
             if (arguments > 0) buffer_append(&output, ", ");
-            buffer_append(&output, value);
+            char *carrier = NULL;
+            if (zero && *zero && token_end(source, argument) < bound) {
+                if (lexical) carrier = owned_text("Int");
+                else if (callable_slot_type(source, declaration, arguments) < 0) {
+                    char *ty = function_parameter_type(source, name, arguments);
+                    if (call_slot_carried(source, ty) && !record_has_fixed_field(source, ty)) carrier = ty;
+                    else free(ty);
+                }
+            }
+            if (carrier) {
+                char *slot = ordered_slot(cursor, arguments);
+                ordered_capture(source, &tests, slot, carrier, value);
+                buffer_append(&output, slot);
+                free(slot);
+                free(carrier);
+            } else {
+                buffer_append(&output, value);
+            }
             free(value);
             ++arguments;
             int64_t separator = skip_trivia(source, bound);
@@ -14344,7 +14567,9 @@ static char *emit_primary(
         buffer_append(&output, ")");
         free(callee_binding);
         free(name);
-        return output.data;
+        char *result = ordered_apply(&tests, zero, output.data);
+        free(zero);
+        return result;
     }
     if (token_equal(source, cursor, "(")) {
         int64_t value_start = skip_trivia(source, token_end(source, cursor));
@@ -14667,6 +14892,8 @@ static char *emit_product(
         start
     );
     int64_t operator_start = skip_trivia(source, cursor);
+    int64_t key = operator_start < end && condition_needs_steps(source, start, end)
+        ? operator_start : -1;
     while (operator_start < end) {
         char *operator_text = token_copy(source, operator_start);
         int64_t right_start = skip_trivia(
@@ -14721,7 +14948,8 @@ static char *emit_product(
             } else if (strcmp(type, "Float") == 0) {
                 combined = format_two("kofun_float_multiply", emitted, right);
             } else {
-                combined = format_two("kofun_mul", emitted, right);
+                combined = ordered_binary(source, key, operator_start, skip_trivia(source, right_end) >= end,
+                                          "kofun_mul", emitted, right);
             }
         } else if (strcmp(operator_text, "/") == 0) {
             if (strcmp(type, "Decimal") == 0) {
@@ -14734,9 +14962,11 @@ static char *emit_product(
                 combined = format_two("kofun_float_divide", emitted, right);
             }
         } else if (strcmp(operator_text, "//") == 0) {
-            combined = format_two("kofun_floor_div", emitted, right);
+            combined = ordered_binary(source, key, operator_start, skip_trivia(source, right_end) >= end,
+                                          "kofun_floor_div", emitted, right);
         } else if (strcmp(operator_text, "%") == 0) {
-            combined = format_two("kofun_floor_mod", emitted, right);
+            combined = ordered_binary(source, key, operator_start, skip_trivia(source, right_end) >= end,
+                                          "kofun_floor_mod", emitted, right);
         }
         if (combined != emitted) free(emitted);
         free(right);
@@ -14775,6 +15005,8 @@ static char *emit_arithmetic_expression(
         start
     );
     int64_t operator_start = skip_trivia(source, cursor);
+    int64_t key = operator_start < end && condition_needs_steps(source, start, end)
+        ? operator_start : -1;
     while (operator_start < end) {
         char *operator_text = token_copy(source, operator_start);
         int64_t right_start = skip_trivia(
@@ -14841,7 +15073,8 @@ static char *emit_arithmetic_expression(
                         operator_start
                     );
                 }
-                combined = format_two("kofun_text_concat", emitted, right);
+                combined = ordered_binary(source, key, operator_start, skip_trivia(source, right_end) >= end,
+                                          "kofun_text_concat", emitted, right);
             } else if (strcmp(type, "Decimal") == 0) {
                 combined = format_two(
                     "kofun_decimal_value_add",
@@ -14851,7 +15084,8 @@ static char *emit_arithmetic_expression(
             } else if (strcmp(type, "Float") == 0) {
                 combined = format_two("kofun_float_add", emitted, right);
             } else {
-                combined = format_two("kofun_add", emitted, right);
+                combined = ordered_binary(source, key, operator_start, skip_trivia(source, right_end) >= end,
+                                          "kofun_add", emitted, right);
             }
         } else if (strcmp(operator_text, "-") == 0) {
             if (left_is_text || right_is_text) {
@@ -14872,7 +15106,8 @@ static char *emit_arithmetic_expression(
             } else if (strcmp(type, "Float") == 0) {
                 combined = format_two("kofun_float_subtract", emitted, right);
             } else {
-                combined = format_two("kofun_sub", emitted, right);
+                combined = ordered_binary(source, key, operator_start, skip_trivia(source, right_end) >= end,
+                                          "kofun_sub", emitted, right);
             }
         }
         if (combined != emitted) free(emitted);
@@ -17676,8 +17911,9 @@ static char *emit_bytes_mutation_call(
 ) {
     int64_t carriers = bytes_mutation_carriers(name);
     int64_t arity = builtin_arity(name);
-    Buffer rendered;
+    Buffer rendered, tests;
     buffer_init(&rendered);
+    buffer_init(&tests);
     int64_t argument = skip_trivia(source, token_end(source, open));
     char *destination = NULL;
     char *lender = NULL;
@@ -17715,6 +17951,7 @@ static char *emit_bytes_mutation_call(
             }
             if (resolved[0] == '\0') {
                 free(resolved);
+                free(tests.data);
                 free(rendered.data);
                 free(destination);
                 free(lender);
@@ -17723,6 +17960,7 @@ static char *emit_bytes_mutation_call(
             const char *required = bytes_mutation_required_access(name, index);
             if (field_view && strcmp(required, "edit") == 0) {
                 free(resolved);
+                free(tests.data);
                 free(rendered.data);
                 free(destination);
                 free(lender);
@@ -17752,6 +17990,7 @@ static char *emit_bytes_mutation_call(
             );
             free(slot.data);
             if (access != NULL) {
+                free(tests.data);
                 free(rendered.data);
                 free(destination);
                 free(lender);
@@ -17767,13 +18006,25 @@ static char *emit_bytes_mutation_call(
             lowered = emit_expression(source, hir, argument, argument_stop);
         }
         if (strncmp(lowered, "error[", 6) == 0) {
+            free(tests.data);
             free(rendered.data);
             free(destination);
             free(lender);
             return lowered;
         }
         if (index > 0) buffer_append(&rendered, ", ");
-        buffer_append(&rendered, lowered);
+        /* Keep validated carrier addresses. Only scalar operands can
+         * perform work before the mutation. */
+        if (index >= carriers && token_end(source, argument) < argument_stop) {
+            char *target = ordered_slot(call_start, index);
+            char *ty = hir_field(builtin_parameter_types(name), 0, (int)index);
+            ordered_capture(source, &tests, target, ty, lowered);
+            buffer_append(&rendered, target);
+            free(target);
+            free(ty);
+        } else {
+            buffer_append(&rendered, lowered);
+        }
         free(lowered);
         if (index + 1 < arity) {
             int64_t separator = skip_trivia(source, argument_stop);
@@ -17787,6 +18038,7 @@ static char *emit_bytes_mutation_call(
             call_start
         );
         if (refusal != NULL) {
+            free(tests.data);
             free(rendered.data);
             free(destination);
             free(lender);
@@ -17799,7 +18051,16 @@ static char *emit_bytes_mutation_call(
     buffer_init(&call);
     buffer_format(&call, "%s(%s)", name, rendered.data);
     free(rendered.data);
-    return call.data;
+    const char *result = builtin_return_type(name);
+    if (tests.length && result && !strcmp(result, "Void")) {
+        Buffer discard;
+        buffer_init(&discard);
+        buffer_format(&discard, "(void)%s", call.data);
+        free(call.data);
+        return ordered_apply(&tests, "(void)0", discard.data);
+    }
+    const char *zero = result && !strcmp(result, "Text") ? "\"\"" : "INT64_C(0)";
+    return ordered_apply(&tests, zero, call.data);
 }
 
 /*
@@ -28716,7 +28977,7 @@ static char *lower_record_binding(
             c_field,
             field_value
         );
-        if (staged && strcmp(expected, "Int"))
+        if ((staged && strcmp(expected, "Int")) || (!staged && token_end(source, value) < end))
             buffer_format(&emitted, "    if (kofun_failed) return %s;\n", eval->failure);
         free(c_field);
         free(field_value);
@@ -34416,7 +34677,7 @@ static char *lower_body_with_workspace(
 #undef failure_with_release
 #undef bytes_comma
 #undef bytes_cleanup
-    return emitted.data;
+    return open == function_open ? ordered_body(emitted.data) : emitted.data;
 }
 
 /* Both lifted expression forms still have an Int result ABI. */
@@ -34537,6 +34798,9 @@ static char *emit_lifted_lambdas(
             hir,
             open
         );
+        Buffer locals;
+        buffer_init(&locals);
+        ordered_locals(value, &locals);
         buffer_format(
             prototypes,
             "static int64_t kofun_lambda_%s(%s);\n",
@@ -34546,7 +34810,7 @@ static char *emit_lifted_lambdas(
         buffer_format(
             bodies,
             "static int64_t kofun_lambda_%s(%s) {\n"
-            "%s"
+            "%s%s"
             "    {\n"
             "        int64_t kofun_result = %s;\n"
             "        if (kofun_failed) return 0;\n"
@@ -34555,9 +34819,10 @@ static char *emit_lifted_lambdas(
             "}\n",
             binding_id,
             c_parameters,
-            temporaries,
+            temporaries, locals.data,
             value
         );
+        free(locals.data);
         free(temporaries);
         free(value);
         free(signature.data);
@@ -34718,10 +34983,13 @@ static char *emit_lifted_argument_lambdas(
                     hir,
                     cursor
                 );
+                Buffer locals;
+                buffer_init(&locals);
+                ordered_locals(value, &locals);
                 buffer_format(
                     bodies,
                     "static int64_t %s(%s) {\n"
-                    "%s"
+                    "%s%s"
                     "    {\n"
                     "        int64_t kofun_result = %s;\n"
                     "        if (kofun_failed) return 0;\n"
@@ -34730,9 +34998,10 @@ static char *emit_lifted_argument_lambdas(
                     "}\n",
                     name,
                     c_parameters,
-                    temporaries,
+                    temporaries, locals.data,
                     value
                 );
+                free(locals.data);
                 free(temporaries);
             }
             free(name);

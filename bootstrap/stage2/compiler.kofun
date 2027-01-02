@@ -6444,6 +6444,109 @@ fn call_slot_zero(source: Text, carrier: Text) -> Text {
     return "INT64_C(0)"
 }
 
+# #1981. A nested expression can run inside a loop, a fallback or a
+# short-circuited condition. Keep every assignment there. Only its automatic
+# storage belongs in the function prologue. Carry the declaration with the
+# selected expression: validation can discard a rendering (e.g. #1960).
+# The private line cannot occur in a source literal, whose newline is escaped.
+fn ordered_body(body: Text) -> Text {
+    let tag = "\n@slot "
+    let mut at = find(body, tag)
+    if at < 0 { return body }
+    let mut cursor = 0
+    let mut locals = ""
+    let mut code = ""
+    while at >= 0 {
+        let start = at + len(tag)
+        let end = capture_line_end(body, start)
+        locals = locals + "    " + text_slice(body, start, end) + "\n"
+        code = code + text_slice(body, cursor, at)
+        cursor = end + 1
+        at = text_find_from(body, tag, cursor)
+    }
+    return locals + code + text_slice(body, cursor, len(body))
+}
+
+fn ordered_call_zero(source: Text, callee: Text) -> Text {
+    let ty = function_return_type(source, callee)
+    if ty == "Int" && optional_int_result(source, callee) { return "KOFUN_OPTIONAL_INT_NONE" }
+    if ty == "Bool" { return "false" }
+    if ty == "Void" { return "(void)0" }
+    if ty == "Bytes" { return "KOFUN_BYTES_EMPTY" }
+    if call_slot_carried(source, ty) { return call_slot_zero(source, ty) }
+    return ""
+}
+
+fn ordered_slot(site: Int, index: Int) -> Text {
+    return "kofun_step_" + to_text(site) + "_" + to_text(index)
+}
+
+# The comma operator completes one operand before testing failure.
+# Short-circuit OR then skips the remaining operands and the operation.
+fn ordered_store(tests: Text, slot: Text, value: Text) -> Text {
+    let step = "(" + slot + " = " + value + "), kofun_failed"
+    if tests == "" { return step }
+    return tests + " || (" + step + ")"
+}
+
+fn ordered_capture(source: Text, tests: Text, slot: Text, ty: Text, value: Text) -> Text {
+    let mut decl = "int64_t "
+    if ty != "Int" { decl = call_slot_declaration_prefix(source, ty) }
+    return ordered_store(tests, "\n@slot " + decl + slot + ";\n" + slot, value)
+}
+
+fn ordered_apply(tests: Text, zero: Text, value: Text) -> Text {
+    if tests == "" { return value }
+    return "(" + tests + " ? " + zero + " : " + value + ")"
+}
+
+# The scalar builtins here take a Text subject. A third operand, if
+# present, is the Int end of a slice. The length cache is never an operand.
+fn ordered_builtin(source: Text, at: Int, end: Int, name: Text, ty: Text,
+                   subject: Text, second: Text, last: Text, suffix: Text, zero: Text) -> Text {
+    let spill = condition_needs_steps(source, at, end)
+    let mut tests = ""
+    let mut args = ""
+    let mut index = 0
+    while index < 3 {
+        let mut value = subject
+        let mut kind = "Text"
+        if index == 1 { value = second kind = ty }
+        if index == 2 { value = last kind = "Int" }
+        if value == "" { break }
+        if index > 0 { args = args + ", " }
+        if spill {
+            let target = ordered_slot(at, index)
+            tests = ordered_capture(source, tests, target, kind, value)
+            args = args + target
+        } else { args = args + value }
+        index = index + 1
+    }
+    return ordered_apply(tests, zero, name + "(" + args + suffix + ")")
+}
+
+# Keep the sum/product iterative. Each precedence level uses two
+# automatic slots, independent of the number of operators.
+fn ordered_binary(source: Text, key: Int, op: Int, last: Bool,
+                  name: Text, left: Text, right: Text) -> Text {
+    if key < 0 { return name + "(" + left + ", " + right + ")" }
+    let a = ordered_slot(key, 0)
+    let b = ordered_slot(key, 1)
+    let mut ty = "Int"
+    let mut zero = "INT64_C(0)"
+    if name == "kofun_text_concat" { ty = "Text" zero = "\"\"" }
+    let mut tests = ""
+    if key == op {
+        tests = ordered_capture(source, "", a, ty, left)
+        tests = ordered_capture(source, tests, b, ty, right)
+    } else {
+        tests = ordered_store(left, b, right)
+    }
+    let result = name + "(" + a + ", " + b + ")"
+    if last { return ordered_apply(tests, zero, result) }
+    return ordered_store(tests, a, result)
+}
+
 # One shape predicate owns both fixed-slot call paths. The `labelled` mode is
 # load-bearing: #1113 consolidates their mechanism without changing either
 # accepted boundary. Labelled calls use the full call-slot carrier vocabulary
@@ -7334,6 +7437,7 @@ fn emit_bytes_mutation_call(
     let carriers = bytes_mutation_carriers(name)
     let arity = builtin_arity(name)
     let mut rendered = ""
+    let mut tests = ""
     let mut index = 0
     let mut argument = skip_trivia(source, token_end(source, open))
     let mut destination = ""
@@ -7412,7 +7516,14 @@ fn emit_bytes_mutation_call(
         if index > 0 {
             rendered = rendered + ", "
         }
-        rendered = rendered + lowered
+        # Keep the validated carrier addresses. Only scalar operands can
+        # perform work before the mutation.
+        if index >= carriers && token_end(source, argument) < argument_stop {
+            let target = ordered_slot(call_start, index)
+            let ty = hir_field(builtin_parameter_types(name), 0, index)
+            tests = ordered_capture(source, tests, target, ty, lowered)
+            rendered = rendered + target
+        } else { rendered = rendered + lowered }
         index = index + 1
         if index < arity {
             let separator = skip_trivia(source, argument_stop)
@@ -7429,7 +7540,12 @@ fn emit_bytes_mutation_call(
             return refusal
         }
     }
-    return name + "(" + rendered + ")"
+    let mut zero = "INT64_C(0)"
+    if tests != "" && builtin_return_type(name) == "Void" {
+        return ordered_apply(tests, "(void)0", "(void)" + name + "(" + rendered + ")")
+    }
+    if builtin_return_type(name) == "Text" { zero = "\"\"" }
+    return ordered_apply(tests, zero, name + "(" + rendered + ")")
 }
 
 # #1315. The one refusal this backend owns, in one place on each half of the
@@ -7698,7 +7814,10 @@ fn emit_fixed_slot_call(
 ) -> Text {
     let declaration = function_start_named(source, callee)
     let parameter_count_value = parameter_count(source, declaration)
-    let mut emitted = "("
+    let mut tests = ""
+    let zero = ordered_call_zero(source, callee)
+    let guarded = zero != "" && (condition_needs_steps(source, call_start, end) ||
+                                 pipeline_subject_for_call(source, call_start) >= 0)
     let mut argument = skip_trivia(source, token_end(source, open))
     if mc_argument_plan(source, hir, open, parameter_count_value) { argument = end }
     let mut source_index = 0
@@ -7725,8 +7844,9 @@ fn emit_fixed_slot_call(
         if starts_with(subject_value, "error[") {
             return subject_value
         }
-        emitted = emitted + "(kofun_call_arg_" + to_text(call_start) +
-            "_0 = " + subject_value + "), "
+        let target = "kofun_call_arg_" + to_text(call_start) + "_0"
+        if guarded { tests = ordered_store(tests, target, subject_value) }
+        else { tests = tests + "(" + target + " = " + subject_value + "), " }
         source_index = 1
     }
     while (labelled || source_index < parameter_count_value) &&
@@ -7762,9 +7882,9 @@ fn emit_fixed_slot_call(
         if starts_with(value, "error[") {
             return value
         }
-        emitted = emitted + "(kofun_call_arg_" +
-            to_text(call_start) + "_" + to_text(slot) + " = " + value +
-            "), "
+        let target = "kofun_call_arg_" + to_text(call_start) + "_" + to_text(slot)
+        if guarded { tests = ordered_store(tests, target, value) }
+        else { tests = tests + "(" + target + " = " + value + "), " }
         source_index = source_index + 1
         let separator = skip_trivia(source, bound)
         if separator < end && token_text(source, separator) == "," {
@@ -7773,7 +7893,7 @@ fn emit_fixed_slot_call(
             argument = separator
         }
     }
-    emitted = emitted + "kofun_fn_" + c_identifier_name(callee) + "("
+    let mut emitted = "kofun_fn_" + c_identifier_name(callee) + "("
     # The trailing lambda occupies the final slot as a lifted function's
     # address. It reserves no carrier: there is no evaluation to sequence ahead
     # of the ABI vector, and its C type is a function pointer rather than the
@@ -7793,7 +7913,8 @@ fn emit_fixed_slot_call(
         }
         slot = slot + 1
     }
-    return emitted + "))"
+    if guarded && tests != "" { return ordered_apply(tests, zero, emitted + ")") }
+    return "(" + tests + emitted + "))"
 }
 
 # Reserve the fixed carrier slots before any statement in the containing
@@ -8226,15 +8347,14 @@ fn emit_list_int_literal(
         return "error[E2S157]: List[Int] literal capacity is 64 elements at byte " +
         to_text(open)
     }
-    if count == 0 {
-        return "((KofunIntList)(const void *)&(const struct { " +
-        "uint64_t length; }){UINT64_C(0)})"
-    }
+    let empty = "((KofunIntList)(const void *)&(const struct { uint64_t length; }){UINT64_C(0)})"
+    if count == 0 { return empty }
     let mut emitted = "((KofunIntList)(const void *)&(const struct { " +
     "uint64_t length; int64_t elements[" + to_text(count) +
     "]; }){UINT64_C(" + to_text(count) + "), {"
     let mut element = skip_trivia(source, token_end(source, open))
     let staged = mc_list_plan(source, hir, open)
+    let mut tests = ""
     let mut index = 0
     while index < count {
         let bound = expression_end(source, element)
@@ -8255,12 +8375,18 @@ fn emit_list_int_literal(
         if index > 0 {
             emitted = emitted + ", "
         }
-        emitted = emitted + value
+        if !staged && count > 1 && token_end(source, element) < bound {
+            let slot = ordered_slot(open, index)
+            tests = ordered_capture(source, tests, slot, "Int", value)
+            emitted = emitted + slot
+        } else {
+            emitted = emitted + value
+        }
         index = index + 1
         let separator = skip_trivia(source, bound)
         element = skip_trivia(source, token_end(source, separator))
     }
-    return emitted + "}})"
+    return ordered_apply(tests, empty, emitted + "}})")
 }
 
 # #1803. A list of Text is a fixed-capacity value, not the `chars` view: each
@@ -8282,13 +8408,13 @@ fn emit_text_list_literal(
         to_text(open)
     }
     let with_args = source_calls_builtin(source, hir, "args")
-    if count == 0 {
-        if with_args { return "((KofunTextList){UINT64_C(0), {NULL}, NULL})" }
-        return "((KofunTextList){UINT64_C(0), {NULL}})"
-    }
+    let mut empty = "((KofunTextList){UINT64_C(0), {NULL}})"
+    if with_args { empty = "((KofunTextList){UINT64_C(0), {NULL}, NULL})" }
+    if count == 0 { return empty }
     let mut emitted = "((KofunTextList){UINT64_C(" + to_text(count) + "), {"
     let mut element = skip_trivia(source, token_end(source, open))
     let staged = mc_list_plan(source, hir, open)
+    let mut tests = ""
     let mut index = 0
     while index < count {
         let bound = expression_end(source, element)
@@ -8313,13 +8439,19 @@ fn emit_text_list_literal(
         if index > 0 {
             emitted = emitted + ", "
         }
-        emitted = emitted + value
+        if !staged && count > 1 && token_end(source, element) < bound {
+            let slot = ordered_slot(open, index)
+            tests = ordered_capture(source, tests, slot, "Text", value)
+            emitted = emitted + slot
+        } else {
+            emitted = emitted + value
+        }
         index = index + 1
         let separator = skip_trivia(source, bound)
         element = skip_trivia(source, token_end(source, separator))
     }
-    if with_args { return emitted + "}, NULL})" }
-    return emitted + "}})"
+    if with_args { return ordered_apply(tests, empty, emitted + "}, NULL})") }
+    return ordered_apply(tests, empty, emitted + "}})")
 }
 
 # A list literal can infer its carrier without a List[T] token in the source.
@@ -8645,6 +8777,12 @@ fn emit_int_bit_chain(
         let mut argument = skip_trivia(source, token_end(source, open))
         let mut arguments = 0
         let mut rendered = ""
+        let mut tests = ""
+        if arity > 0 && condition_needs_steps(source, start, close) {
+            let subject = ordered_slot(dot, 0)
+            tests = ordered_capture(source, tests, subject, "Int", emitted)
+            emitted = subject
+        }
         while argument < close && token_text(source, argument) != ")" {
             let bound = argument_end(source, argument)
             if bound < 0 {
@@ -8689,7 +8827,13 @@ fn emit_int_bit_chain(
             if starts_with(value, "error[") {
                 return value
             }
-            rendered = rendered + ", " + value
+            if tests != "" {
+                let target = ordered_slot(dot, arguments + 1)
+                tests = ordered_capture(source, tests, target, "Int", value)
+                rendered = rendered + ", " + target
+            } else {
+                rendered = rendered + ", " + value
+            }
             arguments = arguments + 1
             let separator = skip_trivia(source, bound)
             if separator < close && token_text(source, separator) == "," {
@@ -8718,7 +8862,8 @@ fn emit_int_bit_chain(
                 name_at
             )
         }
-        emitted = "kofun_bit_" + name + "(" + emitted + rendered + ")"
+        let call = "kofun_bit_" + name + "(" + emitted + rendered + ")"
+        emitted = ordered_apply(tests, "INT64_C(0)", call)
         cursor = close
     }
     return emitted
@@ -8727,7 +8872,7 @@ fn emit_int_bit_chain(
 # The generated C call uses source-ordered spills, including nested calls.
 fn emit_text_replace(source: Text, hir: Text, call: Int, open: Int) -> Text {
     let slots = "kofun_replace_args_" + to_text(call)
-    let mut emitted = "("
+    let mut tests = ""
     let mut argument = skip_trivia(source, token_end(source, open))
     let mut index = 0
     while index < 3 {
@@ -8737,14 +8882,15 @@ fn emit_text_replace(source: Text, hir: Text, call: Int, open: Int) -> Text {
         }
         let value = emit_expression(source, hir, argument, bound)
         if starts_with(value, "error[") { return value }
-        emitted = emitted + slots + "[" + to_text(index) + "] = " + value + ", "
+        tests = ordered_store(tests, slots + "[" + to_text(index) + "]", value)
         if index < 2 {
             let comma = skip_trivia(source, bound)
             argument = skip_trivia(source, token_end(source, comma))
         }
         index = index + 1
     }
-    return emitted + "kofun_text_replace(" + slots + "[0], " + slots + "[1], " + slots + "[2]))"
+    let call_value = "kofun_text_replace(" + slots + "[0], " + slots + "[1], " + slots + "[2])"
+    return ordered_apply(tests, "\"\"", call_value)
 }
 
 # #1868. The refusal for a member written after a receiver that is not a bare
@@ -8913,7 +9059,7 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             return "kofun_text_list_index(" + receiver + ", " + index + ")"
         }
         let temporary = "kofun_char_receiver_" + to_text(call)
-        return "(" + temporary + " = " + receiver + ", kofun_char_list_index(" +
+        return "(" + temporary + " = " + receiver + ", kofun_failed ? \"\" : kofun_char_list_index(" +
             temporary + ", " + index + "))"
     }
     let member_refusal = unlowered_member_error(source, hir, cursor, end)
@@ -9121,7 +9267,8 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             let value = emit_expression(
                 source, hir, argument, argument_end(source, argument))
             if starts_with(value, "error[") { return value }
-            return "kofun_read_text(" + value + ")"
+            return ordered_builtin(source, cursor, end, "kofun_read_text", "",
+                                   value, "", "", "", "\"\"")
         }
         # `write_text(path, value)` writes the bounded Text to the path. The
         # helper refuses a path it cannot open for writing, by name, and the
@@ -9138,7 +9285,8 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             let value_text = emit_expression(
                 source, hir, value, argument_end(source, value))
             if starts_with(value_text, "error[") { return value_text }
-            return "kofun_write_text(" + path_text + ", " + value_text + ")"
+            return ordered_builtin(source, cursor, end, "kofun_write_text", "Text",
+                                   path_text, value_text, "", "", "(void)0")
         }
         if open < end && token_text(source, open) == "(" && name == "len" &&
            call_resolves_to_builtin(source, hir, cursor, name) {
@@ -9261,6 +9409,12 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             if starts_with(length, "error[") {
                 return length
             }
+            if token_end(source, requested) < argument_end(source, requested) {
+                let size = ordered_slot(cursor, 1)
+                let tests = ordered_capture(source, "", size, "Int", length)
+                let call = "stage2_bytes_assign_zeroed(" + carrier + ", " + size + ")"
+                return ordered_apply(tests, "(void)0", "(void)" + call)
+            }
             return "stage2_bytes_assign_zeroed(" + carrier + ", " +
                 length + ")"
         }
@@ -9319,7 +9473,8 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             if starts_with(rendered, "error[") {
                 return rendered
             }
-            return "stage2_command_stderr(" + rendered + ")"
+            return ordered_builtin(source, cursor, end, "stage2_command_stderr", "",
+                                   rendered, "", "", "", "INT64_C(0)")
         }
         # `to_text(Int)` lowers beside `len`, the other one-argument builtin
         # the ordinary Core path emits directly.
@@ -9361,8 +9516,8 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             if starts_with(to, "error[") {
                 return to
             }
-            return "kofun_text_slice(" + subject + ", " + from + ", " + to +
-            ")"
+            return ordered_builtin(source, cursor, end, "kofun_text_slice", "Int",
+                                   subject, from, to, "", "\"\"")
         }
         # `find(Text, Text)` is the byte-offset search the compiler's own
         # source uses; the Core prelude's helper answers the first index or -1.
@@ -9382,7 +9537,8 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             if starts_with(needle_value, "error[") {
                 return needle_value
             }
-            return "kofun_find(" + subject + ", " + needle_value + ")"
+            return ordered_builtin(source, cursor, end, "kofun_find", "Text",
+                                   subject, needle_value, "", "", "INT64_C(0)")
         }
         # Both host operations have two arguments. Resolve the call first so
         # an ordinary declaration or lexical binding can shadow either name.
@@ -9403,13 +9559,14 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
                 return right_text
             }
             if name == "stage2_same_file" {
-                return "kofun_same_file(" + left_text + ", " + right_text + ")"
+                return ordered_builtin(source, cursor, end, "kofun_same_file", "Text",
+                                       left_text, right_text, "", "", "INT64_C(0)")
             }
             let slot = text_parameter_length_slot(source, hir, cursor, open, name)
             let mut known = "NULL"
             if len(slot) > 0 { known = "&" + slot }
-            return "kofun_unicode_scalar_at(" + left_text + ", " + right_text +
-                ", " + known + ")"
+            return ordered_builtin(source, cursor, end, "kofun_unicode_scalar_at", "Int",
+                                   left_text, right_text, "", ", " + known, "INT64_C(0)")
         }
         # #1780. The one-argument Text predicates the compiler's own source
         # uses. `is_xid_continue` pulls the pinned Unicode tables only when
@@ -9443,8 +9600,8 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             if starts_with(needle_value, "error[") {
                 return needle_value
             }
-            return "kofun_" + name + "(" + subject + ", " +
-            needle_value + ")"
+            return ordered_builtin(source, cursor, end, "kofun_" + name, "Text",
+                                   subject, needle_value, "", "", "false")
         }
         if open >= end || token_text(source, open) != "(" {
             let binding_id = hir_use_binding_id(hir, cursor)
@@ -9731,6 +9888,19 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
         }
         let mut argument = skip_trivia(source, token_end(source, open))
         let mut arguments = 0
+        # A lone computed argument can fail before the callee runs. This path
+        # also handles calls that do not need the fixed-slot ABI projection.
+        let lexical = lambda_open >= 0 || indirect
+        let mut zero = ""
+        let mut tests = ""
+        let mut declaration = -1
+        if condition_needs_steps(source, cursor, end) {
+            if lexical { zero = "INT64_C(0)" }
+            else {
+                declaration = function_start_named(source, name)
+                if declaration >= 0 { zero = ordered_call_zero(source, name) }
+            }
+        }
         while argument < end && token_text(source, argument) != ")" {
             let bound = argument_end(source, argument)
             let argument_value = emit_argument(
@@ -9752,7 +9922,19 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             if arguments > 0 {
                 emitted = emitted + ", "
             }
-            emitted = emitted + argument_value
+            let mut carrier = ""
+            if zero != "" && token_end(source, argument) < bound {
+                if lexical { carrier = "Int" }
+                else if callable_slot_type(source, declaration, arguments) < 0 {
+                    let ty = function_parameter_type(source, name, arguments)
+                    if call_slot_carried(source, ty) && !record_has_fixed_field(source, ty) { carrier = ty }
+                }
+            }
+            if carrier != "" {
+                let slot = ordered_slot(cursor, arguments)
+                tests = ordered_capture(source, tests, slot, carrier, argument_value)
+                emitted = emitted + slot
+            } else { emitted = emitted + argument_value }
             arguments = arguments + 1
             let separator = skip_trivia(source, bound)
             if separator < end && token_text(source, separator) == "," {
@@ -9778,7 +9960,7 @@ fn emit_primary(source: Text, hir: Text, start: Int, end: Int) -> Text {
             append_captures(
                 lambda_captures(source, hir, lambda_open), arguments, "")
         }
-        return emitted + ")"
+        return ordered_apply(tests, zero, emitted + ")")
     }
     if token_text(source, cursor) == "(" {
         let value_start = skip_trivia(source, token_end(source, cursor))
@@ -10008,6 +10190,8 @@ fn emit_product(source: Text, hir: Text, start: Int, end: Int) -> Text {
         start
     )
     let mut operator_start = skip_trivia(source, cursor)
+    let mut key = -1
+    if operator_start < end && condition_needs_steps(source, start, end) { key = operator_start }
     while operator_start < end {
         let operator = token_text(source, operator_start)
         let right_start = skip_trivia(
@@ -10050,7 +10234,8 @@ fn emit_product(source: Text, hir: Text, start: Int, end: Int) -> Text {
                 emitted = "kofun_float_multiply(" + emitted +
                 ", " + right + ")"
             } else {
-                emitted = "kofun_mul(" + emitted + ", " + right + ")"
+                emitted = ordered_binary(source, key, operator_start, skip_trivia(source, right_end) >= end,
+                                         "kofun_mul", emitted, right)
             }
         } else if operator == "/" {
             if value_type == "Decimal" {
@@ -10061,9 +10246,11 @@ fn emit_product(source: Text, hir: Text, start: Int, end: Int) -> Text {
                 ", " + right + ")"
             }
         } else if operator == "//" {
-            emitted = "kofun_floor_div(" + emitted + ", " + right + ")"
+            emitted = ordered_binary(source, key, operator_start, skip_trivia(source, right_end) >= end,
+                                         "kofun_floor_div", emitted, right)
         } else if operator == "%" {
-            emitted = "kofun_floor_mod(" + emitted + ", " + right + ")"
+            emitted = ordered_binary(source, key, operator_start, skip_trivia(source, right_end) >= end,
+                                         "kofun_floor_mod", emitted, right)
         }
         cursor = right_end
         operator_start = skip_trivia(source, cursor)
@@ -10098,6 +10285,8 @@ fn emit_arithmetic_expression(
         start
     )
     let mut operator_start = skip_trivia(source, cursor)
+    let mut key = -1
+    if operator_start < end && condition_needs_steps(source, start, end) { key = operator_start }
     while operator_start < end {
         let operator = token_text(source, operator_start)
         let right_start = skip_trivia(
@@ -10147,7 +10336,8 @@ fn emit_arithmetic_expression(
                     "or matching numeric operands at byte " +
                     to_text(operator_start)
                 }
-                emitted = "kofun_text_concat(" + emitted + ", " + right + ")"
+                emitted = ordered_binary(source, key, operator_start, skip_trivia(source, right_end) >= end,
+                                         "kofun_text_concat", emitted, right)
             } else if value_type == "Decimal" {
                 emitted = "kofun_decimal_value_add(" + emitted +
                 ", " + right + ")"
@@ -10155,7 +10345,8 @@ fn emit_arithmetic_expression(
                 emitted = "kofun_float_add(" + emitted +
                 ", " + right + ")"
             } else {
-                emitted = "kofun_add(" + emitted + ", " + right + ")"
+                emitted = ordered_binary(source, key, operator_start, skip_trivia(source, right_end) >= end,
+                                         "kofun_add", emitted, right)
             }
         } else if operator == "-" {
             if left_is_text || right_is_text {
@@ -10168,7 +10359,8 @@ fn emit_arithmetic_expression(
                 emitted = "kofun_float_subtract(" + emitted +
                 ", " + right + ")"
             } else {
-                emitted = "kofun_sub(" + emitted + ", " + right + ")"
+                emitted = ordered_binary(source, key, operator_start, skip_trivia(source, right_end) >= end,
+                                         "kofun_sub", emitted, right)
             }
         }
         left_is_text = left_is_text && right_is_text
@@ -20186,7 +20378,9 @@ fn lower_record_binding(
         }
         emitted = emitted + "    k_b" + binding_id + "." +
         record_c_field_name(field) + " = " + field_value + ";\n"
-        if staged && expected != "Int" { emitted = emitted + "    if (kofun_failed) return " + failure + ";\n" }
+        if (staged && expected != "Int") || (!staged && token_end(source, value) < end) {
+            emitted = emitted + "    if (kofun_failed) return " + failure + ";\n"
+        }
         let separator = skip_trivia(source, end)
         if separator < close && token_text(source, separator) == "," {
             cursor = skip_trivia(source, token_end(source, separator))
@@ -23527,6 +23721,7 @@ fn lower_body(
     if !returned && !append_default {
         emitted = emitted + fixed_release
     }
+    if open == function_open { emitted = ordered_body(emitted) }
     if report_exit { return flat_match_code(returned, emitted) }
     return emitted
 }
@@ -23631,12 +23826,12 @@ fn emit_lifted_lambdas(source: Text, hir: Text, bodies: Bool) -> Text {
                     "static int64_t kofun_lambda_" + binding_id +
                     "(" + signature + ") {\n" +
                     emit_fixed_slot_call_temporaries(source, hir, open) +
-                    "    {\n" +
+                    ordered_body("    {\n" +
                     "        int64_t kofun_result = " +
                     value + ";\n" +
                     "        if (kofun_failed) return 0;\n" +
                     "        return kofun_result;\n" +
-                    "    }\n" +
+                    "    }\n") +
                     "}\n"
                 } else {
                     emitted = emitted +
@@ -23745,12 +23940,12 @@ fn emit_lifted_argument_lambdas(
                     emitted = emitted +
                     "static int64_t " + name + "(" + signature + ") {\n" +
                     emit_fixed_slot_call_temporaries(source, hir, cursor) +
-                    "    {\n" +
+                    ordered_body("    {\n" +
                     "        int64_t kofun_result = " +
                     value + ";\n" +
                     "        if (kofun_failed) return 0;\n" +
                     "        return kofun_result;\n" +
-                    "    }\n" +
+                    "    }\n") +
                     "}\n"
                 }
             } else {
