@@ -46,7 +46,7 @@ else.
 
 Before the first merge of a named, ordered release queue, the release owner
 posts a tracker-visible `FREEZE` naming the owner, target tag, starting `main`
-SHA, and queue. The freeze takes effect when that post is visible and lasts
+SHA, queue, expiry, and fallback owner. The freeze takes effect when that post is visible and lasts
 through publication and verification of the tag, assets, digests, and final
 notes. Only the named owner may write `main`, `VERSION`, a tag, or the release
 during that window. A successor may do so only after a tracker-visible handoff
@@ -56,6 +56,40 @@ The owner ends the window with a tracker-visible `THAW` that names the exact
 final commit SHA, exact tag ref, and published release URL, after completing
 the postconditions in steps 4 and 5. A timeout, a green branch, or a pushed tag
 does not imply a thaw.
+
+**Expiry and fallback.** A `FREEZE` states when it expires, with date, time, and
+zone, and names a fallback owner whose acceptance is tracker-visible when the
+freeze is posted. Reaching the expiry does not end the window. It lets the
+fallback owner act: they either post that they are now the release owner, or
+post an `ABORT`. Until one of those posts, the window stays as it was, so an
+owner who comes back late does not find `main` already moving.
+
+**Ending without a release.** An `ABORT` ends a window that has no tag. The
+release owner may post it, the fallback owner may after the expiry, and the
+repository owner may at any time. It states that `main`, `VERSION`, and the tag
+set are unchanged since the starting SHA, or lists the commits that landed, and
+it says that the release owner is released.
+
+Post these two with every field filled in:
+
+```markdown
+## FREEZE
+
+- owner:
+- target tag: `refs/tags/vMAJOR.MINOR.PATCH-seed`
+- starting `main` SHA:
+- expires: YYYY-MM-DD HH:MM (zone)
+- fallback owner:
+- queue:
+```
+
+```markdown
+## ABORT
+
+- posted by:
+- `main`, `VERSION`, tags: unchanged since the starting SHA / landed commits:
+- released owner:
+```
 
 ## Procedure
 

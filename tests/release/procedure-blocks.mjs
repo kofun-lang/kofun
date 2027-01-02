@@ -173,6 +173,46 @@ function unguarded(statement) {
     return true
 }
 
+/* ---------------------------------------------- the posts that open and close */
+
+/*
+ * A window whose owner stops can only be ended if the FREEZE said when somebody
+ * else may act and who that is (#1860, measured on #1817). The templates are
+ * what an owner copies, so the fields are required of the templates.
+ */
+const TEMPLATE_FIELDS = {
+    FREEZE: ['owner', 'target tag', 'starting `main` SHA', 'expires', 'fallback owner', 'queue'],
+    ABORT: ['posted by', '`main`, `VERSION`, tags', 'released owner'],
+}
+
+function missingTemplateFields(markdown) {
+    const templates = [...markdown.matchAll(/^```markdown\n([\s\S]*?)^```$/gm)].map((m) => m[1])
+    return Object.entries(TEMPLATE_FIELDS).flatMap(([name, fields]) => {
+        const template = templates.find((body) => body.startsWith(`## ${name}\n`))
+        if (template === undefined) return [`no \`${name}\` template`]
+        return fields
+            .filter((field) => !template.includes(`\n- ${field}:`))
+            .map((field) => `the \`${name}\` template has no \`${field}\` line`)
+    })
+}
+
+{
+    const documented = readFileSync(join(ROOT, DOC), 'utf8')
+    for (const field of ['expires', 'fallback owner']) {
+        const without = documented.replace(new RegExp(`^- ${field}:.*\\n`, 'm'), '')
+        if (missingTemplateFields(without).length !== 1) {
+            fail(`the template rule missed a FREEZE without its \`${field}\` line`)
+        }
+    }
+    const missing = missingTemplateFields(documented)
+    for (const problem of missing) fail(`${DOC}: ${problem}`)
+    if (failures === 0 && missing.length === 0) {
+        process.stdout.write(
+            `PASS: the FREEZE template names an expiry and a fallback owner, and ${DOC} has an ABORT template\n`,
+        )
+    }
+}
+
 /* ------------------------------------------------------- both directions first */
 
 const MUST_CATCH = [
