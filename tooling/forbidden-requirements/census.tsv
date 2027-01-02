@@ -167,7 +167,7 @@ cc	invoke	2	required-today	required	tests/conformance/authority-entrypoint/run.s
 cc	invoke	1	required-today	required	tests/conformance/backends/c11-stage1.sh
 cc	invoke	1	required-today	required	tests/conformance/backends/c11-stage2.sh
 cc	invoke	6	required-today	required	tests/conformance/bytes-carrier/run.sh
-cc	invoke	7	required-today	required	tests/conformance/bytes-mutation/run.sh
+cc	invoke	8	required-today	required	tests/conformance/bytes-mutation/run.sh
 cc	invoke	2	required-today	required	tests/conformance/bytes-read-file/run.sh
 cc	invoke	1	required-today	required	tests/conformance/bytes-read-stream/run.sh
 cc	invoke	5	required-today	required	tests/conformance/bytes-text/run.sh
@@ -372,6 +372,7 @@ node	invoke	1	required-today	required	tests/conformance/authority-carrier/run.sh
 node	invoke	1	required-today	required	tests/conformance/authority-entrypoint/run.sh
 node	invoke	1	required-today	required	tests/conformance/authority-structural-kind/run.sh
 node	invoke	1	required-today	unknown	tests/conformance/backends/wasm32-node.sh
+node	invoke	1	required-today	required	tests/conformance/bytes-mutation/run.sh
 node	invoke	2	required-today	required	tests/conformance/bytes-read-stream/run.sh
 node	invoke	2	required-today	required	tests/conformance/call-arguments/run.sh
 node	invoke	3	required-today	required	tests/conformance/callable-purity/run.sh

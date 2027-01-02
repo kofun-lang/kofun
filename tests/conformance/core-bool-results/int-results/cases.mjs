@@ -371,14 +371,10 @@ fn main() -> Int {
     source: [mark, 'fn main() -> Int {',
       '    print(mark(1).and(mark(2)))',
       '    print(mark(3).wrapping_add(mark(4), mark(5)))',
-      '    let data = stage2_bytes_empty()',
-      '    stage2_bytes_assign_zeroed(data, mark(1))',
-      '    stage2_bytes_byte_set(data, mark(0), mark(65))',
-      '    print(stage2_bytes_byte_at(data, 0))',
       '    return 0',
       '}',
     ].join('\n') + '\n',
-    expected: {output: '1\n2\n0\n3\n4\n5\n7\n1\n0\n65\n65\n'},
+    expected: {output: '1\n2\n0\n3\n4\n5\n7\n'},
   });
 
   // Operators at one precedence level form a flat chain. The apparent
@@ -420,12 +416,6 @@ fn main() -> Int {
       opt, 'fn unpack(x: Opt[Int]) -> Int { write_text("unpack", "hit") return 0 }',
     ]],
     ['bit', 'print((mark(1) // 0).xor(later()))', [later]],
-    ['byte', [
-      'let data = stage2_bytes_empty()',
-      'stage2_bytes_append(data, 42)',
-      'stage2_bytes_byte_set(data, mark(1) // 0, later())',
-      '',
-    ].join('\n'), [later]],
     ['receiver', 'print(chars(bad())[later()])', [words[0], later]],
     ['replace', 'print(replace("a", bad(), tail()))', words],
     ['concat', 'print(len(bad() + tail()))', words],
