@@ -79,6 +79,7 @@ documentation-index
 effect-inference
 else-if-chain
 enum-match-value
+environment-authority-affine-composites
 environment-authority-base-carriers
 environment-authority-compiler
 environment-authority-operations

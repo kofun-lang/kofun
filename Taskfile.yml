@@ -1646,6 +1646,11 @@ tasks:
     cmds:
       - "sh tests/conformance/environment-authority-base-carriers/run.sh"
 
+  environment-authority-affine-composites:
+    desc: "Verify whole-value transport and single release of partitions, failures and their Results"
+    cmds:
+      - "sh tests/conformance/environment-authority-affine-composites/run.sh"
+
   authority-affine-state:
     desc: "Verify authority transfers, branch and loop states, borrow escapes and exit obligations"
     cmds:
@@ -1894,6 +1899,7 @@ tasks:
             authority-entrypoint \
             root-authority-runtime \
             environment-authority-base-carriers \
+            environment-authority-affine-composites \
             authority-affine-state \
             aggregate-bridge \
             generics \

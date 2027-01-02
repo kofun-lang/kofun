@@ -127,7 +127,7 @@ for (const [name, code, source] of [
     ["hash", "E2S236", "fn bad(read a: EnvironmentAuthority) -> Int { return hash(a) }"],
     ["bytes", "E2S236", "fn bad(read a: EnvironmentAuthority) -> Text { return serialize(a) }"],
     ["pointer", "E2S236", "fn bad(read a: EnvironmentAuthority) -> Int { return address(a) }"],
-    ["composite", "E2S35", "fn bad(v: Result[EnvironmentAuthority, EnvironmentGrantError]) -> Int { return 0 }"],
+    ["composite", "E353", "fn bad(v: Result[EnvironmentAuthority, EnvironmentGrantError]) -> Int { return 0 }"],
     ["spent", "E2S236", "fn bad(take a: EnvironmentAuthority) -> EnvironmentAuthority { let b = take a let c = take b return b }"],
 ]) compile(name, source + "\n" + main, code);
 // A move in a returning branch cannot affect another path. A move on

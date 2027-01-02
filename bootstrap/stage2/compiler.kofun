@@ -3300,6 +3300,22 @@ fn authority_type_is_owned(name: Text) -> Bool {
     return name == "RootAuthority" || name == "EnvironmentAuthority"
 }
 
+# #1542. The compiler-known composites that hold an environment authority. Each
+# is Owned as a whole: the affine query tracks it as it does a direct authority.
+# A user declaration of the same name keeps its own meaning.
+fn environment_composite(source: Text, name: Text) -> Bool {
+    if name == "EnvironmentPartition" || name == "EnvironmentAttenuationFailure" {
+        return record_declaration_start(source, name) < 0 && enum_declaration_start(source, name) < 0
+    }
+    return name == "Result[EnvironmentAuthority,EnvironmentGrantError]" ||
+        name == "Result[EnvironmentAuthority,EnvironmentAttenuationFailure]" ||
+        name == "Result[EnvironmentPartition,EnvironmentAttenuationFailure]"
+}
+
+fn environment_owned_value(source: Text, name: Text) -> Bool {
+    return authority_type_is_owned(name) || environment_composite(source, name)
+}
+
 # Return the next field or the closing boundary. Type arguments have their
 # own commas. A second suffix or a missing comma is a malformed member.
 fn next_payload_member(source: Text, typed: Int, close: Int) -> Int {
@@ -12478,6 +12494,9 @@ fn ec_application_end(source: Text, start: Int) -> Int {
     let ty = executable_record_substitute(source, start, end, "", "")
     if ty == "Result[EnvironmentKey,InvalidEnvironmentKey]" ||
        ty == "Result[Option[Text],EnvironmentReadError]" ||
+       ty == "Result[EnvironmentAuthority,EnvironmentGrantError]" ||
+       ty == "Result[EnvironmentAuthority,EnvironmentAttenuationFailure]" ||
+       ty == "Result[EnvironmentPartition,EnvironmentAttenuationFailure]" ||
        ty == "List[EnvironmentKey]" || ty == "Option[Text]" { return end }
     return -1
 }
@@ -26733,9 +26752,9 @@ fn move_fixed_ok_end(source: Text, payload: Int) -> Int {
 
 # A local binding can hide an authority parameter with the same name.
 # Only the resolved parameter can give a transfer the E354 diagnostic.
-fn moved_authority_parameter(hir: Text, target: Int) -> Bool {
+fn moved_authority_parameter(source: Text, hir: Text, target: Int) -> Bool {
     let id = hir_use_binding_id(hir, target)
-    if len(id) == 0 || !authority_type_is_owned(hir_binding_field(hir, id, 5)) {
+    if len(id) == 0 || !environment_owned_value(source, hir_binding_field(hir, id, 5)) {
         return false
     }
     let scope = hir_binding_field(hir, id, 2)
@@ -26797,7 +26816,7 @@ fn validate_move_uses(source: Text, hir: Text) -> Text {
                 scan = fixed_match_next(source, argument)
                 continue
             }
-            if (explicit_move || call_move != 0) && moved_authority_parameter(hir, argument) {
+            if (explicit_move || call_move != 0) && moved_authority_parameter(source, hir, argument) {
                 # #1244 records direct authority transfers and partial refusals by path.
                 scan = fixed_match_next(source, argument)
             } else if (explicit_move || call_move != 0) && borrowed_text_transfer(hir, argument) {
@@ -29255,13 +29274,13 @@ fn discarded_pure_call_error(
 # #1244. Direct nominal parameters only. Index the private table by the
 # resolved scope binding, and the projection by the function-local ordinal.
 # The spelling is retained solely for diagnostics and lexical shadowing.
-fn authority_flow_parameters(hir: Text, scope: Text) -> Text {
+fn authority_flow_parameters(source: Text, hir: Text, scope: Text) -> Text {
     let mut result = "\n"
     let mut index = 0
     let mut row = hir_record_start(hir, "binding", 0)
     while row >= 0 {
         let ty = hir_field(hir, row, 5)
-        if hir_field(hir, row, 2) == scope && authority_type_is_owned(ty) {
+        if hir_field(hir, row, 2) == scope && environment_owned_value(source, ty) {
             result = result + "param|" + hir_field(hir, row, 1) + "|" + to_text(index) + "|" +
                 hir_field(hir, row, 3) + "|" + ty + "|" + hir_field(hir, row, 6) + "|" +
                 hir_field(hir, row, 8) + "|" + hir_field(hir, row, 9) + "\n"
@@ -29826,7 +29845,7 @@ fn authority_flow_prerequisites(source: Text, hir: Text) -> Text {
     let mut row = hir_record_start(hir, "binding", 0)
     while row >= 0 {
         let ty = hir_field(hir, row, 5)
-        if authority_type_is_owned(ty) {
+        if environment_owned_value(source, ty) {
             let scope = hir_field(hir, row, 2)
             let name = decimal_value(hir_field(hir, row, 8))
             if hir_scope_field(hir, scope, 3) == "parameters" {
@@ -29845,7 +29864,7 @@ fn authority_flow_prerequisites(source: Text, hir: Text) -> Text {
                 if token_text(source, colon) == ":" {
                     let equal = fixed_match_next(source, fixed_match_next(source, colon))
                     let value = fixed_match_next(source, equal)
-                    if token_text(source, equal) == "=" && !moved_authority_parameter(hir, value) {
+                    if token_text(source, equal) == "=" && !moved_authority_parameter(source, hir, value) {
                         return authority_creation(ty, value)
                     }
                 }
@@ -29907,7 +29926,7 @@ fn authority_flow_query(source: Text, hir: Text) -> Text {
     let mut projection = ""
     let mut row = hir_record_start(hir, "hir-function", 0)
     while row >= 0 {
-        let params = authority_flow_parameters(hir, hir_field(hir, row, 2))
+        let params = authority_flow_parameters(source, hir, hir_field(hir, row, 2))
         if len(params) > 1 {
             let scope = hir_field(hir, row, 3)
             let open = decimal_value(hir_scope_field(hir, scope, 4))
@@ -29963,7 +29982,8 @@ fn validate_authority_bindings(source: Text) -> Text {
         let mut previous_name = ""
         while cursor < parameters_close {
             let text = token_text(source, cursor)
-            if authority_type_is_owned(text) && previous_text == ":" { direct = true }
+            if previous_text == ":" && (authority_type_is_owned(text) ||
+               environment_composite(source, annotation_type_text(source, cursor))) { direct = true }
             if len(composite_owned_path(source, text, "")) > 0 &&
                previous_text == ":" && previous_name != "" {
                 let misuse = authority_binding_misuse(
@@ -31005,7 +31025,18 @@ fn ec_kind(ty: Text) -> Text {
     if ty == "Option[Text]" { return "option" }
     if ty == "Result[Option[Text],EnvironmentReadError]" { return "read_result" }
     if ty == "EnvironmentAuthority" { return "authority" }
+    if ty == "EnvironmentPartition" { return "partition" }
+    if ty == "EnvironmentAttenuationFailure" { return "failure" }
+    if ty == "Result[EnvironmentAuthority,EnvironmentGrantError]" { return "grant_result" }
+    if ty == "Result[EnvironmentAuthority,EnvironmentAttenuationFailure]" { return "restrict_result" }
+    if ty == "Result[EnvironmentPartition,EnvironmentAttenuationFailure]" { return "partition_result" }
     return ""
+}
+
+# An owned kind moves and releases against the live root; the others copy.
+fn ec_owned(kind: Text) -> Bool {
+    return kind == "authority" || kind == "partition" || kind == "failure" ||
+        kind == "grant_result" || kind == "restrict_result" || kind == "partition_result"
 }
 
 # The normal spelling of a type erases trivia. Do not join adjacent
@@ -31040,6 +31071,11 @@ fn ec_type(kind: Text) -> Text {
     if kind == "option" { return "KofunOptionText" }
     if kind == "read_result" { return "KofunEnvironmentReadResult" }
     if kind == "authority" { return "KofunEnvironmentAuthority" }
+    if kind == "partition" { return "KofunEnvironmentPartition" }
+    if kind == "failure" { return "KofunEnvironmentAttenuationFailure" }
+    if kind == "grant_result" { return "KofunEnvironmentGrantResult" }
+    if kind == "restrict_result" { return "KofunEnvironmentRestrictResult" }
+    if kind == "partition_result" { return "KofunEnvironmentPartitionResult" }
     return ""
 }
 
@@ -31177,8 +31213,8 @@ fn ec_check(call: Text) -> Text {
 
 fn ec_assign(kind: Text, dst: Text, src: Text, move: Bool) -> Text {
     if kind == "int" { return "c|*" + dst + " = *" + src + ";\n" }
-    if kind == "authority" {
-        return ec_check("kofun_env_authority_move(" + dst + ", " + src + ", root, invocation)")
+    if ec_owned(kind) {
+        return ec_check("kofun_env_" + kind + "_move(" + dst + ", " + src + ", root, invocation)")
     }
     let mut op = "_clone("
     if move { op = "_move(" }
@@ -31301,7 +31337,7 @@ fn ec_exit(flow: Text, scope: Text, at: Int) -> Text {
         }
         if !live && !gone { return ec_bad(at) }
         let mut release = "false"
-        if live && gone { release = "!kofun_env_authority_empty(&b" + decl + ")" }
+        if live && gone { release = "!kofun_env_" + hir_field(scope, owner, 3) + "_empty(&b" + decl + ")" }
         else if live { release = "true" }
         code = code + "c|release_" + decl + " = " + release + ";\n"
         owner = hir_record_start(scope, "owned", owner + 1)
@@ -31479,11 +31515,11 @@ fn ec_block(source: Text, catalog: Text, incoming: Text, flow: Text, open: Int, 
             if head == "return" {
                 let leave = ec_exit(flow, scope, at)
                 if starts_with(leave, "error[") { return leave }
-                if kind == "authority" && mode == "read" { return ec_bad(cursor) }
+                if ec_owned(kind) && mode == "read" { return ec_bad(cursor) }
                 rows = rows + ec_assign(kind, "out", slot, mode != "read") + leave
                 exits = true
             } else {
-                if kind == "authority" && mode != "new" && !take { return ec_bad(cursor) }
+                if ec_owned(kind) && mode != "new" && !take { return ec_bad(cursor) }
                 let local = "b" + to_text(bind)
                 rows = rows + ec_slot(local, kind) +
                     ec_assign(kind, "&" + local, slot, take || mode == "new")
@@ -31526,15 +31562,15 @@ fn ec_render(rows: Text) -> Text {
             let id = hir_field(rows, row, 1)
             let kind = hir_field(rows, row, 2)
             declarations = declarations + "    " + ec_type(kind) + " " + id + " = {0};\n"
-            if kind == "authority" {
+            if ec_owned(kind) {
                 let mut release = ""
                 if hir_field(rows, row, 3) == "parameter" {
                     let flag = "release_" + text_slice(id, 1, len(id))
                     declarations = declarations + "    bool " + flag + " = true;\n"
                     release = flag + " && "
                 }
-                drops = "    if (" + release + "!kofun_env_authority_empty(&" + id + ") && " +
-                    "!kofun_env_authority_release(&" + id + ", root, invocation)) complete = false;\n" + drops
+                drops = "    if (" + release + "!kofun_env_" + kind + "_empty(&" + id + ") && " +
+                    "!kofun_env_" + kind + "_release(&" + id + ", root, invocation)) complete = false;\n" + drops
             } else if kind == "int" {
                 drops = "    (void)" + id + ";\n" + drops
             } else {
@@ -31567,22 +31603,22 @@ fn ec_function(source: Text, catalog: Text, row: Int, flow: Text) -> Text {
         let id = "b" + decl
         init = init + "c|if (!" + src + ") goto done;\n"
         if mode == "read" || mode == "edit" {
-            if kind == "authority" {
-                init = init + ec_check("kofun_env_authority_live(" + src + ", root, invocation)")
+            if ec_owned(kind) {
+                init = init + ec_check("kofun_env_" + kind + "_live(" + src + ", root, invocation)")
             } else if kind != "int" {
                 init = init + ec_check("kofun_env_" + kind + "_valid(" + src + ")")
             }
             scope = ec_name(name, kind, src, "read") + scope
         } else {
-            if kind == "authority" {
+            if ec_owned(kind) {
                 if mode != "take" { return ec_bad(decimal_value(decl)) }
-                scope = scope + "owned|" + decl + "|" + to_text(index) + "\n"
-                init = init + "slot|" + id + "|authority|parameter\n"
+                scope = scope + "owned|" + decl + "|" + to_text(index) + "|" + kind + "\n"
+                init = init + "slot|" + id + "|" + kind + "|parameter\n"
             } else { init = init + ec_slot(id, kind) }
             init = init + ec_assign(kind, "&" + id, src, mode == "take")
             scope = ec_name(name, kind, "&" + id, "owned") + scope
         }
-        if kind == "authority" { index = index + 1 }
+        if ec_owned(kind) { index = index + 1 }
         pos = pos + 1
     }
     let body = ec_block(source, catalog, scope, flow, ec_number(catalog, row, 3), 0)
@@ -31617,7 +31653,292 @@ fn ec_helpers(source: Text, catalog: Text, projection: Text) -> Text {
         refs = refs + "    (void)kofun_env_fn_" + start + ";\n"
         row = hir_record_start(catalog, "helper", row + 1)
     }
+    if ec_composite_unit(catalog) { refs = refs + "    (void)kofun_env_retain_composites;\n" }
     return prototypes + "\n" + bodies + "static inline void kofun_env_retain_helpers(void) {\n" + refs + "}\n\n"
+}
+
+fn ec_composite_kind(kind: Text) -> Bool {
+    return ec_owned(kind) && kind != "authority"
+}
+
+fn ec_composite_unit(catalog: Text) -> Bool {
+    let mut row = hir_record_start(catalog, "arg", 0)
+    while row >= 0 {
+        if ec_composite_kind(hir_field(catalog, row, 4)) { return true }
+        row = hir_record_start(catalog, "arg", row + 1)
+    }
+    row = hir_record_start(catalog, "helper", 0)
+    while row >= 0 {
+        if ec_composite_kind(hir_field(catalog, row, 5)) { return true }
+        row = hir_record_start(catalog, "helper", row + 1)
+    }
+    return false
+}
+
+# #1542. The composite carriers over the authority runtime above.
+fn ec_composites(catalog: Text) -> Text {
+    if !ec_composite_unit(catalog) { return "" }
+    let mut out = ""
+    out = out + "/* Authority composites. Every live authority field is one owner slot, so a move\n"
+    out = out + " * re-homes each field and a release retires them newest first. A move or a\n"
+    out = out + " * constructor checks all of its inputs before it changes any. */\n"
+    out = out + "typedef struct { KofunEnvironmentAuthority delegated; KofunEnvironmentAuthority remainder; } KofunEnvironmentPartition;\n"
+    out = out + "typedef struct { KofunEnvironmentAuthority authority; KofunEnvironmentAttenuationReason reason; } KofunEnvironmentAttenuationFailure;\n"
+    out = out + "typedef struct { unsigned tag; KofunEnvironmentAuthority ok; KofunEnvironmentGrantError err; } KofunEnvironmentGrantResult;\n"
+    out = out + "typedef struct { unsigned tag; KofunEnvironmentAuthority ok; KofunEnvironmentAttenuationFailure err; } KofunEnvironmentRestrictResult;\n"
+    out = out + "typedef struct { unsigned tag; KofunEnvironmentPartition ok; KofunEnvironmentAttenuationFailure err; } KofunEnvironmentPartitionResult;\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_partition_empty(const KofunEnvironmentPartition *v) {\n"
+    out = out + "    return v && kofun_env_authority_empty(&v->delegated) && kofun_env_authority_empty(&v->remainder);\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_partition_live(const KofunEnvironmentPartition *v,\n"
+    out = out + "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    return v && kofun_env_authority_live(&v->delegated, root, invocation) &&\n"
+    out = out + "        kofun_env_authority_live(&v->remainder, root, invocation);\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_partition_move(KofunEnvironmentPartition *dst,\n"
+    out = out + "        KofunEnvironmentPartition *src, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_partition_empty(dst) || !kofun_env_partition_live(src, root, invocation)) return false;\n"
+    out = out + "    return kofun_env_authority_move(&dst->delegated, &src->delegated, root, invocation) &&\n"
+    out = out + "        kofun_env_authority_move(&dst->remainder, &src->remainder, root, invocation);\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_partition_release(KofunEnvironmentPartition *v,\n"
+    out = out + "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_partition_live(v, root, invocation)) return false;\n"
+    out = out + "    return kofun_env_authority_release(&v->remainder, root, invocation) &&\n"
+    out = out + "        kofun_env_authority_release(&v->delegated, root, invocation);\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_partition_new(KofunEnvironmentPartition *dst,\n"
+    out = out + "        KofunEnvironmentAuthority *delegated, KofunEnvironmentAuthority *remainder,\n"
+    out = out + "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_partition_empty(dst) || delegated == remainder ||\n"
+    out = out + "        !kofun_env_authority_live(delegated, root, invocation) ||\n"
+    out = out + "        !kofun_env_authority_live(remainder, root, invocation)) return false;\n"
+    out = out + "    return kofun_env_authority_move(&dst->delegated, delegated, root, invocation) &&\n"
+    out = out + "        kofun_env_authority_move(&dst->remainder, remainder, root, invocation);\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_failure_empty(const KofunEnvironmentAttenuationFailure *v) {\n"
+    out = out + "    return v && kofun_env_authority_empty(&v->authority) && !v->reason.tag;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_failure_live(const KofunEnvironmentAttenuationFailure *v,\n"
+    out = out + "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    return v && kofun_env_reason_valid(&v->reason) &&\n"
+    out = out + "        kofun_env_authority_live(&v->authority, root, invocation);\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_failure_move(KofunEnvironmentAttenuationFailure *dst,\n"
+    out = out + "        KofunEnvironmentAttenuationFailure *src, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_failure_empty(dst) || !kofun_env_failure_live(src, root, invocation) ||\n"
+    out = out + "        !kofun_env_authority_move(&dst->authority, &src->authority, root, invocation)) return false;\n"
+    out = out + "    dst->reason = src->reason;\n"
+    out = out + "    src->reason = (KofunEnvironmentAttenuationReason){0};\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_failure_release(KofunEnvironmentAttenuationFailure *v,\n"
+    out = out + "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_failure_live(v, root, invocation) ||\n"
+    out = out + "        !kofun_env_authority_release(&v->authority, root, invocation)) return false;\n"
+    out = out + "    v->reason = (KofunEnvironmentAttenuationReason){0};\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_failure_new(KofunEnvironmentAttenuationFailure *dst,\n"
+    out = out + "        KofunEnvironmentAuthority *authority, const KofunEnvironmentAttenuationReason *reason,\n"
+    out = out + "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_failure_empty(dst) || !kofun_env_reason_valid(reason) ||\n"
+    out = out + "        !kofun_env_authority_move(&dst->authority, authority, root, invocation)) return false;\n"
+    out = out + "    dst->reason = *reason;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_grant_result_empty(const KofunEnvironmentGrantResult *v) {\n"
+    out = out + "    return v && !v->tag && kofun_env_authority_empty(&v->ok) && !v->err.tag;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_grant_result_live(const KofunEnvironmentGrantResult *v,\n"
+    out = out + "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!v) return false;\n"
+    out = out + "    if (v->tag == KOFUN_ENV_OK) return kofun_env_authority_live(&v->ok, root, invocation);\n"
+    out = out + "    return v->tag == KOFUN_ENV_ERR && kofun_env_authority_empty(&v->ok) && kofun_env_grant_valid(&v->err);\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_grant_result_move(KofunEnvironmentGrantResult *dst,\n"
+    out = out + "        KofunEnvironmentGrantResult *src, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_grant_result_empty(dst) || !kofun_env_grant_result_live(src, root, invocation)) return false;\n"
+    out = out + "    if (src->tag == KOFUN_ENV_OK) {\n"
+    out = out + "        if (!kofun_env_authority_move(&dst->ok, &src->ok, root, invocation)) return false;\n"
+    out = out + "    } else {\n"
+    out = out + "        dst->err = src->err;\n"
+    out = out + "        src->err = (KofunEnvironmentGrantError){0};\n"
+    out = out + "    }\n"
+    out = out + "    dst->tag = src->tag;\n"
+    out = out + "    src->tag = 0;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_grant_result_release(KofunEnvironmentGrantResult *v,\n"
+    out = out + "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_grant_result_live(v, root, invocation)) return false;\n"
+    out = out + "    if (v->tag == KOFUN_ENV_OK && !kofun_env_authority_release(&v->ok, root, invocation)) return false;\n"
+    out = out + "    v->err = (KofunEnvironmentGrantError){0};\n"
+    out = out + "    v->tag = 0;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_grant_result_ok(KofunEnvironmentGrantResult *dst,\n"
+    out = out + "        KofunEnvironmentAuthority *ok, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_grant_result_empty(dst) ||\n"
+    out = out + "        !kofun_env_authority_move(&dst->ok, ok, root, invocation)) return false;\n"
+    out = out + "    dst->tag = KOFUN_ENV_OK;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_grant_result_err(KofunEnvironmentGrantResult *dst,\n"
+    out = out + "        const KofunEnvironmentGrantError *err) {\n"
+    out = out + "    if (!kofun_env_grant_result_empty(dst) || !kofun_env_grant_valid(err)) return false;\n"
+    out = out + "    dst->err = *err;\n"
+    out = out + "    dst->tag = KOFUN_ENV_ERR;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_restrict_result_empty(const KofunEnvironmentRestrictResult *v) {\n"
+    out = out + "    return v && !v->tag && kofun_env_authority_empty(&v->ok) && kofun_env_failure_empty(&v->err);\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_restrict_result_live(const KofunEnvironmentRestrictResult *v,\n"
+    out = out + "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!v) return false;\n"
+    out = out + "    if (v->tag == KOFUN_ENV_OK)\n"
+    out = out + "        return kofun_env_authority_live(&v->ok, root, invocation) && kofun_env_failure_empty(&v->err);\n"
+    out = out + "    return v->tag == KOFUN_ENV_ERR && kofun_env_authority_empty(&v->ok) &&\n"
+    out = out + "        kofun_env_failure_live(&v->err, root, invocation);\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_restrict_result_move(KofunEnvironmentRestrictResult *dst,\n"
+    out = out + "        KofunEnvironmentRestrictResult *src, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_restrict_result_empty(dst) || !kofun_env_restrict_result_live(src, root, invocation)) return false;\n"
+    out = out + "    if (src->tag == KOFUN_ENV_OK) {\n"
+    out = out + "        if (!kofun_env_authority_move(&dst->ok, &src->ok, root, invocation)) return false;\n"
+    out = out + "    } else if (!kofun_env_failure_move(&dst->err, &src->err, root, invocation)) {\n"
+    out = out + "        return false;\n"
+    out = out + "    }\n"
+    out = out + "    dst->tag = src->tag;\n"
+    out = out + "    src->tag = 0;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_restrict_result_release(KofunEnvironmentRestrictResult *v,\n"
+    out = out + "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_restrict_result_live(v, root, invocation)) return false;\n"
+    out = out + "    if (v->tag == KOFUN_ENV_OK) {\n"
+    out = out + "        if (!kofun_env_authority_release(&v->ok, root, invocation)) return false;\n"
+    out = out + "    } else if (!kofun_env_failure_release(&v->err, root, invocation)) {\n"
+    out = out + "        return false;\n"
+    out = out + "    }\n"
+    out = out + "    v->tag = 0;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_restrict_result_ok(KofunEnvironmentRestrictResult *dst,\n"
+    out = out + "        KofunEnvironmentAuthority *ok, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_restrict_result_empty(dst) ||\n"
+    out = out + "        !kofun_env_authority_move(&dst->ok, ok, root, invocation)) return false;\n"
+    out = out + "    dst->tag = KOFUN_ENV_OK;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_restrict_result_err(KofunEnvironmentRestrictResult *dst,\n"
+    out = out + "        KofunEnvironmentAttenuationFailure *err, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_restrict_result_empty(dst) ||\n"
+    out = out + "        !kofun_env_failure_move(&dst->err, err, root, invocation)) return false;\n"
+    out = out + "    dst->tag = KOFUN_ENV_ERR;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_partition_result_empty(const KofunEnvironmentPartitionResult *v) {\n"
+    out = out + "    return v && !v->tag && kofun_env_partition_empty(&v->ok) && kofun_env_failure_empty(&v->err);\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_partition_result_live(const KofunEnvironmentPartitionResult *v,\n"
+    out = out + "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!v) return false;\n"
+    out = out + "    if (v->tag == KOFUN_ENV_OK)\n"
+    out = out + "        return kofun_env_partition_live(&v->ok, root, invocation) && kofun_env_failure_empty(&v->err);\n"
+    out = out + "    return v->tag == KOFUN_ENV_ERR && kofun_env_partition_empty(&v->ok) &&\n"
+    out = out + "        kofun_env_failure_live(&v->err, root, invocation);\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_partition_result_move(KofunEnvironmentPartitionResult *dst,\n"
+    out = out + "        KofunEnvironmentPartitionResult *src, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_partition_result_empty(dst) ||\n"
+    out = out + "        !kofun_env_partition_result_live(src, root, invocation)) return false;\n"
+    out = out + "    if (src->tag == KOFUN_ENV_OK) {\n"
+    out = out + "        if (!kofun_env_partition_move(&dst->ok, &src->ok, root, invocation)) return false;\n"
+    out = out + "    } else if (!kofun_env_failure_move(&dst->err, &src->err, root, invocation)) {\n"
+    out = out + "        return false;\n"
+    out = out + "    }\n"
+    out = out + "    dst->tag = src->tag;\n"
+    out = out + "    src->tag = 0;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_partition_result_release(KofunEnvironmentPartitionResult *v,\n"
+    out = out + "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_partition_result_live(v, root, invocation)) return false;\n"
+    out = out + "    if (v->tag == KOFUN_ENV_OK) {\n"
+    out = out + "        if (!kofun_env_partition_release(&v->ok, root, invocation)) return false;\n"
+    out = out + "    } else if (!kofun_env_failure_release(&v->err, root, invocation)) {\n"
+    out = out + "        return false;\n"
+    out = out + "    }\n"
+    out = out + "    v->tag = 0;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_partition_result_ok(KofunEnvironmentPartitionResult *dst,\n"
+    out = out + "        KofunEnvironmentPartition *ok, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_partition_result_empty(dst) ||\n"
+    out = out + "        !kofun_env_partition_move(&dst->ok, ok, root, invocation)) return false;\n"
+    out = out + "    dst->tag = KOFUN_ENV_OK;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline bool kofun_env_partition_result_err(KofunEnvironmentPartitionResult *dst,\n"
+    out = out + "        KofunEnvironmentAttenuationFailure *err, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+    out = out + "    if (!kofun_env_partition_result_empty(dst) ||\n"
+    out = out + "        !kofun_env_failure_move(&dst->err, err, root, invocation)) return false;\n"
+    out = out + "    dst->tag = KOFUN_ENV_ERR;\n"
+    out = out + "    return true;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    out = out + "static inline void kofun_env_retain_composites(void) {\n"
+    out = out + "    (void)kofun_env_partition_move;\n"
+    out = out + "    (void)kofun_env_partition_release;\n"
+    out = out + "    (void)kofun_env_partition_new;\n"
+    out = out + "    (void)kofun_env_failure_move;\n"
+    out = out + "    (void)kofun_env_failure_release;\n"
+    out = out + "    (void)kofun_env_failure_new;\n"
+    out = out + "    (void)kofun_env_grant_result_move;\n"
+    out = out + "    (void)kofun_env_grant_result_release;\n"
+    out = out + "    (void)kofun_env_grant_result_ok;\n"
+    out = out + "    (void)kofun_env_grant_result_err;\n"
+    out = out + "    (void)kofun_env_restrict_result_move;\n"
+    out = out + "    (void)kofun_env_restrict_result_release;\n"
+    out = out + "    (void)kofun_env_restrict_result_ok;\n"
+    out = out + "    (void)kofun_env_restrict_result_err;\n"
+    out = out + "    (void)kofun_env_partition_result_move;\n"
+    out = out + "    (void)kofun_env_partition_result_release;\n"
+    out = out + "    (void)kofun_env_partition_result_ok;\n"
+    out = out + "    (void)kofun_env_partition_result_err;\n"
+    out = out + "}\n"
+    out = out + "\n"
+    return out
 }
 
 fn ec_runtime() -> Text {
@@ -32062,7 +32383,7 @@ fn lower_root_program(source: Text, hir: Text, flow: Text) -> Text {
     if starts_with(scope, "error[") { return scope }
     let checked = lower_c_pass(core, scope, root_input, "", "")
     if starts_with(checked, "error[") { return checked }
-    return lower_c_pass(core, scope, -1, checked, ec_runtime() + helpers)
+    return lower_c_pass(core, scope, -1, checked, ec_runtime() + ec_composites(catalog) + helpers)
 }
 
 fn environment_diagnostic(source: Text) -> Text {

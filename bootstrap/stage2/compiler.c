@@ -7078,6 +7078,9 @@ static int64_t ec_application_end(const char *source, int64_t start) {
     char *ty = gr_substitute_tokens(source, start, end, "", "");
     bool carrier = !strcmp(ty, "Result[EnvironmentKey,InvalidEnvironmentKey]") ||
         !strcmp(ty, "Result[Option[Text],EnvironmentReadError]") ||
+        !strcmp(ty, "Result[EnvironmentAuthority,EnvironmentGrantError]") ||
+        !strcmp(ty, "Result[EnvironmentAuthority,EnvironmentAttenuationFailure]") ||
+        !strcmp(ty, "Result[EnvironmentPartition,EnvironmentAttenuationFailure]") ||
         !strcmp(ty, "List[EnvironmentKey]") || !strcmp(ty, "Option[Text]");
     free(ty);
     return carrier ? end : -1;
@@ -38308,14 +38311,29 @@ static void move_finding_keep(MoveFinding *best, MoveFinding candidate) {
 
 /* E354 applies to a resolved authority parameter. A local value with
  * the same spelling still uses the ordinary move diagnostic. */
-static bool moved_authority_parameter(const char *hir, int64_t target) {
+/* #1542. The compiler-known composites that hold an environment authority. Each
+ * is Owned as a whole: the affine query tracks it as it does a direct authority.
+ * A user declaration of the same name keeps its own meaning. */
+static bool environment_composite(const char *source, const char *name) {
+    if (!strcmp(name, "EnvironmentPartition") || !strcmp(name, "EnvironmentAttenuationFailure"))
+        return record_declaration_start(source, name) < 0 && enum_declaration_start(source, name) < 0;
+    return !strcmp(name, "Result[EnvironmentAuthority,EnvironmentGrantError]") ||
+        !strcmp(name, "Result[EnvironmentAuthority,EnvironmentAttenuationFailure]") ||
+        !strcmp(name, "Result[EnvironmentPartition,EnvironmentAttenuationFailure]");
+}
+
+static bool environment_owned_value(const char *source, const char *name) {
+    return authority_type_is_owned(name) || environment_composite(source, name);
+}
+
+static bool moved_authority_parameter(const char *source, const char *hir, int64_t target) {
     char *id = hir_use_binding_id(hir, target);
     if (!*id) {
         free(id);
         return false;
     }
     char *type = hir_binding_field(hir, id, 5);
-    bool authority = authority_type_is_owned(type);
+    bool authority = environment_owned_value(source, type);
     if (authority) {
         char *scope = hir_binding_field(hir, id, 2);
         char *kind = hir_scope_field(hir, scope, 3);
@@ -38415,7 +38433,7 @@ static char *validate_move_uses(const char *source, const char *hir) {
                     continue;
                 }
             }
-            if ((explicit_move || call_move) && moved_authority_parameter(hir, argument)) {
+            if ((explicit_move || call_move) && moved_authority_parameter(source, hir, argument)) {
                 /* #1244 owns direct authority transfers and partial refusals. */
                 scan = fixed_match_next(source, argument);
                 continue;
@@ -42594,7 +42612,11 @@ static char *validate_authority_bindings(const char *source) {
             char *type_path = composite_owned_path(source, text, "");
             bool is_owned_composite = type_path[0] != '\0';
             free(type_path);
-            if (authority_type_is_owned(text) && !strcmp(previous_text, ":")) direct = true;
+            if (!strcmp(previous_text, ":")) {
+                char *annotated = annotation_type_text(source, cursor);
+                if (authority_type_is_owned(text) || environment_composite(source, annotated)) direct = true;
+                free(annotated);
+            }
             if (is_owned_composite &&
                 strcmp(previous_text, ":") == 0 &&
                 strcmp(previous_name, "") != 0) {
@@ -59040,7 +59062,7 @@ static char *af_prerequisites(const char *source, const char *hir) {
     for (int64_t row = hir_record_start(hir, "binding", 0); row >= 0;
          row = hir_record_start(hir, "binding", row + 1)) {
         char *type = hir_field(hir, row, 5);
-        if (!authority_type_is_owned(type)) { free(type); continue; }
+        if (!environment_owned_value(source, type)) { free(type); continue; }
         char *scope = hir_field(hir, row, 2);
         char *kind = hir_scope_field(hir, scope, 3);
         int64_t name = af_number(hir + row, 8);
@@ -59063,7 +59085,7 @@ static char *af_prerequisites(const char *source, const char *hir) {
             if (token_equal(source, colon, ":")) {
                 int64_t equal = fixed_match_next(source, fixed_match_next(source, colon));
                 int64_t value = fixed_match_next(source, equal);
-                if (token_equal(source, equal, "=") && !moved_authority_parameter(hir, value))
+                if (token_equal(source, equal, "=") && !moved_authority_parameter(source, hir, value))
                     error = authority_creation(type, value);
             }
         }
@@ -59088,7 +59110,7 @@ static char *authority_flow_query(const char *source, const char *hir) {
              row = strchr(row, '\n') + 1) {
             if (strncmp(row, "binding|", 8) || af_number(row, 2) != scope) continue;
             char *type = pattern_record_field(row, 5);
-            if (!authority_type_is_owned(type)) { free(type); continue; }
+            if (!environment_owned_value(source, type)) { free(type); continue; }
             AuthorityParam *storage = realloc(fn.params, (size_t)(fn.count + 1) * sizeof(*storage));
             if (!storage) fail("stage2 seed: out of memory");
             fn.params = storage;
@@ -60052,6 +60074,7 @@ static char *environment_diagnostic(const char *source) {
     return result;
 }
 
+static bool ec_composite_unit(CheckedPlaceArena *a, const char *v_catalog);
 static const char *ec_kind(CheckedPlaceArena *a, const char *v_ty);
 static const char *ec_annotation(CheckedPlaceArena *a, const char *v_source, int64_t v_start, const char *v_ty);
 static const char *ec_type(CheckedPlaceArena *a, const char *v_kind);
@@ -60129,6 +60152,21 @@ static const char *ec_kind(CheckedPlaceArena *a, const char *v_ty) {
     if ((strcmp(v_ty, "EnvironmentAuthority") == 0)) {
         return capture_return_text(a, mark, "authority");
     }
+    if ((strcmp(v_ty, "EnvironmentPartition") == 0)) {
+        return capture_return_text(a, mark, "partition");
+    }
+    if ((strcmp(v_ty, "EnvironmentAttenuationFailure") == 0)) {
+        return capture_return_text(a, mark, "failure");
+    }
+    if ((strcmp(v_ty, "Result[EnvironmentAuthority,EnvironmentGrantError]") == 0)) {
+        return capture_return_text(a, mark, "grant_result");
+    }
+    if ((strcmp(v_ty, "Result[EnvironmentAuthority,EnvironmentAttenuationFailure]") == 0)) {
+        return capture_return_text(a, mark, "restrict_result");
+    }
+    if ((strcmp(v_ty, "Result[EnvironmentPartition,EnvironmentAttenuationFailure]") == 0)) {
+        return capture_return_text(a, mark, "partition_result");
+    }
     return capture_return_text(a, mark, "");
 }
 
@@ -60156,8 +60194,30 @@ static const char *ec_annotation(CheckedPlaceArena *a, const char *v_source, int
     return capture_return_text(a, mark, v_kind);
 }
 
+/* An owned kind moves and releases against the live root; the others copy. */
+static bool ec_owned(const char *v_kind) {
+    return !strcmp(v_kind, "authority") || !strcmp(v_kind, "partition") || !strcmp(v_kind, "failure") ||
+        !strcmp(v_kind, "grant_result") || !strcmp(v_kind, "restrict_result") ||
+        !strcmp(v_kind, "partition_result");
+}
+
 static const char *ec_type(CheckedPlaceArena *a, const char *v_kind) {
     CheckedPlaceText *mark = a->texts;
+    if ((strcmp(v_kind, "partition") == 0)) {
+        return capture_return_text(a, mark, "KofunEnvironmentPartition");
+    }
+    if ((strcmp(v_kind, "failure") == 0)) {
+        return capture_return_text(a, mark, "KofunEnvironmentAttenuationFailure");
+    }
+    if ((strcmp(v_kind, "grant_result") == 0)) {
+        return capture_return_text(a, mark, "KofunEnvironmentGrantResult");
+    }
+    if ((strcmp(v_kind, "restrict_result") == 0)) {
+        return capture_return_text(a, mark, "KofunEnvironmentRestrictResult");
+    }
+    if ((strcmp(v_kind, "partition_result") == 0)) {
+        return capture_return_text(a, mark, "KofunEnvironmentPartitionResult");
+    }
     if ((strcmp(v_kind, "int") == 0)) {
         return capture_return_text(a, mark, "int64_t");
     }
@@ -60381,9 +60441,10 @@ static const char *ec_assign(CheckedPlaceArena *a, const char *v_kind, const cha
     if ((strcmp(v_kind, "int") == 0)) {
         return capture_return_text(a, mark, cp_format(a, "c|*%s = *%s;\n", v_dst, v_src));
     }
-    if ((strcmp(v_kind, "authority") == 0)) {
+    if (ec_owned(v_kind)) {
         return capture_return_text(
-            a, mark, ec_check(a, cp_format(a, "kofun_env_authority_move(%s, %s, root, invocation)", v_dst, v_src)));
+            a, mark,
+            ec_check(a, cp_format(a, "kofun_env_%s_move(%s, %s, root, invocation)", v_kind, v_dst, v_src)));
     }
     const char *v_op = "_clone(";
     if (v_move) {
@@ -60589,7 +60650,7 @@ static const char *ec_exit(CheckedPlaceArena *a, const char *v_flow, const char 
         }
         const char *v_release = "false";
         if ((v_live && v_gone)) {
-            v_release = cp_format(a, "!kofun_env_authority_empty(&b%s)", v_decl);
+            v_release = cp_format(a, "!kofun_env_%s_empty(&b%s)", cp_field(a, v_scope, v_owner, 3), v_decl);
         } else if (v_live) {
             v_release = "true";
         }
@@ -60868,7 +60929,7 @@ static const char *ec_block(CheckedPlaceArena *a, const char *v_source, const ch
                 if (!strncmp(v_leave, "error[", strlen("error["))) {
                     return capture_return_text(a, mark, v_leave);
                 }
-                if (((strcmp(v_kind, "authority") == 0) && (strcmp(v_mode, "read") == 0))) {
+                if ((ec_owned(v_kind) && (strcmp(v_mode, "read") == 0))) {
                     return capture_return_text(a, mark, ec_bad(a, v_cursor));
                 }
                 v_rows = capture_append(
@@ -60877,7 +60938,7 @@ static const char *ec_block(CheckedPlaceArena *a, const char *v_source, const ch
                               v_leave));
                 v_exits = true;
             } else {
-                if ((((strcmp(v_kind, "authority") == 0) && (strcmp(v_mode, "new") != 0)) && !(v_take))) {
+                if (((ec_owned(v_kind) && (strcmp(v_mode, "new") != 0)) && !(v_take))) {
                     return capture_return_text(a, mark, ec_bad(a, v_cursor));
                 }
                 const char *v_local = cp_format(a, "b%s", cp_format(a, "%" PRId64, (int64_t)(v_bind)));
@@ -60940,7 +61001,7 @@ static const char *ec_render(CheckedPlaceArena *a, const char *v_rows) {
             const char *v_kind = cp_field(a, v_rows, v_row, 2);
             v_declarations = capture_append(a, &build_declarations, v_declarations,
                                             cp_format(a, "    %s %s = {0};\n", ec_type(a, v_kind), v_id));
-            if ((strcmp(v_kind, "authority") == 0)) {
+            if (ec_owned(v_kind)) {
                 const char *v_release = "";
                 if ((strcmp(cp_field(a, v_rows, v_row, 3), "parameter") == 0)) {
                     const char *v_flag =
@@ -60950,9 +61011,9 @@ static const char *ec_render(CheckedPlaceArena *a, const char *v_rows) {
                     v_release = cp_format(a, "%s && ", v_flag);
                 }
                 v_drops = cp_format(a,
-                                    "    if (%s!kofun_env_authority_empty(&%s) && "
-                                    "!kofun_env_authority_release(&%s, root, invocation)) complete = false;\n%s",
-                                    v_release, v_id, v_id, v_drops);
+                                    "    if (%s!kofun_env_%s_empty(&%s) && "
+                                    "!kofun_env_%s_release(&%s, root, invocation)) complete = false;\n%s",
+                                    v_release, v_kind, v_id, v_kind, v_id, v_drops);
             } else if ((strcmp(v_kind, "int") == 0)) {
                 v_drops = cp_format(a, "    (void)%s;\n%s", v_id, v_drops);
             } else {
@@ -60997,11 +61058,11 @@ static const char *ec_function(CheckedPlaceArena *a, const char *v_source, const
         const char *v_id = cp_format(a, "b%s", v_decl);
         v_init = capture_append(a, &build_init, v_init, cp_format(a, "c|if (!%s) goto done;\n", v_src));
         if (((strcmp(v_mode, "read") == 0) || (strcmp(v_mode, "edit") == 0))) {
-            if ((strcmp(v_kind, "authority") == 0)) {
+            if (ec_owned(v_kind)) {
                 v_init = capture_append(
                     a, &build_init, v_init,
                     cp_format(a, "%s",
-                              ec_check(a, cp_format(a, "kofun_env_authority_live(%s, root, invocation)", v_src))));
+                              ec_check(a, cp_format(a, "kofun_env_%s_live(%s, root, invocation)", v_kind, v_src))));
             } else if ((strcmp(v_kind, "int") != 0)) {
                 v_init = capture_append(
                     a, &build_init, v_init,
@@ -61009,14 +61070,14 @@ static const char *ec_function(CheckedPlaceArena *a, const char *v_source, const
             }
             v_scope = cp_format(a, "%s%s", ec_name(a, v_name, v_kind, v_src, "read"), v_scope);
         } else {
-            if ((strcmp(v_kind, "authority") == 0)) {
+            if (ec_owned(v_kind)) {
                 if ((strcmp(v_mode, "take") != 0)) {
                     return capture_return_text(a, mark, ec_bad(a, decimal_value(v_decl)));
                 }
-                v_scope =
-                    cp_format(a, "%sowned|%s|%s\n", v_scope, v_decl, cp_format(a, "%" PRId64, (int64_t)(v_index)));
-                v_init =
-                    capture_append(a, &build_init, v_init, cp_format(a, "slot|%s|authority|parameter\n", v_id));
+                v_scope = cp_format(a, "%sowned|%s|%s|%s\n", v_scope, v_decl,
+                                    cp_format(a, "%" PRId64, (int64_t)(v_index)), v_kind);
+                v_init = capture_append(a, &build_init, v_init,
+                                        cp_format(a, "slot|%s|%s|parameter\n", v_id, v_kind));
             } else {
                 v_init = capture_append(a, &build_init, v_init, cp_format(a, "%s", ec_slot(a, v_id, v_kind)));
             }
@@ -61026,7 +61087,7 @@ static const char *ec_function(CheckedPlaceArena *a, const char *v_source, const
                           ec_assign(a, v_kind, cp_format(a, "&%s", v_id), v_src, (strcmp(v_mode, "take") == 0))));
             v_scope = cp_format(a, "%s%s", ec_name(a, v_name, v_kind, cp_format(a, "&%s", v_id), "owned"), v_scope);
         }
-        if ((strcmp(v_kind, "authority") == 0)) {
+        if (ec_owned(v_kind)) {
             v_index = (v_index + 1);
         }
         v_pos = (v_pos + 1);
@@ -61075,9 +61136,298 @@ static const char *ec_helpers(CheckedPlaceArena *a, const char *v_source, const 
         v_refs = cp_format(a, "%s    (void)kofun_env_fn_%s;\n", v_refs, v_start);
         v_row = hir_record_start(v_catalog, "helper", (v_row + 1));
     }
+    if (ec_composite_unit(a, v_catalog))
+        v_refs = cp_format(a, "%s    (void)kofun_env_retain_composites;\n", v_refs);
     return capture_return_text(a, mark,
                                cp_format(a, "%s\n%sstatic inline void kofun_env_retain_helpers(void) {\n%s}\n\n",
                                          v_prototypes, v_bodies, v_refs));
+}
+
+static bool ec_composite_kind(const char *v_kind) {
+    return ec_owned(v_kind) && strcmp(v_kind, "authority");
+}
+
+static bool ec_composite_unit(CheckedPlaceArena *a, const char *v_catalog) {
+    for (int64_t v_row = hir_record_start(v_catalog, "arg", 0); v_row >= 0;
+         v_row = hir_record_start(v_catalog, "arg", v_row + 1)) {
+        if (ec_composite_kind(cp_field(a, v_catalog, v_row, 4))) return true;
+    }
+    for (int64_t v_row = hir_record_start(v_catalog, "helper", 0); v_row >= 0;
+         v_row = hir_record_start(v_catalog, "helper", v_row + 1)) {
+        if (ec_composite_kind(cp_field(a, v_catalog, v_row, 5))) return true;
+    }
+    return false;
+}
+
+/* #1542. The composite carriers over the authority runtime below. */
+static void ec_composites(Buffer *out) {
+    buffer_append(out,
+        "/* Authority composites. Every live authority field is one owner slot, so a move\n"
+        " * re-homes each field and a release retires them newest first. A move or a\n"
+        " * constructor checks all of its inputs before it changes any. */\n"
+        "typedef struct { KofunEnvironmentAuthority delegated; KofunEnvironmentAuthority remainder; } KofunEnvironmentPartition;\n"
+        "typedef struct { KofunEnvironmentAuthority authority; KofunEnvironmentAttenuationReason reason; } KofunEnvironmentAttenuationFailure;\n"
+        "typedef struct { unsigned tag; KofunEnvironmentAuthority ok; KofunEnvironmentGrantError err; } KofunEnvironmentGrantResult;\n"
+        "typedef struct { unsigned tag; KofunEnvironmentAuthority ok; KofunEnvironmentAttenuationFailure err; } KofunEnvironmentRestrictResult;\n"
+        "typedef struct { unsigned tag; KofunEnvironmentPartition ok; KofunEnvironmentAttenuationFailure err; } KofunEnvironmentPartitionResult;\n"
+        "\n"
+        "static inline bool kofun_env_partition_empty(const KofunEnvironmentPartition *v) {\n"
+        "    return v && kofun_env_authority_empty(&v->delegated) && kofun_env_authority_empty(&v->remainder);\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_partition_live(const KofunEnvironmentPartition *v,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    return v && kofun_env_authority_live(&v->delegated, root, invocation) &&\n"
+        "        kofun_env_authority_live(&v->remainder, root, invocation);\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_partition_move(KofunEnvironmentPartition *dst,\n"
+        "        KofunEnvironmentPartition *src, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_partition_empty(dst) || !kofun_env_partition_live(src, root, invocation)) return false;\n"
+        "    return kofun_env_authority_move(&dst->delegated, &src->delegated, root, invocation) &&\n"
+        "        kofun_env_authority_move(&dst->remainder, &src->remainder, root, invocation);\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_partition_release(KofunEnvironmentPartition *v,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_partition_live(v, root, invocation)) return false;\n"
+        "    return kofun_env_authority_release(&v->remainder, root, invocation) &&\n"
+        "        kofun_env_authority_release(&v->delegated, root, invocation);\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_partition_new(KofunEnvironmentPartition *dst,\n"
+        "        KofunEnvironmentAuthority *delegated, KofunEnvironmentAuthority *remainder,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_partition_empty(dst) || delegated == remainder ||\n"
+        "        !kofun_env_authority_live(delegated, root, invocation) ||\n"
+        "        !kofun_env_authority_live(remainder, root, invocation)) return false;\n"
+        "    return kofun_env_authority_move(&dst->delegated, delegated, root, invocation) &&\n"
+        "        kofun_env_authority_move(&dst->remainder, remainder, root, invocation);\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_failure_empty(const KofunEnvironmentAttenuationFailure *v) {\n"
+        "    return v && kofun_env_authority_empty(&v->authority) && !v->reason.tag;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_failure_live(const KofunEnvironmentAttenuationFailure *v,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    return v && kofun_env_reason_valid(&v->reason) &&\n"
+        "        kofun_env_authority_live(&v->authority, root, invocation);\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_failure_move(KofunEnvironmentAttenuationFailure *dst,\n"
+        "        KofunEnvironmentAttenuationFailure *src, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_failure_empty(dst) || !kofun_env_failure_live(src, root, invocation) ||\n"
+        "        !kofun_env_authority_move(&dst->authority, &src->authority, root, invocation)) return false;\n"
+        "    dst->reason = src->reason;\n"
+        "    src->reason = (KofunEnvironmentAttenuationReason){0};\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+    );
+    buffer_append(out,
+        "static inline bool kofun_env_failure_release(KofunEnvironmentAttenuationFailure *v,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_failure_live(v, root, invocation) ||\n"
+        "        !kofun_env_authority_release(&v->authority, root, invocation)) return false;\n"
+        "    v->reason = (KofunEnvironmentAttenuationReason){0};\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_failure_new(KofunEnvironmentAttenuationFailure *dst,\n"
+        "        KofunEnvironmentAuthority *authority, const KofunEnvironmentAttenuationReason *reason,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_failure_empty(dst) || !kofun_env_reason_valid(reason) ||\n"
+        "        !kofun_env_authority_move(&dst->authority, authority, root, invocation)) return false;\n"
+        "    dst->reason = *reason;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_grant_result_empty(const KofunEnvironmentGrantResult *v) {\n"
+        "    return v && !v->tag && kofun_env_authority_empty(&v->ok) && !v->err.tag;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_grant_result_live(const KofunEnvironmentGrantResult *v,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!v) return false;\n"
+        "    if (v->tag == KOFUN_ENV_OK) return kofun_env_authority_live(&v->ok, root, invocation);\n"
+        "    return v->tag == KOFUN_ENV_ERR && kofun_env_authority_empty(&v->ok) && kofun_env_grant_valid(&v->err);\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_grant_result_move(KofunEnvironmentGrantResult *dst,\n"
+        "        KofunEnvironmentGrantResult *src, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_grant_result_empty(dst) || !kofun_env_grant_result_live(src, root, invocation)) return false;\n"
+        "    if (src->tag == KOFUN_ENV_OK) {\n"
+        "        if (!kofun_env_authority_move(&dst->ok, &src->ok, root, invocation)) return false;\n"
+        "    } else {\n"
+        "        dst->err = src->err;\n"
+        "        src->err = (KofunEnvironmentGrantError){0};\n"
+        "    }\n"
+        "    dst->tag = src->tag;\n"
+        "    src->tag = 0;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_grant_result_release(KofunEnvironmentGrantResult *v,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_grant_result_live(v, root, invocation)) return false;\n"
+        "    if (v->tag == KOFUN_ENV_OK && !kofun_env_authority_release(&v->ok, root, invocation)) return false;\n"
+        "    v->err = (KofunEnvironmentGrantError){0};\n"
+        "    v->tag = 0;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_grant_result_ok(KofunEnvironmentGrantResult *dst,\n"
+        "        KofunEnvironmentAuthority *ok, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_grant_result_empty(dst) ||\n"
+        "        !kofun_env_authority_move(&dst->ok, ok, root, invocation)) return false;\n"
+        "    dst->tag = KOFUN_ENV_OK;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_grant_result_err(KofunEnvironmentGrantResult *dst,\n"
+        "        const KofunEnvironmentGrantError *err) {\n"
+        "    if (!kofun_env_grant_result_empty(dst) || !kofun_env_grant_valid(err)) return false;\n"
+        "    dst->err = *err;\n"
+        "    dst->tag = KOFUN_ENV_ERR;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_restrict_result_empty(const KofunEnvironmentRestrictResult *v) {\n"
+        "    return v && !v->tag && kofun_env_authority_empty(&v->ok) && kofun_env_failure_empty(&v->err);\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_restrict_result_live(const KofunEnvironmentRestrictResult *v,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!v) return false;\n"
+        "    if (v->tag == KOFUN_ENV_OK)\n"
+        "        return kofun_env_authority_live(&v->ok, root, invocation) && kofun_env_failure_empty(&v->err);\n"
+        "    return v->tag == KOFUN_ENV_ERR && kofun_env_authority_empty(&v->ok) &&\n"
+        "        kofun_env_failure_live(&v->err, root, invocation);\n"
+        "}\n"
+        "\n"
+    );
+    buffer_append(out,
+        "static inline bool kofun_env_restrict_result_move(KofunEnvironmentRestrictResult *dst,\n"
+        "        KofunEnvironmentRestrictResult *src, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_restrict_result_empty(dst) || !kofun_env_restrict_result_live(src, root, invocation)) return false;\n"
+        "    if (src->tag == KOFUN_ENV_OK) {\n"
+        "        if (!kofun_env_authority_move(&dst->ok, &src->ok, root, invocation)) return false;\n"
+        "    } else if (!kofun_env_failure_move(&dst->err, &src->err, root, invocation)) {\n"
+        "        return false;\n"
+        "    }\n"
+        "    dst->tag = src->tag;\n"
+        "    src->tag = 0;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_restrict_result_release(KofunEnvironmentRestrictResult *v,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_restrict_result_live(v, root, invocation)) return false;\n"
+        "    if (v->tag == KOFUN_ENV_OK) {\n"
+        "        if (!kofun_env_authority_release(&v->ok, root, invocation)) return false;\n"
+        "    } else if (!kofun_env_failure_release(&v->err, root, invocation)) {\n"
+        "        return false;\n"
+        "    }\n"
+        "    v->tag = 0;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_restrict_result_ok(KofunEnvironmentRestrictResult *dst,\n"
+        "        KofunEnvironmentAuthority *ok, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_restrict_result_empty(dst) ||\n"
+        "        !kofun_env_authority_move(&dst->ok, ok, root, invocation)) return false;\n"
+        "    dst->tag = KOFUN_ENV_OK;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_restrict_result_err(KofunEnvironmentRestrictResult *dst,\n"
+        "        KofunEnvironmentAttenuationFailure *err, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_restrict_result_empty(dst) ||\n"
+        "        !kofun_env_failure_move(&dst->err, err, root, invocation)) return false;\n"
+        "    dst->tag = KOFUN_ENV_ERR;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_partition_result_empty(const KofunEnvironmentPartitionResult *v) {\n"
+        "    return v && !v->tag && kofun_env_partition_empty(&v->ok) && kofun_env_failure_empty(&v->err);\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_partition_result_live(const KofunEnvironmentPartitionResult *v,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!v) return false;\n"
+        "    if (v->tag == KOFUN_ENV_OK)\n"
+        "        return kofun_env_partition_live(&v->ok, root, invocation) && kofun_env_failure_empty(&v->err);\n"
+        "    return v->tag == KOFUN_ENV_ERR && kofun_env_partition_empty(&v->ok) &&\n"
+        "        kofun_env_failure_live(&v->err, root, invocation);\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_partition_result_move(KofunEnvironmentPartitionResult *dst,\n"
+        "        KofunEnvironmentPartitionResult *src, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_partition_result_empty(dst) ||\n"
+        "        !kofun_env_partition_result_live(src, root, invocation)) return false;\n"
+        "    if (src->tag == KOFUN_ENV_OK) {\n"
+        "        if (!kofun_env_partition_move(&dst->ok, &src->ok, root, invocation)) return false;\n"
+        "    } else if (!kofun_env_failure_move(&dst->err, &src->err, root, invocation)) {\n"
+        "        return false;\n"
+        "    }\n"
+        "    dst->tag = src->tag;\n"
+        "    src->tag = 0;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_partition_result_release(KofunEnvironmentPartitionResult *v,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_partition_result_live(v, root, invocation)) return false;\n"
+        "    if (v->tag == KOFUN_ENV_OK) {\n"
+        "        if (!kofun_env_partition_release(&v->ok, root, invocation)) return false;\n"
+        "    } else if (!kofun_env_failure_release(&v->err, root, invocation)) {\n"
+        "        return false;\n"
+        "    }\n"
+        "    v->tag = 0;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_partition_result_ok(KofunEnvironmentPartitionResult *dst,\n"
+        "        KofunEnvironmentPartition *ok, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_partition_result_empty(dst) ||\n"
+        "        !kofun_env_partition_move(&dst->ok, ok, root, invocation)) return false;\n"
+        "    dst->tag = KOFUN_ENV_OK;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+    );
+    buffer_append(out,
+        "static inline bool kofun_env_partition_result_err(KofunEnvironmentPartitionResult *dst,\n"
+        "        KofunEnvironmentAttenuationFailure *err, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_partition_result_empty(dst) ||\n"
+        "        !kofun_env_failure_move(&dst->err, err, root, invocation)) return false;\n"
+        "    dst->tag = KOFUN_ENV_ERR;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline void kofun_env_retain_composites(void) {\n"
+        "    (void)kofun_env_partition_move;\n"
+        "    (void)kofun_env_partition_release;\n"
+        "    (void)kofun_env_partition_new;\n"
+        "    (void)kofun_env_failure_move;\n"
+        "    (void)kofun_env_failure_release;\n"
+        "    (void)kofun_env_failure_new;\n"
+        "    (void)kofun_env_grant_result_move;\n"
+        "    (void)kofun_env_grant_result_release;\n"
+        "    (void)kofun_env_grant_result_ok;\n"
+        "    (void)kofun_env_grant_result_err;\n"
+        "    (void)kofun_env_restrict_result_move;\n"
+        "    (void)kofun_env_restrict_result_release;\n"
+        "    (void)kofun_env_restrict_result_ok;\n"
+        "    (void)kofun_env_restrict_result_err;\n"
+        "    (void)kofun_env_partition_result_move;\n"
+        "    (void)kofun_env_partition_result_release;\n"
+        "    (void)kofun_env_partition_result_ok;\n"
+        "    (void)kofun_env_partition_result_err;\n"
+        "}\n"
+        "\n"
+    );
 }
 
 static void ec_runtime(Buffer *out) {
@@ -61536,6 +61886,7 @@ static char *lower_root_program(const char *source, const char *hir, const char 
                     Buffer library;
                     buffer_init(&library);
                     ec_runtime(&library);
+                    if (ec_composite_unit(&arena, catalog)) ec_composites(&library);
                     buffer_append(&library, helpers);
                     result = lower_c_pass(core, scope, -1, checked, library.data);
                     free(checked);
