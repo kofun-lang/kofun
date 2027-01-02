@@ -60494,7 +60494,7 @@ static const char *ec_match(CheckedPlaceArena *a, const char *v_source, const ch
         v_cursor = ec_number(a, v_branch, 0, 1);
         if ((strcmp(ec_word(a, v_source, v_cursor), ",") == 0)) {
             v_cursor = fixed_match_next(v_source, v_cursor);
-        } else if ((v_arm == 0)) {
+        } else if (v_arm == 0) {
             return capture_return_text(a, mark, ec_bad(a, v_cursor));
         }
         v_seen = v_head;
