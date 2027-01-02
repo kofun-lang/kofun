@@ -194,6 +194,7 @@ cc	invoke	2	required-today	required	tests/conformance/discovery/sanitizer-object
 cc	invoke	3	required-today	required	tests/conformance/effect-plan/run.sh
 cc	invoke	10	required-today	required	tests/conformance/effects/pure-boundary/run.sh
 cc	invoke	1	required-today	required	tests/conformance/effects/pure-io/run.sh
+cc	invoke	1	required-today	required	tests/conformance/environment-authority-affine-composites/check.mjs
 cc	invoke	1	required-today	required	tests/conformance/environment-authority-base-carriers/check.mjs
 cc	invoke	1	required-today	required	tests/conformance/environment-authority-operations/run.sh
 cc	invoke	1	required-today	required	tests/conformance/generic-adts-stage2/check.mjs
@@ -392,6 +393,7 @@ node	invoke	1	required-today	required	tests/conformance/decimal-fixed/product-ch
 node	invoke	2	required-today	required	tests/conformance/effect-plan/run.sh
 node	invoke	11	required-today	required	tests/conformance/effects/pure-boundary/run.sh
 node	invoke	5	required-today	required	tests/conformance/effects/pure-io/run.sh
+node	invoke	1	required-today	required	tests/conformance/environment-authority-affine-composites/run.sh
 node	invoke	1	required-today	required	tests/conformance/environment-authority-base-carriers/run.sh
 node	invoke	1	required-today	required	tests/conformance/environment-authority-operations/run.sh
 node	invoke	2	required-today	required	tests/conformance/generic-adts-stage2/check.sh
@@ -621,6 +623,7 @@ node	source	1	required-today	required	tests/conformance/effects/pure-boundary/ko
 node	source	1	required-today	required	tests/conformance/effects/pure-boundary/report.mjs
 node	source	1	required-today	required	tests/conformance/effects/pure-io/report.mjs
 node	source	1	required-today	required	tests/conformance/environment-authority-compiler/cases.mjs
+node	source	1	required-today	required	tests/conformance/environment-authority-affine-composites/check.mjs
 node	source	1	required-today	required	tests/conformance/environment-authority-base-carriers/check.mjs
 node	source	1	required-today	required	tests/conformance/environment-authority-operations/cases.mjs
 node	source	1	required-today	required	tests/conformance/environment-authority-operations/check.mjs
@@ -930,6 +933,7 @@ shell-build-driver	source	1	required-today	required	tests/conformance/discovery/
 shell-build-driver	source	1	required-today	required	tests/conformance/effect-plan/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/effects/pure-boundary/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/effects/pure-io/run.sh
+shell-build-driver	source	1	required-today	required	tests/conformance/environment-authority-affine-composites/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/environment-authority-base-carriers/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/environment-authority-operations/run.sh
 shell-build-driver	source	1	required-today	required	tests/conformance/generic-adts-stage2/check.sh

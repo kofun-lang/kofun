@@ -944,6 +944,7 @@ tests/conformance/effects/pure-io/order-b.kofun
 tests/conformance/enum-match-value/expectations.kofun
 tests/conformance/enum-match-value/join_mismatch.kofun
 tests/conformance/enum-match-value/positions.kofun
+tests/conformance/environment-authority-affine-composites/helpers.kofun
 tests/conformance/environment-authority-base-carriers/helpers.kofun
 tests/conformance/functions/arguments_and_forward_reference.kofun
 tests/conformance/functions/branch_join.kofun

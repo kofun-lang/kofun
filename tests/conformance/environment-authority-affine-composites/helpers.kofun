@@ -1,0 +1,46 @@
+fn pass_partition(take p: EnvironmentPartition) -> EnvironmentPartition { return p }
+
+fn hold_partition(take p: EnvironmentPartition) -> Int {
+    let q = take p
+    return 2
+}
+
+fn relay_partition(take p: EnvironmentPartition) -> Int {
+    let q = pass_partition(take p)
+    return hold_partition(take q)
+}
+
+fn pass_failure(take f: EnvironmentAttenuationFailure) -> EnvironmentAttenuationFailure {
+    let g = take f
+    return g
+}
+
+fn hold_failure(take f: EnvironmentAttenuationFailure) -> Int { return 3 }
+
+fn pass_grant(take r: Result[EnvironmentAuthority, EnvironmentGrantError]) -> Result[EnvironmentAuthority, EnvironmentGrantError] {
+    return r
+}
+
+fn hold_grant(take r: Result[EnvironmentAuthority, EnvironmentGrantError]) -> Int { return 4 }
+
+fn pass_restrict(take r: Result[EnvironmentAuthority, EnvironmentAttenuationFailure]) -> Result[EnvironmentAuthority, EnvironmentAttenuationFailure] {
+    return r
+}
+
+fn hold_restrict(take r: Result[EnvironmentAuthority, EnvironmentAttenuationFailure]) -> Int { return 5 }
+
+fn pass_split(take r: Result[EnvironmentPartition, EnvironmentAttenuationFailure]) -> Result[EnvironmentPartition, EnvironmentAttenuationFailure] {
+    return r
+}
+
+fn hold_split(take r: Result[EnvironmentPartition, EnvironmentAttenuationFailure]) -> Int { return 6 }
+
+fn sometimes_pass(take p: EnvironmentPartition, flag: Int) -> Int {
+    if flag > 0 {
+        let q = take p
+        return 7
+    }
+    return 8
+}
+
+fn read_partition(read p: EnvironmentPartition) -> Int { return 9 }
