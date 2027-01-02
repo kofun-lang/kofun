@@ -5049,6 +5049,12 @@ fn list_int_local_type_token(source: Text, target: Int) -> Bool {
 }
 
 fn validate_list_int_annotations(source: Text) -> Text {
+    return list_int_annotation_check(source, false)
+}
+
+# The environment-key carrier is selected only after scope construction.
+# Its spelling cannot mask the actual error in a partial scope.
+fn list_int_annotation_check(source: Text, partial_scope: Bool) -> Text {
     let mut function_start = next_function_start(source, 0)
     while function_start < len(source) {
         let parameters = parameter_open(source, function_start)
@@ -5074,7 +5080,8 @@ fn validate_list_int_annotations(source: Text) -> Text {
                 to_text(parameter)
             }
             if type_start >= 0 && token_text(source, type_start) == "List" &&
-               list_type_end(source, type_start) < 0 {
+               list_type_end(source, type_start) < 0 &&
+               (!partial_scope || ec_application_end(source, type_start) < 0) {
                 return "error[E2S157]: Stage 2 function list signatures require List[Int] or a bounded record list at byte " +
                 to_text(type_start)
             }
@@ -5101,7 +5108,8 @@ fn validate_list_int_annotations(source: Text) -> Text {
         if after < len(source) && token_text(source, after) == "->" {
             let result = skip_trivia(source, token_end(source, after))
             if token_text(source, result) == "List" &&
-               list_type_end(source, result) < 0 {
+               list_type_end(source, result) < 0 &&
+               (!partial_scope || ec_application_end(source, result) < 0) {
                 return "error[E2S157]: Stage 2 function list signatures require List[Int] or a bounded record list at byte " +
                 to_text(result)
             }
@@ -5125,7 +5133,8 @@ fn validate_list_int_annotations(source: Text) -> Text {
                     token_end(source, colon)
                 )
                 if token_text(source, type_start) == "List" &&
-                   list_type_end(source, type_start) < 0 {
+                   list_type_end(source, type_start) < 0 &&
+                   (!partial_scope || ec_application_end(source, type_start) < 0) {
                     return "error[E2S157]: Stage 2 local lists require List[Int] or a bounded record list at byte " +
                     to_text(type_start)
                 }
@@ -12265,11 +12274,29 @@ fn fixed_result_type_end(source: Text, type_start: Int) -> Int {
 # `Fixed`, making every scale one type. This is the single place an
 # instantiation becomes a type identity, so every comparison downstream
 # distinguishes the scales without knowing they exist.
+# #1541. Keep the nested comma inside the two environment Result
+# annotations. A generic declaration has already taken precedence.
+fn ec_application_end(source: Text, start: Int) -> Int {
+    let head = token_text(source, start)
+    if head != "Result" && head != "Option" && head != "List" { return -1 }
+    let open = skip_trivia(source, token_end(source, start))
+    if open >= len(source) || token_text(source, open) != "[" { return -1 }
+    let end = balanced_end(source, open, "[", "]")
+    if end < 0 { return -1 }
+    let ty = executable_record_substitute(source, start, end, "", "")
+    if ty == "Result[EnvironmentKey,InvalidEnvironmentKey]" ||
+       ty == "Result[Option[Text],EnvironmentReadError]" ||
+       ty == "List[EnvironmentKey]" || ty == "Option[Text]" { return end }
+    return -1
+}
+
 fn annotation_type_text(source: Text, type_start: Int) -> Text {
     let generic_end = executable_record_application_end(source, type_start)
     if generic_end >= 0 { return executable_record_substitute(source, type_start, generic_end, "", "") }
     let adt_end = executable_adt_application_end(source, type_start)
     if adt_end >= 0 { return executable_record_substitute(source, type_start, adt_end, "", "") }
+    let carrier_end = ec_application_end(source, type_start)
+    if carrier_end >= 0 { return executable_record_substitute(source, type_start, carrier_end, "", "") }
     let specialization = fixed_result_type_text(source, type_start)
     if len(specialization) > 0 {
         return specialization
@@ -12302,6 +12329,8 @@ fn annotation_type_end(source: Text, type_start: Int) -> Int {
     if generic_end >= 0 { return generic_end }
     let adt_end = executable_adt_application_end(source, type_start)
     if adt_end >= 0 { return adt_end }
+    let carrier_end = ec_application_end(source, type_start)
+    if carrier_end >= 0 { return carrier_end }
     let specialization_end = fixed_result_type_end(source, type_start)
     if specialization_end >= 0 {
         return specialization_end
@@ -26991,8 +27020,11 @@ fn root_authority_prelude() -> Text {
     "    kofun_root.phase = ROOT_RELEASED;\n" +
     "}\n" +
     "\n" +
-    "static bool kofun_root_release(KofunRootAuthority *root, KofunRootIdentity invocation) {\n" +
-    "    if (!kofun_root_edit_borrow(root, invocation)) return false;\n" +
+    "static bool kofun_root_release(KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+}
+
+fn root_release_tail() -> Text {
+    return "    if (!kofun_root_edit_borrow(root, invocation)) return false;\n" +
     "    kofun_root_retire();\n" +
     "    return true;\n" +
     "}\n" +
@@ -27011,12 +27043,12 @@ fn root_authority_prelude() -> Text {
 # first, including the deferred helper refusals. Only the checked binding
 # crosses into ordinary C11 lowering. Other programs still take one pass.
 fn lower_c_body(source: Text, hir: Text, root_input: Int) -> Text {
-    let checked = lower_c_pass(source, hir, root_input, "")
+    let checked = lower_c_pass(source, hir, root_input, "", "")
     if root_input < 0 || starts_with(checked, "error[") { return checked }
-    return lower_c_pass(source, hir, -1, checked)
+    return lower_c_pass(source, hir, -1, checked, "")
 }
 
-fn lower_c_pass(source: Text, hir: Text, root_input: Int, root_binding: Text) -> Text {
+fn lower_c_pass(source: Text, hir: Text, root_input: Int, root_binding: Text, carriers: Text) -> Text {
     let identity_check = validate_struct_identity(source)
     if len(identity_check) > 0 {
         return identity_check
@@ -27461,7 +27493,15 @@ fn lower_c_pass(source: Text, hir: Text, root_input: Int, root_binding: Text) ->
                 "    if (atexit(kofun_decimal_arena_release) != 0) return 1;\n"
             }
             if root_main {
-                bodies = bodies + root_authority_prelude() +
+                if carriers != "" {
+                    bodies = bodies + "static inline bool kofun_env_authority_outstanding(void);\n"
+                    body = "    (void)kofun_env_retain_runtime;\n    (void)kofun_env_retain_helpers;\n" + body
+                }
+                bodies = bodies + root_authority_prelude()
+                if carriers != "" {
+                    bodies = bodies + "    if (kofun_env_authority_outstanding()) return false;\n"
+                }
+                bodies = bodies + root_release_tail() + carriers +
                 "static int kofun_root_entry(KofunRootAuthority *k_b" + root_binding +
                 ", KofunRootIdentity invocation) {\n" +
                 "    if (!kofun_root_edit_borrow(k_b" + root_binding + ", invocation)) return 1;\n" +
@@ -27480,8 +27520,11 @@ fn lower_c_pass(source: Text, hir: Text, root_input: Int, root_binding: Text) ->
                 "    int status = 1;\n" +
                 "    if (kofun_root_issue() && kofun_root_transfer(&root, invocation)) {\n" +
                 "        status = kofun_root_entry(&root, invocation);\n" +
-                "    }\n" +
-                "    if (!kofun_root_finish() || kofun_failed) return 1;\n" +
+                "    }\n"
+                if carriers != "" {
+                    body = body + "    if (!kofun_env_authority_drain(&root, invocation)) kofun_failed = true;\n"
+                }
+                body = body + "    if (!kofun_root_finish() || kofun_failed) return 1;\n" +
                 "    return status;\n"
             }
             bodies = bodies + command_main_open +
@@ -29871,7 +29914,7 @@ fn validate_authority_uses(source: Text) -> Text {
     let projection = authority_flow_query(source, hir)
     if starts_with(projection, "error[") { return projection }
     let entry = hir_record_start(projection, "entry-candidate", 0)
-    if entry >= 0 { return hir_field(projection, entry, 1) }
+    if entry >= 0 { return projection }
     return "ok"
 }
 
@@ -30750,6 +30793,1081 @@ fn environment_check(source: Text, rows: Text, view: Text, checked: Text) -> Tex
         if starts_with(transfer, "error[") { return transfer }
     }
     return rows + flow + payloads + transfer + "carrier|" + carrier + "\n"
+}
+
+# #1541. Only signatures carrying the exact environment types enter this
+# C11 profile. Ordinary functions retain their existing Core lowering.
+fn ec_kind(ty: Text) -> Text {
+    if ty == "Int" { return "int" }
+    if ty == "Text" { return "text" }
+    if ty == "EnvironmentKey" { return "key" }
+    if ty == "List[EnvironmentKey]" { return "list" }
+    if ty == "InvalidEnvironmentKey" { return "invalid" }
+    if ty == "EnvironmentGrantError" { return "grant" }
+    if ty == "EnvironmentAttenuationReason" { return "reason" }
+    if ty == "EnvironmentReadError" { return "read_error" }
+    if ty == "Result[EnvironmentKey,InvalidEnvironmentKey]" { return "key_result" }
+    if ty == "Option[Text]" { return "option" }
+    if ty == "Result[Option[Text],EnvironmentReadError]" { return "read_result" }
+    if ty == "EnvironmentAuthority" { return "authority" }
+    return ""
+}
+
+# The normal spelling of a type erases trivia. Do not join adjacent
+# identifiers or re-interpret a user declaration as a built-in carrier.
+fn ec_annotation(source: Text, start: Int, ty: Text) -> Text {
+    let kind = ec_kind(ty)
+    if kind == "" { return "" }
+    let end = annotation_type_end(source, start)
+    let mut at = start
+    let mut previous = false
+    while at < end {
+        let name = token_text(source, at)
+        let ident = token_kind(source, at) == "identifier"
+        if ident && (previous || record_declaration_start(source, name) >= 0 ||
+            enum_declaration_start(source, name) >= 0) { return "" }
+        previous = ident
+        at = fixed_match_next(source, at)
+    }
+    return kind
+}
+
+fn ec_type(kind: Text) -> Text {
+    if kind == "int" { return "int64_t" }
+    if kind == "text" { return "KofunEnvironmentText" }
+    if kind == "key" { return "KofunEnvironmentKey" }
+    if kind == "list" { return "KofunEnvironmentKeyList" }
+    if kind == "invalid" { return "KofunInvalidEnvironmentKey" }
+    if kind == "grant" { return "KofunEnvironmentGrantError" }
+    if kind == "reason" { return "KofunEnvironmentAttenuationReason" }
+    if kind == "read_error" { return "KofunEnvironmentReadError" }
+    if kind == "key_result" { return "KofunEnvironmentKeyResult" }
+    if kind == "option" { return "KofunOptionText" }
+    if kind == "read_result" { return "KofunEnvironmentReadResult" }
+    if kind == "authority" { return "KofunEnvironmentAuthority" }
+    return ""
+}
+
+fn ec_bad(at: Int) -> Text {
+    return lower_error("E2S236", "unsupported authority flow shape", at)
+}
+
+fn ec_word(source: Text, at: Int) -> Text {
+    if at < 0 || at >= len(source) { return "" }
+    return token_text(source, at)
+}
+
+fn ec_number(rows: Text, row: Int, field: Int) -> Int {
+    return decimal_value(hir_field(rows, row, field))
+}
+
+# Use declaration positions for C identifiers. The lexical names in these
+# private rows never enter generated C identifiers or public observations.
+fn ec_catalog(source: Text, hir: Text) -> Text {
+    let mut rows = ""
+    let mut fnrow = hir_record_start(hir, "hir-function", 0)
+    while fnrow >= 0 {
+        let at = ec_number(hir, fnrow, 1)
+        let name = function_name(source, at)
+        let body = hir_field(hir, fnrow, 3)
+        let open = decimal_value(hir_scope_field(hir, body, 4))
+        let close = decimal_value(hir_scope_field(hir, body, 5)) - 1
+        let params = parameter_open(source, at)
+        if params < 0 { return ec_bad(at) }
+        let after = balanced_end(source, params, "(", ")")
+        if after < 0 { return ec_bad(params) }
+        let mut cursor = fixed_match_next(source, params)
+        let mut count = 0
+        let mut args = ""
+        let mut carrier = false
+        let mut valid = true
+        while cursor < after - 1 {
+            let start = parameter_internal_start(source, cursor, after)
+            let ty = parameter_type_start(source, cursor, after)
+            if start < 0 || ty < 0 {
+                valid = false
+                break
+            }
+            let id = hir_definition_id_at(hir, start)
+            let kind = ec_annotation(source, ty, hir_binding_field(hir, id, 5))
+            let mode = hir_binding_field(hir, id, 6)
+            if kind != "" && kind != "int" && kind != "text" { carrier = true }
+            let mut local = cursor
+            if ownership_mode_token(source, cursor) { local = fixed_match_next(source, cursor) }
+            if kind == "" || local != start || (mode == "edit" && kind != "authority") {
+                valid = false
+            }
+            args = args + "arg|" + to_text(at) + "|" + to_text(count) + "|" +
+                token_text(source, start) + "|" + kind + "|" + mode + "|" + to_text(start) + "\n"
+            count = count + 1
+            cursor = skip_trivia(source, annotation_type_end(source, ty))
+            if cursor < after - 1 {
+                if ec_word(source, cursor) != "," {
+                    valid = false
+                    break
+                }
+                cursor = fixed_match_next(source, cursor)
+            }
+        }
+        let arrow = skip_trivia(source, after)
+        let mut result = ""
+        if ec_word(source, arrow) == "->" {
+            let start = fixed_match_next(source, arrow)
+            result = ec_annotation(source, start, annotation_type_text(source, start))
+            if result != "" && result != "int" && result != "text" { carrier = true }
+            if skip_trivia(source, annotation_type_end(source, start)) != open { valid = false }
+        }
+        if carrier && name != "main" {
+            if function_arity(source, name) == -2 {
+                return "error[E2S16]: duplicate Core function `" + name + "` at byte " + to_text(at)
+            }
+            if !valid || result == "" || count == 0 { return ec_bad(at) }
+            rows = rows + "\nhelper|" + name + "|" + to_text(at) + "|" +
+                to_text(open) + "|" + to_text(close) + "|" + result + "|" + to_text(count) + "\n" + args
+        }
+        fnrow = hir_record_start(hir, "hir-function", fnrow + 1)
+    }
+    return rows
+}
+
+# Carrier helpers are lowered separately. Keep all original offsets in the
+# remaining Core program, including the checked root entrypoint.
+fn ec_core(source: Text, catalog: Text) -> Text {
+    let mut text = ""
+    let mut keep = 0
+    let mut row = hir_record_start(catalog, "helper", 0)
+    while row >= 0 {
+        let mut start = ec_number(catalog, row, 2)
+        let mut cursor = skip_trivia(source, keep)
+        while cursor < start {
+            let next = fixed_match_next(source, cursor)
+            if next == start && function_declaration_start(source, cursor) == start { start = cursor }
+            cursor = next
+        }
+        let end = ec_number(catalog, row, 4) + 1
+        text = text + text_slice(source, keep, start) + gf_blanks(end - start)
+        keep = end
+        row = hir_record_start(catalog, "helper", row + 1)
+    }
+    let core = text + text_slice(source, keep, len(source))
+    # No operation can supply these inputs in ordinary Core yet. Keep
+    # those calls with their declarations for the existing argument,
+    # ownership and entrypoint checks, including the exact error spans.
+    let mut at = skip_trivia(core, 0)
+    while at < len(core) {
+        let next = fixed_match_next(core, at)
+        if ec_word(core, next) == "(" && token_kind(core, at) == "identifier" &&
+           hir_record_start(catalog, "helper|" + token_text(core, at), 0) >= 0 {
+            return ""
+        }
+        at = next
+    }
+    return core
+}
+
+# A value row describes the end of one expression, its exact kind, the
+# address of its slot, and whether it can move. The tail contains the
+# ordered evaluation steps. Each local has one declaration and one cleanup.
+fn ec_value(end: Int, kind: Text, slot: Text, mode: Text) -> Text {
+    return "value|" + to_text(end) + "|" + kind + "|" + slot + "|" + mode + "\n"
+}
+
+fn ec_slot(id: Text, kind: Text) -> Text {
+    return "slot|" + id + "|" + kind + "\n"
+}
+
+fn ec_check(call: Text) -> Text {
+    return "c|if (!" + call + ") goto done;\n"
+}
+
+fn ec_assign(kind: Text, dst: Text, src: Text, move: Bool) -> Text {
+    if kind == "int" { return "c|*" + dst + " = *" + src + ";\n" }
+    if kind == "authority" {
+        return ec_check("kofun_env_authority_move(" + dst + ", " + src + ", root, invocation)")
+    }
+    let mut op = "_clone("
+    if move { op = "_move(" }
+    return ec_check("kofun_env_" + kind + op + dst + ", " + src + ")")
+}
+
+fn ec_name(name: Text, kind: Text, slot: Text, mode: Text) -> Text {
+    return "\nname|" + name + "|" + kind + "|" + slot + "|" + mode + "\n"
+}
+
+fn ec_local(scope: Text, name: Text, at: Int, end: Int) -> Text {
+    let row = hir_record_start(scope, "name|" + name, 0)
+    if row < 0 || name == "_" { return ec_bad(at) }
+    let slot = hir_field(scope, row, 3)
+    if contains(scope, "\nspent|" + slot + "\n") { return ec_bad(at) }
+    return ec_value(end, hir_field(scope, row, 2), slot, hir_field(scope, row, 4))
+}
+
+fn ec_operand(source: Text, catalog: Text, scope: Text, at: Int, depth: Int) -> Text {
+    if depth > 32 || at >= len(source) { return ec_bad(at) }
+    let word = token_text(source, at)
+    let after = fixed_match_next(source, at)
+    let id = "t" + to_text(at)
+    if token_kind(source, at) == "integer" {
+        if len(word) > 18 || to_text(decimal_value(word)) != word { return ec_bad(at) }
+        return ec_value(after, "int", "&" + id, "new") + ec_slot(id, "int") +
+            "c|" + id + " = INT64_C(" + word + ");\n"
+    }
+    if token_kind(source, at) != "identifier" { return ec_bad(at) }
+    if ec_word(source, after) != "(" { return ec_local(scope, word, at, after) }
+    if hir_record_start(scope, "name|" + word, 0) >= 0 { return ec_bad(at) }
+    let mut cursor = fixed_match_next(source, after)
+    if word == "len" && !environment_user_value(source, word) {
+        let value = ec_operand(source, catalog, scope, cursor, depth + 1)
+        if starts_with(value, "error[") { return value }
+        cursor = ec_number(value, 0, 1)
+        let kind = hir_field(value, 0, 2)
+        if ec_word(source, cursor) != ")" || (kind != "text" && kind != "list") { return ec_bad(at) }
+        let n = "(" + hir_field(value, 0, 3) + ")->len"
+        return ec_value(fixed_match_next(source, cursor), "int", "&" + id, "new") +
+            capture_tail(value) + ec_slot(id, "int") + "c|if (" + n + " > INT64_MAX) goto done;\n" +
+            "c|" + id + " = (int64_t)" + n + ";\n"
+    }
+    let fnrow = hir_record_start(catalog, "helper|" + word, 0)
+    if fnrow < 0 { return ec_bad(at) }
+    let target = hir_field(catalog, fnrow, 2)
+    let result = hir_field(catalog, fnrow, 5)
+    let count = ec_number(catalog, fnrow, 6)
+    let mut pos = 0
+    let mut args = ""
+    let mut steps = ""
+    while pos < count {
+        let formal = hir_record_start(catalog, "arg|" + target + "|" + to_text(pos), 0)
+        let kind = hir_field(catalog, formal, 4)
+        let mode = hir_field(catalog, formal, 5)
+        let mut explicit = ""
+        if cursor < len(source) && ownership_mode_token(source, cursor) {
+            explicit = token_text(source, cursor)
+            if mode != explicit { return ec_bad(cursor) }
+            cursor = fixed_match_next(source, cursor)
+        }
+        let value = ec_operand(source, catalog, scope + steps, cursor, depth + 1)
+        if starts_with(value, "error[") { return value }
+        let actual = hir_field(value, 0, 4)
+        if hir_field(value, 0, 2) != kind { return ec_bad(cursor) }
+        let slot = hir_field(value, 0, 3)
+        if mode == "take" && actual != "new" && (actual == "read" || explicit != "take") {
+            return ec_bad(cursor)
+        }
+        steps = steps + capture_tail(value)
+        if mode == "take" && actual != "new" { steps = steps + "spent|" + slot + "\n" }
+        args = args + ", " + slot
+        cursor = ec_number(value, 0, 1)
+        pos = pos + 1
+        if pos < count {
+            if ec_word(source, cursor) != "," { return ec_bad(cursor) }
+            cursor = fixed_match_next(source, cursor)
+        }
+    }
+    if ec_word(source, cursor) != ")" { return ec_bad(cursor) }
+    return ec_value(fixed_match_next(source, cursor), result, "&" + id, "new") +
+        steps + ec_slot(id, result) +
+        ec_check("kofun_env_fn_" + target + "(root, invocation, &" + id + args + ")")
+}
+
+fn ec_expr(source: Text, catalog: Text, scope: Text, at: Int) -> Text {
+    let value = ec_operand(source, catalog, scope, at, 0)
+    if starts_with(value, "error[") { return value }
+    let op = ec_number(value, 0, 1)
+    if ec_word(source, op) != "//" { return value }
+    let right = ec_operand(source, catalog, scope + capture_tail(value), fixed_match_next(source, op), 0)
+    if starts_with(right, "error[") { return right }
+    if hir_field(value, 0, 2) != "int" || hir_field(right, 0, 2) != "int" { return ec_bad(op) }
+    let id = "t" + to_text(op)
+    return ec_value(ec_number(right, 0, 1), "int", "&" + id, "new") + capture_tail(value) +
+        capture_tail(right) + ec_slot(id, "int") + "c|" + id + " = kofun_floor_div(*" +
+        hir_field(value, 0, 3) + ", *" + hir_field(right, 0, 3) + ");\nc|if (kofun_failed) goto done;\n"
+}
+
+# The affine query has already enumerated the live slots on each reachable
+# exit. A join can have both predecessors. Only then is the slot consulted
+# at runtime. Failure before an exit uses the same cleanup with live slots.
+fn ec_exit(flow: Text, scope: Text, at: Int) -> Text {
+    let mut code = ""
+    let mut owner = hir_record_start(scope, "owned", 0)
+    while owner >= 0 {
+        let decl = hir_field(scope, owner, 1)
+        let index = hir_field(scope, owner, 2)
+        let mut row = hir_record_start(flow, "exit", 0)
+        let mut live = false
+        let mut gone = false
+        while row >= 0 {
+            if ec_number(flow, row, 2) == at {
+                let due = contains("," + hir_field(flow, row, 3) + ",", "," + decl + ",")
+                let drop = "\ninternal-dropped|" + index + "|" + hir_field(flow, row, 1) + "\n"
+                if due != contains(flow, drop) { return ec_bad(at) }
+                if due { live = true } else { gone = true }
+            }
+            row = hir_record_start(flow, "exit", row + 1)
+        }
+        if !live && !gone { return ec_bad(at) }
+        let mut release = "false"
+        if live && gone { release = "!kofun_env_authority_empty(&b" + decl + ")" }
+        else if live { release = "true" }
+        code = code + "c|release_" + decl + " = " + release + ";\n"
+        owner = hir_record_start(scope, "owned", owner + 1)
+    }
+    return code + "c|complete = true;\nc|goto done;\n"
+}
+
+fn ec_block_result(end: Int, exits: Bool, rows: Text) -> Text {
+    let prefix = "block|" + to_text(end) + "|"
+    # Only a fallthrough path contributes moved slots to the next
+    # statement. Retain the exiting arm's code and reverse cleanup.
+    if exits { return prefix + "1\n" + summary_replace(rows, "spent|", "retired|") }
+    return prefix + "0\n" + rows
+}
+
+fn ec_condition(source: Text, catalog: Text, scope: Text, flow: Text, at: Int, depth: Int) -> Text {
+    let left = ec_expr(source, catalog, scope, fixed_match_next(source, at))
+    if starts_with(left, "error[") { return left }
+    let pos = ec_number(left, 0, 1)
+    let op = ec_word(source, pos)
+    if op != "==" && op != "!=" && op != "<" && op != ">" && op != ">=" && op != "<=" { return ec_bad(pos) }
+    let right = ec_expr(source, catalog, scope + capture_tail(left), fixed_match_next(source, pos))
+    if starts_with(right, "error[") { return right }
+    if hir_field(left, 0, 2) != "int" || hir_field(right, 0, 2) != "int" { return ec_bad(pos) }
+    let steps = capture_tail(left) + capture_tail(right)
+    let yes = ec_block(source, catalog, scope + steps, flow, ec_number(right, 0, 1), depth + 1)
+    if starts_with(yes, "error[") { return yes }
+    let mut next = ec_number(yes, 0, 1)
+    let mut code = steps + "c|if (*" + hir_field(left, 0, 3) + " " + op +
+        " *" + hir_field(right, 0, 3) + ") {\n" + capture_tail(yes)
+    let mut exits = false
+    if ec_word(source, next) == "else" {
+        let no = ec_block(source, catalog, scope + steps, flow, fixed_match_next(source, next), depth + 1)
+        if starts_with(no, "error[") { return no }
+        code = code + "c|} else {\n" + capture_tail(no)
+        next = ec_number(no, 0, 1)
+        exits = hir_field(yes, 0, 2) == "1" && hir_field(no, 0, 2) == "1"
+    }
+    return ec_block_result(next, exits, code + "c|}\n")
+}
+
+# Each decision reads a checked tag. Extraction consumes the active payload
+# even for a wildcard, so an unused Some still has exactly one owner.
+fn ec_match(source: Text, catalog: Text, scope: Text, flow: Text, at: Int, depth: Int) -> Text {
+    let mut start = fixed_match_next(source, at)
+    let take = ec_word(source, start) == "take"
+    if take { start = fixed_match_next(source, start) }
+    let value = ec_operand(source, catalog, scope, start, 0)
+    if starts_with(value, "error[") { return value }
+    let open = ec_number(value, 0, 1)
+    let kind = hir_field(value, 0, 2)
+    let addr = hir_field(value, 0, 3)
+    let mode = hir_field(value, 0, 4)
+    if ec_word(source, open) != "{" || (take && mode == "read") { return ec_bad(at) }
+    let mut first = "Ok"
+    let mut last = "Err"
+    let mut payload = "key"
+    let mut error = "invalid"
+    if kind == "read_result" {
+        payload = "option"
+        error = "read_error"
+    } else if kind == "option" {
+        first = "Some"
+        last = "None"
+        payload = "text"
+        error = ""
+    } else if kind != "key_result" { return ec_bad(start) }
+    let id = "m" + to_text(at)
+    let mut code = capture_tail(value) + ec_slot(id, kind) +
+        ec_assign(kind, "&" + id, addr, take || mode == "new")
+    if take && mode != "new" { code = code + "spent|" + addr + "\n" }
+    let inside = scope + code
+    let mut cursor = fixed_match_next(source, open)
+    let mut seen = ""
+    let mut exits = true
+    let mut arm = 0
+    while arm < 2 {
+        let head = ec_word(source, cursor)
+        if (head != first && head != last) || seen == head || environment_user_value(source, head) {
+            return ec_bad(cursor)
+        }
+        let mut tag = "OK"
+        let mut extract = "ok"
+        let mut ty = payload
+        if head == last {
+            ty = error
+            tag = "ERR"
+            extract = "err"
+        }
+        if head == "Some" {
+            tag = "SOME"
+            extract = "some"
+        } else if head == "None" { tag = "NONE" }
+        let mut prefix = ""
+        if arm > 0 { prefix = "else " }
+        code = code + "c|" + prefix + "if (" + id + ".tag == KOFUN_ENV_" + tag + ") {\n"
+        cursor = fixed_match_next(source, cursor)
+        let mut inner = inside
+        if ty != "" {
+            if ec_word(source, cursor) != "(" { return ec_bad(cursor) }
+            let bind = fixed_match_next(source, cursor)
+            let name = ec_word(source, bind)
+            let close = fixed_match_next(source, bind)
+            if token_kind(source, bind) != "identifier" || ec_word(source, close) != ")" {
+                return ec_bad(bind)
+            }
+            let local = "b" + to_text(bind)
+            code = code + ec_slot(local, ty) +
+                ec_check("kofun_env_" + kind + "_take_" + extract + "(&" + local + ", &" + id + ")")
+            if name != "_" { inner = ec_name(name, ty, "&" + local, "owned") + inside }
+            cursor = fixed_match_next(source, close)
+        }
+        if ec_word(source, cursor) != "=>" { return ec_bad(cursor) }
+        let branch = ec_block(source, catalog, inner, flow, fixed_match_next(source, cursor), depth + 1)
+        if starts_with(branch, "error[") { return branch }
+        if hir_field(branch, 0, 2) != "1" { exits = false }
+        code = code + capture_tail(branch) + "c|}\n"
+        cursor = ec_number(branch, 0, 1)
+        if ec_word(source, cursor) == "," { cursor = fixed_match_next(source, cursor) }
+        else if arm == 0 { return ec_bad(cursor) }
+        seen = head
+        arm = arm + 1
+    }
+    if ec_word(source, cursor) != "}" { return ec_bad(cursor) }
+    return ec_block_result(fixed_match_next(source, cursor), exits, code + "c|else { goto done; }\n")
+}
+
+fn ec_block(source: Text, catalog: Text, incoming: Text, flow: Text, open: Int, depth: Int) -> Text {
+    if depth > 32 || ec_word(source, open) != "{" { return ec_bad(open) }
+    let mut at = fixed_match_next(source, open)
+    let mut scope = incoming
+    let mut rows = ""
+    let mut exits = false
+    while at < len(source) && token_text(source, at) != "}" {
+        let head = token_text(source, at)
+        if head == "match" || head == "if" {
+            let mut branch = ""
+            if head == "match" { branch = ec_match(source, catalog, scope, flow, at, depth) }
+            else { branch = ec_condition(source, catalog, scope, flow, at, depth) }
+            if starts_with(branch, "error[") { return branch }
+            let steps = capture_tail(branch)
+            scope = scope + steps
+            rows = rows + steps
+            at = ec_number(branch, 0, 1)
+            if hir_field(branch, 0, 2) == "1" { exits = true }
+        } else if head == "return" || head == "let" {
+            let mut cursor = fixed_match_next(source, at)
+            let bind = cursor
+            let mut wanted = ""
+            if head == "let" {
+                if cursor >= len(source) || token_kind(source, cursor) != "identifier" { return ec_bad(cursor) }
+                cursor = fixed_match_next(source, cursor)
+                if ec_word(source, cursor) == ":" {
+                    let start = fixed_match_next(source, cursor)
+                    wanted = ec_annotation(source, start, annotation_type_text(source, start))
+                    if wanted == "" { return ec_bad(start) }
+                    cursor = skip_trivia(source, annotation_type_end(source, start))
+                }
+                if ec_word(source, cursor) != "=" { return ec_bad(cursor) }
+                cursor = fixed_match_next(source, cursor)
+            } else {
+                wanted = hir_field(scope, hir_record_start(scope, "result", 0), 1)
+            }
+            let take = ec_word(source, cursor) == "take"
+            if take { cursor = fixed_match_next(source, cursor) }
+            let value = ec_expr(source, catalog, scope, cursor)
+            if starts_with(value, "error[") { return value }
+            let kind = hir_field(value, 0, 2)
+            let slot = hir_field(value, 0, 3)
+            let mode = hir_field(value, 0, 4)
+            if (wanted != "" && wanted != kind) || (take && mode == "read") { return ec_bad(cursor) }
+            let mut steps = capture_tail(value)
+            if take && mode != "new" { steps = steps + "spent|" + slot + "\n" }
+            rows = rows + steps
+            if head == "return" {
+                let leave = ec_exit(flow, scope, at)
+                if starts_with(leave, "error[") { return leave }
+                if kind == "authority" && mode == "read" { return ec_bad(cursor) }
+                rows = rows + ec_assign(kind, "out", slot, mode != "read") + leave
+                exits = true
+            } else {
+                if kind == "authority" && mode != "new" && !take { return ec_bad(cursor) }
+                let local = "b" + to_text(bind)
+                rows = rows + ec_slot(local, kind) +
+                    ec_assign(kind, "&" + local, slot, take || mode == "new")
+                scope = ec_name(token_text(source, bind), kind, "&" + local, "owned") +
+                    scope + steps
+            }
+            at = ec_number(value, 0, 1)
+        } else { return ec_bad(at) }
+    }
+    if at >= len(source) { return ec_bad(open) }
+    return ec_block_result(fixed_match_next(source, at), exits, rows)
+}
+
+fn ec_signature(catalog: Text, row: Int) -> Text {
+    let key = hir_field(catalog, row, 2)
+    let mut text = "static inline bool kofun_env_fn_" + key +
+        "(const KofunRootAuthority *root, KofunRootIdentity invocation, " +
+        ec_type(hir_field(catalog, row, 5)) + " *out"
+    let mut pos = 0
+    while pos < ec_number(catalog, row, 6) {
+        let arg = hir_record_start(catalog, "arg|" + key + "|" + to_text(pos), 0)
+        text = text + ", " + ec_type(hir_field(catalog, arg, 4)) + " *arg" + hir_field(catalog, arg, 6)
+        pos = pos + 1
+    }
+    return text + ")"
+}
+
+# A plan is a linear stream of declarations and C statements produced by
+# the typed walk. Lift slots so every exit reaches one reverse cleanup.
+fn ec_render(rows: Text) -> Text {
+    let mut declarations = "    bool complete = false;\n"
+    let mut code = "    if (!out || !kofun_root_edit_borrow(root, invocation)) return false;\n"
+    let mut drops = ""
+    let mut row = 0
+    let mut indent = 4
+    while row < len(rows) {
+        let end = capture_line_end(rows, row)
+        let tag = hir_field(rows, row, 0)
+        if tag == "slot" {
+            let id = hir_field(rows, row, 1)
+            let kind = hir_field(rows, row, 2)
+            declarations = declarations + "    " + ec_type(kind) + " " + id + " = {0};\n"
+            if kind == "authority" {
+                let mut release = ""
+                if hir_field(rows, row, 3) == "parameter" {
+                    let flag = "release_" + text_slice(id, 1, len(id))
+                    declarations = declarations + "    bool " + flag + " = true;\n"
+                    release = flag + " && "
+                }
+                drops = "    if (" + release + "!kofun_env_authority_empty(&" + id + ") && " +
+                    "!kofun_env_authority_release(&" + id + ", root, invocation)) complete = false;\n" + drops
+            } else if kind == "int" {
+                drops = "    (void)" + id + ";\n" + drops
+            } else {
+                drops = "    if (!kofun_env_" + kind + "_drop(&" + id + ")) complete = false;\n" + drops
+            }
+        } else if tag == "c" {
+            let line = text_slice(rows, row + 2, end)
+            if starts_with(line, "}") { indent = indent - 4 }
+            code = code + gf_blanks(indent) + line + "\n"
+            if text_slice(line, len(line) - 1, len(line)) == "{" { indent = indent + 4 }
+        }
+        row = end + 1
+    }
+    return declarations + code + "done:\n" + drops + "    return complete;\n}\n\n"
+}
+
+fn ec_function(source: Text, catalog: Text, row: Int, flow: Text) -> Text {
+    let key = hir_field(catalog, row, 2)
+    let mut scope = "\nresult|" + hir_field(catalog, row, 5) + "\n"
+    let mut init = ""
+    let mut index = 0
+    let mut pos = 0
+    while pos < ec_number(catalog, row, 6) {
+        let arg = hir_record_start(catalog, "arg|" + key + "|" + to_text(pos), 0)
+        let name = hir_field(catalog, arg, 3)
+        let kind = hir_field(catalog, arg, 4)
+        let mode = hir_field(catalog, arg, 5)
+        let decl = hir_field(catalog, arg, 6)
+        let src = "arg" + decl
+        let id = "b" + decl
+        init = init + "c|if (!" + src + ") goto done;\n"
+        if mode == "read" || mode == "edit" {
+            if kind == "authority" {
+                init = init + ec_check("kofun_env_authority_live(" + src + ", root, invocation)")
+            } else if kind != "int" {
+                init = init + ec_check("kofun_env_" + kind + "_valid(" + src + ")")
+            }
+            scope = ec_name(name, kind, src, "read") + scope
+        } else {
+            if kind == "authority" {
+                if mode != "take" { return ec_bad(decimal_value(decl)) }
+                scope = scope + "owned|" + decl + "|" + to_text(index) + "\n"
+                init = init + "slot|" + id + "|authority|parameter\n"
+            } else { init = init + ec_slot(id, kind) }
+            init = init + ec_assign(kind, "&" + id, src, mode == "take")
+            scope = ec_name(name, kind, "&" + id, "owned") + scope
+        }
+        if kind == "authority" { index = index + 1 }
+        pos = pos + 1
+    }
+    let body = ec_block(source, catalog, scope, flow, ec_number(catalog, row, 3), 0)
+    if starts_with(body, "error[") { return body }
+    if hir_field(body, 0, 2) != "1" { return ec_bad(ec_number(catalog, row, 4)) }
+    return ec_render(init + capture_tail(body))
+}
+
+fn ec_helpers(source: Text, catalog: Text, projection: Text) -> Text {
+    let flow = "\n" + projection
+    let mut prototypes = ""
+    let mut bodies = ""
+    let mut refs = ""
+    let mut row = hir_record_start(catalog, "helper", 0)
+    while row >= 0 {
+        let start = hir_field(catalog, row, 2)
+        let mut owner = hir_record_start(flow, "owner", 0)
+        while owner >= 0 && hir_field(flow, owner, 2) != start {
+            owner = hir_record_start(flow, "owner", owner + 1)
+        }
+        let mut exits = ""
+        if owner >= 0 {
+            let mut stop = hir_record_start(flow, "owner", owner + 1)
+            if stop < 0 { stop = len(flow) }
+            exits = text_slice(flow, owner, stop)
+        }
+        let signature = ec_signature(catalog, row)
+        let body = ec_function(source, catalog, row, exits)
+        if starts_with(body, "error[") { return body }
+        prototypes = prototypes + signature + ";\n"
+        bodies = bodies + signature + " {\n" + body
+        refs = refs + "    (void)kofun_env_fn_" + start + ";\n"
+        row = hir_record_start(catalog, "helper", row + 1)
+    }
+    return prototypes + "\n" + bodies + "static inline void kofun_env_retain_helpers(void) {\n" + refs + "}\n\n"
+}
+
+fn ec_runtime() -> Text {
+    let mut text = ""
+    text = text +
+        "/* Environment transport only. Zero is an empty slot, including after a move.\n" +
+        " * Constructors and transfers publish into empty slots only on success. */\n" +
+        "#include <stdbool.h>\n" +
+        "#include <stdint.h>\n" +
+        "#include <stdlib.h>\n" +
+        "#include <string.h>\n" +
+        "\n" +
+        "static inline void *kofun_env_alloc(size_t n) { return malloc(n); }\n" +
+        "static inline void kofun_env_free(void *p) { free(p); }\n" +
+        "\n" +
+        "enum {\n" +
+        "    KOFUN_ENV_LIVE = 1, KOFUN_ENV_OK, KOFUN_ENV_ERR, KOFUN_ENV_NONE, KOFUN_ENV_SOME,\n" +
+        "    KOFUN_ENV_INVALID_KEY, KOFUN_ENV_DUPLICATE_KEY, KOFUN_ENV_KEY_LIMIT,\n" +
+        "    KOFUN_ENV_WOULD_WIDEN, KOFUN_ENV_UNAUTHORIZED_KEY, KOFUN_ENV_INVALID_ENCODING\n" +
+        "};\n" +
+        "\n" +
+        "typedef struct { unsigned tag; size_t len; unsigned char bytes[255]; } KofunEnvironmentKey;\n" +
+        "typedef struct { unsigned tag; size_t len; KofunEnvironmentKey *items; } KofunEnvironmentKeyList;\n" +
+        "typedef struct { unsigned tag; } KofunInvalidEnvironmentKey;\n" +
+        "typedef struct { unsigned tag; size_t limit, actual; } KofunEnvironmentGrantError;\n" +
+        "typedef struct { unsigned tag; size_t limit, actual; } KofunEnvironmentAttenuationReason;\n" +
+        "typedef struct { unsigned tag; } KofunEnvironmentReadError;\n" +
+        "typedef struct {\n" +
+        "    unsigned tag;\n" +
+        "    KofunEnvironmentKey ok;\n" +
+        "    KofunInvalidEnvironmentKey err;\n" +
+        "} KofunEnvironmentKeyResult;\n" +
+        "typedef struct { unsigned tag; size_t len; char *data; } KofunEnvironmentText;\n" +
+        "typedef struct { unsigned tag; KofunEnvironmentText some; } KofunOptionText;\n" +
+        "typedef struct {\n" +
+        "    unsigned tag;\n" +
+        "    KofunOptionText ok;\n" +
+        "    KofunEnvironmentReadError err;\n" +
+        "} KofunEnvironmentReadResult;\n" +
+        "\n" +
+        "static inline bool kofun_env_key_valid(const KofunEnvironmentKey *v) {\n" +
+        "    return v && v->tag == KOFUN_ENV_LIVE && v->len <= sizeof v->bytes;\n" +
+        "}\n" +
+        "static inline bool kofun_env_key_init(KofunEnvironmentKey *dst, const unsigned char *bytes, size_t len) {\n" +
+        "    if (!dst || dst->tag || len > sizeof dst->bytes || (len && !bytes)) return false;\n" +
+        "    KofunEnvironmentKey key = { .tag = KOFUN_ENV_LIVE, .len = len };\n" +
+        "    if (len) memcpy(key.bytes, bytes, len);\n" +
+        "    *dst = key;\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_invalid_valid(const KofunInvalidEnvironmentKey *v) {\n" +
+        "    return v && v->tag == KOFUN_ENV_INVALID_KEY;\n" +
+        "}\n" +
+        "static inline bool kofun_env_grant_valid(const KofunEnvironmentGrantError *v) {\n" +
+        "    return v && (v->tag == KOFUN_ENV_KEY_LIMIT ||\n" +
+        "        (v->tag == KOFUN_ENV_DUPLICATE_KEY && !v->limit && !v->actual));\n" +
+        "}\n" +
+        "static inline bool kofun_env_reason_valid(const KofunEnvironmentAttenuationReason *v) {\n" +
+        "    return v && (v->tag == KOFUN_ENV_KEY_LIMIT ||\n" +
+        "        ((v->tag == KOFUN_ENV_DUPLICATE_KEY || v->tag == KOFUN_ENV_WOULD_WIDEN) &&\n" +
+        "            !v->limit && !v->actual));\n" +
+        "}\n" +
+        "static inline bool kofun_env_read_error_valid(const KofunEnvironmentReadError *v) {\n" +
+        "    return v && (v->tag == KOFUN_ENV_UNAUTHORIZED_KEY || v->tag == KOFUN_ENV_INVALID_ENCODING);\n" +
+        "}\n" +
+        "\n" +
+        "#define KOFUN_ENV_PLAIN(prefix, type) \\\n" +
+        "static inline bool prefix##_clone(type *dst, const type *src) { \\\n" +
+        "    if (!dst || dst->tag || !prefix##_valid(src)) return false; \\\n" +
+        "    *dst = *src; \\\n" +
+        "    return true; \\\n" +
+        "} \\\n" +
+        "static inline bool prefix##_move(type *dst, type *src) { \\\n" +
+        "    if (!prefix##_clone(dst, src)) return false; \\\n"
+    text = text +
+        "    *src = (type){0}; \\\n" +
+        "    return true; \\\n" +
+        "} \\\n" +
+        "static inline bool prefix##_drop(type *v) { \\\n" +
+        "    if (!v || (v->tag && !prefix##_valid(v))) return false; \\\n" +
+        "    *v = (type){0}; \\\n" +
+        "    return true; \\\n" +
+        "}\n" +
+        "KOFUN_ENV_PLAIN(kofun_env_key, KofunEnvironmentKey)\n" +
+        "KOFUN_ENV_PLAIN(kofun_env_invalid, KofunInvalidEnvironmentKey)\n" +
+        "KOFUN_ENV_PLAIN(kofun_env_grant, KofunEnvironmentGrantError)\n" +
+        "KOFUN_ENV_PLAIN(kofun_env_reason, KofunEnvironmentAttenuationReason)\n" +
+        "KOFUN_ENV_PLAIN(kofun_env_read_error, KofunEnvironmentReadError)\n" +
+        "#undef KOFUN_ENV_PLAIN\n" +
+        "\n" +
+        "static inline bool kofun_env_list_valid(const KofunEnvironmentKeyList *v) {\n" +
+        "    if (!v || v->tag != KOFUN_ENV_LIVE || v->len > SIZE_MAX / sizeof *v->items ||\n" +
+        "        (v->len != 0) != (v->items != NULL)) return false;\n" +
+        "    for (size_t i = 0; i < v->len; ++i) if (!kofun_env_key_valid(&v->items[i])) return false;\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_list_init(KofunEnvironmentKeyList *dst, const KofunEnvironmentKey *items, size_t len) {\n" +
+        "    if (!dst || dst->tag || len > SIZE_MAX / sizeof *items || (len && !items)) return false;\n" +
+        "    KofunEnvironmentKey *copy = NULL;\n" +
+        "    if (len) {\n" +
+        "        copy = kofun_env_alloc(len * sizeof *copy);\n" +
+        "        if (!copy) return false;\n" +
+        "        for (size_t i = 0; i < len; ++i) {\n" +
+        "            if (!kofun_env_key_valid(&items[i])) {\n" +
+        "                kofun_env_free(copy);\n" +
+        "                return false;\n" +
+        "            }\n" +
+        "            copy[i] = items[i];\n" +
+        "        }\n" +
+        "    }\n" +
+        "    *dst = (KofunEnvironmentKeyList){KOFUN_ENV_LIVE, len, copy};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_list_clone(KofunEnvironmentKeyList *dst, const KofunEnvironmentKeyList *src) {\n" +
+        "    return kofun_env_list_valid(src) && kofun_env_list_init(dst, src->items, src->len);\n" +
+        "}\n" +
+        "static inline bool kofun_env_list_move(KofunEnvironmentKeyList *dst, KofunEnvironmentKeyList *src) {\n" +
+        "    if (!dst || dst->tag || !kofun_env_list_valid(src)) return false;\n" +
+        "    *dst = *src;\n" +
+        "    *src = (KofunEnvironmentKeyList){0};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_list_drop(KofunEnvironmentKeyList *v) {\n" +
+        "    if (!v || (v->tag && !kofun_env_list_valid(v))) return false;\n" +
+        "    if (v->tag && v->items) kofun_env_free(v->items);\n" +
+        "    *v = (KofunEnvironmentKeyList){0};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "\n" +
+        "static inline bool kofun_env_key_result_valid(const KofunEnvironmentKeyResult *v) {\n" +
+        "    return v && ((v->tag == KOFUN_ENV_OK && kofun_env_key_valid(&v->ok)) ||\n" +
+        "        (v->tag == KOFUN_ENV_ERR && kofun_env_invalid_valid(&v->err)));\n" +
+        "}\n" +
+        "static inline bool kofun_env_key_result_ok(KofunEnvironmentKeyResult *dst, const KofunEnvironmentKey *key) {\n" +
+        "    if (!dst || dst->tag || !kofun_env_key_valid(key)) return false;\n" +
+        "    *dst = (KofunEnvironmentKeyResult){ .tag = KOFUN_ENV_OK, .ok = *key };\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_key_result_err(KofunEnvironmentKeyResult *dst, const KofunInvalidEnvironmentKey *err) {\n" +
+        "    if (!dst || dst->tag || !kofun_env_invalid_valid(err)) return false;\n" +
+        "    *dst = (KofunEnvironmentKeyResult){ .tag = KOFUN_ENV_ERR, .err = *err };\n" +
+        "    return true;\n" +
+        "}\n"
+    text = text +
+        "static inline bool kofun_env_key_result_clone(KofunEnvironmentKeyResult *dst, const KofunEnvironmentKeyResult *src) {\n" +
+        "    return src && ((src->tag == KOFUN_ENV_OK && kofun_env_key_result_ok(dst, &src->ok)) ||\n" +
+        "        (src->tag == KOFUN_ENV_ERR && kofun_env_key_result_err(dst, &src->err)));\n" +
+        "}\n" +
+        "static inline bool kofun_env_key_result_move(KofunEnvironmentKeyResult *dst, KofunEnvironmentKeyResult *src) {\n" +
+        "    if (!kofun_env_key_result_clone(dst, src)) return false;\n" +
+        "    *src = (KofunEnvironmentKeyResult){0};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_key_result_take_ok(KofunEnvironmentKey *dst, KofunEnvironmentKeyResult *src) {\n" +
+        "    if (!src || src->tag != KOFUN_ENV_OK || !kofun_env_key_clone(dst, &src->ok)) return false;\n" +
+        "    *src = (KofunEnvironmentKeyResult){0};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_key_result_take_err(KofunInvalidEnvironmentKey *dst, KofunEnvironmentKeyResult *src) {\n" +
+        "    if (!src || src->tag != KOFUN_ENV_ERR || !kofun_env_invalid_clone(dst, &src->err)) return false;\n" +
+        "    *src = (KofunEnvironmentKeyResult){0};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_key_result_drop(KofunEnvironmentKeyResult *v) {\n" +
+        "    if (!v || (v->tag && !kofun_env_key_result_valid(v))) return false;\n" +
+        "    *v = (KofunEnvironmentKeyResult){0};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "\n" +
+        "/* A managed Text owns its own terminal byte, even for Some(\"\"). */\n" +
+        "static inline bool kofun_env_text_valid(const KofunEnvironmentText *v) {\n" +
+        "    return v && v->tag == KOFUN_ENV_LIVE && v->data && v->len < SIZE_MAX;\n" +
+        "}\n" +
+        "static inline bool kofun_env_text_init(KofunEnvironmentText *dst, const char *data, size_t len) {\n" +
+        "    if (!dst || dst->tag || len == SIZE_MAX || (len && !data)) return false;\n" +
+        "    char *copy = kofun_env_alloc(len + 1);\n" +
+        "    if (!copy) return false;\n" +
+        "    if (len) memcpy(copy, data, len);\n" +
+        "    copy[len] = 0;\n" +
+        "    *dst = (KofunEnvironmentText){KOFUN_ENV_LIVE, len, copy};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_text_clone(KofunEnvironmentText *dst, const KofunEnvironmentText *src) {\n" +
+        "    return kofun_env_text_valid(src) && kofun_env_text_init(dst, src->data, src->len);\n" +
+        "}\n" +
+        "static inline bool kofun_env_text_move(KofunEnvironmentText *dst, KofunEnvironmentText *src) {\n" +
+        "    if (!dst || dst->tag || !kofun_env_text_valid(src)) return false;\n" +
+        "    *dst = *src;\n" +
+        "    *src = (KofunEnvironmentText){0};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_text_drop(KofunEnvironmentText *v) {\n" +
+        "    if (!v || (v->tag && !kofun_env_text_valid(v))) return false;\n" +
+        "    if (v->tag) kofun_env_free(v->data);\n" +
+        "    *v = (KofunEnvironmentText){0};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_option_valid(const KofunOptionText *v) {\n" +
+        "    return v && (v->tag == KOFUN_ENV_NONE ||\n" +
+        "        (v->tag == KOFUN_ENV_SOME && kofun_env_text_valid(&v->some)));\n" +
+        "}\n" +
+        "static inline bool kofun_env_option_none(KofunOptionText *dst) {\n" +
+        "    if (!dst || dst->tag) return false;\n" +
+        "    *dst = (KofunOptionText){ .tag = KOFUN_ENV_NONE };\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_option_some(KofunOptionText *dst, const char *data, size_t len) {\n" +
+        "    KofunOptionText option = { .tag = KOFUN_ENV_SOME };\n"
+    text = text +
+        "    if (!dst || dst->tag || !kofun_env_text_init(&option.some, data, len)) return false;\n" +
+        "    *dst = option;\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_option_clone(KofunOptionText *dst, const KofunOptionText *src) {\n" +
+        "    if (!kofun_env_option_valid(src)) return false;\n" +
+        "    if (src->tag == KOFUN_ENV_NONE) return kofun_env_option_none(dst);\n" +
+        "    return kofun_env_option_some(dst, src->some.data, src->some.len);\n" +
+        "}\n" +
+        "static inline bool kofun_env_option_move(KofunOptionText *dst, KofunOptionText *src) {\n" +
+        "    if (!dst || dst->tag || !kofun_env_option_valid(src)) return false;\n" +
+        "    *dst = (KofunOptionText){ .tag = src->tag };\n" +
+        "    if (src->tag == KOFUN_ENV_SOME) dst->some = src->some;\n" +
+        "    *src = (KofunOptionText){0};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_option_take_some(KofunEnvironmentText *dst, KofunOptionText *src) {\n" +
+        "    if (!src || src->tag != KOFUN_ENV_SOME || !kofun_env_text_move(dst, &src->some)) return false;\n" +
+        "    *src = (KofunOptionText){0};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_option_drop(KofunOptionText *v) {\n" +
+        "    if (!v || (v->tag && !kofun_env_option_valid(v))) return false;\n" +
+        "    if (v->tag == KOFUN_ENV_SOME && !kofun_env_text_drop(&v->some)) return false;\n" +
+        "    *v = (KofunOptionText){0};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "\n" +
+        "static inline bool kofun_env_read_result_valid(const KofunEnvironmentReadResult *v) {\n" +
+        "    return v && ((v->tag == KOFUN_ENV_OK && kofun_env_option_valid(&v->ok)) ||\n" +
+        "        (v->tag == KOFUN_ENV_ERR && kofun_env_read_error_valid(&v->err)));\n" +
+        "}\n" +
+        "static inline bool kofun_env_read_result_ok(KofunEnvironmentReadResult *dst, KofunOptionText *src) {\n" +
+        "    KofunEnvironmentReadResult result = { .tag = KOFUN_ENV_OK };\n" +
+        "    if (!dst || dst->tag || src == &dst->ok || !kofun_env_option_move(&result.ok, src)) return false;\n" +
+        "    *dst = result;\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_read_result_err(KofunEnvironmentReadResult *dst, const KofunEnvironmentReadError *err) {\n" +
+        "    if (!dst || dst->tag || !kofun_env_read_error_valid(err)) return false;\n" +
+        "    *dst = (KofunEnvironmentReadResult){ .tag = KOFUN_ENV_ERR, .err = *err };\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_read_result_clone(KofunEnvironmentReadResult *dst, const KofunEnvironmentReadResult *src) {\n" +
+        "    if (!dst || dst->tag || !kofun_env_read_result_valid(src)) return false;\n" +
+        "    if (src->tag == KOFUN_ENV_ERR) return kofun_env_read_result_err(dst, &src->err);\n" +
+        "    KofunEnvironmentReadResult result = { .tag = KOFUN_ENV_OK };\n" +
+        "    if (!kofun_env_option_clone(&result.ok, &src->ok)) return false;\n" +
+        "    *dst = result;\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_read_result_move(KofunEnvironmentReadResult *dst, KofunEnvironmentReadResult *src) {\n" +
+        "    if (!src) return false;\n" +
+        "    if (src->tag == KOFUN_ENV_OK) {\n" +
+        "        if (!kofun_env_read_result_ok(dst, &src->ok)) return false;\n" +
+        "    } else if (src->tag != KOFUN_ENV_ERR || !kofun_env_read_result_err(dst, &src->err)) return false;\n" +
+        "    *src = (KofunEnvironmentReadResult){0};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_read_result_take_ok(KofunOptionText *dst, KofunEnvironmentReadResult *src) {\n"
+    text = text +
+        "    if (!src || src->tag != KOFUN_ENV_OK || !kofun_env_option_move(dst, &src->ok)) return false;\n" +
+        "    *src = (KofunEnvironmentReadResult){0};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_read_result_take_err(KofunEnvironmentReadError *dst, KofunEnvironmentReadResult *src) {\n" +
+        "    if (!src || src->tag != KOFUN_ENV_ERR || !kofun_env_read_error_clone(dst, &src->err)) return false;\n" +
+        "    *src = (KofunEnvironmentReadResult){0};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "static inline bool kofun_env_read_result_drop(KofunEnvironmentReadResult *v) {\n" +
+        "    if (!v || (v->tag && !kofun_env_read_result_valid(v))) return false;\n" +
+        "    if (v->tag == KOFUN_ENV_OK && !kofun_env_option_drop(&v->ok)) return false;\n" +
+        "    *v = (KofunEnvironmentReadResult){0};\n" +
+        "    return true;\n" +
+        "}\n" +
+        "\n" +
+        "/* A slot carries no pointer into reclaimed storage. A generation alone\n" +
+        " * cannot identify its owner, even within the same root invocation. */\n" +
+        "typedef struct { uint64_t generation; } KofunEnvironmentAuthority;\n" +
+        "typedef struct KofunEnvAuthorityRecord {\n" +
+        "    uint64_t generation;\n" +
+        "    KofunRootIdentity invocation;\n" +
+        "    KofunEnvironmentAuthority *owner;\n" +
+        "    void *payload;\n" +
+        "    void (*destroy)(void *);\n" +
+        "    struct KofunEnvAuthorityRecord *next;\n" +
+        "} KofunEnvAuthorityRecord;\n" +
+        "static KofunEnvAuthorityRecord *kofun_env_authority_head;\n" +
+        "static uint64_t kofun_env_authority_generation;\n" +
+        "static bool kofun_env_authority_releasing;\n" +
+        "\n" +
+        "static inline bool kofun_env_authority_outstanding(void) {\n" +
+        "    return kofun_env_authority_head != NULL;\n" +
+        "}\n" +
+        "\n" +
+        "static inline bool kofun_env_authority_empty(const KofunEnvironmentAuthority *slot) {\n" +
+        "    if (!slot || slot->generation || kofun_env_authority_releasing) return false;\n" +
+        "    for (KofunEnvAuthorityRecord *r = kofun_env_authority_head; r; r = r->next)\n" +
+        "        if (r->owner == slot) return false;\n" +
+        "    return true;\n" +
+        "}\n" +
+        "\n" +
+        "static inline bool kofun_env_authority_new(KofunEnvironmentAuthority *slot,\n" +
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation,\n" +
+        "        void **payload, void (*destroy)(void *)) {\n" +
+        "    if (!kofun_root_edit_borrow(root, invocation) || !kofun_env_authority_empty(slot) ||\n" +
+        "        !payload || !*payload || !destroy || kofun_env_authority_generation == UINT64_MAX) return false;\n" +
+        "    uint64_t generation = kofun_env_authority_generation + 1;\n" +
+        "    for (KofunEnvAuthorityRecord *r = kofun_env_authority_head; r; r = r->next)\n" +
+        "        if (r->generation == generation || r->payload == *payload) return false;\n" +
+        "    KofunEnvAuthorityRecord *record = kofun_env_alloc(sizeof(*record));\n" +
+        "    if (!record) return false;\n" +
+        "    *record = (KofunEnvAuthorityRecord){ generation, invocation, slot, *payload, destroy, kofun_env_authority_head };\n" +
+        "    kofun_env_authority_head = record;\n" +
+        "    kofun_env_authority_generation = generation;\n" +
+        "    slot->generation = generation;\n" +
+        "    *payload = NULL;\n" +
+        "    return true;\n" +
+        "}\n" +
+        "\n" +
+        "static inline bool kofun_env_authority_find(const KofunEnvironmentAuthority *slot,\n" +
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation, KofunEnvAuthorityRecord ***found) {\n" +
+        "    if (!slot || !slot->generation || kofun_env_authority_releasing ||\n" +
+        "        !kofun_root_edit_borrow(root, invocation)) return false;\n"
+    text = text +
+        "    for (KofunEnvAuthorityRecord **link = &kofun_env_authority_head; *link; link = &(*link)->next) {\n" +
+        "        KofunEnvAuthorityRecord *r = *link;\n" +
+        "        if (r->owner == slot && r->generation == slot->generation &&\n" +
+        "            r->invocation.generation == invocation.generation) {\n" +
+        "            if (found) *found = link;\n" +
+        "            return true;\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return false;\n" +
+        "}\n" +
+        "\n" +
+        "static inline bool kofun_env_authority_live(const KofunEnvironmentAuthority *slot,\n" +
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n" +
+        "    return kofun_env_authority_find(slot, root, invocation, NULL);\n" +
+        "}\n" +
+        "\n" +
+        "static inline bool kofun_env_authority_move(KofunEnvironmentAuthority *destination,\n" +
+        "        KofunEnvironmentAuthority *source, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n" +
+        "    KofunEnvAuthorityRecord **link;\n" +
+        "    if (!kofun_env_authority_empty(destination) ||\n" +
+        "        !kofun_env_authority_find(source, root, invocation, &link)) return false;\n" +
+        "    source->generation = 0;\n" +
+        "    (*link)->owner = destination;\n" +
+        "    destination->generation = (*link)->generation;\n" +
+        "    return true;\n" +
+        "}\n" +
+        "\n" +
+        "static inline bool kofun_env_authority_retire(KofunEnvAuthorityRecord **link) {\n" +
+        "    if (kofun_env_authority_releasing || !link || !*link) return false;\n" +
+        "    KofunEnvAuthorityRecord *r = *link;\n" +
+        "    /* Keep root release blocked through the last payload destructor. */\n" +
+        "    kofun_env_authority_releasing = true;\n" +
+        "    r->destroy(r->payload);\n" +
+        "    kofun_env_authority_releasing = false;\n" +
+        "    *link = r->next;\n" +
+        "    kofun_env_free(r);\n" +
+        "    return true;\n" +
+        "}\n" +
+        "\n" +
+        "static inline bool kofun_env_authority_release(KofunEnvironmentAuthority *slot,\n" +
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n" +
+        "    KofunEnvAuthorityRecord **link;\n" +
+        "    if (!kofun_env_authority_find(slot, root, invocation, &link)) return false;\n" +
+        "    slot->generation = 0;\n" +
+        "    return kofun_env_authority_retire(link);\n" +
+        "}\n" +
+        "\n" +
+        "/* Missing cleanup is a failed invocation. Retire payloads without reading\n" +
+        " * any owner slot from a stack frame which may already have returned. */\n" +
+        "static inline bool kofun_env_authority_drain(const KofunRootAuthority *root, KofunRootIdentity invocation) {\n" +
+        "    if (!kofun_env_authority_outstanding()) return true;\n" +
+        "    if (!kofun_root_edit_borrow(root, invocation) || kofun_env_authority_releasing) return false;\n" +
+        "    while (kofun_env_authority_head && kofun_env_authority_head->invocation.generation == invocation.generation) {\n" +
+        "        if (!kofun_env_authority_retire(&kofun_env_authority_head)) break;\n" +
+        "    }\n" +
+        "    return false;\n" +
+        "}\n" +
+        "\n" +
+        "static inline void kofun_env_retain_runtime(void) {\n" +
+        "    (void)kofun_env_key_init;\n" +
+        "    (void)kofun_env_key_move;\n" +
+        "    (void)kofun_env_key_drop;\n" +
+        "    (void)kofun_env_invalid_move;\n" +
+        "    (void)kofun_env_invalid_drop;\n" +
+        "    (void)kofun_env_grant_move;\n" +
+        "    (void)kofun_env_grant_drop;\n" +
+        "    (void)kofun_env_reason_move;\n" +
+        "    (void)kofun_env_reason_drop;\n" +
+        "    (void)kofun_env_read_error_move;\n" +
+        "    (void)kofun_env_read_error_drop;\n" +
+        "    (void)kofun_env_list_clone;\n" +
+        "    (void)kofun_env_list_move;\n" +
+        "    (void)kofun_env_list_drop;\n" +
+        "    (void)kofun_env_key_result_move;\n" +
+        "    (void)kofun_env_key_result_take_ok;\n"
+    text = text +
+        "    (void)kofun_env_key_result_take_err;\n" +
+        "    (void)kofun_env_key_result_drop;\n" +
+        "    (void)kofun_env_text_clone;\n" +
+        "    (void)kofun_env_option_take_some;\n" +
+        "    (void)kofun_env_read_result_clone;\n" +
+        "    (void)kofun_env_read_result_move;\n" +
+        "    (void)kofun_env_read_result_take_ok;\n" +
+        "    (void)kofun_env_read_result_take_err;\n" +
+        "    (void)kofun_env_read_result_drop;\n" +
+        "    (void)kofun_env_authority_new;\n" +
+        "    (void)kofun_env_authority_live;\n" +
+        "    (void)kofun_env_authority_move;\n" +
+        "    (void)kofun_env_authority_release;\n" +
+        "}\n" +
+        "\n"
+    return text
+}
+
+fn lower_root_program(source: Text, hir: Text, flow: Text) -> Text {
+    let entry = hir_record_start(flow, "entry-candidate", 0)
+    if entry < 0 { return ec_bad(0) }
+    let root_input = ec_number(flow, entry, 1)
+    let catalog = ec_catalog(source, hir)
+    if catalog == "" { return lower_c_body(source, hir, root_input) }
+    if starts_with(catalog, "error[") { return catalog }
+    let core = ec_core(source, catalog)
+    if core == "" { return lower_c_body(source, hir, root_input) }
+    let helpers = ec_helpers(source, catalog, flow)
+    if starts_with(helpers, "error[") { return helpers }
+    let scope = build_scope_hir(core)
+    if starts_with(scope, "error[") { return scope }
+    let checked = lower_c_pass(core, scope, root_input, "", "")
+    if starts_with(checked, "error[") { return checked }
+    return lower_c_pass(core, scope, -1, checked, ec_runtime() + helpers)
 }
 
 fn environment_diagnostic(source: Text) -> Text {
@@ -32986,7 +34104,7 @@ fn compile_file_outputs(
             # A scope error may occur after its partial facts were observed.
             # Unsupported list annotations still own the public compile
             # diagnostic, but no longer prevent those partial facts.
-            let list_fallback = validate_list_int_annotations(source)
+            let list_fallback = list_int_annotation_check(source, true)
             if starts_with(list_fallback, "error[") {
                 print(list_fallback)
                 return 1
@@ -32994,9 +34112,10 @@ fn compile_file_outputs(
             print(hir)
             return scope_failure_status(source)
         }
-        let mut root_input = -1
-        if authority_check != "ok" { root_input = decimal_value(authority_check) }
-        let c_source = lower_c_body(source, mc_scope(hir, typed) + generic_check, root_input)
+        let private_scope = mc_scope(hir, typed) + generic_check
+        let mut c_source = ""
+        if authority_check == "ok" { c_source = lower_c_body(source, private_scope, -1) }
+        else { c_source = lower_root_program(source, private_scope, authority_check) }
         if starts_with(c_source, "error[") {
             print(c_source)
             if unsupported_lowering_error(c_source) {

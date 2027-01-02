@@ -7066,11 +7066,30 @@ static int64_t fixed_result_type_end(const char *source, int64_t type_start) {
  * `Fixed`, making every scale one type. This is the single place an
  * instantiation becomes a type identity, so every comparison downstream
  * distinguishes the scales without knowing they exist. */
+/* #1541. Keep the nested comma inside the two environment Result
+ * annotations. A generic declaration has already taken precedence. */
+static int64_t ec_application_end(const char *source, int64_t start) {
+    if (!token_equal(source, start, "Result") && !token_equal(source, start, "Option") &&
+        !token_equal(source, start, "List")) return -1;
+    int64_t open = skip_trivia(source, token_end(source, start));
+    if (open >= source_length(source) || !token_equal(source, open, "[")) return -1;
+    int64_t end = balanced_end(source, open, "[", "]");
+    if (end < 0) return -1;
+    char *ty = gr_substitute_tokens(source, start, end, "", "");
+    bool carrier = !strcmp(ty, "Result[EnvironmentKey,InvalidEnvironmentKey]") ||
+        !strcmp(ty, "Result[Option[Text],EnvironmentReadError]") ||
+        !strcmp(ty, "List[EnvironmentKey]") || !strcmp(ty, "Option[Text]");
+    free(ty);
+    return carrier ? end : -1;
+}
+
 static char *annotation_type_text(const char *source, int64_t type_start) {
     int64_t generic_end = gr_application_end(source, type_start);
     if (generic_end >= 0) return gr_substitute_tokens(source,type_start,generic_end,"","");
     int64_t adt_end = ga_application_end(source, type_start);
     if (adt_end >= 0) return gr_substitute_tokens(source,type_start,adt_end,"","");
+    int64_t carrier_end = ec_application_end(source, type_start);
+    if (carrier_end >= 0) return gr_substitute_tokens(source, type_start, carrier_end, "", "");
     char *specialization = fixed_result_type_text(source, type_start);
     if (specialization[0] != '\0') return specialization;
     free(specialization);
@@ -7110,6 +7129,8 @@ static int64_t annotation_type_end(const char *source, int64_t type_start) {
     int64_t adt_end = ga_application_end(source, type_start);
     if (adt_end >= 0) return adt_end;
     int64_t specialization_end = fixed_result_type_end(source, type_start);
+    int64_t carrier_end = ec_application_end(source, type_start);
+    if (carrier_end >= 0) return carrier_end;
     if (specialization_end >= 0) return specialization_end;
     char *head = token_copy(source, type_start);
     bool parameterized = type_takes_const_argument(source, head);
@@ -8528,7 +8549,7 @@ static bool list_int_local_type_token(
     return false;
 }
 
-static char *validate_list_int_annotations(const char *source) {
+static char *list_int_annotation_check(const char *source, bool partial_scope) {
     int64_t length = source_length(source);
     int64_t function_start = next_function_start(source, 0);
     while (function_start < length) {
@@ -8566,7 +8587,8 @@ static char *validate_list_int_annotations(const char *source) {
             }
             if (
                 token_equal(source, type_start, "List") &&
-                list_type_end(source, type_start) < 0
+                list_type_end(source, type_start) < 0 &&
+                (!partial_scope || ec_application_end(source, type_start) < 0)
             ) {
                 return lower_error(
                     "E2S157",
@@ -8594,7 +8616,8 @@ static char *validate_list_int_annotations(const char *source) {
             int64_t result = skip_trivia(source, token_end(source, after));
             if (
                 token_equal(source, result, "List") &&
-                list_type_end(source, result) < 0
+                list_type_end(source, result) < 0 &&
+                (!partial_scope || ec_application_end(source, result) < 0)
             ) {
                 return lower_error(
                     "E2S157",
@@ -8624,7 +8647,8 @@ static char *validate_list_int_annotations(const char *source) {
                 );
                 if (
                     token_equal(source, type_start, "List") &&
-                    list_type_end(source, type_start) < 0
+                    list_type_end(source, type_start) < 0 &&
+                    (!partial_scope || ec_application_end(source, type_start) < 0)
                 ) {
                     return lower_error(
                         "E2S157",
@@ -8638,6 +8662,10 @@ static char *validate_list_int_annotations(const char *source) {
         cursor = skip_trivia(source, token_end(source, cursor));
     }
     return owned_text("ok");
+}
+
+static char *validate_list_int_annotations(const char *source) {
+    return list_int_annotation_check(source, false);
 }
 
 /*
@@ -39233,7 +39261,11 @@ static const char *root_authority_prelude(void) {
         "    kofun_root.phase = ROOT_RELEASED;\n"
         "}\n"
         "\n"
-        "static bool kofun_root_release(KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "static bool kofun_root_release(KofunRootAuthority *root, KofunRootIdentity invocation) {\n";
+}
+
+static const char *root_release_tail(void) {
+    return
         "    if (!kofun_root_edit_borrow(root, invocation)) return false;\n"
         "    kofun_root_retire();\n"
         "    return true;\n"
@@ -39254,7 +39286,8 @@ static char *lower_c_body(
     const char *hir,
     LowerCWorkspace *workspace,
     int64_t root_input,
-    const char *root_binding
+    const char *root_binding,
+    const char *carriers
 ) {
     int64_t length = source_length(source);
     char *identity_check = validate_struct_identity(source);
@@ -39710,24 +39743,36 @@ static char *lower_c_body(
             /* Only errors from the body check matter without a carrier. */
         } else if (is_main) {
             if (root_main) {
+                if (carriers) buffer_append(&bodies, "static inline bool kofun_env_authority_outstanding(void);\n");
                 buffer_append(&bodies, root_authority_prelude());
+                if (carriers) buffer_append(&bodies, "    if (kofun_env_authority_outstanding()) return false;\n");
+                buffer_append(&bodies, root_release_tail());
+                if (carriers) buffer_append(&bodies, carriers);
                 buffer_format(&bodies,
                     "static int kofun_root_entry(KofunRootAuthority *k_b%s, KofunRootIdentity invocation) {\n"
                     "    if (!kofun_root_edit_borrow(k_b%s, invocation)) return 1;\n",
                     root_binding, root_binding);
+                if (carriers) buffer_append(&bodies,
+                    "    (void)kofun_env_retain_runtime;\n    (void)kofun_env_retain_helpers;\n");
                 buffer_append(&bodies, body);
                 buffer_append(&bodies, "}\n");
                 free(body);
-                body = owned_text(
+                Buffer entry;
+                buffer_init(&entry);
+                buffer_append(&entry,
                     "    KofunRootIdentity invocation = kofun_root.invocation;\n"
                     "    KofunRootAuthority root = {0};\n"
                     "    int status = 1;\n"
                     "    if (kofun_root_issue() && kofun_root_transfer(&root, invocation)) {\n"
                     "        status = kofun_root_entry(&root, invocation);\n"
                     "    }\n"
-                    "    if (!kofun_root_finish() || kofun_failed) return 1;\n"
-                    "    return status;\n"
                 );
+                if (carriers) buffer_append(&entry,
+                    "    if (!kofun_env_authority_drain(&root, invocation)) kofun_failed = true;\n");
+                buffer_append(&entry,
+                    "    if (!kofun_root_finish() || kofun_failed) return 1;\n"
+                    "    return status;\n");
+                body = entry.data;
             }
             buffer_append(
                 &bodies,
@@ -40925,14 +40970,14 @@ static char *lower_c_body(
 }
 
 static char *lower_c_pass(
-    const char *source, const char *hir, int64_t root_input, const char *root_binding
+    const char *source, const char *hir, int64_t root_input, const char *root_binding, const char *carriers
 ) {
     LowerCWorkspace workspace;
     memset(&workspace, 0, sizeof(workspace));
     FunctionEndCache cache = {.source = source};
     FunctionEndCache *previous = function_end_cache;
     function_end_cache = &cache;
-    char *result = lower_c_body(source, hir, &workspace, root_input, root_binding);
+    char *result = lower_c_body(source, hir, &workspace, root_input, root_binding, carriers);
     function_end_cache = previous;
     free(workspace.entry_view);
     free(workspace.transfer_view);
@@ -40946,10 +40991,12 @@ static char *lower_c_pass(
 /* Keep the private authority view out of the product. Complete its checks
  * first, including the deferred helper refusals. Only the checked binding
  * crosses into ordinary C11 lowering. Other programs still take one pass. */
+static char *lower_root_program(const char *, const char *, const char *);
+
 static char *lower_c_for_entry(const char *source, const char *hir, int64_t root_input) {
-    char *checked = lower_c_pass(source, hir, root_input, NULL);
+    char *checked = lower_c_pass(source, hir, root_input, NULL, NULL);
     if (root_input < 0 || !strncmp(checked, "error[", 6)) return checked;
-    char *result = lower_c_pass(source, hir, -1, checked);
+    char *result = lower_c_pass(source, hir, -1, checked, NULL);
     free(checked);
     return result;
 }
@@ -42522,9 +42569,9 @@ static char *validate_authority_uses(const char *source) {
     free(hir);
     if (!strncmp(projection, "error[", 6)) return projection;
     int64_t entry = hir_record_start(projection, "entry-candidate", 0);
-    char *result = entry < 0 ? owned_text("ok") : hir_field(projection, entry, 1);
+    if (entry >= 0) return projection;
     free(projection);
-    return result;
+    return owned_text("ok");
 }
 
 /* #1921. After a scope failure this probe only chooses the exit
@@ -42608,6 +42655,7 @@ static bool stage2_compile_outcome(
     char *pattern_check;
     char *arm_moves = NULL;
     char *lowered;
+    char *flow = NULL;
     memset(result, 0, sizeof(*result));
     stage2_diagnostic_reset(context);
     stage2_active_authority_context = context;
@@ -42698,8 +42746,7 @@ static bool stage2_compile_outcome(
         result->exit_class = 1u;
         goto done;
     }
-    int64_t root_input = !strcmp(authority_check, "ok") ? -1 : decimal_value(authority_check);
-    free(authority_check);
+    flow = authority_check;
 
     /* #1245. The same check as in `compile_file`, and it has to be in both:
      * this is the pipeline `semantic_producer.c` uses, so a `pure` enforced in
@@ -42757,7 +42804,7 @@ static bool stage2_compile_outcome(
         /* Match the command adapter: partial scope facts remain committed,
          * while an unsupported List annotation still owns the public
          * diagnostic if scope construction encountered a later error. */
-        char *list_fallback = validate_list_int_annotations(source);
+        char *list_fallback = list_int_annotation_check(source, true);
         if (strncmp(list_fallback, "error[", 6) == 0) {
             result->diagnostic = list_fallback;
             result->exit_class = 1u;
@@ -42783,8 +42830,8 @@ static bool stage2_compile_outcome(
             mc_scope(&checked, result->scope_hir, arm_moves);
         }
         const char *private_hir = arm_moves ? checked.data : result->scope_hir;
-        lowered = root_input < 0 ? lower_c(source, private_hir) :
-            lower_c_for_entry(source, private_hir, root_input);
+        lowered = !strcmp(flow, "ok") ? lower_c(source, private_hir) :
+            lower_root_program(source, private_hir, flow);
         free(checked.data);
         stage2_active_semantic_observer = previous_semantic_observer;
         /* lower_c may reallocate observations; retain the final owner. */
@@ -42801,6 +42848,7 @@ static bool stage2_compile_outcome(
 
 done:
     free(arm_moves);
+    free(flow);
     stage2_active_declaration_observer =
         previous_declaration_observer;
     stage2_active_semantic_observer = previous_semantic_observer;
@@ -43956,8 +44004,7 @@ static int compile_file_with_bundle(
             free(source);
             return 1;
         }
-        int64_t root_input = !strcmp(authority_check, "ok") ? -1 : decimal_value(authority_check);
-        free(authority_check);
+        /* Keep the private affine exit obligations until C11 lowering. */
         /* #1245. Beside the authority check and for the same reason: an
          * annotation that parses and is never enforced is a promise nothing
          * keeps. Wired into both pipelines — see the note on the other call.
@@ -43969,6 +44016,7 @@ static int compile_file_with_bundle(
         if (strncmp(pure_check, "error[", 6) == 0) {
             write_parse_artifacts(ir_output, ir, tokens_output, tokens);
             puts(pure_check);
+            free(authority_check);
             free(pure_check);
             free(ir);
             free(tokens);
@@ -43985,6 +44033,7 @@ static int compile_file_with_bundle(
                 write_file(output, scoped);
                 puts(output);
             }
+            free(authority_check);
             free(scoped);
             free(ir);
             free(tokens);
@@ -44003,6 +44052,7 @@ static int compile_file_with_bundle(
             }
         }
         if (strncmp(pattern_check, "error[", 6) == 0) {
+            free(authority_check);
             free(arm_moves);
             int status = unsupported_lowering_error(pattern_check) ? 3 : 1;
             puts(pattern_check);
@@ -44015,11 +44065,12 @@ static int compile_file_with_bundle(
         free(pattern_check);
         char *hir = build_scope_hir_plan(source, SCOPE_ORDINARY, false, arm_moves);
         if (strncmp(hir, "error[", 6) == 0) {
+            free(authority_check);
             free(arm_moves);
             /* Scope-prefix facts have already been observed. Keep the public
              * unsupported-list diagnostic exact without moving validation
              * back inside scope-HIR construction. */
-            char *list_fallback = validate_list_int_annotations(source);
+            char *list_fallback = list_int_annotation_check(source, true);
             if (strncmp(list_fallback, "error[", 6) == 0) {
                 puts(list_fallback);
                 free(list_fallback);
@@ -44048,8 +44099,9 @@ static int compile_file_with_bundle(
         }
         free(arm_moves);
         const char *private_hir = checked.data ? checked.data : hir;
-        char *c_source = root_input < 0 ? lower_c(source, private_hir) :
-            lower_c_for_entry(source, private_hir, root_input);
+        char *c_source = !strcmp(authority_check, "ok") ? lower_c(source, private_hir) :
+            lower_root_program(source, private_hir, authority_check);
+        free(authority_check);
         free(checked.data);
         if (strncmp(c_source, "error[", 6) == 0) {
             int status = unsupported_lowering_error(c_source) ? 3 : 1;
@@ -59721,6 +59773,1504 @@ static char *environment_diagnostic(const char *source) {
         }
     }
     free(carrier); free(rows);
+    return result;
+}
+
+static const char *ec_kind(CheckedPlaceArena *a, const char *v_ty);
+static const char *ec_annotation(CheckedPlaceArena *a, const char *v_source, int64_t v_start, const char *v_ty);
+static const char *ec_type(CheckedPlaceArena *a, const char *v_kind);
+static const char *ec_bad(CheckedPlaceArena *a, int64_t v_at);
+static const char *ec_word(CheckedPlaceArena *a, const char *v_source, int64_t v_at);
+static int64_t ec_number(CheckedPlaceArena *a, const char *v_rows, int64_t v_row, int64_t v_field);
+static const char *ec_catalog(CheckedPlaceArena *a, const char *v_source, const char *v_hir);
+static const char *ec_core(CheckedPlaceArena *a, const char *v_source, const char *v_catalog);
+static const char *ec_value(CheckedPlaceArena *a, int64_t v_end, const char *v_kind, const char *v_slot,
+                            const char *v_mode);
+static const char *ec_slot(CheckedPlaceArena *a, const char *v_id, const char *v_kind);
+static const char *ec_check(CheckedPlaceArena *a, const char *v_call);
+static const char *ec_assign(CheckedPlaceArena *a, const char *v_kind, const char *v_dst, const char *v_src,
+                             bool v_move);
+static const char *ec_name(CheckedPlaceArena *a, const char *v_name, const char *v_kind, const char *v_slot,
+                           const char *v_mode);
+static const char *ec_local(CheckedPlaceArena *a, const char *v_scope, const char *v_name, int64_t v_at,
+                            int64_t v_end);
+static const char *ec_operand(CheckedPlaceArena *a, const char *v_source, const char *v_catalog,
+                              const char *v_scope, int64_t v_at, int64_t v_depth);
+static const char *ec_expr(CheckedPlaceArena *a, const char *v_source, const char *v_catalog, const char *v_scope,
+                           int64_t v_at);
+static const char *ec_exit(CheckedPlaceArena *a, const char *v_flow, const char *v_scope, int64_t v_at);
+static const char *ec_block_result(CheckedPlaceArena *a, int64_t v_end, bool v_exits, const char *v_rows);
+static const char *ec_condition(CheckedPlaceArena *a, const char *v_source, const char *v_catalog,
+                                const char *v_scope, const char *v_flow, int64_t v_at, int64_t v_depth);
+static const char *ec_match(CheckedPlaceArena *a, const char *v_source, const char *v_catalog, const char *v_scope,
+                            const char *v_flow, int64_t v_at, int64_t v_depth);
+static const char *ec_block(CheckedPlaceArena *a, const char *v_source, const char *v_catalog,
+                            const char *v_incoming, const char *v_flow, int64_t v_open, int64_t v_depth);
+static const char *ec_signature(CheckedPlaceArena *a, const char *v_catalog, int64_t v_row);
+static const char *ec_render(CheckedPlaceArena *a, const char *v_rows);
+static const char *ec_function(CheckedPlaceArena *a, const char *v_source, const char *v_catalog, int64_t v_row,
+                               const char *v_flow);
+static const char *ec_helpers(CheckedPlaceArena *a, const char *v_source, const char *v_catalog,
+                              const char *v_projection);
+
+/* #1541. Only signatures carrying the exact environment types enter this */
+/* C11 profile. Ordinary functions retain their existing Core lowering. */
+static const char *ec_kind(CheckedPlaceArena *a, const char *v_ty) {
+    CheckedPlaceText *mark = a->texts;
+    if ((strcmp(v_ty, "Int") == 0)) {
+        return capture_return_text(a, mark, "int");
+    }
+    if ((strcmp(v_ty, "Text") == 0)) {
+        return capture_return_text(a, mark, "text");
+    }
+    if ((strcmp(v_ty, "EnvironmentKey") == 0)) {
+        return capture_return_text(a, mark, "key");
+    }
+    if ((strcmp(v_ty, "List[EnvironmentKey]") == 0)) {
+        return capture_return_text(a, mark, "list");
+    }
+    if ((strcmp(v_ty, "InvalidEnvironmentKey") == 0)) {
+        return capture_return_text(a, mark, "invalid");
+    }
+    if ((strcmp(v_ty, "EnvironmentGrantError") == 0)) {
+        return capture_return_text(a, mark, "grant");
+    }
+    if ((strcmp(v_ty, "EnvironmentAttenuationReason") == 0)) {
+        return capture_return_text(a, mark, "reason");
+    }
+    if ((strcmp(v_ty, "EnvironmentReadError") == 0)) {
+        return capture_return_text(a, mark, "read_error");
+    }
+    if ((strcmp(v_ty, "Result[EnvironmentKey,InvalidEnvironmentKey]") == 0)) {
+        return capture_return_text(a, mark, "key_result");
+    }
+    if ((strcmp(v_ty, "Option[Text]") == 0)) {
+        return capture_return_text(a, mark, "option");
+    }
+    if ((strcmp(v_ty, "Result[Option[Text],EnvironmentReadError]") == 0)) {
+        return capture_return_text(a, mark, "read_result");
+    }
+    if ((strcmp(v_ty, "EnvironmentAuthority") == 0)) {
+        return capture_return_text(a, mark, "authority");
+    }
+    return capture_return_text(a, mark, "");
+}
+
+/* The normal spelling of a type erases trivia. Do not join adjacent */
+/* identifiers or re-interpret a user declaration as a built-in carrier. */
+static const char *ec_annotation(CheckedPlaceArena *a, const char *v_source, int64_t v_start, const char *v_ty) {
+    CheckedPlaceText *mark = a->texts;
+    const char *v_kind = ec_kind(a, v_ty);
+    if ((strcmp(v_kind, "") == 0)) {
+        return capture_return_text(a, mark, "");
+    }
+    int64_t v_end = annotation_type_end(v_source, v_start);
+    int64_t v_at = v_start;
+    bool v_previous = false;
+    while ((v_at < v_end)) {
+        const char *v_name = cp_keep(a, token_copy(v_source, v_at));
+        bool v_ident = (strcmp(token_kind(v_source, v_at), "identifier") == 0);
+        if ((v_ident && ((v_previous || (record_declaration_start(v_source, v_name) >= 0)) ||
+                         (enum_declaration_start(v_source, v_name) >= 0)))) {
+            return capture_return_text(a, mark, "");
+        }
+        v_previous = v_ident;
+        v_at = fixed_match_next(v_source, v_at);
+    }
+    return capture_return_text(a, mark, v_kind);
+}
+
+static const char *ec_type(CheckedPlaceArena *a, const char *v_kind) {
+    CheckedPlaceText *mark = a->texts;
+    if ((strcmp(v_kind, "int") == 0)) {
+        return capture_return_text(a, mark, "int64_t");
+    }
+    if ((strcmp(v_kind, "text") == 0)) {
+        return capture_return_text(a, mark, "KofunEnvironmentText");
+    }
+    if ((strcmp(v_kind, "key") == 0)) {
+        return capture_return_text(a, mark, "KofunEnvironmentKey");
+    }
+    if ((strcmp(v_kind, "list") == 0)) {
+        return capture_return_text(a, mark, "KofunEnvironmentKeyList");
+    }
+    if ((strcmp(v_kind, "invalid") == 0)) {
+        return capture_return_text(a, mark, "KofunInvalidEnvironmentKey");
+    }
+    if ((strcmp(v_kind, "grant") == 0)) {
+        return capture_return_text(a, mark, "KofunEnvironmentGrantError");
+    }
+    if ((strcmp(v_kind, "reason") == 0)) {
+        return capture_return_text(a, mark, "KofunEnvironmentAttenuationReason");
+    }
+    if ((strcmp(v_kind, "read_error") == 0)) {
+        return capture_return_text(a, mark, "KofunEnvironmentReadError");
+    }
+    if ((strcmp(v_kind, "key_result") == 0)) {
+        return capture_return_text(a, mark, "KofunEnvironmentKeyResult");
+    }
+    if ((strcmp(v_kind, "option") == 0)) {
+        return capture_return_text(a, mark, "KofunOptionText");
+    }
+    if ((strcmp(v_kind, "read_result") == 0)) {
+        return capture_return_text(a, mark, "KofunEnvironmentReadResult");
+    }
+    if ((strcmp(v_kind, "authority") == 0)) {
+        return capture_return_text(a, mark, "KofunEnvironmentAuthority");
+    }
+    return capture_return_text(a, mark, "");
+}
+
+static const char *ec_bad(CheckedPlaceArena *a, int64_t v_at) {
+    CheckedPlaceText *mark = a->texts;
+    return capture_return_text(a, mark,
+                               cp_keep(a, lower_error("E2S236", "unsupported authority flow shape", v_at)));
+}
+
+static const char *ec_word(CheckedPlaceArena *a, const char *v_source, int64_t v_at) {
+    CheckedPlaceText *mark = a->texts;
+    if (((v_at < 0) || (v_at >= (int64_t)strlen(v_source)))) {
+        return capture_return_text(a, mark, "");
+    }
+    return capture_return_text(a, mark, cp_keep(a, token_copy(v_source, v_at)));
+}
+
+static int64_t ec_number(CheckedPlaceArena *a, const char *v_rows, int64_t v_row, int64_t v_field) {
+    CheckedPlaceText *mark = a->texts;
+    return capture_return_integer(a, mark, decimal_value(cp_field(a, v_rows, v_row, v_field)));
+}
+
+/* Use declaration positions for C identifiers. The lexical names in these */
+/* private rows never enter generated C identifiers or public observations. */
+static const char *ec_catalog(CheckedPlaceArena *a, const char *v_source, const char *v_hir) {
+    CheckedPlaceText *mark = a->texts;
+    CheckedPlaceText *build_rows = NULL;
+    const char *v_rows = "";
+    int64_t v_fnrow = hir_record_start(v_hir, "hir-function", 0);
+    while ((v_fnrow >= 0)) {
+        int64_t v_at = ec_number(a, v_hir, v_fnrow, 1);
+        const char *v_name = cp_keep(a, function_name(v_source, v_at));
+        const char *v_body = cp_field(a, v_hir, v_fnrow, 3);
+        int64_t v_open = decimal_value(cp_keep(a, hir_scope_field(v_hir, v_body, 4)));
+        int64_t v_close = (decimal_value(cp_keep(a, hir_scope_field(v_hir, v_body, 5))) - 1);
+        int64_t v_params = parameter_open(v_source, v_at);
+        if ((v_params < 0)) {
+            return capture_return_text(a, mark, ec_bad(a, v_at));
+        }
+        int64_t v_after = balanced_end(v_source, v_params, "(", ")");
+        if ((v_after < 0)) {
+            return capture_return_text(a, mark, ec_bad(a, v_params));
+        }
+        int64_t v_cursor = fixed_match_next(v_source, v_params);
+        int64_t v_count = 0;
+        const char *v_args = "";
+        bool v_carrier = false;
+        bool v_valid = true;
+        while ((v_cursor < (v_after - 1))) {
+            int64_t v_start = parameter_internal_start(v_source, v_cursor, v_after);
+            int64_t v_ty = parameter_type_start(v_source, v_cursor, v_after);
+            if (((v_start < 0) || (v_ty < 0))) {
+                v_valid = false;
+                break;
+            }
+            const char *v_id = cp_keep(a, hir_definition_id_at(v_hir, v_start));
+            const char *v_kind = ec_annotation(a, v_source, v_ty, cp_keep(a, hir_binding_field(v_hir, v_id, 5)));
+            const char *v_mode = cp_keep(a, hir_binding_field(v_hir, v_id, 6));
+            if ((((strcmp(v_kind, "") != 0) && (strcmp(v_kind, "int") != 0)) && (strcmp(v_kind, "text") != 0))) {
+                v_carrier = true;
+            }
+            int64_t v_local = v_cursor;
+            if (ownership_mode_token(v_source, v_cursor)) {
+                v_local = fixed_match_next(v_source, v_cursor);
+            }
+            if ((((strcmp(v_kind, "") == 0) || (v_local != v_start)) ||
+                 ((strcmp(v_mode, "edit") == 0) && (strcmp(v_kind, "authority") != 0)))) {
+                v_valid = false;
+            }
+            v_args =
+                cp_format(a, "%sarg|%s|%s|%s|%s|%s|%s\n", v_args, cp_format(a, "%" PRId64, (int64_t)(v_at)),
+                          cp_format(a, "%" PRId64, (int64_t)(v_count)), cp_keep(a, token_copy(v_source, v_start)),
+                          v_kind, v_mode, cp_format(a, "%" PRId64, (int64_t)(v_start)));
+            v_count = (v_count + 1);
+            v_cursor = skip_trivia(v_source, annotation_type_end(v_source, v_ty));
+            if ((v_cursor < (v_after - 1))) {
+                if ((strcmp(ec_word(a, v_source, v_cursor), ",") != 0)) {
+                    v_valid = false;
+                    break;
+                }
+                v_cursor = fixed_match_next(v_source, v_cursor);
+            }
+        }
+        int64_t v_arrow = skip_trivia(v_source, v_after);
+        const char *v_result = "";
+        if ((strcmp(ec_word(a, v_source, v_arrow), "->") == 0)) {
+            int64_t v_start = fixed_match_next(v_source, v_arrow);
+            v_result = ec_annotation(a, v_source, v_start, cp_keep(a, annotation_type_text(v_source, v_start)));
+            if ((((strcmp(v_result, "") != 0) && (strcmp(v_result, "int") != 0)) &&
+                 (strcmp(v_result, "text") != 0))) {
+                v_carrier = true;
+            }
+            if ((skip_trivia(v_source, annotation_type_end(v_source, v_start)) != v_open)) {
+                v_valid = false;
+            }
+        }
+        if ((v_carrier && (strcmp(v_name, "main") != 0))) {
+            if ((function_arity(v_source, v_name) == -(2))) {
+                return capture_return_text(a, mark,
+                                           cp_format(a, "error[E2S16]: duplicate Core function `%s` at byte %s",
+                                                     v_name, cp_format(a, "%" PRId64, (int64_t)(v_at))));
+            }
+            if (((!(v_valid) || (strcmp(v_result, "") == 0)) || (v_count == 0))) {
+                return capture_return_text(a, mark, ec_bad(a, v_at));
+            }
+            v_rows = capture_append(
+                a, &build_rows, v_rows,
+                cp_format(a, "\nhelper|%s|%s|%s|%s|%s|%s\n%s", v_name, cp_format(a, "%" PRId64, (int64_t)(v_at)),
+                          cp_format(a, "%" PRId64, (int64_t)(v_open)), cp_format(a, "%" PRId64, (int64_t)(v_close)),
+                          v_result, cp_format(a, "%" PRId64, (int64_t)(v_count)), v_args));
+        }
+        v_fnrow = hir_record_start(v_hir, "hir-function", (v_fnrow + 1));
+    }
+    return capture_return_text(a, mark, v_rows);
+}
+
+/* Carrier helpers are lowered separately. Keep all original offsets in the */
+/* remaining Core program, including the checked root entrypoint. */
+static const char *ec_core(CheckedPlaceArena *a, const char *v_source, const char *v_catalog) {
+    CheckedPlaceText *mark = a->texts;
+    CheckedPlaceText *build_text = NULL;
+    const char *v_text = "";
+    int64_t v_keep = 0;
+    int64_t v_row = hir_record_start(v_catalog, "helper", 0);
+    while ((v_row >= 0)) {
+        int64_t v_start = ec_number(a, v_catalog, v_row, 2);
+        int64_t v_cursor = skip_trivia(v_source, v_keep);
+        while ((v_cursor < v_start)) {
+            int64_t v_next = fixed_match_next(v_source, v_cursor);
+            if (((v_next == v_start) && (function_declaration_start(v_source, v_cursor) == v_start))) {
+                v_start = v_cursor;
+            }
+            v_cursor = v_next;
+        }
+        int64_t v_end = (ec_number(a, v_catalog, v_row, 4) + 1);
+        v_text = capture_append(a, &build_text, v_text,
+                                cp_format(a, "%s%s", cp_keep(a, source_slice(v_source, v_keep, v_start)),
+                                          cp_format(a, "%*s", (int)((v_end - v_start)), "")));
+        v_keep = v_end;
+        v_row = hir_record_start(v_catalog, "helper", (v_row + 1));
+    }
+    const char *v_core =
+        cp_format(a, "%s%s", v_text, cp_keep(a, source_slice(v_source, v_keep, (int64_t)strlen(v_source))));
+    /* No operation can supply these inputs in ordinary Core yet. Keep */
+    /* those calls with their declarations for the existing argument, */
+    /* ownership and entrypoint checks, including the exact error spans. */
+    int64_t v_at = skip_trivia(v_core, 0);
+    while ((v_at < (int64_t)strlen(v_core))) {
+        int64_t v_next = fixed_match_next(v_core, v_at);
+        if ((((strcmp(ec_word(a, v_core, v_next), "(") == 0) &&
+              (strcmp(token_kind(v_core, v_at), "identifier") == 0)) &&
+             (hir_record_start(v_catalog, cp_format(a, "helper|%s", cp_keep(a, token_copy(v_core, v_at))), 0) >=
+              0))) {
+            return capture_return_text(a, mark, "");
+        }
+        v_at = v_next;
+    }
+    return capture_return_text(a, mark, v_core);
+}
+
+/* A value row describes the end of one expression, its exact kind, the */
+/* address of its slot, and whether it can move. The tail contains the */
+/* ordered evaluation steps. Each local has one declaration and one cleanup. */
+static const char *ec_value(CheckedPlaceArena *a, int64_t v_end, const char *v_kind, const char *v_slot,
+                            const char *v_mode) {
+    CheckedPlaceText *mark = a->texts;
+    return capture_return_text(
+        a, mark,
+        cp_format(a, "value|%s|%s|%s|%s\n", cp_format(a, "%" PRId64, (int64_t)(v_end)), v_kind, v_slot, v_mode));
+}
+
+static const char *ec_slot(CheckedPlaceArena *a, const char *v_id, const char *v_kind) {
+    CheckedPlaceText *mark = a->texts;
+    return capture_return_text(a, mark, cp_format(a, "slot|%s|%s\n", v_id, v_kind));
+}
+
+static const char *ec_check(CheckedPlaceArena *a, const char *v_call) {
+    CheckedPlaceText *mark = a->texts;
+    return capture_return_text(a, mark, cp_format(a, "c|if (!%s) goto done;\n", v_call));
+}
+
+static const char *ec_assign(CheckedPlaceArena *a, const char *v_kind, const char *v_dst, const char *v_src,
+                             bool v_move) {
+    CheckedPlaceText *mark = a->texts;
+    if ((strcmp(v_kind, "int") == 0)) {
+        return capture_return_text(a, mark, cp_format(a, "c|*%s = *%s;\n", v_dst, v_src));
+    }
+    if ((strcmp(v_kind, "authority") == 0)) {
+        return capture_return_text(
+            a, mark, ec_check(a, cp_format(a, "kofun_env_authority_move(%s, %s, root, invocation)", v_dst, v_src)));
+    }
+    const char *v_op = "_clone(";
+    if (v_move) {
+        v_op = "_move(";
+    }
+    return capture_return_text(a, mark,
+                               ec_check(a, cp_format(a, "kofun_env_%s%s%s, %s)", v_kind, v_op, v_dst, v_src)));
+}
+
+static const char *ec_name(CheckedPlaceArena *a, const char *v_name, const char *v_kind, const char *v_slot,
+                           const char *v_mode) {
+    CheckedPlaceText *mark = a->texts;
+    return capture_return_text(a, mark, cp_format(a, "\nname|%s|%s|%s|%s\n", v_name, v_kind, v_slot, v_mode));
+}
+
+static const char *ec_local(CheckedPlaceArena *a, const char *v_scope, const char *v_name, int64_t v_at,
+                            int64_t v_end) {
+    CheckedPlaceText *mark = a->texts;
+    int64_t v_row = hir_record_start(v_scope, cp_format(a, "name|%s", v_name), 0);
+    if (((v_row < 0) || (strcmp(v_name, "_") == 0))) {
+        return capture_return_text(a, mark, ec_bad(a, v_at));
+    }
+    const char *v_slot = cp_field(a, v_scope, v_row, 3);
+    if ((strstr(v_scope, cp_format(a, "\nspent|%s\n", v_slot)) != NULL)) {
+        return capture_return_text(a, mark, ec_bad(a, v_at));
+    }
+    return capture_return_text(
+        a, mark, ec_value(a, v_end, cp_field(a, v_scope, v_row, 2), v_slot, cp_field(a, v_scope, v_row, 4)));
+}
+
+static const char *ec_operand(CheckedPlaceArena *a, const char *v_source, const char *v_catalog,
+                              const char *v_scope, int64_t v_at, int64_t v_depth) {
+    CheckedPlaceText *mark = a->texts;
+    CheckedPlaceText *build_steps = NULL;
+    if (((v_depth > 32) || (v_at >= (int64_t)strlen(v_source)))) {
+        return capture_return_text(a, mark, ec_bad(a, v_at));
+    }
+    const char *v_word = cp_keep(a, token_copy(v_source, v_at));
+    int64_t v_after = fixed_match_next(v_source, v_at);
+    const char *v_id = cp_format(a, "t%s", cp_format(a, "%" PRId64, (int64_t)(v_at)));
+    if ((strcmp(token_kind(v_source, v_at), "integer") == 0)) {
+        if ((((int64_t)strlen(v_word) > 18) ||
+             (strcmp(cp_format(a, "%" PRId64, (int64_t)(decimal_value(v_word))), v_word) != 0))) {
+            return capture_return_text(a, mark, ec_bad(a, v_at));
+        }
+        return capture_return_text(a, mark,
+                                   cp_format(a, "%s%sc|%s = INT64_C(%s);\n",
+                                             ec_value(a, v_after, "int", cp_format(a, "&%s", v_id), "new"),
+                                             ec_slot(a, v_id, "int"), v_id, v_word));
+    }
+    if ((strcmp(token_kind(v_source, v_at), "identifier") != 0)) {
+        return capture_return_text(a, mark, ec_bad(a, v_at));
+    }
+    if ((strcmp(ec_word(a, v_source, v_after), "(") != 0)) {
+        return capture_return_text(a, mark, ec_local(a, v_scope, v_word, v_at, v_after));
+    }
+    if ((hir_record_start(v_scope, cp_format(a, "name|%s", v_word), 0) >= 0)) {
+        return capture_return_text(a, mark, ec_bad(a, v_at));
+    }
+    int64_t v_cursor = fixed_match_next(v_source, v_after);
+    if (((strcmp(v_word, "len") == 0) && !(environment_user_value(v_source, v_word)))) {
+        const char *v_value = ec_operand(a, v_source, v_catalog, v_scope, v_cursor, (v_depth + 1));
+        if (!strncmp(v_value, "error[", strlen("error["))) {
+            return capture_return_text(a, mark, v_value);
+        }
+        v_cursor = ec_number(a, v_value, 0, 1);
+        const char *v_kind = cp_field(a, v_value, 0, 2);
+        if (((strcmp(ec_word(a, v_source, v_cursor), ")") != 0) ||
+             ((strcmp(v_kind, "text") != 0) && (strcmp(v_kind, "list") != 0)))) {
+            return capture_return_text(a, mark, ec_bad(a, v_at));
+        }
+        const char *v_n = cp_format(a, "(%s)->len", cp_field(a, v_value, 0, 3));
+        return capture_return_text(
+            a, mark,
+            cp_format(a, "%s%s%sc|if (%s > INT64_MAX) goto done;\nc|%s = (int64_t)%s;\n",
+                      ec_value(a, fixed_match_next(v_source, v_cursor), "int", cp_format(a, "&%s", v_id), "new"),
+                      capture_tail(a, v_value), ec_slot(a, v_id, "int"), v_n, v_id, v_n));
+    }
+    int64_t v_fnrow = hir_record_start(v_catalog, cp_format(a, "helper|%s", v_word), 0);
+    if ((v_fnrow < 0)) {
+        return capture_return_text(a, mark, ec_bad(a, v_at));
+    }
+    const char *v_target = cp_field(a, v_catalog, v_fnrow, 2);
+    const char *v_result = cp_field(a, v_catalog, v_fnrow, 5);
+    int64_t v_count = ec_number(a, v_catalog, v_fnrow, 6);
+    int64_t v_pos = 0;
+    const char *v_args = "";
+    const char *v_steps = "";
+    while ((v_pos < v_count)) {
+        int64_t v_formal = hir_record_start(
+            v_catalog, cp_format(a, "arg|%s|%s", v_target, cp_format(a, "%" PRId64, (int64_t)(v_pos))), 0);
+        const char *v_kind = cp_field(a, v_catalog, v_formal, 4);
+        const char *v_mode = cp_field(a, v_catalog, v_formal, 5);
+        const char *v_explicit = "";
+        if (((v_cursor < (int64_t)strlen(v_source)) && ownership_mode_token(v_source, v_cursor))) {
+            v_explicit = cp_keep(a, token_copy(v_source, v_cursor));
+            if ((strcmp(v_mode, v_explicit) != 0)) {
+                return capture_return_text(a, mark, ec_bad(a, v_cursor));
+            }
+            v_cursor = fixed_match_next(v_source, v_cursor);
+        }
+        const char *v_value =
+            ec_operand(a, v_source, v_catalog, cp_format(a, "%s%s", v_scope, v_steps), v_cursor, (v_depth + 1));
+        if (!strncmp(v_value, "error[", strlen("error["))) {
+            return capture_return_text(a, mark, v_value);
+        }
+        const char *v_actual = cp_field(a, v_value, 0, 4);
+        if ((strcmp(cp_field(a, v_value, 0, 2), v_kind) != 0)) {
+            return capture_return_text(a, mark, ec_bad(a, v_cursor));
+        }
+        const char *v_slot = cp_field(a, v_value, 0, 3);
+        if ((((strcmp(v_mode, "take") == 0) && (strcmp(v_actual, "new") != 0)) &&
+             ((strcmp(v_actual, "read") == 0) || (strcmp(v_explicit, "take") != 0)))) {
+            return capture_return_text(a, mark, ec_bad(a, v_cursor));
+        }
+        v_steps = capture_append(a, &build_steps, v_steps, cp_format(a, "%s", capture_tail(a, v_value)));
+        if (((strcmp(v_mode, "take") == 0) && (strcmp(v_actual, "new") != 0))) {
+            v_steps = capture_append(a, &build_steps, v_steps, cp_format(a, "spent|%s\n", v_slot));
+        }
+        v_args = cp_format(a, "%s, %s", v_args, v_slot);
+        v_cursor = ec_number(a, v_value, 0, 1);
+        v_pos = (v_pos + 1);
+        if ((v_pos < v_count)) {
+            if ((strcmp(ec_word(a, v_source, v_cursor), ",") != 0)) {
+                return capture_return_text(a, mark, ec_bad(a, v_cursor));
+            }
+            v_cursor = fixed_match_next(v_source, v_cursor);
+        }
+    }
+    if ((strcmp(ec_word(a, v_source, v_cursor), ")") != 0)) {
+        return capture_return_text(a, mark, ec_bad(a, v_cursor));
+    }
+    return capture_return_text(
+        a, mark,
+        cp_format(a, "%s%s%s%s",
+                  ec_value(a, fixed_match_next(v_source, v_cursor), v_result, cp_format(a, "&%s", v_id), "new"),
+                  v_steps, ec_slot(a, v_id, v_result),
+                  ec_check(a, cp_format(a, "kofun_env_fn_%s(root, invocation, &%s%s)", v_target, v_id, v_args))));
+}
+
+static const char *ec_expr(CheckedPlaceArena *a, const char *v_source, const char *v_catalog, const char *v_scope,
+                           int64_t v_at) {
+    CheckedPlaceText *mark = a->texts;
+    const char *v_value = ec_operand(a, v_source, v_catalog, v_scope, v_at, 0);
+    if (!strncmp(v_value, "error[", strlen("error["))) {
+        return capture_return_text(a, mark, v_value);
+    }
+    int64_t v_op = ec_number(a, v_value, 0, 1);
+    if ((strcmp(ec_word(a, v_source, v_op), "//") != 0)) {
+        return capture_return_text(a, mark, v_value);
+    }
+    const char *v_right =
+        ec_operand(a, v_source, v_catalog, cp_format(a, "%s%s", v_scope, capture_tail(a, v_value)),
+                   fixed_match_next(v_source, v_op), 0);
+    if (!strncmp(v_right, "error[", strlen("error["))) {
+        return capture_return_text(a, mark, v_right);
+    }
+    if (((strcmp(cp_field(a, v_value, 0, 2), "int") != 0) || (strcmp(cp_field(a, v_right, 0, 2), "int") != 0))) {
+        return capture_return_text(a, mark, ec_bad(a, v_op));
+    }
+    const char *v_id = cp_format(a, "t%s", cp_format(a, "%" PRId64, (int64_t)(v_op)));
+    return capture_return_text(
+        a, mark,
+        cp_format(a, "%s%s%s%sc|%s = kofun_floor_div(*%s, *%s);\nc|if (kofun_failed) goto done;\n",
+                  ec_value(a, ec_number(a, v_right, 0, 1), "int", cp_format(a, "&%s", v_id), "new"),
+                  capture_tail(a, v_value), capture_tail(a, v_right), ec_slot(a, v_id, "int"), v_id,
+                  cp_field(a, v_value, 0, 3), cp_field(a, v_right, 0, 3)));
+}
+
+/* The affine query has already enumerated the live slots on each reachable */
+/* exit. A join can have both predecessors. Only then is the slot consulted */
+/* at runtime. Failure before an exit uses the same cleanup with live slots. */
+static const char *ec_exit(CheckedPlaceArena *a, const char *v_flow, const char *v_scope, int64_t v_at) {
+    CheckedPlaceText *mark = a->texts;
+    CheckedPlaceText *build_code = NULL;
+    const char *v_code = "";
+    int64_t v_owner = hir_record_start(v_scope, "owned", 0);
+    while ((v_owner >= 0)) {
+        const char *v_decl = cp_field(a, v_scope, v_owner, 1);
+        const char *v_index = cp_field(a, v_scope, v_owner, 2);
+        int64_t v_row = hir_record_start(v_flow, "exit", 0);
+        bool v_live = false;
+        bool v_gone = false;
+        while ((v_row >= 0)) {
+            if ((ec_number(a, v_flow, v_row, 2) == v_at)) {
+                bool v_due = (strstr(cp_format(a, ",%s,", cp_field(a, v_flow, v_row, 3)),
+                                     cp_format(a, ",%s,", v_decl)) != NULL);
+                const char *v_drop =
+                    cp_format(a, "\ninternal-dropped|%s|%s\n", v_index, cp_field(a, v_flow, v_row, 1));
+                if ((v_due != (strstr(v_flow, v_drop) != NULL))) {
+                    return capture_return_text(a, mark, ec_bad(a, v_at));
+                }
+                if (v_due) {
+                    v_live = true;
+                } else {
+                    v_gone = true;
+                }
+            }
+            v_row = hir_record_start(v_flow, "exit", (v_row + 1));
+        }
+        if ((!(v_live) && !(v_gone))) {
+            return capture_return_text(a, mark, ec_bad(a, v_at));
+        }
+        const char *v_release = "false";
+        if ((v_live && v_gone)) {
+            v_release = cp_format(a, "!kofun_env_authority_empty(&b%s)", v_decl);
+        } else if (v_live) {
+            v_release = "true";
+        }
+        v_code = capture_append(a, &build_code, v_code, cp_format(a, "c|release_%s = %s;\n", v_decl, v_release));
+        v_owner = hir_record_start(v_scope, "owned", (v_owner + 1));
+    }
+    return capture_return_text(a, mark, cp_format(a, "%sc|complete = true;\nc|goto done;\n", v_code));
+}
+
+static const char *ec_block_result(CheckedPlaceArena *a, int64_t v_end, bool v_exits, const char *v_rows) {
+    CheckedPlaceText *mark = a->texts;
+    const char *v_prefix = cp_format(a, "block|%s|", cp_format(a, "%" PRId64, (int64_t)(v_end)));
+    /* Only a fallthrough path contributes moved slots to the next */
+    /* statement. Retain the exiting arm's code and reverse cleanup. */
+    if (v_exits) {
+        return capture_return_text(
+            a, mark, cp_format(a, "%s1\n%s", v_prefix, summary_replace(a, v_rows, "spent|", "retired|")));
+    }
+    return capture_return_text(a, mark, cp_format(a, "%s0\n%s", v_prefix, v_rows));
+}
+
+static const char *ec_condition(CheckedPlaceArena *a, const char *v_source, const char *v_catalog,
+                                const char *v_scope, const char *v_flow, int64_t v_at, int64_t v_depth) {
+    CheckedPlaceText *mark = a->texts;
+    CheckedPlaceText *build_code = NULL;
+    const char *v_left = ec_expr(a, v_source, v_catalog, v_scope, fixed_match_next(v_source, v_at));
+    if (!strncmp(v_left, "error[", strlen("error["))) {
+        return capture_return_text(a, mark, v_left);
+    }
+    int64_t v_pos = ec_number(a, v_left, 0, 1);
+    const char *v_op = ec_word(a, v_source, v_pos);
+    if (((((((strcmp(v_op, "==") != 0) && (strcmp(v_op, "!=") != 0)) && (strcmp(v_op, "<") != 0)) &&
+           (strcmp(v_op, ">") != 0)) &&
+          (strcmp(v_op, ">=") != 0)) &&
+         (strcmp(v_op, "<=") != 0))) {
+        return capture_return_text(a, mark, ec_bad(a, v_pos));
+    }
+    const char *v_right = ec_expr(a, v_source, v_catalog, cp_format(a, "%s%s", v_scope, capture_tail(a, v_left)),
+                                  fixed_match_next(v_source, v_pos));
+    if (!strncmp(v_right, "error[", strlen("error["))) {
+        return capture_return_text(a, mark, v_right);
+    }
+    if (((strcmp(cp_field(a, v_left, 0, 2), "int") != 0) || (strcmp(cp_field(a, v_right, 0, 2), "int") != 0))) {
+        return capture_return_text(a, mark, ec_bad(a, v_pos));
+    }
+    const char *v_steps = cp_format(a, "%s%s", capture_tail(a, v_left), capture_tail(a, v_right));
+    const char *v_yes = ec_block(a, v_source, v_catalog, cp_format(a, "%s%s", v_scope, v_steps), v_flow,
+                                 ec_number(a, v_right, 0, 1), (v_depth + 1));
+    if (!strncmp(v_yes, "error[", strlen("error["))) {
+        return capture_return_text(a, mark, v_yes);
+    }
+    int64_t v_next = ec_number(a, v_yes, 0, 1);
+    const char *v_code = cp_format(a, "%sc|if (*%s %s *%s) {\n%s", v_steps, cp_field(a, v_left, 0, 3), v_op,
+                                   cp_field(a, v_right, 0, 3), capture_tail(a, v_yes));
+    bool v_exits = false;
+    if ((strcmp(ec_word(a, v_source, v_next), "else") == 0)) {
+        const char *v_no = ec_block(a, v_source, v_catalog, cp_format(a, "%s%s", v_scope, v_steps), v_flow,
+                                    fixed_match_next(v_source, v_next), (v_depth + 1));
+        if (!strncmp(v_no, "error[", strlen("error["))) {
+            return capture_return_text(a, mark, v_no);
+        }
+        v_code = capture_append(a, &build_code, v_code, cp_format(a, "c|} else {\n%s", capture_tail(a, v_no)));
+        v_next = ec_number(a, v_no, 0, 1);
+        v_exits = ((strcmp(cp_field(a, v_yes, 0, 2), "1") == 0) && (strcmp(cp_field(a, v_no, 0, 2), "1") == 0));
+    }
+    return capture_return_text(a, mark, ec_block_result(a, v_next, v_exits, cp_format(a, "%sc|}\n", v_code)));
+}
+
+/* Each decision reads a checked tag. Extraction consumes the active payload */
+/* even for a wildcard, so an unused Some still has exactly one owner. */
+static const char *ec_match(CheckedPlaceArena *a, const char *v_source, const char *v_catalog, const char *v_scope,
+                            const char *v_flow, int64_t v_at, int64_t v_depth) {
+    CheckedPlaceText *mark = a->texts;
+    CheckedPlaceText *build_code = NULL;
+    int64_t v_start = fixed_match_next(v_source, v_at);
+    bool v_take = (strcmp(ec_word(a, v_source, v_start), "take") == 0);
+    if (v_take) {
+        v_start = fixed_match_next(v_source, v_start);
+    }
+    const char *v_value = ec_operand(a, v_source, v_catalog, v_scope, v_start, 0);
+    if (!strncmp(v_value, "error[", strlen("error["))) {
+        return capture_return_text(a, mark, v_value);
+    }
+    int64_t v_open = ec_number(a, v_value, 0, 1);
+    const char *v_kind = cp_field(a, v_value, 0, 2);
+    const char *v_addr = cp_field(a, v_value, 0, 3);
+    const char *v_mode = cp_field(a, v_value, 0, 4);
+    if (((strcmp(ec_word(a, v_source, v_open), "{") != 0) || (v_take && (strcmp(v_mode, "read") == 0)))) {
+        return capture_return_text(a, mark, ec_bad(a, v_at));
+    }
+    const char *v_first = "Ok";
+    const char *v_last = "Err";
+    const char *v_payload = "key";
+    const char *v_error = "invalid";
+    if ((strcmp(v_kind, "read_result") == 0)) {
+        v_payload = "option";
+        v_error = "read_error";
+    } else if ((strcmp(v_kind, "option") == 0)) {
+        v_first = "Some";
+        v_last = "None";
+        v_payload = "text";
+        v_error = "";
+    } else if ((strcmp(v_kind, "key_result") != 0)) {
+        return capture_return_text(a, mark, ec_bad(a, v_start));
+    }
+    const char *v_id = cp_format(a, "m%s", cp_format(a, "%" PRId64, (int64_t)(v_at)));
+    const char *v_code = cp_format(
+        a, "%s%s%s", capture_tail(a, v_value), ec_slot(a, v_id, v_kind),
+        ec_assign(a, v_kind, cp_format(a, "&%s", v_id), v_addr, (v_take || (strcmp(v_mode, "new") == 0))));
+    if ((v_take && (strcmp(v_mode, "new") != 0))) {
+        v_code = capture_append(a, &build_code, v_code, cp_format(a, "spent|%s\n", v_addr));
+    }
+    const char *v_inside = cp_format(a, "%s%s", v_scope, v_code);
+    int64_t v_cursor = fixed_match_next(v_source, v_open);
+    const char *v_seen = "";
+    bool v_exits = true;
+    int64_t v_arm = 0;
+    while ((v_arm < 2)) {
+        const char *v_head = ec_word(a, v_source, v_cursor);
+        if (((((strcmp(v_head, v_first) != 0) && (strcmp(v_head, v_last) != 0)) || (strcmp(v_seen, v_head) == 0)) ||
+             environment_user_value(v_source, v_head))) {
+            return capture_return_text(a, mark, ec_bad(a, v_cursor));
+        }
+        const char *v_tag = "OK";
+        const char *v_extract = "ok";
+        const char *v_ty = v_payload;
+        if ((strcmp(v_head, v_last) == 0)) {
+            v_ty = v_error;
+            v_tag = "ERR";
+            v_extract = "err";
+        }
+        if ((strcmp(v_head, "Some") == 0)) {
+            v_tag = "SOME";
+            v_extract = "some";
+        } else if ((strcmp(v_head, "None") == 0)) {
+            v_tag = "NONE";
+        }
+        const char *v_prefix = "";
+        if ((v_arm > 0)) {
+            v_prefix = "else ";
+        }
+        v_code = capture_append(a, &build_code, v_code,
+                                cp_format(a, "c|%sif (%s.tag == KOFUN_ENV_%s) {\n", v_prefix, v_id, v_tag));
+        v_cursor = fixed_match_next(v_source, v_cursor);
+        const char *v_inner = v_inside;
+        if ((strcmp(v_ty, "") != 0)) {
+            if ((strcmp(ec_word(a, v_source, v_cursor), "(") != 0)) {
+                return capture_return_text(a, mark, ec_bad(a, v_cursor));
+            }
+            int64_t v_bind = fixed_match_next(v_source, v_cursor);
+            const char *v_name = ec_word(a, v_source, v_bind);
+            int64_t v_close = fixed_match_next(v_source, v_bind);
+            if (((strcmp(token_kind(v_source, v_bind), "identifier") != 0) ||
+                 (strcmp(ec_word(a, v_source, v_close), ")") != 0))) {
+                return capture_return_text(a, mark, ec_bad(a, v_bind));
+            }
+            const char *v_local = cp_format(a, "b%s", cp_format(a, "%" PRId64, (int64_t)(v_bind)));
+            v_code = capture_append(a, &build_code, v_code,
+                                    cp_format(a, "%s%s", ec_slot(a, v_local, v_ty),
+                                              ec_check(a, cp_format(a, "kofun_env_%s_take_%s(&%s, &%s)", v_kind,
+                                                                    v_extract, v_local, v_id))));
+            if ((strcmp(v_name, "_") != 0)) {
+                v_inner =
+                    cp_format(a, "%s%s", ec_name(a, v_name, v_ty, cp_format(a, "&%s", v_local), "owned"), v_inside);
+            }
+            v_cursor = fixed_match_next(v_source, v_close);
+        }
+        if ((strcmp(ec_word(a, v_source, v_cursor), "=>") != 0)) {
+            return capture_return_text(a, mark, ec_bad(a, v_cursor));
+        }
+        const char *v_branch =
+            ec_block(a, v_source, v_catalog, v_inner, v_flow, fixed_match_next(v_source, v_cursor), (v_depth + 1));
+        if (!strncmp(v_branch, "error[", strlen("error["))) {
+            return capture_return_text(a, mark, v_branch);
+        }
+        if ((strcmp(cp_field(a, v_branch, 0, 2), "1") != 0)) {
+            v_exits = false;
+        }
+        v_code = capture_append(a, &build_code, v_code, cp_format(a, "%sc|}\n", capture_tail(a, v_branch)));
+        v_cursor = ec_number(a, v_branch, 0, 1);
+        if ((strcmp(ec_word(a, v_source, v_cursor), ",") == 0)) {
+            v_cursor = fixed_match_next(v_source, v_cursor);
+        } else if (v_arm == 0) {
+            return capture_return_text(a, mark, ec_bad(a, v_cursor));
+        }
+        v_seen = v_head;
+        v_arm = (v_arm + 1);
+    }
+    if ((strcmp(ec_word(a, v_source, v_cursor), "}") != 0)) {
+        return capture_return_text(a, mark, ec_bad(a, v_cursor));
+    }
+    return capture_return_text(a, mark,
+                               ec_block_result(a, fixed_match_next(v_source, v_cursor), v_exits,
+                                               cp_format(a, "%sc|else { goto done; }\n", v_code)));
+}
+
+static const char *ec_block(CheckedPlaceArena *a, const char *v_source, const char *v_catalog,
+                            const char *v_incoming, const char *v_flow, int64_t v_open, int64_t v_depth) {
+    CheckedPlaceText *mark = a->texts;
+    CheckedPlaceText *build_rows = NULL;
+    CheckedPlaceText *build_steps = NULL;
+    if (((v_depth > 32) || (strcmp(ec_word(a, v_source, v_open), "{") != 0))) {
+        return capture_return_text(a, mark, ec_bad(a, v_open));
+    }
+    int64_t v_at = fixed_match_next(v_source, v_open);
+    const char *v_scope = v_incoming;
+    const char *v_rows = "";
+    bool v_exits = false;
+    while (((v_at < (int64_t)strlen(v_source)) && (strcmp(cp_keep(a, token_copy(v_source, v_at)), "}") != 0))) {
+        const char *v_head = cp_keep(a, token_copy(v_source, v_at));
+        if (((strcmp(v_head, "match") == 0) || (strcmp(v_head, "if") == 0))) {
+            const char *v_branch;
+            if ((strcmp(v_head, "match") == 0)) {
+                v_branch = ec_match(a, v_source, v_catalog, v_scope, v_flow, v_at, v_depth);
+            } else {
+                v_branch = ec_condition(a, v_source, v_catalog, v_scope, v_flow, v_at, v_depth);
+            }
+            if (!strncmp(v_branch, "error[", strlen("error["))) {
+                return capture_return_text(a, mark, v_branch);
+            }
+            const char *v_steps = capture_tail(a, v_branch);
+            v_scope = cp_format(a, "%s%s", v_scope, v_steps);
+            v_rows = capture_append(a, &build_rows, v_rows, cp_format(a, "%s", v_steps));
+            v_at = ec_number(a, v_branch, 0, 1);
+            if ((strcmp(cp_field(a, v_branch, 0, 2), "1") == 0)) {
+                v_exits = true;
+            }
+        } else if (((strcmp(v_head, "return") == 0) || (strcmp(v_head, "let") == 0))) {
+            int64_t v_cursor = fixed_match_next(v_source, v_at);
+            int64_t v_bind = v_cursor;
+            const char *v_wanted = "";
+            if ((strcmp(v_head, "let") == 0)) {
+                if (((v_cursor >= (int64_t)strlen(v_source)) ||
+                     (strcmp(token_kind(v_source, v_cursor), "identifier") != 0))) {
+                    return capture_return_text(a, mark, ec_bad(a, v_cursor));
+                }
+                v_cursor = fixed_match_next(v_source, v_cursor);
+                if ((strcmp(ec_word(a, v_source, v_cursor), ":") == 0)) {
+                    int64_t v_start = fixed_match_next(v_source, v_cursor);
+                    v_wanted =
+                        ec_annotation(a, v_source, v_start, cp_keep(a, annotation_type_text(v_source, v_start)));
+                    if ((strcmp(v_wanted, "") == 0)) {
+                        return capture_return_text(a, mark, ec_bad(a, v_start));
+                    }
+                    v_cursor = skip_trivia(v_source, annotation_type_end(v_source, v_start));
+                }
+                if ((strcmp(ec_word(a, v_source, v_cursor), "=") != 0)) {
+                    return capture_return_text(a, mark, ec_bad(a, v_cursor));
+                }
+                v_cursor = fixed_match_next(v_source, v_cursor);
+            } else {
+                v_wanted = cp_field(a, v_scope, hir_record_start(v_scope, "result", 0), 1);
+            }
+            bool v_take = (strcmp(ec_word(a, v_source, v_cursor), "take") == 0);
+            if (v_take) {
+                v_cursor = fixed_match_next(v_source, v_cursor);
+            }
+            const char *v_value = ec_expr(a, v_source, v_catalog, v_scope, v_cursor);
+            if (!strncmp(v_value, "error[", strlen("error["))) {
+                return capture_return_text(a, mark, v_value);
+            }
+            const char *v_kind = cp_field(a, v_value, 0, 2);
+            const char *v_slot = cp_field(a, v_value, 0, 3);
+            const char *v_mode = cp_field(a, v_value, 0, 4);
+            if ((((strcmp(v_wanted, "") != 0) && (strcmp(v_wanted, v_kind) != 0)) ||
+                 (v_take && (strcmp(v_mode, "read") == 0)))) {
+                return capture_return_text(a, mark, ec_bad(a, v_cursor));
+            }
+            const char *v_steps = capture_tail(a, v_value);
+            if ((v_take && (strcmp(v_mode, "new") != 0))) {
+                v_steps = capture_append(a, &build_steps, v_steps, cp_format(a, "spent|%s\n", v_slot));
+            }
+            v_rows = capture_append(a, &build_rows, v_rows, cp_format(a, "%s", v_steps));
+            if ((strcmp(v_head, "return") == 0)) {
+                const char *v_leave = ec_exit(a, v_flow, v_scope, v_at);
+                if (!strncmp(v_leave, "error[", strlen("error["))) {
+                    return capture_return_text(a, mark, v_leave);
+                }
+                if (((strcmp(v_kind, "authority") == 0) && (strcmp(v_mode, "read") == 0))) {
+                    return capture_return_text(a, mark, ec_bad(a, v_cursor));
+                }
+                v_rows = capture_append(
+                    a, &build_rows, v_rows,
+                    cp_format(a, "%s%s", ec_assign(a, v_kind, "out", v_slot, (strcmp(v_mode, "read") != 0)),
+                              v_leave));
+                v_exits = true;
+            } else {
+                if ((((strcmp(v_kind, "authority") == 0) && (strcmp(v_mode, "new") != 0)) && !(v_take))) {
+                    return capture_return_text(a, mark, ec_bad(a, v_cursor));
+                }
+                const char *v_local = cp_format(a, "b%s", cp_format(a, "%" PRId64, (int64_t)(v_bind)));
+                v_rows = capture_append(a, &build_rows, v_rows,
+                                        cp_format(a, "%s%s", ec_slot(a, v_local, v_kind),
+                                                  ec_assign(a, v_kind, cp_format(a, "&%s", v_local), v_slot,
+                                                            (v_take || (strcmp(v_mode, "new") == 0)))));
+                v_scope = cp_format(a, "%s%s%s",
+                                    ec_name(a, cp_keep(a, token_copy(v_source, v_bind)), v_kind,
+                                            cp_format(a, "&%s", v_local), "owned"),
+                                    v_scope, v_steps);
+            }
+            v_at = ec_number(a, v_value, 0, 1);
+        } else {
+            return capture_return_text(a, mark, ec_bad(a, v_at));
+        }
+    }
+    if ((v_at >= (int64_t)strlen(v_source))) {
+        return capture_return_text(a, mark, ec_bad(a, v_open));
+    }
+    return capture_return_text(a, mark, ec_block_result(a, fixed_match_next(v_source, v_at), v_exits, v_rows));
+}
+
+static const char *ec_signature(CheckedPlaceArena *a, const char *v_catalog, int64_t v_row) {
+    CheckedPlaceText *mark = a->texts;
+    CheckedPlaceText *build_text = NULL;
+    const char *v_key = cp_field(a, v_catalog, v_row, 2);
+    const char *v_text = cp_format(
+        a,
+        "static inline bool kofun_env_fn_%s(const KofunRootAuthority *root, KofunRootIdentity invocation, %s *out",
+        v_key, ec_type(a, cp_field(a, v_catalog, v_row, 5)));
+    int64_t v_pos = 0;
+    while ((v_pos < ec_number(a, v_catalog, v_row, 6))) {
+        int64_t v_arg = hir_record_start(
+            v_catalog, cp_format(a, "arg|%s|%s", v_key, cp_format(a, "%" PRId64, (int64_t)(v_pos))), 0);
+        v_text = capture_append(a, &build_text, v_text,
+                                cp_format(a, ", %s *arg%s", ec_type(a, cp_field(a, v_catalog, v_arg, 4)),
+                                          cp_field(a, v_catalog, v_arg, 6)));
+        v_pos = (v_pos + 1);
+    }
+    return capture_return_text(a, mark, cp_format(a, "%s)", v_text));
+}
+
+/* A plan is a linear stream of declarations and C statements produced by */
+/* the typed walk. Lift slots so every exit reaches one reverse cleanup. */
+static const char *ec_render(CheckedPlaceArena *a, const char *v_rows) {
+    CheckedPlaceText *mark = a->texts;
+    CheckedPlaceText *build_code = NULL;
+    CheckedPlaceText *build_declarations = NULL;
+    const char *v_declarations = "    bool complete = false;\n";
+    const char *v_code = "    if (!out || !kofun_root_edit_borrow(root, invocation)) return false;\n";
+    const char *v_drops = "";
+    int64_t v_row = 0;
+    int64_t v_indent = 4;
+    while ((v_row < (int64_t)strlen(v_rows))) {
+        int64_t v_end = capture_line_end(a, v_rows, v_row);
+        const char *v_tag = cp_field(a, v_rows, v_row, 0);
+        if ((strcmp(v_tag, "slot") == 0)) {
+            const char *v_id = cp_field(a, v_rows, v_row, 1);
+            const char *v_kind = cp_field(a, v_rows, v_row, 2);
+            v_declarations = capture_append(a, &build_declarations, v_declarations,
+                                            cp_format(a, "    %s %s = {0};\n", ec_type(a, v_kind), v_id));
+            if ((strcmp(v_kind, "authority") == 0)) {
+                const char *v_release = "";
+                if ((strcmp(cp_field(a, v_rows, v_row, 3), "parameter") == 0)) {
+                    const char *v_flag =
+                        cp_format(a, "release_%s", cp_keep(a, source_slice(v_id, 1, (int64_t)strlen(v_id))));
+                    v_declarations = capture_append(a, &build_declarations, v_declarations,
+                                                    cp_format(a, "    bool %s = true;\n", v_flag));
+                    v_release = cp_format(a, "%s && ", v_flag);
+                }
+                v_drops = cp_format(a,
+                                    "    if (%s!kofun_env_authority_empty(&%s) && "
+                                    "!kofun_env_authority_release(&%s, root, invocation)) complete = false;\n%s",
+                                    v_release, v_id, v_id, v_drops);
+            } else if ((strcmp(v_kind, "int") == 0)) {
+                v_drops = cp_format(a, "    (void)%s;\n%s", v_id, v_drops);
+            } else {
+                v_drops =
+                    cp_format(a, "    if (!kofun_env_%s_drop(&%s)) complete = false;\n%s", v_kind, v_id, v_drops);
+            }
+        } else if ((strcmp(v_tag, "c") == 0)) {
+            const char *v_line = cp_keep(a, source_slice(v_rows, (v_row + 2), v_end));
+            if (!strncmp(v_line, "}", strlen("}"))) {
+                v_indent = (v_indent - 4);
+            }
+            v_code = capture_append(a, &build_code, v_code,
+                                    cp_format(a, "%s%s\n", cp_format(a, "%*s", (int)(v_indent), ""), v_line));
+            if ((strcmp(cp_keep(a, source_slice(v_line, ((int64_t)strlen(v_line) - 1), (int64_t)strlen(v_line))),
+                        "{") == 0)) {
+                v_indent = (v_indent + 4);
+            }
+        }
+        v_row = (v_end + 1);
+    }
+    return capture_return_text(
+        a, mark, cp_format(a, "%s%sdone:\n%s    return complete;\n}\n\n", v_declarations, v_code, v_drops));
+}
+
+static const char *ec_function(CheckedPlaceArena *a, const char *v_source, const char *v_catalog, int64_t v_row,
+                               const char *v_flow) {
+    CheckedPlaceText *mark = a->texts;
+    CheckedPlaceText *build_init = NULL;
+    const char *v_key = cp_field(a, v_catalog, v_row, 2);
+    const char *v_scope = cp_format(a, "\nresult|%s\n", cp_field(a, v_catalog, v_row, 5));
+    const char *v_init = "";
+    int64_t v_index = 0;
+    int64_t v_pos = 0;
+    while ((v_pos < ec_number(a, v_catalog, v_row, 6))) {
+        int64_t v_arg = hir_record_start(
+            v_catalog, cp_format(a, "arg|%s|%s", v_key, cp_format(a, "%" PRId64, (int64_t)(v_pos))), 0);
+        const char *v_name = cp_field(a, v_catalog, v_arg, 3);
+        const char *v_kind = cp_field(a, v_catalog, v_arg, 4);
+        const char *v_mode = cp_field(a, v_catalog, v_arg, 5);
+        const char *v_decl = cp_field(a, v_catalog, v_arg, 6);
+        const char *v_src = cp_format(a, "arg%s", v_decl);
+        const char *v_id = cp_format(a, "b%s", v_decl);
+        v_init = capture_append(a, &build_init, v_init, cp_format(a, "c|if (!%s) goto done;\n", v_src));
+        if (((strcmp(v_mode, "read") == 0) || (strcmp(v_mode, "edit") == 0))) {
+            if ((strcmp(v_kind, "authority") == 0)) {
+                v_init = capture_append(
+                    a, &build_init, v_init,
+                    cp_format(a, "%s",
+                              ec_check(a, cp_format(a, "kofun_env_authority_live(%s, root, invocation)", v_src))));
+            } else if ((strcmp(v_kind, "int") != 0)) {
+                v_init = capture_append(
+                    a, &build_init, v_init,
+                    cp_format(a, "%s", ec_check(a, cp_format(a, "kofun_env_%s_valid(%s)", v_kind, v_src))));
+            }
+            v_scope = cp_format(a, "%s%s", ec_name(a, v_name, v_kind, v_src, "read"), v_scope);
+        } else {
+            if ((strcmp(v_kind, "authority") == 0)) {
+                if ((strcmp(v_mode, "take") != 0)) {
+                    return capture_return_text(a, mark, ec_bad(a, decimal_value(v_decl)));
+                }
+                v_scope =
+                    cp_format(a, "%sowned|%s|%s\n", v_scope, v_decl, cp_format(a, "%" PRId64, (int64_t)(v_index)));
+                v_init =
+                    capture_append(a, &build_init, v_init, cp_format(a, "slot|%s|authority|parameter\n", v_id));
+            } else {
+                v_init = capture_append(a, &build_init, v_init, cp_format(a, "%s", ec_slot(a, v_id, v_kind)));
+            }
+            v_init = capture_append(
+                a, &build_init, v_init,
+                cp_format(a, "%s",
+                          ec_assign(a, v_kind, cp_format(a, "&%s", v_id), v_src, (strcmp(v_mode, "take") == 0))));
+            v_scope = cp_format(a, "%s%s", ec_name(a, v_name, v_kind, cp_format(a, "&%s", v_id), "owned"), v_scope);
+        }
+        if ((strcmp(v_kind, "authority") == 0)) {
+            v_index = (v_index + 1);
+        }
+        v_pos = (v_pos + 1);
+    }
+    const char *v_body = ec_block(a, v_source, v_catalog, v_scope, v_flow, ec_number(a, v_catalog, v_row, 3), 0);
+    if (!strncmp(v_body, "error[", strlen("error["))) {
+        return capture_return_text(a, mark, v_body);
+    }
+    if ((strcmp(cp_field(a, v_body, 0, 2), "1") != 0)) {
+        return capture_return_text(a, mark, ec_bad(a, ec_number(a, v_catalog, v_row, 4)));
+    }
+    return capture_return_text(a, mark, ec_render(a, cp_format(a, "%s%s", v_init, capture_tail(a, v_body))));
+}
+
+static const char *ec_helpers(CheckedPlaceArena *a, const char *v_source, const char *v_catalog,
+                              const char *v_projection) {
+    CheckedPlaceText *mark = a->texts;
+    CheckedPlaceText *build_bodies = NULL;
+    CheckedPlaceText *build_prototypes = NULL;
+    const char *v_flow = cp_format(a, "\n%s", v_projection);
+    const char *v_prototypes = "";
+    const char *v_bodies = "";
+    const char *v_refs = "";
+    int64_t v_row = hir_record_start(v_catalog, "helper", 0);
+    while ((v_row >= 0)) {
+        const char *v_start = cp_field(a, v_catalog, v_row, 2);
+        int64_t v_owner = hir_record_start(v_flow, "owner", 0);
+        while (((v_owner >= 0) && (strcmp(cp_field(a, v_flow, v_owner, 2), v_start) != 0))) {
+            v_owner = hir_record_start(v_flow, "owner", (v_owner + 1));
+        }
+        const char *v_exits = "";
+        if ((v_owner >= 0)) {
+            int64_t v_stop = hir_record_start(v_flow, "owner", (v_owner + 1));
+            if ((v_stop < 0)) {
+                v_stop = (int64_t)strlen(v_flow);
+            }
+            v_exits = cp_keep(a, source_slice(v_flow, v_owner, v_stop));
+        }
+        const char *v_signature = ec_signature(a, v_catalog, v_row);
+        const char *v_body = ec_function(a, v_source, v_catalog, v_row, v_exits);
+        if (!strncmp(v_body, "error[", strlen("error["))) {
+            return capture_return_text(a, mark, v_body);
+        }
+        v_prototypes = capture_append(a, &build_prototypes, v_prototypes, cp_format(a, "%s;\n", v_signature));
+        v_bodies = capture_append(a, &build_bodies, v_bodies, cp_format(a, "%s {\n%s", v_signature, v_body));
+        v_refs = cp_format(a, "%s    (void)kofun_env_fn_%s;\n", v_refs, v_start);
+        v_row = hir_record_start(v_catalog, "helper", (v_row + 1));
+    }
+    return capture_return_text(a, mark,
+                               cp_format(a, "%s\n%sstatic inline void kofun_env_retain_helpers(void) {\n%s}\n\n",
+                                         v_prototypes, v_bodies, v_refs));
+}
+
+static void ec_runtime(Buffer *out) {
+    buffer_append(out,
+        "/* Environment transport only. Zero is an empty slot, including after a move.\n"
+        " * Constructors and transfers publish into empty slots only on success. */\n"
+        "#include <stdbool.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <string.h>\n"
+        "\n"
+        "static inline void *kofun_env_alloc(size_t n) { return malloc(n); }\n"
+        "static inline void kofun_env_free(void *p) { free(p); }\n"
+        "\n"
+        "enum {\n"
+        "    KOFUN_ENV_LIVE = 1, KOFUN_ENV_OK, KOFUN_ENV_ERR, KOFUN_ENV_NONE, KOFUN_ENV_SOME,\n"
+        "    KOFUN_ENV_INVALID_KEY, KOFUN_ENV_DUPLICATE_KEY, KOFUN_ENV_KEY_LIMIT,\n"
+        "    KOFUN_ENV_WOULD_WIDEN, KOFUN_ENV_UNAUTHORIZED_KEY, KOFUN_ENV_INVALID_ENCODING\n"
+        "};\n"
+        "\n"
+        "typedef struct { unsigned tag; size_t len; unsigned char bytes[255]; } KofunEnvironmentKey;\n"
+        "typedef struct { unsigned tag; size_t len; KofunEnvironmentKey *items; } KofunEnvironmentKeyList;\n"
+        "typedef struct { unsigned tag; } KofunInvalidEnvironmentKey;\n"
+        "typedef struct { unsigned tag; size_t limit, actual; } KofunEnvironmentGrantError;\n"
+        "typedef struct { unsigned tag; size_t limit, actual; } KofunEnvironmentAttenuationReason;\n"
+        "typedef struct { unsigned tag; } KofunEnvironmentReadError;\n"
+        "typedef struct {\n"
+        "    unsigned tag;\n"
+        "    KofunEnvironmentKey ok;\n"
+        "    KofunInvalidEnvironmentKey err;\n"
+        "} KofunEnvironmentKeyResult;\n"
+        "typedef struct { unsigned tag; size_t len; char *data; } KofunEnvironmentText;\n"
+        "typedef struct { unsigned tag; KofunEnvironmentText some; } KofunOptionText;\n"
+        "typedef struct {\n"
+        "    unsigned tag;\n"
+        "    KofunOptionText ok;\n"
+        "    KofunEnvironmentReadError err;\n"
+        "} KofunEnvironmentReadResult;\n"
+        "\n"
+        "static inline bool kofun_env_key_valid(const KofunEnvironmentKey *v) {\n"
+        "    return v && v->tag == KOFUN_ENV_LIVE && v->len <= sizeof v->bytes;\n"
+        "}\n"
+        "static inline bool kofun_env_key_init(KofunEnvironmentKey *dst, const unsigned char *bytes, size_t len) {\n"
+        "    if (!dst || dst->tag || len > sizeof dst->bytes || (len && !bytes)) return false;\n"
+        "    KofunEnvironmentKey key = { .tag = KOFUN_ENV_LIVE, .len = len };\n"
+        "    if (len) memcpy(key.bytes, bytes, len);\n"
+        "    *dst = key;\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_invalid_valid(const KofunInvalidEnvironmentKey *v) {\n"
+        "    return v && v->tag == KOFUN_ENV_INVALID_KEY;\n"
+        "}\n"
+        "static inline bool kofun_env_grant_valid(const KofunEnvironmentGrantError *v) {\n"
+        "    return v && (v->tag == KOFUN_ENV_KEY_LIMIT ||\n"
+        "        (v->tag == KOFUN_ENV_DUPLICATE_KEY && !v->limit && !v->actual));\n"
+        "}\n"
+        "static inline bool kofun_env_reason_valid(const KofunEnvironmentAttenuationReason *v) {\n"
+        "    return v && (v->tag == KOFUN_ENV_KEY_LIMIT ||\n"
+        "        ((v->tag == KOFUN_ENV_DUPLICATE_KEY || v->tag == KOFUN_ENV_WOULD_WIDEN) &&\n"
+        "            !v->limit && !v->actual));\n"
+        "}\n"
+        "static inline bool kofun_env_read_error_valid(const KofunEnvironmentReadError *v) {\n"
+        "    return v && (v->tag == KOFUN_ENV_UNAUTHORIZED_KEY || v->tag == KOFUN_ENV_INVALID_ENCODING);\n"
+        "}\n"
+        "\n"
+        "#define KOFUN_ENV_PLAIN(prefix, type) \\\n"
+        "static inline bool prefix##_clone(type *dst, const type *src) { \\\n"
+        "    if (!dst || dst->tag || !prefix##_valid(src)) return false; \\\n"
+        "    *dst = *src; \\\n"
+        "    return true; \\\n"
+        "} \\\n"
+        "static inline bool prefix##_move(type *dst, type *src) { \\\n"
+        "    if (!prefix##_clone(dst, src)) return false; \\\n"
+    );
+    buffer_append(out,
+        "    *src = (type){0}; \\\n"
+        "    return true; \\\n"
+        "} \\\n"
+        "static inline bool prefix##_drop(type *v) { \\\n"
+        "    if (!v || (v->tag && !prefix##_valid(v))) return false; \\\n"
+        "    *v = (type){0}; \\\n"
+        "    return true; \\\n"
+        "}\n"
+        "KOFUN_ENV_PLAIN(kofun_env_key, KofunEnvironmentKey)\n"
+        "KOFUN_ENV_PLAIN(kofun_env_invalid, KofunInvalidEnvironmentKey)\n"
+        "KOFUN_ENV_PLAIN(kofun_env_grant, KofunEnvironmentGrantError)\n"
+        "KOFUN_ENV_PLAIN(kofun_env_reason, KofunEnvironmentAttenuationReason)\n"
+        "KOFUN_ENV_PLAIN(kofun_env_read_error, KofunEnvironmentReadError)\n"
+        "#undef KOFUN_ENV_PLAIN\n"
+        "\n"
+        "static inline bool kofun_env_list_valid(const KofunEnvironmentKeyList *v) {\n"
+        "    if (!v || v->tag != KOFUN_ENV_LIVE || v->len > SIZE_MAX / sizeof *v->items ||\n"
+        "        (v->len != 0) != (v->items != NULL)) return false;\n"
+        "    for (size_t i = 0; i < v->len; ++i) if (!kofun_env_key_valid(&v->items[i])) return false;\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_list_init(KofunEnvironmentKeyList *dst, const KofunEnvironmentKey *items, size_t len) {\n"
+        "    if (!dst || dst->tag || len > SIZE_MAX / sizeof *items || (len && !items)) return false;\n"
+        "    KofunEnvironmentKey *copy = NULL;\n"
+        "    if (len) {\n"
+        "        copy = kofun_env_alloc(len * sizeof *copy);\n"
+        "        if (!copy) return false;\n"
+        "        for (size_t i = 0; i < len; ++i) {\n"
+        "            if (!kofun_env_key_valid(&items[i])) {\n"
+        "                kofun_env_free(copy);\n"
+        "                return false;\n"
+        "            }\n"
+        "            copy[i] = items[i];\n"
+        "        }\n"
+        "    }\n"
+        "    *dst = (KofunEnvironmentKeyList){KOFUN_ENV_LIVE, len, copy};\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_list_clone(KofunEnvironmentKeyList *dst, const KofunEnvironmentKeyList *src) {\n"
+        "    return kofun_env_list_valid(src) && kofun_env_list_init(dst, src->items, src->len);\n"
+        "}\n"
+        "static inline bool kofun_env_list_move(KofunEnvironmentKeyList *dst, KofunEnvironmentKeyList *src) {\n"
+        "    if (!dst || dst->tag || !kofun_env_list_valid(src)) return false;\n"
+        "    *dst = *src;\n"
+        "    *src = (KofunEnvironmentKeyList){0};\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_list_drop(KofunEnvironmentKeyList *v) {\n"
+        "    if (!v || (v->tag && !kofun_env_list_valid(v))) return false;\n"
+        "    if (v->tag && v->items) kofun_env_free(v->items);\n"
+        "    *v = (KofunEnvironmentKeyList){0};\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_key_result_valid(const KofunEnvironmentKeyResult *v) {\n"
+        "    return v && ((v->tag == KOFUN_ENV_OK && kofun_env_key_valid(&v->ok)) ||\n"
+        "        (v->tag == KOFUN_ENV_ERR && kofun_env_invalid_valid(&v->err)));\n"
+        "}\n"
+        "static inline bool kofun_env_key_result_ok(KofunEnvironmentKeyResult *dst, const KofunEnvironmentKey *key) {\n"
+        "    if (!dst || dst->tag || !kofun_env_key_valid(key)) return false;\n"
+        "    *dst = (KofunEnvironmentKeyResult){ .tag = KOFUN_ENV_OK, .ok = *key };\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_key_result_err(KofunEnvironmentKeyResult *dst, const KofunInvalidEnvironmentKey *err) {\n"
+        "    if (!dst || dst->tag || !kofun_env_invalid_valid(err)) return false;\n"
+        "    *dst = (KofunEnvironmentKeyResult){ .tag = KOFUN_ENV_ERR, .err = *err };\n"
+        "    return true;\n"
+        "}\n"
+    );
+    buffer_append(out,
+        "static inline bool kofun_env_key_result_clone(KofunEnvironmentKeyResult *dst, const KofunEnvironmentKeyResult *src) {\n"
+        "    return src && ((src->tag == KOFUN_ENV_OK && kofun_env_key_result_ok(dst, &src->ok)) ||\n"
+        "        (src->tag == KOFUN_ENV_ERR && kofun_env_key_result_err(dst, &src->err)));\n"
+        "}\n"
+        "static inline bool kofun_env_key_result_move(KofunEnvironmentKeyResult *dst, KofunEnvironmentKeyResult *src) {\n"
+        "    if (!kofun_env_key_result_clone(dst, src)) return false;\n"
+        "    *src = (KofunEnvironmentKeyResult){0};\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_key_result_take_ok(KofunEnvironmentKey *dst, KofunEnvironmentKeyResult *src) {\n"
+        "    if (!src || src->tag != KOFUN_ENV_OK || !kofun_env_key_clone(dst, &src->ok)) return false;\n"
+        "    *src = (KofunEnvironmentKeyResult){0};\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_key_result_take_err(KofunInvalidEnvironmentKey *dst, KofunEnvironmentKeyResult *src) {\n"
+        "    if (!src || src->tag != KOFUN_ENV_ERR || !kofun_env_invalid_clone(dst, &src->err)) return false;\n"
+        "    *src = (KofunEnvironmentKeyResult){0};\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_key_result_drop(KofunEnvironmentKeyResult *v) {\n"
+        "    if (!v || (v->tag && !kofun_env_key_result_valid(v))) return false;\n"
+        "    *v = (KofunEnvironmentKeyResult){0};\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "/* A managed Text owns its own terminal byte, even for Some(\"\"). */\n"
+        "static inline bool kofun_env_text_valid(const KofunEnvironmentText *v) {\n"
+        "    return v && v->tag == KOFUN_ENV_LIVE && v->data && v->len < SIZE_MAX;\n"
+        "}\n"
+        "static inline bool kofun_env_text_init(KofunEnvironmentText *dst, const char *data, size_t len) {\n"
+        "    if (!dst || dst->tag || len == SIZE_MAX || (len && !data)) return false;\n"
+        "    char *copy = kofun_env_alloc(len + 1);\n"
+        "    if (!copy) return false;\n"
+        "    if (len) memcpy(copy, data, len);\n"
+        "    copy[len] = 0;\n"
+        "    *dst = (KofunEnvironmentText){KOFUN_ENV_LIVE, len, copy};\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_text_clone(KofunEnvironmentText *dst, const KofunEnvironmentText *src) {\n"
+        "    return kofun_env_text_valid(src) && kofun_env_text_init(dst, src->data, src->len);\n"
+        "}\n"
+        "static inline bool kofun_env_text_move(KofunEnvironmentText *dst, KofunEnvironmentText *src) {\n"
+        "    if (!dst || dst->tag || !kofun_env_text_valid(src)) return false;\n"
+        "    *dst = *src;\n"
+        "    *src = (KofunEnvironmentText){0};\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_text_drop(KofunEnvironmentText *v) {\n"
+        "    if (!v || (v->tag && !kofun_env_text_valid(v))) return false;\n"
+        "    if (v->tag) kofun_env_free(v->data);\n"
+        "    *v = (KofunEnvironmentText){0};\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_option_valid(const KofunOptionText *v) {\n"
+        "    return v && (v->tag == KOFUN_ENV_NONE ||\n"
+        "        (v->tag == KOFUN_ENV_SOME && kofun_env_text_valid(&v->some)));\n"
+        "}\n"
+        "static inline bool kofun_env_option_none(KofunOptionText *dst) {\n"
+        "    if (!dst || dst->tag) return false;\n"
+        "    *dst = (KofunOptionText){ .tag = KOFUN_ENV_NONE };\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_option_some(KofunOptionText *dst, const char *data, size_t len) {\n"
+        "    KofunOptionText option = { .tag = KOFUN_ENV_SOME };\n"
+    );
+    buffer_append(out,
+        "    if (!dst || dst->tag || !kofun_env_text_init(&option.some, data, len)) return false;\n"
+        "    *dst = option;\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_option_clone(KofunOptionText *dst, const KofunOptionText *src) {\n"
+        "    if (!kofun_env_option_valid(src)) return false;\n"
+        "    if (src->tag == KOFUN_ENV_NONE) return kofun_env_option_none(dst);\n"
+        "    return kofun_env_option_some(dst, src->some.data, src->some.len);\n"
+        "}\n"
+        "static inline bool kofun_env_option_move(KofunOptionText *dst, KofunOptionText *src) {\n"
+        "    if (!dst || dst->tag || !kofun_env_option_valid(src)) return false;\n"
+        "    *dst = (KofunOptionText){ .tag = src->tag };\n"
+        "    if (src->tag == KOFUN_ENV_SOME) dst->some = src->some;\n"
+        "    *src = (KofunOptionText){0};\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_option_take_some(KofunEnvironmentText *dst, KofunOptionText *src) {\n"
+        "    if (!src || src->tag != KOFUN_ENV_SOME || !kofun_env_text_move(dst, &src->some)) return false;\n"
+        "    *src = (KofunOptionText){0};\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_option_drop(KofunOptionText *v) {\n"
+        "    if (!v || (v->tag && !kofun_env_option_valid(v))) return false;\n"
+        "    if (v->tag == KOFUN_ENV_SOME && !kofun_env_text_drop(&v->some)) return false;\n"
+        "    *v = (KofunOptionText){0};\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_read_result_valid(const KofunEnvironmentReadResult *v) {\n"
+        "    return v && ((v->tag == KOFUN_ENV_OK && kofun_env_option_valid(&v->ok)) ||\n"
+        "        (v->tag == KOFUN_ENV_ERR && kofun_env_read_error_valid(&v->err)));\n"
+        "}\n"
+        "static inline bool kofun_env_read_result_ok(KofunEnvironmentReadResult *dst, KofunOptionText *src) {\n"
+        "    KofunEnvironmentReadResult result = { .tag = KOFUN_ENV_OK };\n"
+        "    if (!dst || dst->tag || src == &dst->ok || !kofun_env_option_move(&result.ok, src)) return false;\n"
+        "    *dst = result;\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_read_result_err(KofunEnvironmentReadResult *dst, const KofunEnvironmentReadError *err) {\n"
+        "    if (!dst || dst->tag || !kofun_env_read_error_valid(err)) return false;\n"
+        "    *dst = (KofunEnvironmentReadResult){ .tag = KOFUN_ENV_ERR, .err = *err };\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_read_result_clone(KofunEnvironmentReadResult *dst, const KofunEnvironmentReadResult *src) {\n"
+        "    if (!dst || dst->tag || !kofun_env_read_result_valid(src)) return false;\n"
+        "    if (src->tag == KOFUN_ENV_ERR) return kofun_env_read_result_err(dst, &src->err);\n"
+        "    KofunEnvironmentReadResult result = { .tag = KOFUN_ENV_OK };\n"
+        "    if (!kofun_env_option_clone(&result.ok, &src->ok)) return false;\n"
+        "    *dst = result;\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_read_result_move(KofunEnvironmentReadResult *dst, KofunEnvironmentReadResult *src) {\n"
+        "    if (!src) return false;\n"
+        "    if (src->tag == KOFUN_ENV_OK) {\n"
+        "        if (!kofun_env_read_result_ok(dst, &src->ok)) return false;\n"
+        "    } else if (src->tag != KOFUN_ENV_ERR || !kofun_env_read_result_err(dst, &src->err)) return false;\n"
+        "    *src = (KofunEnvironmentReadResult){0};\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_read_result_take_ok(KofunOptionText *dst, KofunEnvironmentReadResult *src) {\n"
+    );
+    buffer_append(out,
+        "    if (!src || src->tag != KOFUN_ENV_OK || !kofun_env_option_move(dst, &src->ok)) return false;\n"
+        "    *src = (KofunEnvironmentReadResult){0};\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_read_result_take_err(KofunEnvironmentReadError *dst, KofunEnvironmentReadResult *src) {\n"
+        "    if (!src || src->tag != KOFUN_ENV_ERR || !kofun_env_read_error_clone(dst, &src->err)) return false;\n"
+        "    *src = (KofunEnvironmentReadResult){0};\n"
+        "    return true;\n"
+        "}\n"
+        "static inline bool kofun_env_read_result_drop(KofunEnvironmentReadResult *v) {\n"
+        "    if (!v || (v->tag && !kofun_env_read_result_valid(v))) return false;\n"
+        "    if (v->tag == KOFUN_ENV_OK && !kofun_env_option_drop(&v->ok)) return false;\n"
+        "    *v = (KofunEnvironmentReadResult){0};\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "/* A slot carries no pointer into reclaimed storage. A generation alone\n"
+        " * cannot identify its owner, even within the same root invocation. */\n"
+        "typedef struct { uint64_t generation; } KofunEnvironmentAuthority;\n"
+        "typedef struct KofunEnvAuthorityRecord {\n"
+        "    uint64_t generation;\n"
+        "    KofunRootIdentity invocation;\n"
+        "    KofunEnvironmentAuthority *owner;\n"
+        "    void *payload;\n"
+        "    void (*destroy)(void *);\n"
+        "    struct KofunEnvAuthorityRecord *next;\n"
+        "} KofunEnvAuthorityRecord;\n"
+        "static KofunEnvAuthorityRecord *kofun_env_authority_head;\n"
+        "static uint64_t kofun_env_authority_generation;\n"
+        "static bool kofun_env_authority_releasing;\n"
+        "\n"
+        "static inline bool kofun_env_authority_outstanding(void) {\n"
+        "    return kofun_env_authority_head != NULL;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_authority_empty(const KofunEnvironmentAuthority *slot) {\n"
+        "    if (!slot || slot->generation || kofun_env_authority_releasing) return false;\n"
+        "    for (KofunEnvAuthorityRecord *r = kofun_env_authority_head; r; r = r->next)\n"
+        "        if (r->owner == slot) return false;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_authority_new(KofunEnvironmentAuthority *slot,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation,\n"
+        "        void **payload, void (*destroy)(void *)) {\n"
+        "    if (!kofun_root_edit_borrow(root, invocation) || !kofun_env_authority_empty(slot) ||\n"
+        "        !payload || !*payload || !destroy || kofun_env_authority_generation == UINT64_MAX) return false;\n"
+        "    uint64_t generation = kofun_env_authority_generation + 1;\n"
+        "    for (KofunEnvAuthorityRecord *r = kofun_env_authority_head; r; r = r->next)\n"
+        "        if (r->generation == generation || r->payload == *payload) return false;\n"
+        "    KofunEnvAuthorityRecord *record = kofun_env_alloc(sizeof(*record));\n"
+        "    if (!record) return false;\n"
+        "    *record = (KofunEnvAuthorityRecord){ generation, invocation, slot, *payload, destroy, kofun_env_authority_head };\n"
+        "    kofun_env_authority_head = record;\n"
+        "    kofun_env_authority_generation = generation;\n"
+        "    slot->generation = generation;\n"
+        "    *payload = NULL;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_authority_find(const KofunEnvironmentAuthority *slot,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation, KofunEnvAuthorityRecord ***found) {\n"
+        "    if (!slot || !slot->generation || kofun_env_authority_releasing ||\n"
+        "        !kofun_root_edit_borrow(root, invocation)) return false;\n"
+    );
+    buffer_append(out,
+        "    for (KofunEnvAuthorityRecord **link = &kofun_env_authority_head; *link; link = &(*link)->next) {\n"
+        "        KofunEnvAuthorityRecord *r = *link;\n"
+        "        if (r->owner == slot && r->generation == slot->generation &&\n"
+        "            r->invocation.generation == invocation.generation) {\n"
+        "            if (found) *found = link;\n"
+        "            return true;\n"
+        "        }\n"
+        "    }\n"
+        "    return false;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_authority_live(const KofunEnvironmentAuthority *slot,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    return kofun_env_authority_find(slot, root, invocation, NULL);\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_authority_move(KofunEnvironmentAuthority *destination,\n"
+        "        KofunEnvironmentAuthority *source, const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    KofunEnvAuthorityRecord **link;\n"
+        "    if (!kofun_env_authority_empty(destination) ||\n"
+        "        !kofun_env_authority_find(source, root, invocation, &link)) return false;\n"
+        "    source->generation = 0;\n"
+        "    (*link)->owner = destination;\n"
+        "    destination->generation = (*link)->generation;\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_authority_retire(KofunEnvAuthorityRecord **link) {\n"
+        "    if (kofun_env_authority_releasing || !link || !*link) return false;\n"
+        "    KofunEnvAuthorityRecord *r = *link;\n"
+        "    /* Keep root release blocked through the last payload destructor. */\n"
+        "    kofun_env_authority_releasing = true;\n"
+        "    r->destroy(r->payload);\n"
+        "    kofun_env_authority_releasing = false;\n"
+        "    *link = r->next;\n"
+        "    kofun_env_free(r);\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "static inline bool kofun_env_authority_release(KofunEnvironmentAuthority *slot,\n"
+        "        const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    KofunEnvAuthorityRecord **link;\n"
+        "    if (!kofun_env_authority_find(slot, root, invocation, &link)) return false;\n"
+        "    slot->generation = 0;\n"
+        "    return kofun_env_authority_retire(link);\n"
+        "}\n"
+        "\n"
+        "/* Missing cleanup is a failed invocation. Retire payloads without reading\n"
+        " * any owner slot from a stack frame which may already have returned. */\n"
+        "static inline bool kofun_env_authority_drain(const KofunRootAuthority *root, KofunRootIdentity invocation) {\n"
+        "    if (!kofun_env_authority_outstanding()) return true;\n"
+        "    if (!kofun_root_edit_borrow(root, invocation) || kofun_env_authority_releasing) return false;\n"
+        "    while (kofun_env_authority_head && kofun_env_authority_head->invocation.generation == invocation.generation) {\n"
+        "        if (!kofun_env_authority_retire(&kofun_env_authority_head)) break;\n"
+        "    }\n"
+        "    return false;\n"
+        "}\n"
+        "\n"
+        "static inline void kofun_env_retain_runtime(void) {\n"
+        "    (void)kofun_env_key_init;\n"
+        "    (void)kofun_env_key_move;\n"
+        "    (void)kofun_env_key_drop;\n"
+        "    (void)kofun_env_invalid_move;\n"
+        "    (void)kofun_env_invalid_drop;\n"
+        "    (void)kofun_env_grant_move;\n"
+        "    (void)kofun_env_grant_drop;\n"
+        "    (void)kofun_env_reason_move;\n"
+        "    (void)kofun_env_reason_drop;\n"
+        "    (void)kofun_env_read_error_move;\n"
+        "    (void)kofun_env_read_error_drop;\n"
+        "    (void)kofun_env_list_clone;\n"
+        "    (void)kofun_env_list_move;\n"
+        "    (void)kofun_env_list_drop;\n"
+        "    (void)kofun_env_key_result_move;\n"
+        "    (void)kofun_env_key_result_take_ok;\n"
+    );
+    buffer_append(out,
+        "    (void)kofun_env_key_result_take_err;\n"
+        "    (void)kofun_env_key_result_drop;\n"
+        "    (void)kofun_env_text_clone;\n"
+        "    (void)kofun_env_option_take_some;\n"
+        "    (void)kofun_env_read_result_clone;\n"
+        "    (void)kofun_env_read_result_move;\n"
+        "    (void)kofun_env_read_result_take_ok;\n"
+        "    (void)kofun_env_read_result_take_err;\n"
+        "    (void)kofun_env_read_result_drop;\n"
+        "    (void)kofun_env_authority_new;\n"
+        "    (void)kofun_env_authority_live;\n"
+        "    (void)kofun_env_authority_move;\n"
+        "    (void)kofun_env_authority_release;\n"
+        "}\n"
+        "\n"
+    );
+}
+
+static char *lower_root_program(const char *source, const char *hir, const char *flow) {
+    int64_t entry = hir_record_start(flow, "entry-candidate", 0);
+    if (entry < 0) return lower_error("E2S236", "unsupported authority flow shape", 0);
+    int64_t root_input = af_number(flow + entry, 1);
+    CheckedPlaceArena arena = {0};
+    const char *catalog = ec_catalog(&arena, source, hir);
+    char *result;
+    if (!*catalog) result = lower_c_for_entry(source, hir, root_input);
+    else if (cp_error_p(catalog)) result = owned_text(catalog);
+    else {
+        const char *core = ec_core(&arena, source, catalog);
+        const char *helpers = *core ? ec_helpers(&arena, source, catalog, flow) : NULL;
+        if (!helpers) result = lower_c_for_entry(source, hir, root_input);
+        else if (cp_error_p(helpers)) result = owned_text(helpers);
+        else {
+            char *scope = build_scope_hir(core);
+            if (cp_error_p(scope)) result = owned_text(scope);
+            else {
+                char *checked = lower_c_pass(core, scope, root_input, NULL, NULL);
+                if (cp_error_p(checked)) result = checked;
+                else {
+                    Buffer library;
+                    buffer_init(&library);
+                    ec_runtime(&library);
+                    buffer_append(&library, helpers);
+                    result = lower_c_pass(core, scope, -1, checked, library.data);
+                    free(checked);
+                    free(library.data);
+                }
+            }
+            hir_index_invalidate();
+            free(scope);
+        }
+    }
+    capture_release(&arena, NULL);
     return result;
 }
 

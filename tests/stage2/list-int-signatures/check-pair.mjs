@@ -46,7 +46,11 @@ function callCount(source, name) {
 
 const minimumCalls = new Map([
   ["list_int_type_end", { c: 8, kofun: 8 }],
-  ["validate_list_int_annotations", { c: 4, kofun: 3 }],
+  // Full annotations are checked in ordinary lowering and environment
+  // analysis. A partial scope invokes the same checker with a different
+  // precedence rule for List[EnvironmentKey] in each adapter.
+  ["validate_list_int_annotations", { c: 3, kofun: 3 }],
+  ["list_int_annotation_check", { c: 4, kofun: 3 }],
   ["fixed_slot_call_shape", { c: 2, kofun: 2 }],
   // #1228 added one dispatch per half, in `emit_expression`, where `|>` is
   // claimed before the coalescing operator. Raising the minimum is what keeps
@@ -86,8 +90,8 @@ const semanticAnchors = [
   },
   {
     id: "annotation-fallback-after-partial-hir",
-    c: "char *list_fallback = validate_list_int_annotations(source);",
-    kofun: "let list_fallback = validate_list_int_annotations(source)",
+    c: "char *list_fallback = list_int_annotation_check(source, true);",
+    kofun: "let list_fallback = list_int_annotation_check(source, true)",
   },
   {
     id: "constructed-list-scope-span",
