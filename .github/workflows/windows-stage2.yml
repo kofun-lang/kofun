@@ -73,7 +73,7 @@ jobs:
       - name: Compile the Stage 2 helpers
         run: |
           mkdir -p build
-          for unit in kif_v1 kif_v1_tool semantic_events adt_exhaustiveness \
+          for unit in kif_v1 kif_v1_tool semantic_events \
                       incremental_graph scoped_parallel_v1 imports_selective; do
             gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Ibootstrap/stage2 -Iunicode \
               -c "bootstrap/stage2/$unit.c" -o "build/$unit.o"

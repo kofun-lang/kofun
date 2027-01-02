@@ -34,9 +34,7 @@ Measured on `origin/main@79df6079` with `kofun-stage2 --compile-outcome`:
 | a record of `Int`, `Bool`, `Text`, `List[Int]`, `Bytes` fields | carried, as a whole binding or call, by value |
 
 So the declaration was already admitted and recorded; the construction, the
-pattern, and the representation were the missing parts. The standalone ADT
-frontend `bootstrap/stage2/adt_frontend.c` (zero or one `Int` field, `E2S41`
-beyond) is a separate checkpoint and is unchanged.
+pattern, and the representation were the missing parts.
 
 ## The slice
 

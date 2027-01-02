@@ -1,5 +1,3 @@
-module demo.matching
-
 type Many =
     | A
     | B
@@ -19,3 +17,5 @@ fn inspect(value: Many) -> Int {
     }
     return selected
 }
+
+fn main() {}

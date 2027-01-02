@@ -43,15 +43,14 @@ bounded Cores, not backends behind a shared front end.
 
 ### Checkpoints are not the compiler
 
-Nine files in `bootstrap/stage2/` are named for language features and none of
+Eight files in `bootstrap/stage2/` are named for language features and none of
 them is linked into `compiler.c`. Measured on `de4ffaa2`:
 
 ```text
-standalone adt_frontend.c            standalone optional_frontend.c
-standalone const_generics_frontend.c standalone record_frontend.c
-standalone generics_frontend.c       standalone traits_frontend.c
-standalone hm_levels_frontend.c      standalone module_symbols.c
-standalone re_exports.c
+standalone const_generics_frontend.c standalone optional_frontend.c
+standalone generics_frontend.c       standalone record_frontend.c
+standalone hm_levels_frontend.c      standalone re_exports.c
+standalone module_symbols.c          standalone traits_frontend.c
 ```
 
 Each is built and executed by its own gate, and each proves a bounded claim

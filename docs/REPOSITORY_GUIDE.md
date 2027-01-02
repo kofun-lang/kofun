@@ -182,7 +182,7 @@ Stage 2 contains the broadest collection of semantic frontend checkpoints:
   Stage 2 compiler binary is produced for a gate that needs one.
 
 **No focused feature frontend is routed through ordinary `./bin/kofun`
-commands.** Measured on `de4ffaa2`, none of `adt_frontend.c`,
+commands.** Measured on `de4ffaa2`, none of
 `const_generics_frontend.c`, `generics_frontend.c`, `hm_levels_frontend.c`,
 `optional_frontend.c`, `record_frontend.c`, `traits_frontend.c`,
 `module_symbols.c`, or `re_exports.c` is included by `compiler.c`; each is built
