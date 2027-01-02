@@ -410,6 +410,74 @@ static void check_fields(KofunRootAuthority *root, KofunRootIdentity id) {
     destroyed(from, 2, which, unused);
 }
 
+/* A tag outside the two variants, or a value left in the inactive payload, is
+ * refused: the compiled helper takes nothing and destroys nothing. */
+static void check_inactive(KofunRootAuthority *root, KofunRootIdentity id) {
+    int64_t n = 0;
+    KofunEnvironmentAuthority authority = {0};
+    KofunEnvironmentGrantError error = {KOFUN_ENV_KEY_LIMIT, 4, 5};
+    KofunEnvironmentGrantResult grant_err = {0};
+    assert(kofun_env_grant_result_err(&grant_err, &error));
+    int extra = grant(&grant_err.ok, root, id);
+    size_t from = releases;
+    assert(!helper_match_grant(root, id, &n, &grant_err));
+    assert(!helper_hold_grant(root, id, &n, &grant_err));
+    destroyed(from, 0, 0, 0);
+    assert(kofun_env_authority_release(&grant_err.ok, root, id));
+    assert(kofun_env_grant_result_release(&grant_err, root, id));
+    destroyed(from, 1, extra, 0);
+
+    KofunEnvironmentRestrictResult restricted = {0};
+    int which = grant(&authority, root, id);
+    assert(kofun_env_restrict_result_ok(&restricted, &authority, root, id));
+    extra = fill_failure(&restricted.err, KOFUN_ENV_DUPLICATE_KEY, root, id);
+    from = releases;
+    assert(!helper_hold_restrict(root, id, &n, &restricted));
+    destroyed(from, 0, 0, 0);
+    assert(kofun_env_failure_release(&restricted.err, root, id));
+    unsigned tag = restricted.tag;
+    restricted.tag = 7;
+    assert(!helper_hold_restrict(root, id, &n, &restricted));
+    destroyed(from, 1, extra, 0);
+    restricted.tag = tag;
+    assert(kofun_env_restrict_result_release(&restricted, root, id));
+    destroyed(from, 2, extra, which);
+
+    KofunEnvironmentPartitionResult split = {0};
+    KofunEnvironmentAttenuationFailure failure = {0};
+    which = fill_failure(&failure, KOFUN_ENV_KEY_LIMIT, root, id);
+    assert(kofun_env_partition_result_err(&split, &failure, root, id));
+    Partition p = {0};
+    fill_partition(&p, root, id);
+    assert(kofun_env_partition_move(&split.ok, &p.value, root, id));
+    from = releases;
+    assert(!helper_hold_split(root, id, &n, &split));
+    destroyed(from, 0, 0, 0);
+    assert(kofun_env_partition_release(&split.ok, root, id));
+    tag = split.tag;
+    split.tag = 7;
+    assert(!helper_hold_split(root, id, &n, &split));
+    destroyed(from, 2, p.remainder, p.delegated);
+    split.tag = tag;
+    assert(kofun_env_partition_result_release(&split, root, id));
+    assert(releases == from + 3 && released[from + 2] == which);
+}
+
+/* The root is not released while a composite, or one field of it, is live. */
+static void check_root_order(KofunRootAuthority *root, KofunRootIdentity id) {
+    Partition p = {0};
+    fill_partition(&p, root, id);
+    size_t from = releases;
+    assert(!kofun_root_release(root, id));
+    KofunEnvironmentAuthority out = {0};
+    assert(helper_take_delegated(root, id, &out, &p.value));
+    assert(!kofun_root_release(root, id));
+    destroyed(from, 1, p.remainder, 0);
+    assert(kofun_env_authority_release(&out, root, id));
+    destroyed(from, 2, p.remainder, p.delegated);
+    assert(!kofun_env_authority_outstanding());
+}
+
 static void probe_entry(KofunRootAuthority *root, KofunRootIdentity invocation) {
     ++entries;
     check_partition(root, invocation);
@@ -419,6 +487,8 @@ static void probe_entry(KofunRootAuthority *root, KofunRootIdentity invocation) 
     check_partition_result(root, invocation);
     check_match(root, invocation);
     check_fields(root, invocation);
+    check_inactive(root, invocation);
+    check_root_order(root, invocation);
 }
 
 int main(void) {

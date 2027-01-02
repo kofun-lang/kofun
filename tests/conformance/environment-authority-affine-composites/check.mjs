@@ -102,6 +102,7 @@ console.log("PASS: reversed and skipped field cleanup are both detected");
 
 const hold = "fn hold(take p: EnvironmentPartition) -> Int { return 2 }\n";
 const result = "Result[EnvironmentAuthority, EnvironmentGrantError]";
+const partitions = "Result[EnvironmentPartition, EnvironmentAttenuationFailure]";
 const split = body => "fn f(take p: EnvironmentPartition) -> Int { " + body + " }";
 const matched = ok => "fn f(take r: " + result + ") -> Int { match take r { Ok(a) => " + ok + ", Err(e) => { return 2 } }}";
 for (const [name, code, source] of [
@@ -131,6 +132,12 @@ for (const [name, code, source] of [
     ["field-of-field", "E2S236", split("let a = take p.delegated.x\n return 1")],
     ["wrong-field", "E2S122", split("let a = take p.authority\n return 1")],
     ["reason-take", "E2S122", "fn f(take e: EnvironmentAttenuationFailure) -> Int { let r = take e.reason\n return 1 }"],
+    ["nested-matched-again", "E354", "fn f(take r: " + result + ", take q: " + partitions + ") -> Int { match take r { Ok(a) => { match take q { Ok(p) => { let x = 1 }, Err(e) => { let y = 2 } } }, Err(g) => { let z = 3 } }\n match take q { Ok(p) => { return 1 }, Err(e) => { return 2 } } }"],
+    ["question", "E2S236", "fn f(take r: " + result + ") -> Int { let a = (take r)?\n return 1 }"],
+    ["while-break", "E2S236", split("while 1 > 0 { let a = take p.delegated\n break }\n return 1")],
+    ["for-loop", "E2S236", split("for i in 0..3 { let a = take p.delegated }\n return 1")],
+    ["destructure", "E2S35", split("let { delegated, remainder } = take p\n return 1")],
+    ["match-partition", "E2S236", split("match take p { _ => { return 1 } }")],
     ["arm-twice", "E354", matched("{ let x = take a\n let y = take a\n return 1 }")],
     ["arm-branch", "E354", matched("{ if 1 > 0 { let x = take a }\n let y = take a\n return 1 }")],
     ["arm-copy", "E353", matched("{ let x = a\n return 1 }")],
