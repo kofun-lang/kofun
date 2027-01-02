@@ -217,10 +217,10 @@ static void handle_call_free(void *payload) {
 /* Run inside the real entry. Check every call before the wrapper's drain
  * can hide a missed parameter, local or return-slot cleanup. */
 static void check_authority_calls(KofunRootAuthority *root, KofunRootIdentity invocation, bool failure) {
-    enum { CONSUME, INSPECT, PASS, EARLY, NORMAL, FORWARD, FAIL };
+    enum { CONSUME, INSPECT, PASS, EARLY, NORMAL, FORWARD, PATH_FIRST, PATH_LAST, FAIL };
     assert(!kofun_failed && !sentinel_live && !kofun_env_authority_outstanding());
     assert(kofun_root_edit_borrow(root, invocation));
-    for (int action = failure ? FAIL : CONSUME; action <= (failure ? FAIL : FORWARD); ++action) {
+    for (int action = failure ? FAIL : CONSUME; action <= (failure ? FAIL : PATH_LAST); ++action) {
         size_t records = env_live, allocated = env_allocations, freed = env_releases;
         size_t issued = sentinel_allocations, released = sentinel_releases;
         KofunEnvironmentAuthority arg = {0};
@@ -259,6 +259,12 @@ static void check_authority_calls(KofunRootAuthority *root, KofunRootIdentity in
             break;
         case FORWARD:
             assert(helper_forward(root, invocation, &result, &arg) && result == 2);
+            break;
+        case PATH_FIRST:
+        case PATH_LAST:
+            n = action == PATH_FIRST ? 0 : 1;
+            assert(helper_byPath(root, invocation, &result, &arg, &n));
+            assert(result == (action == PATH_FIRST ? 2 : 7));
             break;
         case FAIL:
             assert(!helper_fail(root, invocation, &result, &arg, &n));

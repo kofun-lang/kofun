@@ -31115,9 +31115,11 @@ fn ec_exit(flow: Text, scope: Text, at: Int) -> Text {
 }
 
 fn ec_block_result(end: Int, exits: Bool, rows: Text) -> Text {
-    let mut done = "0"
-    if exits { done = "1" }
-    return "block|" + to_text(end) + "|" + done + "\n" + rows
+    let prefix = "block|" + to_text(end) + "|"
+    # Only a fallthrough path contributes moved slots to the next
+    # statement. Retain the exiting arm's code and reverse cleanup.
+    if exits { return prefix + "1\n" + summary_replace(rows, "spent|", "retired|") }
+    return prefix + "0\n" + rows
 }
 
 fn ec_condition(source: Text, catalog: Text, scope: Text, flow: Text, at: Int, depth: Int) -> Text {
@@ -31276,7 +31278,9 @@ fn ec_block(source: Text, catalog: Text, incoming: Text, flow: Text, open: Int, 
             let slot = hir_field(value, 0, 3)
             let mode = hir_field(value, 0, 4)
             if (wanted != "" && wanted != kind) || (take && mode == "read") { return ec_bad(cursor) }
-            rows = rows + capture_tail(value)
+            let mut steps = capture_tail(value)
+            if take && mode != "new" { steps = steps + "spent|" + slot + "\n" }
+            rows = rows + steps
             if head == "return" {
                 let leave = ec_exit(flow, scope, at)
                 if starts_with(leave, "error[") { return leave }
@@ -31289,8 +31293,7 @@ fn ec_block(source: Text, catalog: Text, incoming: Text, flow: Text, open: Int, 
                 rows = rows + ec_slot(local, kind) +
                     ec_assign(kind, "&" + local, slot, take || mode == "new")
                 scope = ec_name(token_text(source, bind), kind, "&" + local, "owned") +
-                    scope + capture_tail(value)
-                if take { scope = scope + "spent|" + slot + "\n" }
+                    scope + steps
             }
             at = ec_number(value, 0, 1)
         } else { return ec_bad(at) }

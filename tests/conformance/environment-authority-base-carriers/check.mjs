@@ -130,6 +130,13 @@ for (const [name, code, source] of [
     ["composite", "E2S35", "fn bad(v: Result[EnvironmentAuthority, EnvironmentGrantError]) -> Int { return 0 }"],
     ["spent", "E2S236", "fn bad(take a: EnvironmentAuthority) -> EnvironmentAuthority { let b = take a let c = take b return b }"],
 ]) compile(name, source + "\n" + main, code);
+// A move in a returning branch cannot affect another path. A move on
+// any path continuing to a join must prevent a second use at that join.
+compile("fallthrough-authority", "fn bad(take a: EnvironmentAuthority, n: Int) -> EnvironmentAuthority {\n" +
+    "    let local = take a\n    if n == 0 { let moved = take local }\n    return local\n}\n" + main, "E2S236");
+compile("fallthrough-list", "fn bad(take xs: List[EnvironmentKey], v: Option[Text]) -> List[EnvironmentKey] {\n" +
+    "    match v { Some(_) => { let moved = take xs }, None => {} }\n    return xs\n}\n" + main, "E2S236");
+
 const keys = "fn count(take v: List[EnvironmentKey]) -> Int { return len(v) }\n";
 const typo = main.replace("return 0", "return typo");
 for (const [index, source] of [keys + typo, typo + keys].entries()) {

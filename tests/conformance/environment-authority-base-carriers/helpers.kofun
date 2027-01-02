@@ -80,4 +80,10 @@ fn forward(take a: EnvironmentAuthority) -> Int {
 
 fn fail(take a: EnvironmentAuthority, n: Int) -> Int { return 1 // n }
 
+fn byPath(take a: EnvironmentAuthority, n: Int) -> Int {
+    let local = take a
+    if n == 0 { return consume(take local) }
+    return choose(take local, n)
+}
+
 fn main(take root: RootAuthority) -> Int { return 0 }

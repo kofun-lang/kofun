@@ -35,12 +35,13 @@ grant operation, provider, serializer or access to the process environment.
   The nested match in `readSize` distinguishes absent and empty text.
 - Transfer an authority with `pass(take a)`, bind the returned value with
   `let b = pass(take a)`, or move directly with `let b = take a`.
-  A whole return transfers the live value. A second use of a transferred
-  parameter is an error. The existing static boundary still rejects an
-  explicitly annotated authority local (E352). Borrowed parameters can
-  be inspected by the test caller. Source-level reborrows, guarded and
-  value matches, `?`, and implicit exits are outside this helper subset.
-  Unsupported shapes can stop at the existing E2S236 boundary.
+  A whole return transfers the live value. In `byPath`, each branch can
+  transfer the same local because the first branch returns. A later use
+  is rejected if any continuing path already transferred that value.
+  The static checker still rejects an explicitly annotated authority
+  local (E352). The test caller can pass a borrowed authority. Source
+  reborrows, guarded and value matches, `?` and implicit exits are
+  outside this helper subset. Unsupported shapes can stop at E2S236.
 
 ## What the gate observes
 

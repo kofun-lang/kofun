@@ -60325,12 +60325,14 @@ static const char *ec_exit(CheckedPlaceArena *a, const char *v_flow, const char 
 
 static const char *ec_block_result(CheckedPlaceArena *a, int64_t v_end, bool v_exits, const char *v_rows) {
     CheckedPlaceText *mark = a->texts;
-    const char *v_done = "0";
+    const char *v_prefix = cp_format(a, "block|%s|", cp_format(a, "%" PRId64, (int64_t)(v_end)));
+    /* Only a fallthrough path contributes moved slots to the next */
+    /* statement. Retain the exiting arm's code and reverse cleanup. */
     if (v_exits) {
-        v_done = "1";
+        return capture_return_text(
+            a, mark, cp_format(a, "%s1\n%s", v_prefix, summary_replace(a, v_rows, "spent|", "retired|")));
     }
-    return capture_return_text(
-        a, mark, cp_format(a, "block|%s|%s\n%s", cp_format(a, "%" PRId64, (int64_t)(v_end)), v_done, v_rows));
+    return capture_return_text(a, mark, cp_format(a, "%s0\n%s", v_prefix, v_rows));
 }
 
 static const char *ec_condition(CheckedPlaceArena *a, const char *v_source, const char *v_catalog,
@@ -60512,6 +60514,7 @@ static const char *ec_block(CheckedPlaceArena *a, const char *v_source, const ch
                             const char *v_incoming, const char *v_flow, int64_t v_open, int64_t v_depth) {
     CheckedPlaceText *mark = a->texts;
     CheckedPlaceText *build_rows = NULL;
+    CheckedPlaceText *build_steps = NULL;
     if (((v_depth > 32) || (strcmp(ec_word(a, v_source, v_open), "{") != 0))) {
         return capture_return_text(a, mark, ec_bad(a, v_open));
     }
@@ -60522,7 +60525,7 @@ static const char *ec_block(CheckedPlaceArena *a, const char *v_source, const ch
     while (((v_at < (int64_t)strlen(v_source)) && (strcmp(cp_keep(a, token_copy(v_source, v_at)), "}") != 0))) {
         const char *v_head = cp_keep(a, token_copy(v_source, v_at));
         if (((strcmp(v_head, "match") == 0) || (strcmp(v_head, "if") == 0))) {
-            const char *v_branch = "";
+            const char *v_branch;
             if ((strcmp(v_head, "match") == 0)) {
                 v_branch = ec_match(a, v_source, v_catalog, v_scope, v_flow, v_at, v_depth);
             } else {
@@ -60579,7 +60582,11 @@ static const char *ec_block(CheckedPlaceArena *a, const char *v_source, const ch
                  (v_take && (strcmp(v_mode, "read") == 0)))) {
                 return capture_return_text(a, mark, ec_bad(a, v_cursor));
             }
-            v_rows = capture_append(a, &build_rows, v_rows, cp_format(a, "%s", capture_tail(a, v_value)));
+            const char *v_steps = capture_tail(a, v_value);
+            if ((v_take && (strcmp(v_mode, "new") != 0))) {
+                v_steps = capture_append(a, &build_steps, v_steps, cp_format(a, "spent|%s\n", v_slot));
+            }
+            v_rows = capture_append(a, &build_rows, v_rows, cp_format(a, "%s", v_steps));
             if ((strcmp(v_head, "return") == 0)) {
                 const char *v_leave = ec_exit(a, v_flow, v_scope, v_at);
                 if (!strncmp(v_leave, "error[", strlen("error["))) {
@@ -60605,10 +60612,7 @@ static const char *ec_block(CheckedPlaceArena *a, const char *v_source, const ch
                 v_scope = cp_format(a, "%s%s%s",
                                     ec_name(a, cp_keep(a, token_copy(v_source, v_bind)), v_kind,
                                             cp_format(a, "&%s", v_local), "owned"),
-                                    v_scope, capture_tail(a, v_value));
-                if (v_take) {
-                    v_scope = cp_format(a, "%sspent|%s\n", v_scope, v_slot);
-                }
+                                    v_scope, v_steps);
             }
             v_at = ec_number(a, v_value, 0, 1);
         } else {
