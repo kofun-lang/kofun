@@ -23,8 +23,8 @@ Statement matches end at the last arm. No extra `return` follows them.
 Every enum has one to four constructors. The default run requires accepted
 patterns that name a one-constructor enum inside another pattern (#1995).
 
-Two of the three enums may take a type parameter, which is how Text reaches a
-payload (#2001 tracks concrete Text payloads). A quarter of the programs consume
+Two of the three enums may take a type parameter, and a payload may be Text with
+or without one. A quarter of the programs consume
 the value with `match take`, binding only a whole payload, and a quarter add a
 value match whose arm calls a function. Both move every match of the unit to
 the checked-plan lowering, which once skipped coverage (#2003).

@@ -409,12 +409,13 @@ fn item(x: Outer) -> Bool {
 }
 fn main() {}
 `, "E2S32", "unsupported constructor payload"),
-        reject("flat-unsupported-text", `type Outer = | Wrap(item: Text) | Empty
-fn item(x: Outer) -> Int {
-    return match x { §(Wrap(v)) => len(v), Empty => 0, }
+        // #2001. Text is the exception: a flat pattern runs it as a nested one does.
+        accept("flat-supported-text", `type Shell = | Wrap(item: Text) | Empty
+fn item(x: Shell) -> Int {
+    return match x { (Wrap(v)) => len(v), Empty => 0, }
 }
-fn main() {}
-`, "E2S32", "unsupported constructor payload"),
+fn main() -> Int { print(item(Wrap("abc"))) print(item(Empty)) return 0 }
+`, "3\n0\n"),
         reject("flat-unsupported-generic-record", `type Box[T] = { n: T }
 type Outer = | Wrap(item: Box[Int]) | Empty
 fn item(x: Outer) -> Int {

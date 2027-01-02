@@ -16,6 +16,8 @@ assert.ok(first <= last, "empty seed range");
 const seeds = Array.from({ length: last - first + 1 }, (_, i) => first + i);
 const run = promisify(execFile);
 const EXTENSIONS = [".c", ".ir", ".tokens"];
+const strictC = args => outcome(process.env.CC || "cc", ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
+    "-I" + path.join(root, "bootstrap/stage2"), ...args]);
 
 async function outcome(file, args, cwd) {
     try {
@@ -72,8 +74,7 @@ async function check(c) {
         "-Wno-maybe-uninitialized"]];
     for (const [name, ...options] of builds) {
         const program = local(name);
-        const cc = await outcome(process.env.CC || "cc", ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
-            ...options, "-I" + path.join(root, "bootstrap/stage2"), products[0], "-o", program]);
+        const cc = await strictC([...options, products[0], "-o", program]);
         assert.equal(cc.status, 0, cc.stderr);
         const ran = await outcome(program, [], directory);
         assert.equal(ran.status, 0, name + " " + ran.stderr);
@@ -155,6 +156,27 @@ for (const [i, [code, source]] of REFUSED.entries()) {
     assert.equal(printed, built.stdout, source);
 }
 console.log(`PASS: ${REFUSED.length} invalid matches on the checked-plan lowering are refused by both compilers`);
+
+// #2001. A concrete Text payload, with no nested pattern anywhere in the file.
+{
+    const directory = path.join(work, "text");
+    fs.mkdirSync(directory);
+    const input = path.join(directory, "case.kofun");
+    const products = EXTENSIONS.map(e => path.join(directory, "case" + e));
+    fs.writeFileSync(input, "type E =\n    | T(item: Text)\n    | N\n\n" +
+        "fn f(v: E) -> Int { match v { T(s) => { return len(s) }, N => { return 0 }, } }\n\n" +
+        "fn main() { print(f(T(\"ab\"))) }\n");
+    const built = await outcome(path.join(work, "seed"), ["--compile-outcome", input, ...products]);
+    assert.equal(built.status, 0, built.stdout);
+    const cc = await strictC([products[0], "-o", path.join(directory, "run")]);
+    assert.equal(cc.status, 0, cc.stderr);
+    assert.equal((await outcome(path.join(directory, "run"), [], directory)).stdout, "2\n");
+    const hosted = EXTENSIONS.map(e => path.join(directory, "hosted" + e));
+    printed = "";
+    assert.equal(Number(host.compile_file(...[input, ...hosted].map(bytes))), 0, printed);
+    for (const [i, file] of hosted.entries()) assert.deepEqual(fs.readFileSync(file), fs.readFileSync(products[i]));
+    console.log("PASS: a concrete Text payload compiles and runs without a nested pattern");
+}
 
 const count = kind => cases.filter(c => kind === "accepted"
     ? !c.verdict.missing && !c.verdict.redundant : c.verdict[kind]).length;

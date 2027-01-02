@@ -66270,6 +66270,25 @@ static bool adt_layout_used(const char *source, int64_t decl) {
     return used;
 }
 
+/* #2001. The flat carrier holds one Int. A Text constructor needs the layout
+ * once it is applied or matched; until then no value carries the Text. */
+static bool adt_payload_applied(const char *source, int64_t ctor) {
+    char *name = token_copy(source, ctor);
+    bool applied = false;
+    for (int64_t at = next_function_start(source, 0); !applied && at < source_length(source);) {
+        int64_t end = function_end(source, at);
+        if (end <= at) break;
+        while (at < end && !applied) {
+            bool named = token_equal(source, at, name);
+            at = skip_trivia(source, token_end(source, at));
+            applied = named && token_equal(source, at, "(");
+        }
+        at = next_function_start(source, end);
+    }
+    free(name);
+    return applied;
+}
+
 static bool needs_adt_layout(const char *source, int64_t decl) {
     if (decl < 0 || !adt_declaration_at(source, decl)) return false;
     if (type_parameter_open(source, decl) >= 0) return ga_executable_decl(source, decl);
@@ -66282,6 +66301,8 @@ static bool needs_adt_layout(const char *source, int64_t decl) {
         if (open < next) {
             int64_t member = skip_trivia(source, token_end(source, open));
             int64_t typed = payload_member_type_token(source, member, next);
+            if (typed > member && token_equal(source, typed, "Text") &&
+                adt_payload_applied(source, ctor)) return true;
             if (typed > member && !admissible_composite_member_token(source, typed)) {
                 char *name = token_copy(source, typed);
                 int64_t nested = adt_declaration_start(source, name);

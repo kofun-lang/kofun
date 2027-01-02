@@ -1,6 +1,6 @@
 type Reply =
     | Pending
-    | Ready(value: Text)
+    | Ready(value: Int?)
 
 fn main() -> Int {
     let reply: Reply = Ready(1)
