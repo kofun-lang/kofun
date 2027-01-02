@@ -245,13 +245,6 @@ frontend. The Stage 1 seed independently requires its exact line-oriented
 `fn main()`/`let`/`print` Core before it can commit C output. Direct-native
 user-function lowering is not implemented yet.
 
-`bootstrap/stage2/adt_frontend.c` is a separate typed-only checkpoint for flat
-nominal ADTs. It collects non-generic zero/one-`Int`-payload constructors before
-resolving bounded constructor-returning functions, then emits token and typed
-IR artifacts with nominal IDs and byte spans. It deliberately emits no C,
-native, Wasm, layout, allocation, match, or runtime representation. The main
-CLI does not route ordinary builds through this helper yet.
-
 `bootstrap/stage2/generics_frontend.c` is the separate typed-only checkpoint
 for explicitly instantiated, unbounded generic functions. It collects every
 function signature before bodies, assigns declaration-scoped
@@ -311,25 +304,6 @@ named-function inference, traits, rows, records, matches, effects, ownership
 modes, mutable locals, and backend lowering remain explicit refusals. The main
 CLI does not route ordinary builds through this helper. Run its complete gate
 with `task hm-levels`.
-
-`bootstrap/stage2/adt_exhaustiveness.c` is the resolved flat-ADT match
-checkpoint. It defensively joins the declaration table, lossless Pattern tree,
-and lexical ScopeId/BindingId artifact for one source module, then publishes a
-typed match projection only after all identities and spans agree. Constructor
-coverage is keyed by the resolved owner `SymbolId`; same-spelled constructors
-in another module cannot affect the result. An arm is analyzed as the
-alternatives it tests left to right, so `A | B` and a grouping `(A | B)` cover
-the same constructors as two separate arms would. Unguarded whole-constructor
-alternatives remove one constructor each, unguarded wildcard or binding
-alternatives remove the remaining set, and guarded arms remove nothing.
-Every alternative of one arm must bind the same names with the same payload
-roles, which is `E2S105`; the arm body then reads one `BindingId` whichever
-alternative matched. `E2S25` lists missing witnesses in declaration order and
-`E2S26` points to a redundant pattern and its earlier cover, naming the
-alternative rather than the arm when the arm has more than one. One arm accepts
-at most 64 alternatives. One-`Int` payload constructors accept `_` or one
-binding; nested payload usefulness remains outside this bounded slice. Run the
-transactional, sanitizer-backed gate with `task adt-exhaustiveness`.
 
 `bootstrap/stage2/module_symbols.c` is the next resolver-side checkpoint. It
 consumes a validated inventory of raw `PackageId`, `ModuleId`, and `FileId`
@@ -582,10 +556,8 @@ basic visibility forms, same-file forward calls and execution, contextual
 identifier uses, exact modifier diagnostics, artifact absence, and
 byte-identical repeated output.
 
-`tests/conformance/adt/run.sh` covers the typed-only MaybeInt checkpoint,
-constructor-before-declaration resolution, deterministic IR/token artifacts,
-zero/one-payload typing, and exact E2S36–E2S46 diagnostics for invalid or
-explicitly deferred ADT forms.
+`tests/conformance/adt/run.sh` covers concrete-enum declaration and constructor
+refusals, payload enum execution and the single-`Int` payload checks.
 
 `tests/conformance/modules/top-level-declarations/run.sh` covers production
 identity framing, same-module forward/recursive/mutual references, value/type

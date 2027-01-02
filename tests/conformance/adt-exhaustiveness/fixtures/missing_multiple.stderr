@@ -1,1 +1,1 @@
-error[E2S25]: non-exhaustive match on ADT `Many` at bytes 180..218; missing: B, C, D, E, F, G, H, I, and 2 more; ADT declaration is bytes 22..121; hint: add the missing constructor arms or an unguarded catch-all
+error[E2S25]: non-exhaustive enum `Many` match; missing constructors `B`, `C`, `D`, `E`, `F`, `G`, `H`, `I`, `J`, `K` at byte 158

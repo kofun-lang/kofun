@@ -1,5 +1,3 @@
-module demo.matching
-
 type Result =
     | Ok(value: Int)
     | Err
@@ -10,4 +8,9 @@ fn inspect(value: Result) -> Int {
         Err => { 0 }
     }
     return selected
+}
+
+fn main() {
+    print(inspect(Ok(7)))
+    print(inspect(Err))
 }

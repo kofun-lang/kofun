@@ -1,1 +1,1 @@
-error[E2S36]: duplicate type `Flag`; first declared at bytes 0..30 at bytes 37..41
+error[E2S31]: duplicate concrete enum type `Flag` at byte 32

@@ -1,3 +1,0 @@
-type Loop =
-    | End
-    | Next(next: Loop)

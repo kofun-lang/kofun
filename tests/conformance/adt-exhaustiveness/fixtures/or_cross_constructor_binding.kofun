@@ -1,5 +1,3 @@
-module demo.matching
-
 type Result =
     | Ok(value: Int)
     | Warn(value: Int)
@@ -13,3 +11,5 @@ fn inspect(value: Result) -> Int {
     }
     return selected
 }
+
+fn main() {}

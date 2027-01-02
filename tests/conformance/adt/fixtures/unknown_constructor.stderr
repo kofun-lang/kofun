@@ -1,1 +1,1 @@
-error[E2S44]: unknown constructor `Absent` at bytes 91..97
+error[E2S35]: unknown lexical binding `Absent` at byte 91
